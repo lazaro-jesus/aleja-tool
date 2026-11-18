@@ -1,0 +1,5 @@
+# Build output (se regenera con `cargo build`; no se sube al repo)
+/target
+
+# Copias de seguridad de rustfmt
+**/*.rs.bk

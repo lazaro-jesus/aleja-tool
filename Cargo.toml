@@ -1,0 +1,95 @@
+[package]
+name = "aleja-tool"
+version = "0.1.0"
+edition = "2021"
+
+# El binario es src/main.rs (en src/, junto a los módulos).
+[[bin]]
+name = "aleja-tool"
+path = "src/main.rs"
+
+[dependencies]
+nusb = "0.2.9"
+futures-lite = "2.6.1"
+# RSA para la autenticación ADB. rsa 0.10.0 es la última estable
+# (2026-11-08) y exige Rust 1.87+. pkcs1v15 es opt-in porque es un
+# esquema legacy, pero ADB lo exige para firmar el token AUTH.
+rsa = { version = "0.10.0", features = ["pkcs1v15", "sha1"] }
+# SHA-1 solo para la firma del token AUTH de ADB (el protocolo lo
+# exige); no se usa para nada más.
+sha1 = "0.11.0"
+# SHA-256 para el hash de seccfg (mtk/da/seccfg.rs): el hash
+# guardado es SHA-256 de la cabecera V4 (algoritmo Sha) o ese mismo
+# hash cifrado (algoritmo SW). 0.11.1 ya estaba en Cargo.lock como
+# dependencia transitiva de rsa, así que el lock no cambia.
+sha2 = "0.11"
+# AES para el algoritmo SW de seccfg (mtk/da/seccfg.rs): el
+# hash SHA-256 cifrado con AES-256-CBC y clave fija de software
+# (mtkclient sej_sec_cfg_sw). Solo se usa el cifrado por bloques
+# (Aes256 + cipher::BlockEncrypt/BlockDecrypt); el modo CBC se hace
+# a mano en seccfg.rs porque los datos son exactamente 32 bytes
+# (sin padding). 0.9.3 es la última estable (crates.io, 2026-11-17):
+# NO está en Cargo.lock todavía; la primera compilación lo resuelve
+# y actualiza el lock automáticamente (cargo lo hace solo).
+aes = "0.9"
+base64 = "0.23.1"
+num-bigint = "0.5.1"
+# El RNG del sistema ya no se llama OsRng: rand_core 0.10 lo quitó
+# de la raíz y rand 0.10 lo reexporta como SysRng (desde getrandom).
+# 0.10 acompaña a rand_core 0.10, que ya usa rsa.
+rand = "0.10"
+# Puerto serie (COM) para el exploit FRP de Samsung por comandos AT
+# (samsung/frp/mod.rs). 4.10.1 es la última estable (2026-09-08, crates.io);
+# 4.10.0 está yanked. Sin default-features: libudev es solo de Linux
+# y esta herramienta es solo para Windows.
+serialport = { version = "4.10.1", default-features = false }
+# Menú de consola con selección por flechas (dialoguer 0.12.0,
+# última estable 2026-11-17 en crates.io; trae console 0.16).
+# Funciona en CMD de Windows con las flechas y Enter; Esc
+# cancela y vuelve al menú.
+dialoguer = "0.12.0"
+# LZ4 frame para el flasheo Odin de .img.lz4 (samsung/odin.rs):
+# los .lz4 de firmware Samsung son frames LZ4 (magic 0x184D2204),
+# no bloques puros (samloader-rs, odin/src/firmware.rs). 0.14.0 es
+# la última estable (lib.rs y Vulert, 2026-11-17; no existe 0.14.2
+# en crates.io a esa fecha). La feature "frame" viene activada
+# por defecto (docs.rs), se pide explícita por robustez. MIT.
+# NO está en Cargo.lock todavía; la primera compilación lo
+# resuelve y actualiza el lock automáticamente (cargo lo hace solo).
+lz4_flex = { version = "0.14", features = ["frame"] }
+# Interfaz gráfica (GUI) con egui/eframe 0.37.0, últimas estables
+# (crates.io, 2026-11-18; eframe 0.37.0 exige Rust 1.95+).
+# default-features = false + "glow": solo el backend OpenGL
+# (egui_glow + glutin con wgl en Windows), sin wgpu — el
+# cross-build Windows-GNU no necesita el toolchain de shaders
+# de wgpu y el binario queda más ligero. "default_fonts" trae
+# las fuentes embebidas de egui. "clipboard" se añade porque el
+# botón Copiar del registro usa Context::copy_text, que sin
+# esta feature no llega al portapapeles del sistema
+# (egui-winit solo atiende OutputCommand::CopyText con ella).
+# "x11" y "wayland" son obligatorias aunque la herramienta sea
+# solo para Windows: eframe declara winit sin default-features
+# y sin ellas winit no tiene backend de plataforma en Linux
+# (compile_error en platform_impl/mod.rs de winit 0.30.13) y
+# `cargo check` en esta máquina no compila. En Windows son
+# inertes: el backend de winit es el nativo y sus dependencias
+# x11/wayland van con cfg(unix), así que el cross-build
+# Windows-GNU no las toca.
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+# APIs de consola de Windows para el arranque (src/main.rs,
+# módulo console_startup, solo cfg(windows)): AttachConsole /
+# AllocConsole / SetStdHandle para anexar la consola del padre
+# (menú desde terminal) o crear una nueva (--frp / --watch sin
+# consola). 0.61.2 es la última estable (crates.io, 2026-11-18;
+# exige Rust 1.71, por debajo del 1.95 que ya pide eframe).
+# windows-sys y no winapi: es el crate oficial de Microsoft
+# (generado desde los metadatos de Windows, en mantenimiento
+# activo), winapi está abandonado desde 2022; además las
+# features granulares compilan solo las APIs pedidas.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+
+# La generación de la clave RSA de 2048 bits es mucho más rápida en
+# release; en debug puede tardar varios segundos la primera vez.
+[profile.dev]
+opt-level = 3

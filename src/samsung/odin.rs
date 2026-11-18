@@ -1,0 +1,1646 @@
+// Download Mode (Odin) de Samsung: flasheo de firmware con el
+// protocolo propietario (el mismo de Odin/Heimdall). Handshake
+// ODIN/LOKE, cajas de 1024 bytes, PIT y transferencia de archivos.
+// (Fuentes: odin4 docs/THOR_PROTOCOL.md; samloader-rs; Heimdall.)
+// Además: flasheo de .img.lz4 (frames LZ4, descompresión en el
+// host con lz4_flex) y modo dry-run (core::dry_run): en dry-run
+// flash()/flash_lz4()/send_pit() validan y anotan sin USB.
+
+use std::io::Read;
+use std::thread;
+use std::time::Duration;
+
+use nusb::DeviceInfo;
+
+use crate::core::bulk_channel::{ChannelError, find_first_device_info};
+use crate::core::dry_run::DryRun;
+use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
+
+use super::transport::{BulkTransport, ODIN_EMPTY_PACKET_TIMEOUT, TransportKind};
+
+/// Tiempo de espera del handshake ODIN/LOKE (1 s, como samloader).
+const ODIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Tiempo de espera de la mayoría de comandos Odin (3 s, como samloader).
+const ODIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pausa tras iniciar la sesión Odin, antes de configurarla (samloader).
+const ODIN_SESSION_SETUP_DELAY: Duration = Duration::from_secs(3);
+/// Tamaño de paquete negociado con protocolo < 2 (128 KiB).
+const ODIN_PACKET_SIZE_V1: usize = 0x20000;
+/// Tamaño de paquete negociado con protocolo >= 2 (1 MiB).
+const ODIN_PACKET_SIZE_V2: usize = 0x100000;
+/// Tiempo máximo de espera por trozo con protocolo < 2 (30 s).
+const ODIN_SLICE_TIMEOUT_V1: Duration = Duration::from_secs(30);
+/// Tiempo máximo de espera por trozo con protocolo >= 2 (120 s).
+const ODIN_SLICE_TIMEOUT_V2: Duration = Duration::from_secs(120);
+
+// =====================================================================
+// PIT (Partition Information Table)
+// =====================================================================
+//
+// Un archivo PIT empieza con una cabecera de 28 bytes y luego N
+// entradas de 132 bytes:
+//   cabecera: magic u32 0x12349876 @0, nº de entradas u32 @4,
+//     com_tar2 8 bytes @8, cpu_bl_id 8 bytes @0x10, lu_count u16 @0x18.
+//   entrada: binary type u32 @0 (0 = AP, 1 = CP), device type u32 @4
+//     (0 = OneNAND, 1 = FAT, 2 = MMC), partition id u32 @8,
+//     attributes u32 @0x0C, update attributes u32 @0x10,
+//     block size u32 @0x14, block count u32 @0x18, file offset u32
+//     @0x1C (obsoleto), file size u32 @0x20 (obsoleto), nombre 32
+//     ASCII @0x24, flash filename 32 ASCII @0x44, FOTA filename
+//     32 ASCII @0x64.
+
+/// Magic del PIT.
+const PIT_MAGIC: u32 = 0x1234_9876;
+/// Tamaño de la cabecera PIT.
+const PIT_HEADER_SIZE: usize = 28;
+/// Tamaño de cada entrada PIT.
+const PIT_ENTRY_SIZE: usize = 132;
+/// Tamaño de un bloque de lectura/escritura PIT (500 bytes).
+const PIT_BLOCK_SIZE: usize = 500;
+/// Nº máximo de entradas PIT que se aceptan.
+const PIT_MAX_ENTRIES: u32 = 512;
+
+/// Una partición del PIT.
+#[derive(Debug, Clone)]
+pub struct PitEntry {
+    /// 0 = AP (Application Processor), 1 = CP (Communication Processor).
+    pub binary_type: u32,
+    /// 0 = OneNAND, 1 = FAT, 2 = MMC.
+    pub device_type: u32,
+    pub partition_id: u32,
+    pub attributes: u32,
+    pub update_attributes: u32,
+    pub block_size: u32,
+    pub block_count: u32,
+    pub name: String,
+    pub flash_filename: String,
+    pub fota_filename: String,
+}
+
+impl PitEntry {
+    /// True si es una partición AP (Application Processor).
+    pub fn is_ap(&self) -> bool {
+        self.binary_type == 0
+    }
+
+    /// True si es una partición CP (módem).
+    pub fn is_cp(&self) -> bool {
+        self.binary_type == 1
+    }
+
+    pub fn display(&self) -> String {
+        format!(
+            "{} (id={}, type={}, device={}, blocks={}x{})",
+            self.name,
+            self.partition_id,
+            if self.is_ap() { "AP" } else { "CP" },
+            self.device_type,
+            self.block_count,
+            self.block_size
+        )
+    }
+}
+
+/// Un archivo PIT entero: bytes originales y entradas parseadas.
+#[derive(Debug, Clone)]
+pub struct PitData {
+    pub raw: Vec<u8>,
+    pub entries: Vec<PitEntry>,
+}
+
+impl PitData {
+    /// Busca una partición por nombre (p. ej. "BOOT", "SYSTEM").
+    pub fn find_entry(&self, name: &str) -> Option<&PitEntry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    pub fn display(&self) -> String {
+        let mut out = format!("PIT: {} entries\n", self.entries.len());
+        for entry in &self.entries {
+            out.push_str(&format!("  {}\n", entry.display()));
+        }
+        out
+    }
+}
+
+/// Lee una cadena ASCII de longitud fija, hasta el primer NUL.
+fn pit_ascii(data: &[u8]) -> String {
+    let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..end]).into_owned()
+}
+
+/// Parsea y valida un archivo PIT. Valida: magic, nº de entradas
+/// entre 1 y 512, tamaño suficiente, partition id no cero y único,
+/// nombres ASCII imprimibles sin '/' ni '\\', y que
+/// block_size * block_count quepa en u32.
+pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
+    if bytes.len() < PIT_HEADER_SIZE {
+        return Err(ChannelError::Protocol(format!(
+            "PIT too short: {} bytes",
+            bytes.len()
+        )));
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != PIT_MAGIC {
+        return Err(ChannelError::Protocol(format!(
+            "bad PIT magic: 0x{magic:08x} (expected 0x{PIT_MAGIC:08x})"
+        )));
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if count == 0 || count > PIT_MAX_ENTRIES {
+        return Err(ChannelError::Protocol(format!(
+            "bad PIT entry count: {count}"
+        )));
+    }
+    let needed = PIT_HEADER_SIZE + PIT_ENTRY_SIZE * count as usize;
+    if bytes.len() < needed {
+        return Err(ChannelError::Protocol(format!(
+            "PIT truncated: need {} bytes, got {}",
+            needed,
+            bytes.len()
+        )));
+    }
+    let mut entries = Vec::with_capacity(count as usize);
+    let mut seen_ids: Vec<u32> = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let base = PIT_HEADER_SIZE + i * PIT_ENTRY_SIZE;
+        let e = &bytes[base..base + PIT_ENTRY_SIZE];
+        let entry = PitEntry {
+            binary_type: u32::from_le_bytes(e[0..4].try_into().unwrap()),
+            device_type: u32::from_le_bytes(e[4..8].try_into().unwrap()),
+            partition_id: u32::from_le_bytes(e[8..12].try_into().unwrap()),
+            attributes: u32::from_le_bytes(e[12..16].try_into().unwrap()),
+            update_attributes: u32::from_le_bytes(e[16..20].try_into().unwrap()),
+            block_size: u32::from_le_bytes(e[20..24].try_into().unwrap()),
+            block_count: u32::from_le_bytes(e[24..28].try_into().unwrap()),
+            name: pit_ascii(&e[36..68]),
+            flash_filename: pit_ascii(&e[68..100]),
+            fota_filename: pit_ascii(&e[100..132]),
+        };
+        if entry.partition_id == 0 {
+            return Err(ChannelError::Protocol(format!(
+                "PIT entry {i} has partition id 0"
+            )));
+        }
+        if seen_ids.contains(&entry.partition_id) {
+            return Err(ChannelError::Protocol(format!(
+                "PIT duplicate partition id {}",
+                entry.partition_id
+            )));
+        }
+        seen_ids.push(entry.partition_id);
+        if entry.name.is_empty()
+            || !entry
+                .name
+                .bytes()
+                .all(|b| (0x20..=0x7e).contains(&b) && b != b'/' && b != b'\\')
+        {
+            return Err(ChannelError::Protocol(format!(
+                "PIT entry {i} has invalid name {:?}",
+                entry.name
+            )));
+        }
+        let total = entry.block_size as u64 * entry.block_count as u64;
+        if total > u32::MAX as u64 {
+            return Err(ChannelError::Protocol(format!(
+                "PIT entry {} size overflows u32",
+                entry.name
+            )));
+        }
+        entries.push(entry);
+    }
+    Ok(PitData {
+        raw: bytes[..needed].to_vec(),
+        entries,
+    })
+}
+
+// =====================================================================
+// Download Mode: protocolo Odin (el mismo de Odin/Heimdall)
+// =====================================================================
+//
+// Handshake: el host manda "ODIN" (4 bytes ASCII) y el equipo responde
+// "LOKE". Después, todo son cajas de comando de 1024 bytes y respuestas
+// de 8 bytes, salvo las transferencias de datos en bruto.
+//   caja de comando (1024 bytes, todo little-endian):
+//     offset 0x000: id u32 (0x64 sesión, 0x65 PIT, 0x66 fichero,
+//       0x67 cierre)
+//     offset 0x004: data u32 (subcomando)
+//     offset 0x008: intData 9 x u32 (argumentos)
+//     offset 0x02C: charData 128 bytes (no se usa aquí)
+//     offset 0x0AC: md5 32 bytes (reservado)
+//     resto: ceros hasta 1024.
+//   caja de respuesta (8 bytes):
+//     offset 0: id u32 (eco del comando, o 0xFFFFFFFF si falla)
+//     offset 4: ack u32 (0 = éxito; negativo = error o progreso).
+// Un ack con valor INT32_MIN también es fallo.
+//
+// Dónde manda el código real y dónde el documento:
+// - samloader-rs (topjohnwu) es código Rust probado en equipos reales
+//   y es la referencia principal de este módulo.
+// - odin4 THOR_PROTOCOL.md documenta lo mismo, pero su §5.2 numera mal
+//   los subcomandos de flasheo del PIT (dice 0x01/0x02; el código y el
+//   log real dicen 0x02/0x03) y su §6.7 dice que 0x64/0x01 resetea el
+//   contador de flasheos mientras su §4.1.2 dice que 0x64/0x01 pregunta
+//   el modelo. Esas dos cosas se marcan como no verificadas y NO se
+//   implementa el "reset" de §6.7.
+
+/// Tamaño de la caja de comando Odin.
+const ODIN_REQUEST_SIZE: usize = 1024;
+/// Tamaño de la caja de respuesta Odin.
+const ODIN_RESPONSE_SIZE: usize = 8;
+
+/// Comandos Odin (id de la caja).
+const ODIN_CMD_SESSION: u32 = 0x64;
+const ODIN_CMD_PIT: u32 = 0x65;
+const ODIN_CMD_TRANSMIT: u32 = 0x66;
+const ODIN_CMD_CLOSE: u32 = 0x67;
+
+/// Subcomandos de transferencia LZ4 (0x66): iniciar, anunciar y
+/// confirmar un slice comprimido (LOKE descomprime en el equipo).
+const ODIN_TRANSMIT_LZ4_FLASH: u32 = 0x05;
+const ODIN_TRANSMIT_LZ4_SLICE: u32 = 0x06;
+const ODIN_TRANSMIT_LZ4_END: u32 = 0x07;
+/// Único tamaño máximo de bloque LZ4 que LOKE acepta en
+/// passthrough (1 MiB, verificado en samloader-rs).
+const LZ4_PASSTHROUGH_BLOCK_MAX_SIZE: u64 = 1024 * 1024;
+
+/// Respuesta de fallo del bootloader.
+const ODIN_STATUS_FAIL: u32 = 0xffff_ffff;
+/// ACK de trozo en streaming (tipo de respuesta 0x00, valor = índice).
+const ODIN_STREAMING_CHUNK_ACK: u32 = 0x00;
+
+/// Tamaño máximo de un slice (lo que el bootloader guarda en RAM
+/// antes de escribirlo: 30 MiB, como odin4/samloader).
+const ODIN_MAX_SLICE_SIZE: usize = 30 * 1024 * 1024;
+
+/// Nombre legible de un error LOKE (ack negativo).
+fn odin_loke_error_name(code: i32) -> &'static str {
+    match code {
+        -2 => "write protection error",
+        -3 => "erase error",
+        -4 => "write error",
+        -5 => "authentication error",
+        -6 => "size error",
+        -7 => "ext4 filesystem error",
+        _ => "unknown LOKE error",
+    }
+}
+
+/// Respuesta de 8 bytes del bootloader.
+#[derive(Debug, Clone, Copy)]
+struct OdinResponse {
+    response_type: u32,
+    value: u32,
+}
+
+impl OdinResponse {
+    fn parse(buffer: &[u8]) -> Result<Self, ChannelError> {
+        if buffer.len() != ODIN_RESPONSE_SIZE {
+            return Err(ChannelError::Protocol(format!(
+                "bad Odin response size: {} (expected {})",
+                buffer.len(),
+                ODIN_RESPONSE_SIZE
+            )));
+        }
+        Ok(Self {
+            response_type: u32::from_le_bytes(buffer[0..4].try_into().unwrap()),
+            value: u32::from_le_bytes(buffer[4..8].try_into().unwrap()),
+        })
+    }
+
+    fn is_fail(&self) -> bool {
+        self.response_type == ODIN_STATUS_FAIL
+    }
+
+    fn signed_value(&self) -> i32 {
+        self.value as i32
+    }
+}
+
+// =====================================================================
+// LZ4 (.img.lz4 de firmware Samsung)
+// =====================================================================
+//
+// Los .lz4 del firmware Samsung son FRAMES LZ4 (no bloques puros):
+// samloader-rs (odin/src/firmware.rs, Lz4FrameHeader::parse) los
+// trata como frames — magic 0x184D2204, cabecera con content_size
+// opcional — y los descomprime con lz4_flex::frame::FrameDecoder;
+// la herramienta `lz4` (`lz4 -d boot.img.lz4 boot.img`) hace lo
+// mismo. Un bloque LZ4 puro no tiene magic ni cabecera: si el
+// fichero no empieza por el magic del frame, se rechaza (no se
+// intenta adivinar el tamaño de bloque).
+//
+// Hay DOS caminos para flashear un .lz4:
+//   1. flash_lz4(): descomprime en el host y flashea por el camino
+//      normal (flash() en slices de 30 MiB). Funciona siempre.
+//   2. flash_lz4_compressed(): manda los bloques LZ4 tal cual y
+//      LOKE los descomprime en el equipo (passthrough). Solo si el
+//      equipo lo anuncia (bit 0x8000 de la respuesta a 0x64/0x00,
+//      campo lz4_supported) y el frame cumple el sobre verificado
+//      (ver flash_lz4_compressed): bloques de 1 MiB como máximo,
+//      content size presente, bloques independientes, sin checksum
+//      de bloque ni dict id. Si no cumple, error claro y el que
+//      llama usa flash_lz4().
+// Protocolo del passthrough (verificado en samloader-rs,
+// odin/src/protocol.rs TransmitCommand, odin/src/session.rs
+// send_lz4_partition y odin/src/firmware/lz4.rs compressed_slices,
+// con el lado equipo simulado en odin/src/usb/mock.rs — perfiles
+// extraídos de BL reales; el doc odin4 THOR_PROTOCOL.md no se pudo
+// consultar esta vez, su fetch devolvió 503):
+//   inicio 0x66/0x05 (en vez de 0x66/0x00), anuncio 0x66/0x06 con
+//   intData[0] = tamaño comprimido EXACTO del slice (sin redondeo
+//   a 128 KiB) e intData[1] = tamaño descomprimido, trozos de
+//   packet_size con ACK (0x00, índice) como en el camino crudo,
+//   y confirmación 0x66/0x07 con el MISMO SliceCommit que 0x66/0x03
+//   pero con slice_size = tamaño DESCOMPRIMIDO. El límite de 30 MiB
+//   por slice se aplica al tamaño descomprimido. La cabecera del
+//   frame (15 bytes si trae content size y no trae dict id) se
+//   consume y NO se manda; cada slice son bloques enteros, cada
+//   bloque con su prefijo de 4 bytes (bit 0x80000000 = bloque sin
+//   comprimir, se pasa tal cual); el EndMark (tamaño 0) no se
+//   manda y el checksum de contenido, si lo hay, tampoco.
+//   set_total_bytes() anuncia el total DESCOMPRIMIDO, igual que
+//   en el camino crudo.
+// El tamaño descomprimido de un slice se calcula como
+// min(restante, nº_bloques * block_max_size): en el formato de
+// frame LZ4 la entrada se parte en bloques llenos de
+// block_max_size salvo el último, así que esa cuenta es exacta
+// para frames bien formados.
+//
+// Formato del frame (LZ4 Frame format, verificado contra la
+// especificación pública y contra samloader-rs):
+//   magic u32 LE 0x184D2204 @0, FLG u8 @4, BD u8 @5,
+//   [content size u64 LE si FLG bit 3], [dict id u32 si FLG bit 0],
+//   header checksum u8 (xxhash32 de la cabecera, byte alto).
+//   FLG: versión bits 7-6 (debe ser 01), bit 5 independencia de
+//   bloque, bit 4 checksum de bloque, bit 3 content size, bit 2
+//   checksum de contenido, bit 1 reservado (0), bit 0 dict id.
+//   BD: bit 7 reservado (0), bits 6-4 tamaño máximo de bloque
+//   (4 = 64 KiB, 5 = 256 KiB, 6 = 1 MiB, 7 = 4 MiB), bits 3-0
+//   reservados (0).
+// El checksum de cabecera NO se verifica aquí (no hay xxhash32
+// en las dependencias); la integridad de los bloques y el
+// checksum de contenido, si el frame los trae, los comprueba el
+// decoder de lz4_flex durante la lectura (comportamiento de la
+// librería, no re-verificado en su código fuente: hueco menor).
+// Lo que sí se verifica siempre aquí: estructura de la cabecera,
+// tamaño descomprimido frente al de la cabecera y frente al
+// límite que pasa el que llama, y encaje en la partición PIT.
+// Un frame concatenado tras otro no se detecta: el decoder se
+// detiene al final del primer frame y el resto se ignora (la
+// imagen descomprimida queda completa y validada en tamaño;
+// documentado como hueco, no como truncado silencioso).
+
+/// Magic de un frame LZ4 (little-endian: bytes 04 22 4D 18).
+pub const LZ4_FRAME_MAGIC: u32 = 0x184D_2204;
+/// Magic más bajo de los frames "skippable" LZ4 (0x184D2A50).
+const LZ4_SKIPPABLE_MAGIC_MIN: u32 = 0x184D_2A50;
+/// Magic más alto de los frames "skippable" LZ4 (0x184D2A5F).
+const LZ4_SKIPPABLE_MAGIC_MAX: u32 = 0x184D_2A5F;
+/// Tamaño mínimo de una cabecera de frame LZ4 (sin opcionales).
+const LZ4_FRAME_MIN_HEADER_LEN: usize = 7;
+/// Tamaño del búfer de lectura durante la descompresión (64 KiB).
+const LZ4_DECODE_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Lee un u32 little-endian en `at`, o None si no hay bytes.
+fn le_u32_at(data: &[u8], at: usize) -> Option<u32> {
+    let bytes = data.get(at..at + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Lee un u64 little-endian en `at`, o None si no hay bytes.
+fn le_u64_at(data: &[u8], at: usize) -> Option<u64> {
+    let bytes = data.get(at..at + 8)?;
+    Some(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+/// True si los datos empiezan por el magic de un frame LZ4.
+pub fn is_lz4_frame(data: &[u8]) -> bool {
+    data.starts_with(&[0x04, 0x22, 0x4D, 0x18])
+}
+
+/// Info de la cabecera de un frame LZ4: lo que necesitan el
+/// passthrough (longitud de cabecera, tamaño descomprimido,
+/// tamaño máximo de bloque y flags) y la validación del frame.
+struct Lz4FrameInfo {
+    /// Longitud de la cabecera en bytes (7-19 según los opcionales).
+    header_len: usize,
+    /// Tamaño descomprimido que anuncia la cabecera, o None si no lo trae.
+    content_size: Option<u64>,
+    /// Tamaño máximo de bloque en bytes (64 KiB, 256 KiB, 1 MiB o 4 MiB).
+    block_max_size: u64,
+    /// FLG bit 5: bloques independientes entre sí.
+    block_independent: bool,
+    /// FLG bit 4: checksum por bloque.
+    block_checksum: bool,
+    /// FLG bit 2: checksum de contenido tras el EndMark.
+    content_checksum: bool,
+    /// FLG bit 0: dict id presente en la cabecera.
+    has_dict_id: bool,
+}
+
+/// Parsea y valida la cabecera de un frame LZ4. Rechaza: datos
+/// demasiado cortos, magic que no es de frame (incluidos los
+/// frames "skippable", que no son imágenes de firmware), versión
+/// distinta de 1, bits reservados a 1, id de tamaño máximo de
+/// bloque reservado (0-3) y cabeceras truncadas en sus campos
+/// opcionales.
+fn lz4_frame_info(data: &[u8]) -> Result<Lz4FrameInfo, ChannelError> {
+    if data.len() < LZ4_FRAME_MIN_HEADER_LEN {
+        return Err(ChannelError::Protocol(format!(
+            "LZ4 frame too short: {} bytes (need at least {})",
+            data.len(),
+            LZ4_FRAME_MIN_HEADER_LEN
+        )));
+    }
+    let magic = match le_u32_at(data, 0) {
+        Some(magic) => magic,
+        None => {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame too short: missing magic".to_string(),
+            ));
+        }
+    };
+    if (LZ4_SKIPPABLE_MAGIC_MIN..=LZ4_SKIPPABLE_MAGIC_MAX).contains(&magic) {
+        return Err(ChannelError::Protocol(format!(
+            "skippable LZ4 frame (magic 0x{magic:08x}) is not a firmware image"
+        )));
+    }
+    if magic != LZ4_FRAME_MAGIC {
+        return Err(ChannelError::Protocol(format!(
+            "not an LZ4 frame: bad magic 0x{magic:08x} (expected 0x{LZ4_FRAME_MAGIC:08x}); raw LZ4 blocks without a frame header are not supported"
+        )));
+    }
+    let flg = match data.get(4) {
+        Some(byte) => *byte,
+        None => {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame too short: missing FLG byte".to_string(),
+            ));
+        }
+    };
+    let version = (flg >> 6) & 0x03;
+    if version != 0x01 {
+        return Err(ChannelError::Protocol(format!(
+            "unsupported LZ4 frame version: {version} (expected 1)"
+        )));
+    }
+    if flg & 0x02 != 0 {
+        return Err(ChannelError::Protocol(
+            "LZ4 frame has reserved FLG bit set".to_string(),
+        ));
+    }
+    let bd = match data.get(5) {
+        Some(byte) => *byte,
+        None => {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame too short: missing BD byte".to_string(),
+            ));
+        }
+    };
+    if bd & 0x8F != 0 {
+        return Err(ChannelError::Protocol(format!(
+            "LZ4 frame has reserved BD bits set: 0x{bd:02x}"
+        )));
+    }
+    let block_max_id = (bd >> 4) & 0x07;
+    let block_max_size = match block_max_id {
+        4 => 64 * 1024,
+        5 => 256 * 1024,
+        6 => 1024 * 1024,
+        7 => 4 * 1024 * 1024,
+        _ => {
+            return Err(ChannelError::Protocol(format!(
+                "LZ4 frame has reserved block max size id: {block_max_id}"
+            )));
+        }
+    };
+    // Campos opcionales: content size (8 bytes) y dict id
+    // (4 bytes), y al final 1 byte de checksum de cabecera
+    // (se salta, no se verifica: ver el comentario del bloque).
+    let mut pos = 6usize;
+    let mut content_size = None;
+    if flg & 0x08 != 0 {
+        match le_u64_at(data, pos) {
+            Some(size) => content_size = Some(size),
+            None => {
+                return Err(ChannelError::Protocol(
+                    "LZ4 frame truncated: missing content size".to_string(),
+                ));
+            }
+        }
+        pos += 8;
+    }
+    let has_dict_id = flg & 0x01 != 0;
+    if has_dict_id {
+        if data.len() < pos + 4 {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame truncated: missing dict id".to_string(),
+            ));
+        }
+        pos += 4;
+    }
+    if data.len() < pos + 1 {
+        return Err(ChannelError::Protocol(
+            "LZ4 frame truncated: missing header checksum".to_string(),
+        ));
+    }
+    Ok(Lz4FrameInfo {
+        header_len: pos + 1,
+        content_size,
+        block_max_size,
+        block_independent: flg & 0x20 != 0,
+        block_checksum: flg & 0x10 != 0,
+        content_checksum: flg & 0x04 != 0,
+        has_dict_id,
+    })
+}
+
+/// Tamaño descomprimido que anuncia la cabecera de un frame LZ4,
+/// o None si la cabecera no lo trae. Rechaza datos que no son un
+/// frame LZ4 válido (ver lz4_frame_info).
+fn parse_lz4_frame_header(data: &[u8]) -> Result<Option<u64>, ChannelError> {
+    Ok(lz4_frame_info(data)?.content_size)
+}
+
+/// Tamaño descomprimido que anuncia la cabecera de un frame LZ4,
+/// o None si la cabecera no lo trae. Rechaza datos que no son un
+/// frame LZ4 válido (ver parse_lz4_frame_header).
+pub fn lz4_frame_content_size(data: &[u8]) -> Result<Option<u64>, ChannelError> {
+    parse_lz4_frame_header(data)
+}
+
+/// Descomprime un frame LZ4 completo en memoria.
+///
+/// `max_bytes` es el límite duro de salida: si la descompresión
+/// lo superaría, se aborta con error (protección contra bombas
+/// de descompresión y contra cabeceras que mienten). Si la
+/// cabecera trae content size, el resultado debe coincidir con
+/// él exactamente; si no cuadra, error — nunca se trunca en
+/// silencio ni se devuelve un prefijo.
+///
+/// La reserva de memoria es incremental (no se pre-reserva el
+/// tamaño de la cabecera): una cabecera mentirosa no debe poder
+/// pedir una reserva gigante antes de fallar.
+pub fn decompress_lz4_frame(data: &[u8], max_bytes: u64) -> Result<Vec<u8>, ChannelError> {
+    let header_size = parse_lz4_frame_header(data)?;
+    if let Some(size) = header_size {
+        if size > max_bytes {
+            return Err(ChannelError::Protocol(format!(
+                "LZ4 content size ({size} bytes) exceeds limit of {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut decoder = lz4_flex::frame::FrameDecoder::new(std::io::Cursor::new(data));
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; LZ4_DECODE_BUFFER_SIZE];
+    loop {
+        let n = decoder.read(&mut buf).map_err(|e| {
+            ChannelError::Protocol(format!("LZ4 frame decode failed: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let new_len = match (out.len() as u64).checked_add(n as u64) {
+            Some(len) => len,
+            None => {
+                return Err(ChannelError::Protocol(
+                    "LZ4 decompressed size overflow".to_string(),
+                ));
+            }
+        };
+        if new_len > max_bytes {
+            return Err(ChannelError::Protocol(format!(
+                "LZ4 decompressed data exceeds limit of {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    if let Some(size) = header_size {
+        if out.len() as u64 != size {
+            return Err(ChannelError::Protocol(format!(
+                "LZ4 decompressed size mismatch: got {} bytes, header says {size}",
+                out.len()
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Un slice LZ4 comprimido listo para mandar al equipo: bytes
+/// del frame (bloques enteros, cada uno con su prefijo de tamaño
+/// de 4 bytes) y el tamaño que ocupan descomprimidos.
+struct Lz4CompressedSlice<'a> {
+    /// Bytes del frame: prefijo de tamaño + datos de cada bloque.
+    data: &'a [u8],
+    /// Tamaño descomprimido de este slice (<= 30 MiB).
+    decompressed_size: usize,
+}
+
+/// Divide un frame LZ4 en slices de bloques enteros para el
+/// passthrough (flash_lz4_compressed).
+///
+/// La cabecera del frame NO se incluye: LOKE ya sabe que es un
+/// frame LZ4 por el comando 0x66/0x05 y no la necesita. Cada
+/// slice agrupa tantos bloques enteros como quepan en 30 MiB
+/// descomprimidos (al menos un bloque); cada bloque se copia con
+/// su prefijo de 4 bytes tal cual (incluido el bit 0x80000000 de
+/// bloque sin comprimir). El EndMark (tamaño 0) no se manda y
+/// marca el fin del frame; el checksum de contenido, si el frame
+/// lo trae, tampoco se manda (samloader-rs tampoco lo manda).
+///
+/// El tamaño descomprimido de un slice es
+/// min(restante, nº_bloques * block_max_size): el formato de
+/// frame LZ4 parte la entrada en bloques llenos de block_max_size
+/// salvo el último, así que esa cuenta es exacta para frames bien
+/// formados. Rechaza: frames truncados, bloques mayores que
+/// block_max_size, bloques vacíos, EndMark antes de consumir todo
+/// el contenido anunciado, falta de EndMark y bytes sobrantes
+/// tras el frame (salvo el checksum de contenido de 4 bytes).
+fn lz4_compressed_slices<'a>(
+    data: &'a [u8],
+    info: &Lz4FrameInfo,
+) -> Result<Vec<Lz4CompressedSlice<'a>>, ChannelError> {
+    let content_size = match info.content_size {
+        Some(size) => size,
+        None => {
+            return Err(ChannelError::Protocol(
+                "LZ4 passthrough needs a frame content size".to_string(),
+            ));
+        }
+    };
+    let block_max_size = info.block_max_size as usize;
+    // Al menos un bloque por slice, aunque block_max_size sea
+    // mayor que el límite (aquí siempre es 1 MiB, así que son 30).
+    let max_blocks = (ODIN_MAX_SLICE_SIZE / block_max_size).max(1);
+    let mut pos = info.header_len;
+    let mut remaining = content_size;
+    let mut slices: Vec<Lz4CompressedSlice<'a>> = Vec::new();
+    while remaining > 0 {
+        let slice_start = pos;
+        let mut blocks = 0usize;
+        while blocks < max_blocks {
+            let size = match le_u32_at(data, pos) {
+                Some(size) => size,
+                None => {
+                    return Err(ChannelError::Protocol(
+                        "LZ4 frame truncated: missing block size".to_string(),
+                    ));
+                }
+            };
+            if size == 0 {
+                return Err(ChannelError::Protocol(format!(
+                    "LZ4 frame ends early: EndMark with {remaining} decompressed bytes left"
+                )));
+            }
+            let block_len = (size & 0x7FFF_FFFF) as usize;
+            if block_len == 0 {
+                return Err(ChannelError::Protocol(
+                    "LZ4 frame has an empty block".to_string(),
+                ));
+            }
+            if block_len > block_max_size {
+                return Err(ChannelError::Protocol(format!(
+                    "LZ4 block size {block_len} exceeds max block size {block_max_size}"
+                )));
+            }
+            let block_end = match pos
+                .checked_add(4)
+                .and_then(|after_prefix| after_prefix.checked_add(block_len))
+            {
+                Some(end) if end <= data.len() => end,
+                _ => {
+                    return Err(ChannelError::Protocol(
+                        "LZ4 frame truncated: block data missing".to_string(),
+                    ));
+                }
+            };
+            pos = block_end;
+            blocks += 1;
+            // Los bloques recogidos ya cubren lo que queda de
+            // contenido: el resto del frame es el EndMark (y
+            // quizá el checksum), no más bloques de este slice.
+            // Sin este corte, el bucle seguiría leyendo hasta
+            // max_blocks y chocaría con el EndMark en cualquier
+            // frame cuyo último slice no tenga 30 bloques.
+            if blocks as u64 * info.block_max_size >= remaining {
+                break;
+            }
+        }
+        // Tamaño descomprimido del slice (ver el comentario de
+        // la función: bloques llenos salvo el último).
+        let decompressed = remaining.min(blocks as u64 * info.block_max_size) as usize;
+        remaining -= decompressed as u64;
+        slices.push(Lz4CompressedSlice {
+            data: &data[slice_start..pos],
+            decompressed_size: decompressed,
+        });
+    }
+    // EndMark: 4 bytes a cero tras el último bloque.
+    match le_u32_at(data, pos) {
+        Some(0) => pos += 4,
+        Some(_) => {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame has extra blocks after its content size is consumed".to_string(),
+            ));
+        }
+        None => {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame truncated: missing EndMark".to_string(),
+            ));
+        }
+    }
+    // Cola: solo el checksum de contenido (4 bytes) si el frame
+    // lo trae; cualquier otro resto es basura o un frame
+    // concatenado, que aquí se rechaza (no se ignora en silencio).
+    let tail = data.len() - pos;
+    if info.content_checksum {
+        if tail != 4 {
+            return Err(ChannelError::Protocol(format!(
+                "LZ4 frame has a bad content checksum trailer: {tail} bytes left"
+            )));
+        }
+    } else if tail != 0 {
+        return Err(ChannelError::Protocol(format!(
+            "trailing bytes after LZ4 frame: {tail} bytes"
+        )));
+    }
+    Ok(slices)
+}
+
+/// Capacidad en bytes de una partición PIT, o None si el PIT no
+/// la determina (block_size o block_count a cero: hay PITs que
+/// dejan el tamaño en 0 y el bootloader lo resuelve; en ese caso
+/// no se puede validar el encaje y se documenta, no se inventa).
+fn partition_capacity(entry: &PitEntry) -> Option<u64> {
+    if entry.block_size == 0 || entry.block_count == 0 {
+        None
+    } else {
+        Some(entry.block_size as u64 * entry.block_count as u64)
+    }
+}
+
+/// Valida que una imagen quepa en su partición destino: rechaza
+/// imágenes vacías y las que superan la capacidad PIT. Nunca
+/// trunca en silencio: si no cabe, error y no se escribe nada.
+fn check_flash_bounds(entry: &PitEntry, size: u64) -> Result<(), ChannelError> {
+    if size == 0 {
+        return Err(ChannelError::Protocol(format!(
+            "refusing to flash empty image to partition {}",
+            entry.name
+        )));
+    }
+    if let Some(capacity) = partition_capacity(entry) {
+        if size > capacity {
+            return Err(ChannelError::Protocol(format!(
+                "image ({} bytes) does not fit partition {} (id {}, capacity {} bytes): refusing, never truncating",
+                size, entry.name, entry.partition_id, capacity
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Sesión Odin con un equipo en Download Mode.
+/// Los métodos toman &mut self; una sola operación a la vez.
+pub struct OdinSession {
+    transport: BulkTransport,
+    /// Versión del protocolo negociada (1, 2, 3...). 0 antes de begin().
+    pub protocol_version: u32,
+    /// True si el equipo acepta descarga comprimida LZ4.
+    pub lz4_supported: bool,
+    /// Tamaño de trozo negociado (128 KiB o 1 MiB).
+    pub packet_size: usize,
+    slice_timeout: Duration,
+    /// Guarda de dry-run: en dry-run, flash()/flash_lz4()/
+    /// send_pit() validan y anotan sin tráfico USB. Nace
+    /// DESACTIVADA (la sesión escribe de verdad por defecto).
+    dry_run: DryRun,
+}
+
+impl OdinSession {
+    /// Tamaño máximo de un slice de flasheo (30 MiB).
+    pub const MAX_SLICE_SIZE: usize = ODIN_MAX_SLICE_SIZE;
+
+    /// Abre el transporte Odin, hace el handshake ODIN/LOKE e inicia
+    /// la sesión (0x64/0x00). Negocia la versión y, si es >= 2, el
+    /// tamaño de trozo de 1 MiB. El equipo debe estar en Download Mode.
+    /// NO hace reset USB del equipo: nusb no lo soporta en Windows
+    /// (samloader sí resetea el transporte antes del handshake).
+    pub fn begin(info: &DeviceInfo) -> Result<Self, ChannelError> {
+        let mut transport = BulkTransport::open(info, TransportKind::Odin)?;
+
+        // Handshake: "ODIN" -> "LOKE" (1 s).
+        transport.write(b"ODIN", ODIN_HANDSHAKE_TIMEOUT)?;
+        let reply = transport.read_packet(ODIN_HANDSHAKE_TIMEOUT)?;
+        let mut text = String::from_utf8_lossy(&reply).into_owned();
+        // Un "FAIL" viejo puede preceder al LOKE, en la misma lectura
+        // o en la siguiente (samloader).
+        if text.starts_with("FAIL") {
+            if text.ends_with("LOKE") {
+                text = "LOKE".to_string();
+            } else if let Ok(more) = transport.read_packet(Duration::from_millis(500)) {
+                if String::from_utf8_lossy(&more).trim() == "LOKE" {
+                    text = "LOKE".to_string();
+                }
+            }
+        }
+        if text.trim() != "LOKE" {
+            return Err(ChannelError::Protocol(format!(
+                "Odin handshake mismatch: expected LOKE, got {text:?}"
+            )));
+        }
+
+        let mut session = Self {
+            transport,
+            protocol_version: 0,
+            lz4_supported: false,
+            packet_size: ODIN_PACKET_SIZE_V1,
+            slice_timeout: ODIN_SLICE_TIMEOUT_V1,
+            // Dry-run desactivado: la sesión nace escribiendo de
+            // verdad; el que llama lo activa con set_dry_run(true).
+            dry_run: DryRun::new(),
+        };
+
+        // Iniciar sesión: 0x64/0x00, intData[0] = versión pedida.
+        // samloader pide 0x05 (verificado en un log real con un
+        // Galaxy S9); el documento de odin4 dice 0x7FFFFFFF.
+        let value = session.request_and_response(
+            ODIN_CMD_SESSION,
+            0x00,
+            &[0x05],
+            ODIN_COMMAND_TIMEOUT,
+        )?;
+        // ack 0 = versión 1 (bootloaders viejos); si no, la versión va
+        // en los 16 bits altos. El bit 0x8000 marca soporte LZ4.
+        session.protocol_version = if value == 0 { 1 } else { value >> 16 };
+
+        // samloader espera 3 s tras iniciar la sesión, antes de
+        // configurarla.
+        thread::sleep(ODIN_SESSION_SETUP_DELAY);
+
+        if session.protocol_version >= 2 {
+            session.lz4_supported = (value & 0x8000) != 0;
+            session.slice_timeout = ODIN_SLICE_TIMEOUT_V2;
+            session.packet_size = ODIN_PACKET_SIZE_V2;
+            // Fijar el tamaño de trozo: 0x64/0x05, intData[0] = 1 MiB.
+            session.request_ok(
+                ODIN_CMD_SESSION,
+                0x05,
+                &[session.packet_size as u32],
+                ODIN_COMMAND_TIMEOUT,
+            )?;
+        }
+
+        Ok(session)
+    }
+
+    /// Inicia una sesión con el primer equipo en Download Mode.
+    pub fn begin_first() -> Result<Self, ChannelError> {
+        let info = find_first_device_info(DeviceMode::DownloadMode)
+            .ok_or_else(|| ChannelError::NotFound("no Download Mode device found".to_string()))?;
+        Self::begin(&info)
+    }
+
+    /// Inicia una sesión con el equipo en Download Mode de este
+    /// DeviceId (el del evento del watcher).
+    pub fn begin_by_id(id: nusb::DeviceId) -> Result<Self, ChannelError> {
+        let info = find_device_info(id)
+            .ok_or_else(|| ChannelError::NotFound("device not found".to_string()))?;
+        Self::begin(&info)
+    }
+
+    /// Equipos en Download Mode conectados ahora mismo.
+    pub fn find_devices() -> Vec<UsbDevice> {
+        list_devices()
+            .into_iter()
+            .filter(|d| d.mode == DeviceMode::DownloadMode)
+            .collect()
+    }
+
+    /// Activa o desactiva el paquete vacío tras las cajas de comando
+    /// (por defecto desactivado; activarlo solo en equipos que lo
+    /// piden, como los "Gadget Serial" de samloader, p. ej. S10).
+    pub fn set_zlp_after_commands(&mut self, enabled: bool) {
+        self.transport.set_zlp_after_commands(enabled);
+    }
+
+    /// Activa o desactiva el dry-run. Desactivarlo es la
+    /// confirmación explícita del que llama para escribir de
+    /// verdad (§13.4, mismo patrón que DaSession/XFlashSession).
+    /// En dry-run, flash(), flash_lz4() y send_pit() validan
+    /// todo (límites, tamaños, partición destino) y anotan la
+    /// acción en el plan, sin tráfico USB. La sesión nace con
+    /// dry-run DESACTIVADO.
+    ///
+    /// Fuera del dry-run (no se guardan, por diseño): begin()
+    /// (el handshake es necesario para crear la sesión, como en
+    /// el DA), dump_pit() y device_model_code() (solo lectura),
+    /// set_total_bytes() (solo actualiza el indicador de
+    /// progreso del equipo) y end_session()/reboot_*/finish()
+    /// (cierre y reinicio: no escriben flash, pero sí son
+    /// visibles en el equipo — no se debe pedir reinicio tras
+    /// un dry-run).
+    pub fn set_dry_run(&mut self, enabled: bool) {
+        self.dry_run.set_enabled(enabled);
+    }
+
+    /// La guarda de dry-run de esta sesión.
+    pub fn dry_run(&self) -> &DryRun {
+        &self.dry_run
+    }
+
+    /// El plan acumulado del dry-run, en texto.
+    pub fn dry_run_plan(&self) -> String {
+        self.dry_run.display()
+    }
+
+    /// Código de modelo del equipo (0x64/0x01). El documento de odin4
+    /// dice que el ack trae el código y que el host lo muestra como
+    /// "SM-<código>", pero su §6.7 dice que ese mismo comando resetea
+    /// el contador de flasheos: contradicción sin verificar. Se
+    /// devuelve el valor en bruto y no se usa para nada más.
+    pub fn device_model_code(&mut self) -> Result<u32, ChannelError> {
+        self.request_and_response(ODIN_CMD_SESSION, 0x01, &[], ODIN_COMMAND_TIMEOUT)
+    }
+
+    /// Informa al equipo del total de bytes a flashear en la sesión
+    /// (0x64/0x02, tamaño de 64 bits). Solo actualiza el indicador de
+    /// progreso del equipo.
+    pub fn set_total_bytes(&mut self, total_bytes: u64) -> Result<(), ChannelError> {
+        self.request_ok(
+            ODIN_CMD_SESSION,
+            0x02,
+            &[total_bytes as u32, (total_bytes >> 32) as u32],
+            ODIN_COMMAND_TIMEOUT,
+        )
+    }
+
+    /// Descarga el PIT del equipo (0x65/0x01 tamaño, bloques de 500
+    /// bytes con 0x65/0x02, fin con 0x65/0x03) y lo parsea y valida.
+    pub fn dump_pit(&mut self) -> Result<PitData, ChannelError> {
+        let total = self.request_and_response(ODIN_CMD_PIT, 0x01, &[], ODIN_COMMAND_TIMEOUT)?
+            as usize;
+        if total == 0 || total > 1 << 20 {
+            return Err(ChannelError::Protocol(format!(
+                "bad PIT size from device: {total}"
+            )));
+        }
+        let blocks = total.div_ceil(PIT_BLOCK_SIZE);
+        let mut buffer = Vec::with_capacity(total);
+        for i in 0..blocks {
+            // Manda el comando sin esperar respuesta: la respuesta a
+            // este subcomando SON los datos en bruto.
+            self.send_command(ODIN_CMD_PIT, 0x02, &[i as u32], ODIN_COMMAND_TIMEOUT)?;
+            let want = (total - buffer.len()).min(PIT_BLOCK_SIZE);
+            let block = self.transport.read_exact(want, ODIN_COMMAND_TIMEOUT)?;
+            buffer.extend_from_slice(&block);
+        }
+        // Drenaje best-effort de un posible paquete vacío final
+        // (algunos equipos viejos, p. ej. Tab S2 VE, lo mandan).
+        let _ = self
+            .transport
+            .read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
+        self.request_ok(ODIN_CMD_PIT, 0x03, &[0], ODIN_COMMAND_TIMEOUT)?;
+        parse_pit(&buffer)
+    }
+
+    /// Sube un PIT al equipo (0x65/0x00, 0x65/0x02 con el tamaño,
+    /// datos en bruto, 0x65/0x03 con el tamaño). Valida el PIT antes
+    /// de enviar nada. OJO: esto reescribe la tabla de particiones;
+    /// un PIT incorrecto puede dejar el equipo sin arrancar.
+    pub fn send_pit(&mut self, pit_bytes: &[u8]) -> Result<(), ChannelError> {
+        let pit = parse_pit(pit_bytes)?;
+        let size = pit.raw.len() as u32;
+
+        // En dry-run: el PIT ya está validado arriba; se anota y
+        // no se manda nada al equipo.
+        if self.dry_run.is_enabled() {
+            self.dry_run.record(
+                "odin send_pit",
+                format!("PIT with {} entries", pit.entries.len()),
+                size as u64,
+            );
+            return Ok(());
+        }
+
+        self.request_ok(ODIN_CMD_PIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
+        // Subcomando 0x02 con el tamaño (el documento de odin4 dice
+        // 0x01 aquí, pero samloader y el log real dicen 0x02).
+        self.request_ok(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)?;
+
+        // Datos en bruto, tal cual (sin rellenar a packet_size).
+        self.transport
+            .write(&pit.raw, ODIN_COMMAND_TIMEOUT)?;
+        // Tras los datos, el equipo responde con un ACK de trozo
+        // (tipo 0x00) o con una respuesta 0x65 (samloader acepta las dos).
+        let response = self.read_response(ODIN_COMMAND_TIMEOUT)?;
+        if response.is_fail() || response.signed_value() < 0 {
+            return Err(ChannelError::Protocol(format!(
+                "PIT data rejected by LOKE: {} ({})",
+                response.signed_value(),
+                odin_loke_error_name(response.signed_value())
+            )));
+        }
+        if response.response_type != ODIN_STREAMING_CHUNK_ACK
+            && response.response_type != ODIN_CMD_PIT
+        {
+            return Err(ChannelError::Protocol(format!(
+                "PIT data response type mismatch: expected 0x00 or 0x65, got 0x{:x}",
+                response.response_type
+            )));
+        }
+
+        self.request_ok(ODIN_CMD_PIT, 0x03, &[size], ODIN_COMMAND_TIMEOUT)
+    }
+
+    /// Flashea una partición entera: la parte en slices de como máximo
+    /// 30 MiB y flashea cada slice (0x66/0x00, 0x66/0x02 con el tamaño
+    /// anunciado, trozos, 0x66/0x03 para confirmar). Antes anuncia el
+    /// total de bytes de la sesión con set_total_bytes().
+    /// En dry-run valida el encaje en la partición y anota el plan,
+    /// sin tráfico USB.
+    pub fn flash(&mut self, entry: &PitEntry, data: &[u8]) -> Result<(), ChannelError> {
+        check_flash_bounds(entry, data.len() as u64)?;
+        if self.dry_run.is_enabled() {
+            self.dry_run.record(
+                "odin flash",
+                format!("partition {} (id {})", entry.name, entry.partition_id),
+                data.len() as u64,
+            );
+            return Ok(());
+        }
+        self.set_total_bytes(data.len() as u64)?;
+        let mut offset = 0;
+        loop {
+            let end = (offset + ODIN_MAX_SLICE_SIZE).min(data.len());
+            let slice = &data[offset..end];
+            let is_last = end >= data.len();
+            self.flash_slice(entry, slice, is_last)?;
+            if is_last {
+                break;
+            }
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Flashea una partición desde un fichero .lz4 (frame LZ4):
+    /// lo descomprime en el host (con validación de tamaños y
+    /// límite duro por la capacidad de la partición) y flashea
+    /// el resultado por el camino normal, en slices de 30 MiB.
+    ///
+    /// `expected_size` es el tamaño descomprimido que espera el
+    /// que llama (p. ej. el del .tar.md5 o el del manifiesto),
+    /// o None si no lo conoce: si se pasa y la cabecera del
+    /// frame trae content size, ambos deben coincidir.
+    ///
+    /// En dry-run se descomprime igualmente en el host (solo
+    /// CPU/RAM, sin tráfico USB) para validar el tamaño real y
+    /// que el frame sea decodificable, y se anota el plan sin
+    /// tocar el equipo. La imagen descomprimida entera vive en
+    /// RAM, igual que flash() ya exige la imagen cruda entera.
+    /// Para mandar el frame comprimido al equipo (LOKE
+    /// descomprime), ver flash_lz4_compressed().
+    pub fn flash_lz4(
+        &mut self,
+        entry: &PitEntry,
+        compressed: &[u8],
+        expected_size: Option<u64>,
+    ) -> Result<(), ChannelError> {
+        let header_size = parse_lz4_frame_header(compressed)?;
+        if let (Some(expected), Some(from_header)) = (expected_size, header_size) {
+            if expected != from_header {
+                return Err(ChannelError::Protocol(format!(
+                    "LZ4 size mismatch: caller expects {expected} bytes, frame header says {from_header}"
+                )));
+            }
+        }
+        let known_size = expected_size.or(header_size);
+        let capacity = partition_capacity(entry);
+        // Límite duro de la descompresión: la capacidad de la
+        // partición si el PIT la determina; si no, el tamaño
+        // conocido (esperado o de cabecera). Sin ningún límite
+        // no se descomprime: una bomba de descompresión no
+        // debe poder crecer sin cota.
+        let max_bytes = match (capacity, known_size) {
+            (Some(cap), _) => cap,
+            (None, Some(size)) => size,
+            (None, None) => {
+                return Err(ChannelError::Protocol(
+                    "cannot bound LZ4 decompression: partition capacity is unknown and neither an expected size nor a frame content size was given"
+                        .to_string(),
+                ));
+            }
+        };
+        if let (Some(cap), Some(size)) = (capacity, known_size) {
+            if size > cap {
+                return Err(ChannelError::Protocol(format!(
+                    "LZ4 content size ({size} bytes) does not fit partition {} (id {}, capacity {} bytes): refusing, never truncating",
+                    entry.name, entry.partition_id, cap
+                )));
+            }
+        }
+        let data = decompress_lz4_frame(compressed, max_bytes)?;
+        if let Some(expected) = expected_size {
+            if data.len() as u64 != expected {
+                return Err(ChannelError::Protocol(format!(
+                    "LZ4 decompressed size mismatch: got {} bytes, expected {expected}",
+                    data.len()
+                )));
+            }
+        }
+        check_flash_bounds(entry, data.len() as u64)?;
+        if self.dry_run.is_enabled() {
+            self.dry_run.record(
+                "odin flash (lz4)",
+                format!(
+                    "partition {} (id {}), {} bytes decompressed from {} bytes compressed",
+                    entry.name,
+                    entry.partition_id,
+                    data.len(),
+                    compressed.len()
+                ),
+                data.len() as u64,
+            );
+            return Ok(());
+        }
+        self.flash(entry, &data)
+    }
+
+    /// True si este frame LZ4 puede mandarse comprimido con
+    /// flash_lz4_compressed() en esta sesión: el equipo anuncia
+    /// soporte LZ4 y el frame cumple el sobre del passthrough
+    /// (content size presente, bloques de 1 MiB como máximo,
+    /// independientes, sin checksum de bloque ni dict id).
+    /// Un frame malformado devuelve false (el error detallado lo
+    /// da flash_lz4(), que sí lo parsea de verdad).
+    pub fn accepts_lz4_passthrough(&self, compressed: &[u8]) -> bool {
+        if !self.lz4_supported {
+            return false;
+        }
+        match lz4_frame_info(compressed) {
+            Ok(info) => {
+                info.content_size.is_some()
+                    && info.block_max_size == LZ4_PASSTHROUGH_BLOCK_MAX_SIZE
+                    && info.block_independent
+                    && !info.block_checksum
+                    && !info.has_dict_id
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Flashea una partición desde un fichero .lz4 SIN descomprimir
+    /// en el host: los bloques LZ4 se mandan tal cual y LOKE los
+    /// descomprime en el equipo (0x66/0x05, 0x66/0x06, 0x66/0x07;
+    /// ver el comentario del bloque LZ4). Solo si el equipo lo
+    /// anuncia (lz4_supported) y el frame cumple el sobre del
+    /// passthrough; si no, error claro y el que llama usa
+    /// flash_lz4() (descompresión en el host), que siempre funciona.
+    ///
+    /// En dry-run valida todo (sobre, bloques, EndMark, encaje en
+    /// la partición) y anota el plan, sin tráfico USB. La imagen
+    /// descomprimida NUNCA vive en RAM en este camino: solo los
+    /// slices comprimidos, que son vistas del fichero de entrada.
+    pub fn flash_lz4_compressed(
+        &mut self,
+        entry: &PitEntry,
+        compressed: &[u8],
+    ) -> Result<(), ChannelError> {
+        if !self.lz4_supported {
+            return Err(ChannelError::Protocol(
+                "device does not report LZ4 passthrough support (session flag 0x8000 clear); use flash_lz4() to decompress on the host"
+                    .to_string(),
+            ));
+        }
+        let info = lz4_frame_info(compressed)?;
+        // Sobre del passthrough, verificado en samloader-rs
+        // (firmware/lz4.rs exige content size, bloques
+        // independientes, sin checksum de bloque ni dict id; el
+        // tamaño de bloque de 1 MiB lo exige accepts_lz4_blocks).
+        let content_size = match info.content_size {
+            Some(size) => size,
+            None => {
+                return Err(ChannelError::Protocol(
+                    "LZ4 frame without content size cannot be streamed compressed; use flash_lz4()"
+                        .to_string(),
+                ));
+            }
+        };
+        if info.block_max_size != LZ4_PASSTHROUGH_BLOCK_MAX_SIZE {
+            return Err(ChannelError::Protocol(format!(
+                "LZ4 block max size {} bytes is not the 1 MiB LOKE accepts for passthrough; use flash_lz4()",
+                info.block_max_size
+            )));
+        }
+        if !info.block_independent {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame with dependent blocks cannot be streamed compressed; use flash_lz4()"
+                    .to_string(),
+            ));
+        }
+        if info.block_checksum {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame with block checksums cannot be streamed compressed; use flash_lz4()"
+                    .to_string(),
+            ));
+        }
+        if info.has_dict_id {
+            return Err(ChannelError::Protocol(
+                "LZ4 frame with dict id cannot be streamed compressed; use flash_lz4()"
+                    .to_string(),
+            ));
+        }
+        check_flash_bounds(entry, content_size)?;
+        let slices = lz4_compressed_slices(compressed, &info)?;
+        // Verificación: la suma de los slices debe ser el contenido
+        // anunciado (defensa contra un error de contabilidad).
+        let total: u64 = slices
+            .iter()
+            .map(|slice| slice.decompressed_size as u64)
+            .sum();
+        if total != content_size {
+            return Err(ChannelError::Protocol(format!(
+                "LZ4 slice accounting mismatch: slices sum to {total} bytes, header says {content_size}"
+            )));
+        }
+        if self.dry_run.is_enabled() {
+            self.dry_run.record(
+                "odin flash (lz4 passthrough)",
+                format!(
+                    "partition {} (id {}), {} bytes decompressed from {} bytes compressed in {} slices",
+                    entry.name,
+                    entry.partition_id,
+                    content_size,
+                    compressed.len(),
+                    slices.len()
+                ),
+                content_size,
+            );
+            return Ok(());
+        }
+        // Total DESCOMPRIMIDO, como en el camino crudo (samloader
+        // anuncia image.uncompressed_size() también en passthrough).
+        self.set_total_bytes(content_size)?;
+        for (index, slice) in slices.iter().enumerate() {
+            let is_last = index + 1 == slices.len();
+            self.flash_lz4_slice(entry, slice, is_last)?;
+        }
+        Ok(())
+    }
+
+    /// Flashea un slice de como máximo 30 MiB de una partición.
+    fn flash_slice(
+        &mut self,
+        entry: &PitEntry,
+        slice: &[u8],
+        is_last: bool,
+    ) -> Result<(), ChannelError> {
+        // Iniciar la transferencia del fichero (0x66/0x00).
+        self.request_ok(ODIN_CMD_TRANSMIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
+        // Anunciar el slice: tamaño redondeado a 128 KiB (0x66/0x02).
+        let announced = (slice.len() as u32).div_ceil(0x20000) * 0x20000;
+        self.request_ok(
+            ODIN_CMD_TRANSMIT,
+            0x02,
+            &[announced],
+            ODIN_COMMAND_TIMEOUT,
+        )?;
+        self.send_slice_chunks(slice)?;
+
+        // Confirmar el slice (0x66/0x03) con el tamaño REAL del slice
+        // (no el anunciado) y la entrada del PIT. Puede tardar lo que
+        // tarde el bootloader en escribir, así que usa slice_timeout.
+        let commit = self.slice_commit_data(entry, slice.len() as u32, is_last);
+        self.request_ok(ODIN_CMD_TRANSMIT, 0x03, &commit, self.slice_timeout)
+    }
+
+    /// Flashea un slice LZ4 comprimido (ver flash_lz4_compressed):
+    /// inicio 0x66/0x05, anuncio 0x66/0x06 con el tamaño comprimido
+    /// EXACTO y el descomprimido, trozos con ACK como en el camino
+    /// crudo, y confirmación 0x66/0x07 con el tamaño DESCOMPRIMIDO.
+    fn flash_lz4_slice(
+        &mut self,
+        entry: &PitEntry,
+        slice: &Lz4CompressedSlice<'_>,
+        is_last: bool,
+    ) -> Result<(), ChannelError> {
+        // Iniciar la transferencia LZ4 (0x66/0x05).
+        self.request_ok(
+            ODIN_CMD_TRANSMIT,
+            ODIN_TRANSMIT_LZ4_FLASH,
+            &[],
+            ODIN_COMMAND_TIMEOUT,
+        )?;
+        // Anunciar el slice (0x66/0x06): tamaño comprimido exacto
+        // (SIN redondeo a 128 KiB) y tamaño descomprimido. El slice
+        // comprimido mide como mucho ~30 MiB, así que cabe en u32.
+        self.request_ok(
+            ODIN_CMD_TRANSMIT,
+            ODIN_TRANSMIT_LZ4_SLICE,
+            &[slice.data.len() as u32, slice.decompressed_size as u32],
+            ODIN_COMMAND_TIMEOUT,
+        )?;
+        self.send_slice_chunks(slice.data)?;
+
+        // Confirmar el slice (0x66/0x07) con el tamaño
+        // DESCOMPRIMIDO y la entrada del PIT. Puede tardar lo que
+        // tarde el bootloader en descomprimir y escribir, así que
+        // usa slice_timeout.
+        let commit = self.slice_commit_data(entry, slice.decompressed_size as u32, is_last);
+        self.request_ok(
+            ODIN_CMD_TRANSMIT,
+            ODIN_TRANSMIT_LZ4_END,
+            &commit,
+            self.slice_timeout,
+        )
+    }
+
+    /// Manda `data` en trozos de packet_size, cada uno con su ACK
+    /// (tipo 0x00, valor = índice). El último trozo se rellena con
+    /// ceros hasta packet_size. Igual para slices crudos y LZ4.
+    fn send_slice_chunks(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+        for (index, chunk) in data.chunks(self.packet_size).enumerate() {
+            let mut padded = chunk.to_vec();
+            padded.resize(self.packet_size, 0);
+            self.transport.write(&padded, ODIN_COMMAND_TIMEOUT)?;
+            let response = self.read_response(self.slice_timeout)?;
+            if response.is_fail() || response.signed_value() < 0 {
+                return Err(ChannelError::Protocol(format!(
+                    "chunk {index} rejected by LOKE: {} ({})",
+                    response.signed_value(),
+                    odin_loke_error_name(response.signed_value())
+                )));
+            }
+            if response.response_type != ODIN_STREAMING_CHUNK_ACK {
+                return Err(ChannelError::Protocol(format!(
+                    "chunk {index} response type mismatch: expected 0x00, got 0x{:x}",
+                    response.response_type
+                )));
+            }
+            if response.value as usize != index {
+                return Err(ChannelError::Protocol(format!(
+                    "chunk index mismatch: expected {index}, got {}",
+                    response.value
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Datos intData del commit de slice (0x66/0x03), según samloader:
+    /// Unified si protocolo >= 3 o la partición es AP, LegacyModem si
+    /// protocolo < 3 y la partición es CP. El documento de odin4
+    /// describe además flags EFS/bootloader que samloader no tiene:
+    /// no se mandan.
+    fn slice_commit_data(
+        &self,
+        entry: &PitEntry,
+        slice_size: u32,
+        is_last: bool,
+    ) -> Vec<u32> {
+        let last = u32::from(is_last);
+        if self.protocol_version >= 3 || entry.is_ap() {
+            vec![
+                0,
+                slice_size,
+                entry.binary_type,
+                entry.device_type,
+                entry.partition_id,
+                last,
+            ]
+        } else {
+            vec![
+                1,
+                slice_size,
+                entry.binary_type,
+                entry.device_type,
+                last,
+                0,
+                entry.partition_id,
+            ]
+        }
+    }
+
+    /// Termina la sesión (0x67/0x00). No reinicia el equipo.
+    pub fn end_session(&mut self) -> Result<(), ChannelError> {
+        self.request_ok(ODIN_CMD_CLOSE, 0x00, &[], ODIN_COMMAND_TIMEOUT)
+    }
+
+    /// Reinicia el equipo con normalidad (0x67/0x01). No termina la
+    /// sesión antes: usa finish() para eso. El equipo se va al
+    /// reiniciar, así que la respuesta se lee best-effort y se ignora.
+    pub fn reboot_device(&mut self) -> Result<(), ChannelError> {
+        self.send_command(ODIN_CMD_CLOSE, 0x01, &[], Duration::from_millis(500))?;
+        let _ = self.transport.read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
+        Ok(())
+    }
+
+    /// Reinicia el equipo de vuelta a Download Mode (0x67/0x02).
+    /// Igual que reboot_device(): la respuesta se ignora.
+    pub fn reboot_to_download(&mut self) -> Result<(), ChannelError> {
+        self.send_command(ODIN_CMD_CLOSE, 0x02, &[], Duration::from_millis(500))?;
+        let _ = self.transport.read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
+        Ok(())
+    }
+
+    /// Termina la sesión y reinicia si se pide. Como Heimdall, la
+    /// sesión se termina siempre antes de reiniciar.
+    /// OJO: el dry-run NO cubre el cierre ni el reinicio — finish()
+    /// con reboot=true reinicia el equipo de verdad aunque el
+    /// flasheo previo fuera en dry-run. Tras un dry-run, no se
+    /// debe pedir reinicio: basta con end_session() (o nada).
+    pub fn finish(&mut self, reboot: bool) -> Result<(), ChannelError> {
+        let ended = self.end_session();
+        if reboot {
+            self.reboot_device()?;
+        }
+        ended
+    }
+
+    /// Manda una caja de comando de 1024 bytes (id, subcomando,
+    /// intData). Si zlp_after_commands está activo y 1024 es múltiplo
+    /// del paquete, manda un paquete vacío detrás (best-effort).
+    fn send_command(
+        &mut self,
+        id: u32,
+        sub: u32,
+        int_data: &[u32],
+        timeout: Duration,
+    ) -> Result<(), ChannelError> {
+        let mut request = [0u8; ODIN_REQUEST_SIZE];
+        request[0..4].copy_from_slice(&id.to_le_bytes());
+        request[4..8].copy_from_slice(&sub.to_le_bytes());
+        for (i, value) in int_data.iter().take(9).enumerate() {
+            request[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        self.transport.write(&request, timeout)?;
+        if self.transport.zlp_after_commands()
+            && ODIN_REQUEST_SIZE % self.transport.max_packet_size == 0
+        {
+            let _ = self
+                .transport
+                .write_empty(ODIN_EMPTY_PACKET_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    /// Lee una respuesta de 8 bytes. Los paquetes vacíos previos se
+    /// saltan en read_exact (algunos equipos mandan un ZLP antes).
+    fn read_response(&mut self, timeout: Duration) -> Result<OdinResponse, ChannelError> {
+        let buffer = self.transport.read_exact(ODIN_RESPONSE_SIZE, timeout)?;
+        OdinResponse::parse(&buffer)
+    }
+
+    /// Manda un comando y espera su respuesta. Comprueba: que no sea
+    /// fallo (id 0xFFFFFFFF o ack INT32_MIN), que el tipo sea el del
+    /// comando y que el valor no sea negativo. Devuelve el valor.
+    fn request_and_response(
+        &mut self,
+        id: u32,
+        sub: u32,
+        int_data: &[u32],
+        timeout: Duration,
+    ) -> Result<u32, ChannelError> {
+        self.send_command(id, sub, int_data, timeout)?;
+        let response = self.read_response(timeout)?;
+        if response.is_fail() || response.signed_value() == i32::MIN {
+            return Err(ChannelError::Protocol(format!(
+                "LOKE error on command 0x{id:02x}/0x{sub:02x}: {} ({})",
+                response.signed_value(),
+                odin_loke_error_name(response.signed_value())
+            )));
+        }
+        if response.response_type != id {
+            return Err(ChannelError::Protocol(format!(
+                "Odin response type mismatch: expected 0x{id:02x}, got 0x{:x}",
+                response.response_type
+            )));
+        }
+        if response.signed_value() < 0 {
+            return Err(ChannelError::Protocol(format!(
+                "LOKE error on command 0x{id:02x}/0x{sub:02x}: {} ({})",
+                response.signed_value(),
+                odin_loke_error_name(response.signed_value())
+            )));
+        }
+        Ok(response.value)
+    }
+
+    /// Como request_and_response, pero el valor debe ser 0.
+    fn request_ok(
+        &mut self,
+        id: u32,
+        sub: u32,
+        int_data: &[u32],
+        timeout: Duration,
+    ) -> Result<(), ChannelError> {
+        let value = self.request_and_response(id, sub, int_data, timeout)?;
+        if value != 0 {
+            return Err(ChannelError::Protocol(format!(
+                "Odin command 0x{id:02x}/0x{sub:02x} returned {value} (expected 0)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frame sintético para `lz4_compressed_slices`: cabecera de
+    /// `header_len` ceros + un bloque por longitud dada (prefijo
+    /// LE de 4 bytes + relleno) + EndMark. No descomprime nada:
+    /// el divisor solo mide. El content size se pasa aparte
+    /// para poder construir también frames inconsistentes.
+    fn synthetic_frame(
+        header_len: usize,
+        block_lens: &[usize],
+        content_size: u64,
+    ) -> (Vec<u8>, Lz4FrameInfo) {
+        let mut data = vec![0u8; header_len];
+        for len in block_lens {
+            data.extend_from_slice(&(*len as u32).to_le_bytes());
+            data.resize(data.len() + len, 0xAB);
+        }
+        data.extend_from_slice(&0u32.to_le_bytes());
+        let info = Lz4FrameInfo {
+            header_len,
+            content_size: Some(content_size),
+            block_max_size: 1024 * 1024,
+            block_independent: true,
+            block_checksum: false,
+            content_checksum: false,
+            has_dict_id: false,
+        };
+        (data, info)
+    }
+
+    fn split<'a>(data: &'a [u8], info: &Lz4FrameInfo) -> Vec<Lz4CompressedSlice<'a>> {
+        match lz4_compressed_slices(data, info) {
+            Ok(slices) => slices,
+            Err(error) => {
+                assert!(false, "slices failed: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_slices_partial_last_slice() {
+        // 2,5 MiB en 3 bloques: el último slice tiene menos de
+        // 30 bloques y el EndMark llega enseguida. Antes del
+        // corte por cobertura, el divisor seguía leyendo hasta
+        // 30 bloques y chocaba con el EndMark.
+        let mib = 1024 * 1024;
+        let (data, info) = synthetic_frame(11, &[mib, mib, mib / 2], 2 * mib as u64 + mib as u64 / 2);
+        let slices = split(&data, &info);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].decompressed_size, 2 * mib + mib / 2);
+        let total: usize = slices.iter().map(|s| s.decompressed_size).sum();
+        assert_eq!(total, 2 * mib + mib / 2);
+    }
+
+    #[test]
+    fn compressed_slices_split_at_30_mib() {
+        // 31 MiB en 31 bloques: dos slices (30 MiB + 1 MiB) y la
+        // suma coincide con el content size.
+        let mib = 1024 * 1024;
+        let blocks = vec![mib; 31];
+        let (data, info) = synthetic_frame(11, &blocks, 31 * mib as u64);
+        let slices = split(&data, &info);
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0].decompressed_size, 30 * mib);
+        assert_eq!(slices[1].decompressed_size, mib);
+        let total: usize = slices.iter().map(|s| s.decompressed_size).sum();
+        assert_eq!(total, 31 * mib);
+    }
+
+    #[test]
+    fn compressed_slices_rejects_missing_endmark() {
+        let mib = 1024 * 1024;
+        let (mut data, info) = synthetic_frame(11, &[mib], mib as u64);
+        data.truncate(data.len() - 4);
+        match lz4_compressed_slices(&data, &info) {
+            Ok(_) => assert!(false, "expected an error for a missing EndMark"),
+            Err(_) => {}
+        }
+    }
+
+    #[test]
+    fn compressed_slices_rejects_extra_block_after_content() {
+        // Contenido de 1 MiB en un bloque, pero hay otro bloque
+        // antes del EndMark: sobra, se rechaza.
+        let mib = 1024 * 1024;
+        let (data, info) = synthetic_frame(11, &[mib, mib], mib as u64);
+        match lz4_compressed_slices(&data, &info) {
+            Ok(_) => assert!(false, "expected an error for an extra block"),
+            Err(_) => {}
+        }
+    }
+}

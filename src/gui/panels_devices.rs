@@ -1,0 +1,485 @@
+// panels_devices.rs — Paneles de dispositivos, información del
+// equipo y vigilancia de conexiones para la GUI egui.
+//
+// Espejo de menu.rs (list_usb_devices, show_device_info) y del
+// modo automático de main.rs, sin bloquear la UI: todo lo que
+// abre un equipo o habla un protocolo va por GuiApp::spawn_job;
+// la enumeración (list_devices, sin abrir nada) es lo único que
+// se hace en el hilo de UI, cada 2 s como pide el auto-refresco.
+//
+// Los resultados del job llegan al log de GuiApp por el canal
+// y a la salida propia del panel (ver show_output): el
+// truncado del registro global no puede desplazarla.
+
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::core::device_info::{
+    read_adb_info, read_edl_info, read_fastboot_info, read_mtp_info, read_mtk_info,
+    read_odin_info, read_spd_info,
+};
+use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
+use crate::fastboot::FastbootConnection;
+use crate::mtk::BromSession;
+use crate::qualcomm::SaharaSession;
+use crate::samsung::{MtpSession, OdinSession};
+use crate::spreadtrum::SpdSession;
+
+use super::app::{GuiApp, JobOutput};
+use super::panels_adb::{connect_adb_by_id, send_block, send_line};
+
+/// Estado propio de los paneles de dispositivos (lo guarda
+/// GuiApp en `devices_state`).
+pub struct DevicesState {
+    /// Auto-refresco de la lista cada 2 s (panel de dispositivos
+    /// y vigilancia).
+    pub auto_refresh: bool,
+    /// Vigilancia de conexiones activa (panel de vigilancia).
+    pub watching: bool,
+    /// Último refresco de la lista de dispositivos.
+    pub last_refresh: Option<Instant>,
+    /// Última comprobación de la vigilancia.
+    pub watch_last_check: Option<Instant>,
+    /// True cuando la vigilancia ya tomó su lista inicial (evita
+    /// anunciar como "conectado" lo que ya estaba enchufado al
+    /// activarla).
+    pub watch_primed: bool,
+    /// Lista anterior, para comparar en la vigilancia.
+    pub prev: Vec<UsbDevice>,
+    /// Registro de conexiones/desconexiones de la vigilancia.
+    pub watch_log: Vec<String>,
+    /// Salida propia del último job de información: sus
+    /// líneas, separadas del registro global (vacía = aún no
+    /// se ha corrido nada).
+    pub info_output: Vec<String>,
+}
+
+impl Default for DevicesState {
+    fn default() -> Self {
+        Self {
+            auto_refresh: true,
+            watching: false,
+            last_refresh: None,
+            watch_last_check: None,
+            watch_primed: false,
+            prev: Vec::new(),
+            watch_log: Vec::new(),
+            info_output: Vec::new(),
+        }
+    }
+}
+
+/// El equipo seleccionado en la lista de la app, si hay alguno.
+pub(crate) fn selected_device(app: &GuiApp) -> Option<UsbDevice> {
+    app.selected
+        .and_then(|index| app.devices.get(index))
+        .cloned()
+}
+
+/// El equipo seleccionado, exigiendo que esté en el modo dado.
+/// Devuelve un mensaje de error legible si no lo está.
+pub(crate) fn selected_device_in_mode(
+    app: &GuiApp,
+    mode: DeviceMode,
+) -> Result<UsbDevice, String> {
+    let Some(device) = selected_device(app) else {
+        return Err("No device selected: pick one in the device list first.".to_string());
+    };
+    if device.mode != mode {
+        return Err(format!(
+            "Selected device is in mode {} ({}), expected {}.",
+            device.mode.label(),
+            device.display(),
+            mode.label()
+        ));
+    }
+    Ok(device)
+}
+
+/// El equipo seleccionado, exigiendo que esté en uno de los
+/// modos dados. Devuelve un mensaje de error legible si no lo
+/// está.
+pub(crate) fn selected_device_in_modes(
+    app: &GuiApp,
+    modes: &[DeviceMode],
+) -> Result<UsbDevice, String> {
+    let Some(device) = selected_device(app) else {
+        return Err("No device selected: pick one in the device list first.".to_string());
+    };
+    if !modes.contains(&device.mode) {
+        let wanted: Vec<&str> = modes.iter().map(|mode| mode.label()).collect();
+        return Err(format!(
+            "Selected device is in mode {} ({}), expected one of {}.",
+            device.mode.label(),
+            device.display(),
+            wanted.join(", ")
+        ));
+    }
+    Ok(device)
+}
+
+/// Parsea un u32 en hexadecimal (0x...) o decimal, como
+/// menu.rs::parse_u32.
+pub(crate) fn parse_u32(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if let Some(hex) = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse::<u32>().ok()
+    }
+}
+
+/// Parsea un u64 en hexadecimal (0x...) o decimal.
+pub(crate) fn parse_u64(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(hex) = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse::<u64>().ok()
+    }
+}
+
+/// Una línea con el equipo seleccionado (o su ausencia), para la
+/// cabecera de cada panel.
+pub(crate) fn selected_device_line(app: &GuiApp) -> String {
+    match selected_device(app) {
+        Some(device) => format!("Device: {}", device.display()),
+        None => "Device: none selected.".to_string(),
+    }
+}
+
+/// Muestra la salida propia del último job de este panel, en
+/// un área de solo lectura con scroll. Vacía: aún no se ha
+/// corrido nada (o el trabajo está en curso, si `running`).
+pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
+    ui.separator();
+    ui.label("Output:");
+    if output.is_empty() {
+        if running {
+            ui.label("Running...");
+        } else {
+            ui.label("Nothing run yet.");
+        }
+        return;
+    }
+    let text = output.join("\n");
+    egui::ScrollArea::vertical()
+        .max_height(220.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut text.clone())
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(10)
+                    .interactive(false),
+            );
+        });
+}
+
+/// Refresca app.devices con la enumeración actual, manteniendo la
+/// selección en el mismo equipo (por DeviceId) si sigue conectado.
+fn refresh_devices(app: &mut GuiApp) {
+    let selected_id = app
+        .selected
+        .and_then(|index| app.devices.get(index))
+        .map(|device| device.id);
+    app.devices = list_devices();
+    app.selected = selected_id
+        .and_then(|id| app.devices.iter().position(|device| device.id == id));
+}
+
+/// Panel de dispositivos: lista en vivo con refresco manual y
+/// auto-refresco cada 2 s; filas seleccionables (VID/PID, modo,
+/// serie). El seleccionado queda en app.selected y lo usan los
+/// demás paneles.
+pub fn show_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Dispositivos USB");
+    // Auto-refresco: solo enumeración (sin abrir ningún equipo),
+    // cada 2 s, con repintado programado para la siguiente vuelta.
+    if app.devices_state.auto_refresh {
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        let due = match app.devices_state.last_refresh {
+            None => true,
+            Some(last) => last.elapsed() >= Duration::from_secs(2),
+        };
+        if due {
+            refresh_devices(app);
+            app.devices_state.last_refresh = Some(Instant::now());
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Refrescar").clicked() {
+            refresh_devices(app);
+            app.devices_state.last_refresh = Some(Instant::now());
+        }
+        ui.checkbox(
+            &mut app.devices_state.auto_refresh,
+            "Auto-refresco (2 s)",
+        );
+        ui.label(format!("{} dispositivos", app.devices.len()));
+    });
+    ui.separator();
+    if app.devices.is_empty() {
+        ui.label("No hay dispositivos conectados.");
+        return;
+    }
+    // Las filas se preparan antes, para poder cambiar
+    // app.selected dentro del bucle sin pelear con el préstamo.
+    let rows: Vec<String> = app
+        .devices
+        .iter()
+        .map(|device| {
+            let serial = device
+                .serial_number
+                .clone()
+                .map(|serial| format!(" serie={serial}"))
+                .unwrap_or_default();
+            format!(
+                "{:04x}:{:04x}  {}  {}{}",
+                device.vendor_id,
+                device.product_id,
+                device.mode.label(),
+                device.display_name(),
+                serial
+            )
+        })
+        .collect();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (index, row) in rows.iter().enumerate() {
+            let selected = app.selected == Some(index);
+            if ui.selectable_label(selected, row).clicked() {
+                app.selected = Some(index);
+            }
+        }
+    });
+    ui.label("Selecciona un dispositivo para usarlo en los demás paneles.");
+}
+
+/// Lee la información del equipo en un job (hilo de trabajo, no
+/// UI): abre el equipo con el lector de su modo, como
+/// menu.rs::show_device_info, y manda el resultado al log.
+/// Solo lectura: no escribe nada en el equipo.
+fn read_device_info_job(
+    device: &UsbDevice,
+    key_path: Option<PathBuf>,
+    tx: &Sender<String>,
+) {
+    match device.mode {
+        DeviceMode::Adb => match connect_adb_by_id(device.id, key_path, tx) {
+            Ok(mut connection) => match read_adb_info(&mut connection) {
+                Ok(info) => send_block(tx, &info.display()),
+                Err(error) => {
+                    send_line(tx, &format!("No se pudo leer la información: {error}"))
+                }
+            },
+            Err(error) => send_line(tx, &format!("No se pudo conectar por ADB: {error}")),
+        },
+        DeviceMode::Fastboot => match FastbootConnection::open_by_id(device.id) {
+            Ok(mut connection) => match read_fastboot_info(&mut connection) {
+                Ok(info) => send_block(tx, &info.display()),
+                Err(error) => {
+                    send_line(tx, &format!("No se pudo leer la información: {error}"))
+                }
+            },
+            Err(error) => {
+                send_line(tx, &format!("No se pudo conectar por Fastboot: {error}"))
+            }
+        },
+        DeviceMode::Mtp => match MtpSession::open_by_id(device.id, 1) {
+            Ok(mut session) => {
+                match read_mtp_info(&session) {
+                    Ok(info) => send_block(tx, &info.display()),
+                    Err(error) => {
+                        send_line(tx, &format!("No se pudo leer la información: {error}"))
+                    }
+                }
+                let _ = session.close();
+            }
+            Err(error) => send_line(tx, &format!("No se pudo abrir MTP: {error}")),
+        },
+        DeviceMode::DownloadMode => match OdinSession::begin_by_id(device.id) {
+            Ok(mut session) => {
+                match read_odin_info(&mut session) {
+                    Ok(info) => send_block(tx, &info.display()),
+                    Err(error) => {
+                        send_line(tx, &format!("No se pudo leer la información: {error}"))
+                    }
+                }
+                let _ = session.end_session();
+            }
+            Err(error) => send_line(tx, &format!("No se pudo abrir Download/Odin: {error}")),
+        },
+        DeviceMode::Edl => match SaharaSession::open_by_id(device.id) {
+            Ok(mut session) => match read_edl_info(&mut session) {
+                Ok(info) => send_block(tx, &info.display()),
+                Err(error) => {
+                    send_line(tx, &format!("No se pudo leer la información: {error}"))
+                }
+            },
+            Err(error) => send_line(tx, &format!("No se pudo abrir EDL: {error}")),
+        },
+        DeviceMode::Spreadtrum => {
+            let Some(info) = find_device_info(device.id) else {
+                send_line(tx, "El dispositivo se desconectó.");
+                return;
+            };
+            match SpdSession::connect(&info) {
+                Ok(session) => match read_spd_info(&session) {
+                    Ok(info) => send_block(tx, &info.display()),
+                    Err(error) => {
+                        send_line(tx, &format!("No se pudo leer la información: {error}"))
+                    }
+                },
+                Err(error) => {
+                    send_line(tx, &format!("No se pudo conectar a Spreadtrum: {error}"))
+                }
+            }
+        }
+        DeviceMode::Preloader | DeviceMode::Brom => {
+            let Some(info) = find_device_info(device.id) else {
+                send_line(tx, "El dispositivo se desconectó.");
+                return;
+            };
+            match BromSession::open(&info) {
+                Ok(mut session) => {
+                    if let Err(error) = session.handshake() {
+                        send_line(tx, &format!("Handshake BROM falló: {error}"));
+                    } else {
+                        match read_mtk_info(&mut session) {
+                            Ok(info) => send_block(tx, &info.display()),
+                            Err(error) => send_line(
+                                tx,
+                                &format!("No se pudo leer la información: {error}"),
+                            ),
+                        }
+                    }
+                }
+                Err(error) => send_line(tx, &format!("No se pudo abrir BROM: {error}")),
+            }
+        }
+        _ => send_line(
+            tx,
+            &format!(
+                "El modo {} no tiene lector de información.",
+                device.mode.label()
+            ),
+        ),
+    }
+}
+
+/// Panel de información del equipo: usa los mismos lectores
+/// read_*_info que menu.rs, en solo lectura, según el modo del
+/// dispositivo seleccionado. Sin selección, pide elegir uno.
+pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Información del equipo");
+    ui.label(selected_device_line(app));
+    let Some(device) = selected_device(app) else {
+        show_output(ui, &app.devices_state.info_output, app.is_busy());
+        return;
+    };
+    let busy = app.is_busy();
+    if ui
+        .add_enabled(!busy, egui::Button::new("Leer información"))
+        .clicked()
+    {
+        let key_path = app.key_path.clone();
+        app.spawn_job("Device info", JobOutput::Info, move |tx| {
+            read_device_info_job(&device, key_path, &tx);
+            // JOB_DONE lo manda el guarda de spawn_job al salir
+            // del hilo (también si el trabajo entra en pánico).
+        });
+    }
+    if app.is_busy() {
+        ui.label("Leyendo…");
+    }
+    show_output(ui, &app.devices_state.info_output, app.is_busy());
+}
+
+/// Panel de vigilancia de conexiones: auto-refresco de la lista
+/// cada 2 s y registro de conexiones/desconexiones, comparando la
+/// lista anterior con la nueva. Los cambios van al log de la app
+/// y al registro del panel.
+pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Vigilar conexiones");
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut app.devices_state.watching, "Vigilar");
+        if ui.button("Limpiar registro").clicked() {
+            app.devices_state.watch_log.clear();
+        }
+        ui.label(format!("{} dispositivos", app.devices.len()));
+    });
+    if !app.devices_state.watching {
+        // Al apagar la vigilancia se olvida la lista inicial, para
+        // que al volver a encenderla no anuncie lo que ya estaba.
+        app.devices_state.watch_primed = false;
+        ui.label("Activa la vigilancia para registrar conexiones y desconexiones.");
+    } else {
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        let due = match app.devices_state.watch_last_check {
+            None => true,
+            Some(last) => last.elapsed() >= Duration::from_secs(2),
+        };
+        if due {
+            let current = list_devices();
+            if !app.devices_state.watch_primed {
+                // Primera comprobación: toma la lista como base, sin
+                // anunciar nada (lo que ya estaba no es un cambio).
+                app.devices_state.prev = current.clone();
+                app.devices_state.watch_primed = true;
+            } else {
+                let prev = std::mem::take(&mut app.devices_state.prev);
+                let mut events: Vec<String> = Vec::new();
+                for device in &current {
+                    if !prev.iter().any(|old| old.id == device.id) {
+                        events.push(format!("[+] conectado {}", device.display()));
+                    }
+                }
+                for device in &prev {
+                    if !current.iter().any(|new| new.id == device.id) {
+                        events.push(format!("[-] desconectado {}", device.display()));
+                    }
+                }
+                app.devices_state.prev = current.clone();
+                for event in events {
+                    app.log_line(event.clone());
+                    app.devices_state.watch_log.push(event);
+                }
+                // El registro no crece sin límite.
+                let len = app.devices_state.watch_log.len();
+                if len > 500 {
+                    app.devices_state.watch_log.drain(..len - 500);
+                }
+            }
+            // La lista viva es la misma que en el panel de
+            // dispositivos; la selección sigue al mismo equipo.
+            let selected_id = app
+                .selected
+                .and_then(|index| app.devices.get(index))
+                .map(|device| device.id);
+            app.devices = current;
+            app.selected = selected_id
+                .and_then(|id| app.devices.iter().position(|device| device.id == id));
+            app.devices_state.watch_last_check = Some(Instant::now());
+        }
+    }
+    ui.separator();
+    if app.devices_state.watch_log.is_empty() {
+        ui.label("Sin eventos todavía.");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            for event in &app.devices_state.watch_log {
+                ui.monospace(event);
+            }
+        });
+}

@@ -1,0 +1,694 @@
+//! Samsung FRP bypass por comandos AT (puerto módem serie) y bypass
+//! manual por ADB con comandos de settings.
+//!
+//! Módulo independiente (exploit), basado en el proyecto público
+//! MaKraMc/Samsung-FRP-Bypass-GUI (GTK4 frontend del upstream
+//! riskeco/Samsung-FRP-Bypass): la secuencia AT viene de su
+//! `at_utils.py` y el bypass posterior a ADB es la vía manual
+//! (`manualFRPBypass`) de su `adb_utils.py`. La implementación es
+//! propia, reescrita en Rust; la secuencia de comandos es un hecho
+//! del protocolo, no código copiado.
+//!
+//! # Mecanismo (según el código original leído)
+//!
+//! El equipo Samsung expone un puerto serie de módem cuando está
+//! en modo módem. Por ese puerto se mandan comandos AT del
+//! fabricante: primero `AT+KSTRINGB=0,3` (sondeo del modo de test)
+//! y, tras entrar `*#0*#` en el marcador de emergencia, la
+//! secuencia `AT+DUMPCTRL`, `AT+DEBUGLVC`, `AT+SWATD` y
+//! `AT+ACTIVATE`, que pide al módem que active la depuración USB
+//! (ADB) aunque el asistente de configuración esté bloqueado por
+//! FRP. Con ADB ya activo, el bypass continúa por ADB (ver
+//! `adb.rs`): los comandos de `settings` marcan el asistente como
+//! completado y el equipo aprovisionado, se abre Ajustes y se
+//! reinicia. El último paso (restablecimiento de fábrica desde
+//! "Copia de seguridad y restablecimiento") es manual, en el
+//! equipo, y no se automatiza aquí.
+//!
+//! # Requisitos y límites
+//!
+//! - El equipo DEBE exponer ya su puerto módem/AT (modo módem)
+//!   antes del paso AT. El cambio de modo USB (configuración USB
+//!   2) NO está implementado en este módulo: el archivo
+//!   `usbswitcher.py` del repo original no se usa como fuente.
+//! - Probado por los autores originales en muchos equipos con
+//!   Android 13. Con Android más nuevo no tuvieron suerte
+//!   (README del repo): no hay garantía de que funcione ahí.
+//! - Este exploit NO escribe flash en ningún punto: solo manda
+//!   comandos AT por serie y comandos `settings` por ADB.
+//! - El análisis del blog de riskeco no se pudo leer (la
+//!   descarga falló); el mecanismo de arriba es lo que el propio
+//!   código original documenta y hace.
+//!
+//! # Flujo (el llamador lo encadena)
+//!
+//! 1. `FrpAtSession::open()` (o `open_named`) con el equipo ya
+//!    en modo módem. Si hay varios puertos Samsung, se devuelve
+//!    un error y hay que elegir por nombre: nunca se toma el
+//!    primer puerto de la lista.
+//! 2. `probe_test_mode()` (manda `AT+KSTRINGB=0,3`). Su
+//!    resultado se informa, no es fatal: el propio original dice
+//!    que esa comprobación no funcionaba en su Samsung.
+//! 3. El usuario entra `*#0*#` en el marcador de emergencia.
+//!    La librería NO bloquea en stdin: el llamador avisa cuando
+//!    está hecho y llama a `enable_adb()`.
+//! 4. `enable_adb()` manda los seis comandos en orden y devuelve
+//!    el resultado de cada uno (comando, respuesta, éxito).
+//! 5. Con ADB activo, `run_manual_frp_bypass(conn)` ejecuta los
+//!    comandos de settings por `AdbConnection::shell()`.
+//!
+//! # Lo que se corrigió respecto al original
+//!
+//! - `list_serial_ports()` devolvía `ports[0]` a ciegas: aquí
+//!   solo se abre un puerto identificado como módem Samsung
+//!   (VID 0x04e8 y/o descripción), y si hay varios se pide
+//!   elegir por nombre.
+//! - `tryATCmds` imprimía "OK" cuando el resultado era False
+//!   (lógica invertida): aquí cada comando devuelve su resultado
+//!   con su respuesta y su éxito, sin invertir nada.
+//! - `enableADB` bloqueaba en `input()` esperando el `*#0*#`:
+//!   aquí el paso manual lo controla el llamador.
+//! - No se usa `frp.bin` (binario del repo): solo la vía manual
+//!   con comandos de settings, que es auditable.
+//! - No se usa `usbswitcher.py`: el cambio de configuración USB
+//!   no está implementado; el equipo debe estar ya en modo módem.
+
+// Módulo FRP de Samsung: este fichero es el bypass por comandos AT
+// (frp14.rs, en esta misma carpeta, es la variante TalkBack/Chrome
+// para Android 14/15).
+pub mod frp14;
+
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+use crate::adb::AdbConnection;
+use crate::core::bulk_channel::ChannelError;
+
+/// VID USB de Samsung (el mismo que usa el resto del proyecto).
+pub const SAMSUNG_VENDOR_ID: u16 = 0x04e8;
+/// Baud del puerto módem, como en el original (pyserial 115200).
+pub const FRP_BAUD_RATE: u32 = 115_200;
+/// Timeout del puerto al abrirlo, como en el original (12 s).
+pub const FRP_PORT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Pausa tras escribir cada comando antes de leer, como en el
+/// original (`time.sleep(0.5)`).
+pub const FRP_SETTLE_DELAY: Duration = Duration::from_millis(500);
+/// Timeout por lectura durante el drenaje de la respuesta.
+pub const FRP_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+/// Ventana máxima para drenar una respuesta completa.
+pub const FRP_DRAIN_DEADLINE: Duration = Duration::from_secs(3);
+/// Tope de seguridad para una respuesta AT (nunca debería
+/// acercarse: las respuestas son de pocas decenas de bytes).
+pub const FRP_MAX_REPLY_BYTES: usize = 64 * 1024;
+
+/// Sondeo del modo de test (`*#0*#`), como en el original.
+pub const AT_PROBE_TEST_MODE: &str = "AT+KSTRINGB=0,3";
+/// Secuencia que activa la depuración USB, en orden, como en el
+/// original (`enableADB`).
+pub const ENABLE_ADB_COMMANDS: &[&str] = &[
+    "AT+DUMPCTRL=1,0",
+    "AT+DEBUGLVC=0,5",
+    "AT+SWATD=0",
+    "AT+ACTIVATE=0,0,0",
+    "AT+SWATD=1",
+    "AT+DEBUGLVC=0,5",
+];
+
+/// Comandos de settings del bypass manual por ADB, en orden, como
+/// en `manualFRPBypass` del original. Se ejecutan con
+/// `AdbConnection::shell()` (shell v1: sin código de salida, la
+/// salida vacía es lo normal en estos comandos).
+pub const MANUAL_FRP_SHELL_COMMANDS: &[&str] = &[
+    "settings put global setup_wizard_has_run 1",
+    "settings put secure user_setup_complete 1",
+    "content insert --uri content://settings/secure --bind name:s:DEVICE_PROVISIONED --bind value:i:1",
+    "content insert --uri content://settings/secure --bind name:s:user_setup_complete --bind value:i:1",
+    "content insert --uri content://settings/secure --bind name:s:INSTALL_NON_MARKET_APPS --bind value:i:1",
+    "am start -c android.intent.category.HOME -a android.intent.action.MAIN",
+];
+/// Abre Ajustes tras los comandos de settings, como el original.
+pub const MANUAL_FRP_OPEN_SETTINGS_COMMAND: &str =
+    "am start -n com.android.settings/com.android.settings.Settings";
+/// Reinicia el equipo al final del bypass manual, como el original.
+pub const MANUAL_FRP_REBOOT_COMMAND: &str = "reboot";
+/// Pausa tras los comandos de settings, como el original (5 s).
+pub const MANUAL_FRP_WAIT_AFTER_COMMANDS: Duration = Duration::from_secs(5);
+/// Pausa tras abrir Ajustes, como el original (5 s).
+pub const MANUAL_FRP_WAIT_AFTER_SETTINGS: Duration = Duration::from_secs(5);
+
+/// Convierte un error de serialport en ChannelError.
+fn serial_err(error: serialport::Error) -> ChannelError {
+    ChannelError::Usb(error.to_string())
+}
+
+/// Convierte un error de E/S (lectura/escritura del puerto) en
+/// ChannelError.
+fn io_err(error: std::io::Error) -> ChannelError {
+    ChannelError::Usb(error.to_string())
+}
+
+/// Un puerto serie candidato a puerto módem Samsung.
+#[derive(Debug, Clone)]
+pub struct SerialCandidate {
+    /// Nombre del puerto (COM3, /dev/ttyUSB0, ...).
+    pub port_name: String,
+    /// VID USB, si el sistema lo informa.
+    pub vid: Option<u16>,
+    /// PID USB, si el sistema lo informa.
+    pub pid: Option<u16>,
+    /// Fabricante, si el sistema lo informa.
+    pub manufacturer: Option<String>,
+    /// Producto, si el sistema lo informa.
+    pub product: Option<String>,
+    /// Puntuación de la identificación (ver `score_port`).
+    pub score: u8,
+}
+
+impl SerialCandidate {
+    /// Una línea legible para elegir el puerto a mano.
+    pub fn display(&self) -> String {
+        let mut out = self.port_name.clone();
+        if let (Some(vid), Some(pid)) = (self.vid, self.pid) {
+            out.push_str(&format!(" ({vid:04x}:{pid:02x})"));
+        }
+        let mut description = String::new();
+        if let Some(manufacturer) = &self.manufacturer {
+            description.push_str(manufacturer);
+        }
+        if let Some(product) = &self.product {
+            if !description.is_empty() {
+                description.push(' ');
+            }
+            description.push_str(product);
+        }
+        if !description.is_empty() {
+            out.push_str(&format!(" {description}"));
+        }
+        out
+    }
+}
+
+/// Puntuación de un puerto como módem Samsung: +2 por VID Samsung
+/// (0x04e8), +1 si el fabricante o el producto dicen "samsung" y
+/// +1 si dicen "modem". Solo los puertos con 2 o más puntos son
+/// candidatos: el VID solo ya basta, y un puerto sin VID también
+/// vale si su descripción dice "Samsung" y "Modem".
+fn score_port(info: &serialport::SerialPortInfo) -> u8 {
+    let mut score = 0u8;
+    if let serialport::SerialPortType::UsbPort(usb) = &info.port_type {
+        if usb.vid == SAMSUNG_VENDOR_ID {
+            score += 2;
+        }
+        let mut description = String::new();
+        if let Some(manufacturer) = &usb.manufacturer {
+            description.push_str(manufacturer);
+            description.push(' ');
+        }
+        if let Some(product) = &usb.product {
+            description.push_str(product);
+        }
+        let description = description.to_lowercase();
+        if description.contains("samsung") {
+            score += 1;
+        }
+        if description.contains("modem") {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn candidate_from(info: &serialport::SerialPortInfo, score: u8) -> SerialCandidate {
+    let (vid, pid, manufacturer, product) =
+        if let serialport::SerialPortType::UsbPort(usb) = &info.port_type {
+            (
+                Some(usb.vid),
+                Some(usb.pid),
+                usb.manufacturer.clone(),
+                usb.product.clone(),
+            )
+        } else {
+            (None, None, None, None)
+        };
+    SerialCandidate {
+        port_name: info.port_name.clone(),
+        vid,
+        pid,
+        manufacturer,
+        product,
+        score,
+    }
+}
+
+/// Lista los puertos serie que parecen el puerto módem de un
+/// Samsung, ordenados por puntuación. Vacío si no hay ninguno:
+/// el equipo tiene que estar ya en modo módem.
+pub fn find_samsung_ports() -> Result<Vec<SerialCandidate>, ChannelError> {
+    let ports = serialport::available_ports().map_err(serial_err)?;
+    let mut candidates: Vec<SerialCandidate> = ports
+        .iter()
+        .filter_map(|info| {
+            let score = score_port(info);
+            if score >= 2 {
+                Some(candidate_from(info, score))
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.port_name.cmp(&b.port_name))
+    });
+    Ok(candidates)
+}
+
+/// Resultado de un comando AT: el comando, la respuesta cruda y
+/// si se considera éxito (reglas de `classify_reply`).
+#[derive(Debug, Clone)]
+pub struct AtResult {
+    pub command: String,
+    pub reply: String,
+    pub success: bool,
+}
+
+impl AtResult {
+    /// Una línea legible con el comando, el éxito y la respuesta
+    /// (recortada si es muy larga).
+    pub fn display(&self) -> String {
+        let reply: String = self.reply.chars().take(200).collect();
+        let reply = reply.replace("\r\n", " | ");
+        format!(
+            "{} -> {} ({})",
+            self.command,
+            if self.success { "OK" } else { "FAIL" },
+            reply.trim()
+        )
+    }
+}
+
+/// Clasifica una respuesta AT con las reglas del `ATSend`
+/// original: "OK\r\n" es éxito; "ERROR\r\n" es fallo; una
+/// respuesta vacía (o solo "\r\n") es fallo; si la respuesta es
+/// solo el eco del comando, es éxito; cualquier otra respuesta no
+/// vacía también cuenta como éxito (el módem contestó algo).
+fn classify_reply(command: &str, reply: &str) -> bool {
+    if reply.contains("OK\r\n") {
+        return true;
+    }
+    if reply.contains("ERROR\r\n") {
+        return false;
+    }
+    if reply.trim().is_empty() {
+        return false;
+    }
+    if reply.trim() == command {
+        return true;
+    }
+    true
+}
+
+/// Resultado de la secuencia que activa ADB: un `AtResult` por
+/// comando, en el orden en que se mandaron.
+#[derive(Debug, Clone)]
+pub struct EnableAdbReport {
+    pub results: Vec<AtResult>,
+}
+
+impl EnableAdbReport {
+    /// True si todos los comandos de la secuencia tuvieron éxito.
+    pub fn all_succeeded(&self) -> bool {
+        self.results.iter().all(|result| result.success)
+    }
+
+    /// Los comandos que fallaron, si hay alguno.
+    pub fn failed(&self) -> Vec<&AtResult> {
+        self.results
+            .iter()
+            .filter(|result| !result.success)
+            .collect()
+    }
+
+    /// Un resumen legible, una línea por comando.
+    pub fn display(&self) -> String {
+        self.results
+            .iter()
+            .map(AtResult::display)
+            .collect::<Vec<String>>()
+            .join("\n")
+    }
+}
+
+/// Sesión AT sobre el puerto módem de un Samsung. El puerto se
+/// cierra solo al soltar la sesión (RAII de serialport).
+pub struct FrpAtSession {
+    port: Box<dyn serialport::SerialPort>,
+    port_name: String,
+    /// True si ya se mandó el sondeo `AT+KSTRINGB=0,3` en esta
+    /// sesión. `enable_adb()` lo exige: la secuencia solo vale
+    /// tras confirmar el modo `*#0*#`.
+    test_mode_probed: bool,
+}
+
+impl FrpAtSession {
+    /// Abre el puerto a 115200 baudios con 12 s de timeout, como
+    /// en el original, y limpia el buffer de entrada (el módem
+    /// puede tener bytes viejos de una sesión anterior).
+    fn open_port(name: &str) -> Result<Box<dyn serialport::SerialPort>, ChannelError> {
+        let port = serialport::new(name, FRP_BAUD_RATE)
+            .timeout(FRP_PORT_TIMEOUT)
+            .open()
+            .map_err(serial_err)?;
+        // Limpieza best-effort: si falla no se aborta, el primer
+        // comando dirá si el canal está sano.
+        let _ = port.clear(serialport::ClearBuffer::Input);
+        Ok(port)
+    }
+
+    fn new(port: Box<dyn serialport::SerialPort>, port_name: String) -> Self {
+        Self {
+            port,
+            port_name,
+            test_mode_probed: false,
+        }
+    }
+
+    /// Abre el puerto módem Samsung si hay exactamente uno. Con
+    /// cero candidatos devuelve NotFound (con los puertos
+    /// disponibles listados); con varios devuelve un error que
+    /// los lista para elegir por nombre. Nunca toma el primero
+    /// de la lista a ciegas.
+    pub fn open() -> Result<Self, ChannelError> {
+        let candidates = find_samsung_ports()?;
+        match candidates.len() {
+            0 => {
+                let all = serialport::available_ports().map_err(serial_err)?;
+                let names: Vec<String> =
+                    all.iter().map(|info| info.port_name.clone()).collect();
+                let available = if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                };
+                Err(ChannelError::NotFound(format!(
+                    "no Samsung modem/AT serial port found (available: {available}); \
+                     the device must already expose its modem port (modem mode)"
+                )))
+            }
+            1 => {
+                let port = Self::open_port(&candidates[0].port_name)?;
+                Ok(Self::new(port, candidates[0].port_name.clone()))
+            }
+            _ => {
+                let names: Vec<String> = candidates
+                    .iter()
+                    .map(SerialCandidate::display)
+                    .collect();
+                Err(ChannelError::Protocol(format!(
+                    "several Samsung serial ports found, choose one by name: {}",
+                    names.join("; ")
+                )))
+            }
+        }
+    }
+
+    /// Abre el puerto por nombre, pero solo si está entre los
+    /// candidatos a módem Samsung. Si el nombre no existe,
+    /// NotFound; si existe pero no parece un módem Samsung,
+    /// WrongMode (usa `open_named_unchecked` solo si sabes lo
+    /// que haces).
+    pub fn open_named(name: &str) -> Result<Self, ChannelError> {
+        let candidates = find_samsung_ports()?;
+        if candidates
+            .iter()
+            .any(|candidate| candidate.port_name.eq_ignore_ascii_case(name))
+        {
+            let port = Self::open_port(name)?;
+            return Ok(Self::new(port, name.to_string()));
+        }
+        let all = serialport::available_ports().map_err(serial_err)?;
+        if all
+            .iter()
+            .any(|info| info.port_name.eq_ignore_ascii_case(name))
+        {
+            Err(ChannelError::WrongMode(format!(
+                "serial port {name} exists but does not look like a Samsung modem/AT port; \
+                 use open_named_unchecked only if you are sure"
+            )))
+        } else {
+            Err(ChannelError::NotFound(format!(
+                "serial port {name} not found"
+            )))
+        }
+    }
+
+    /// Abre el puerto por nombre sin comprobar que sea un módem
+    /// Samsung. Solo para drivers que no informan VID ni
+    /// descripción: el llamador asume la responsabilidad de no
+    /// mandar comandos AT a un puerto que no sea el módem.
+    pub fn open_named_unchecked(name: &str) -> Result<Self, ChannelError> {
+        let port = Self::open_port(name)?;
+        Ok(Self::new(port, name.to_string()))
+    }
+
+    /// Nombre del puerto abierto.
+    pub fn port_name(&self) -> &str {
+        &self.port_name
+    }
+
+    /// True si ya se mandó el sondeo de modo de test en esta
+    /// sesión.
+    pub fn was_test_mode_probed(&self) -> bool {
+        self.test_mode_probed
+    }
+
+    /// Manda un comando AT (sin "\r\n": se añade aquí) y devuelve
+    /// su resultado con la respuesta. Escribe, espera 0,5 s y
+    /// drena lo que haya en el buffer, como el `ATSend` original.
+    /// Un fallo de transporte (puerto cerrado, desconexión)
+    /// devuelve Err; una respuesta ERROR del módem devuelve
+    /// `AtResult` con `success = false`.
+    pub fn send(&mut self, command: &str) -> Result<AtResult, ChannelError> {
+        let full = format!("{command}\r\n");
+        self.port
+            .write_all(full.as_bytes())
+            .map_err(io_err)?;
+        self.port.flush().map_err(io_err)?;
+        std::thread::sleep(FRP_SETTLE_DELAY);
+        let reply = self.read_reply()?;
+        let reply_text = String::from_utf8_lossy(&reply).into_owned();
+        let success = classify_reply(command, &reply_text);
+        Ok(AtResult {
+            command: command.to_string(),
+            reply: reply_text,
+            success,
+        })
+    }
+
+    /// Drena la respuesta del módem: lee en trozos hasta que el
+    /// puerto se queda callado tras haber recibido algo (timeout
+    /// corto por lectura) o se acaba la ventana de drenaje.
+    /// Si aún no llegó nada, la espera sigue hasta la ventana:
+    /// un módem lento puede tardar más de 0,8 s en contestar
+    /// y salir antes marcaría un FAIL falso. Equivale al
+    /// `read_all()` del original, pero con tope: nunca bloquea
+    /// más allá de `FRP_DRAIN_DEADLINE`.
+    fn read_reply(&mut self) -> Result<Vec<u8>, ChannelError> {
+        self.port
+            .set_timeout(FRP_DRAIN_TIMEOUT)
+            .map_err(serial_err)?;
+        let mut out = Vec::new();
+        let deadline = Instant::now() + FRP_DRAIN_DEADLINE;
+        let mut chunk = [0u8; 256];
+        loop {
+            match self.port.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&chunk[..n]);
+                    if out.len() > FRP_MAX_REPLY_BYTES {
+                        let _ = self.port.set_timeout(FRP_PORT_TIMEOUT);
+                        return Err(ChannelError::Protocol(format!(
+                            "AT reply too large: over {FRP_MAX_REPLY_BYTES} bytes"
+                        )));
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    // El puerto está callado: si ya tenemos
+                    // respuesta, es el final; si no tenemos nada,
+                    // seguimos esperando hasta la ventana de
+                    // drenaje. Algunos módems tardan más de 0,8 s
+                    // en contestar: un Samsung real contestó
+                    // AT+ACTIVATE=0,0,0 después de que el drenaje
+                    // ya había salido vacío, y su respuesta llegó
+                    // dentro de la lectura del comando siguiente
+                    // (2026-11-17). Con la espera anterior, ese
+                    // comando se marcaba FAIL aunque funcionó.
+                    if !out.is_empty() || Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = self.port.set_timeout(FRP_PORT_TIMEOUT);
+                    return Err(io_err(error));
+                }
+            }
+        }
+        // Se restaura el timeout largo best-effort: si falla, el
+        // puerto está tocado y el siguiente comando lo dirá.
+        let _ = self.port.set_timeout(FRP_PORT_TIMEOUT);
+        Ok(out)
+    }
+
+    /// Sondeo del modo de test (`AT+KSTRINGB=0,3`). Marca la
+    /// sesión como sondeada para que `enable_adb()` pueda correr.
+    /// El resultado se informa y no es fatal: el propio original
+    /// dice que esta comprobación no funcionaba en su Samsung.
+    pub fn probe_test_mode(&mut self) -> Result<AtResult, ChannelError> {
+        let result = self.send(AT_PROBE_TEST_MODE)?;
+        self.test_mode_probed = true;
+        Ok(result)
+    }
+
+    /// Manda la secuencia que activa la depuración USB, en orden,
+    /// y devuelve el resultado de cada comando. Exige haber
+    /// llamado antes a `probe_test_mode()` y que el usuario haya
+    /// entrado `*#0*#` en el marcador de emergencia: si no se ha
+    /// sondeado, devuelve un error claro en vez de mandar la
+    /// secuencia a ciegas. Un comando con respuesta ERROR se
+    /// registra como fallo y la secuencia sigue con el siguiente
+    /// (como el original); solo un fallo de transporte aborta.
+    pub fn enable_adb(&mut self) -> Result<EnableAdbReport, ChannelError> {
+        if !self.test_mode_probed {
+            return Err(ChannelError::Protocol(
+                "run probe_test_mode() and confirm *#0*# mode first: \
+                 the enable-ADB sequence must only run after the user \
+                 enters *#0*# in the emergency dialer"
+                    .to_string(),
+            ));
+        }
+        let mut results = Vec::with_capacity(ENABLE_ADB_COMMANDS.len());
+        for command in ENABLE_ADB_COMMANDS {
+            results.push(self.send(command)?);
+        }
+        Ok(EnableAdbReport { results })
+    }
+}
+
+/// Resultado de un paso del bypass manual por ADB.
+#[derive(Debug, Clone)]
+pub struct ShellStepResult {
+    /// El comando shell ejecutado.
+    pub command: String,
+    /// Salida del comando (vacía es lo normal en estos comandos).
+    pub output: String,
+    /// True si el comando se entregó y el shell contestó. La
+    /// shell v1 no da código de salida: esto no confirma que el
+    /// ajuste quedara aplicado, solo que el comando corrió.
+    pub success: bool,
+}
+
+impl ShellStepResult {
+    /// Una línea legible con el comando y su salida recortada.
+    pub fn display(&self) -> String {
+        let output: String = self.output.chars().take(200).collect();
+        format!(
+            "{} -> {} ({})",
+            self.command,
+            if self.success { "OK" } else { "FAIL" },
+            output.trim()
+        )
+    }
+}
+
+/// Resultado del bypass manual por ADB.
+#[derive(Debug, Clone)]
+pub struct ManualFrpReport {
+    /// Un resultado por comando de settings (6) más la apertura
+    /// de Ajustes.
+    pub steps: Vec<ShellStepResult>,
+    /// True si se pidió el reinicio (se pide siempre al final).
+    pub reboot_requested: bool,
+    /// Salida del `reboot`, si el shell llegó a contestar antes
+    /// de que la conexión se cortara (puede ser None: es normal).
+    pub reboot_output: Option<String>,
+}
+
+impl ManualFrpReport {
+    /// True si todos los pasos de settings se entregaron.
+    pub fn all_steps_ok(&self) -> bool {
+        self.steps.iter().all(|step| step.success)
+    }
+
+    /// Un resumen legible, una línea por paso, más el recordatorio
+    /// del restablecimiento de fábrica manual.
+    pub fn display(&self) -> String {
+        let mut lines: Vec<String> = self
+            .steps
+            .iter()
+            .map(ShellStepResult::display)
+            .collect();
+        lines.push(format!(
+            "reboot -> {}",
+            if self.reboot_requested {
+                "requested"
+            } else {
+                "not requested"
+            }
+        ));
+        lines.push(
+            "manual next step on the device: Backup and reset > Factory data reset".to_string(),
+        );
+        lines.join("\n")
+    }
+}
+
+/// Bypass manual de FRP por ADB, como `manualFRPBypass` del
+/// original: ejecuta los comandos de settings por
+/// `AdbConnection::shell()`, espera 5 s, abre Ajustes, espera
+/// 5 s y pide el reinicio.
+///
+/// Precondición: ADB ya está activo y `conn` es una conexión ADB
+/// válida (la que deja el paso AT). No se sube ni se ejecuta
+/// ningún binario: solo comandos de settings auditables.
+///
+/// El `reboot` corta la conexión ADB: se pide con timeout corto y
+/// cualquier resultado (Ok o Err) se registra como "pedido", sin
+/// fallar el informe. El restablecimiento de fábrica completo
+/// ("Backup and reset > Factory data reset") es un paso manual
+/// posterior, en el equipo, y no se hace aquí.
+pub fn run_manual_frp_bypass(
+    conn: &mut AdbConnection,
+) -> Result<ManualFrpReport, ChannelError> {
+    let mut steps = Vec::with_capacity(MANUAL_FRP_SHELL_COMMANDS.len() + 1);
+    for command in MANUAL_FRP_SHELL_COMMANDS {
+        let output = conn.shell(command)?;
+        steps.push(ShellStepResult {
+            command: command.to_string(),
+            output,
+            success: true,
+        });
+    }
+    std::thread::sleep(MANUAL_FRP_WAIT_AFTER_COMMANDS);
+    let output = conn.shell(MANUAL_FRP_OPEN_SETTINGS_COMMAND)?;
+    steps.push(ShellStepResult {
+        command: MANUAL_FRP_OPEN_SETTINGS_COMMAND.to_string(),
+        output,
+        success: true,
+    });
+    std::thread::sleep(MANUAL_FRP_WAIT_AFTER_SETTINGS);
+    let reboot_output = match conn
+        .shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10))
+    {
+        Ok(output) => Some(output),
+        Err(_) => None,
+    };
+    Ok(ManualFrpReport {
+        steps,
+        reboot_requested: true,
+        reboot_output,
+    })
+}

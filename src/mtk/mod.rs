@@ -1,0 +1,1004 @@
+// mtk/mod.rs — MediaTek BROM / Preloader, con Rust y nusb 0.2.9
+//
+// Qué hace:
+// - BromSession: abre el transporte bulk del puerto CDC-ACM del
+//   BROM/Preloader, hace el handshake de sincronización, identifica
+//   el chip (HW code, versiones, target config, ME ID) y sube un
+//   Download Agent (SEND_DA) para luego saltar a él (JUMP_DA).
+// - No implementa el protocolo del DA una vez arranca (legacy /
+//   XFlash V5 / XML V6): eso es otro módulo, encima de este.
+// - No implementa SLA ni DAA: necesitan claves del OEM. Si el
+//   target config dice SLA o DAA, send_da() devuelve error claro
+//   en vez de intentarlo a ciegas.
+//
+// Transporte:
+// - El BROM/Preloader se ve como un puerto serie CDC-ACM ("MediaTek
+//   USB Port"), pero mtkclient habla con él por USB bulk directo
+//   (pyusb, endpoints EP_IN/EP_OUT de la interfaz de datos CDC),
+//   no por el puerto COM. Este módulo hace lo mismo con nusb: busca
+//   la interfaz de datos CDC (clase 0x0A) y usa sus endpoints bulk.
+// - En Windows, si el driver VCOM de MediaTek tiene el equipo,
+//   claim_interface() falla: hace falta WinUSB (Zadig) o el filtro
+//   UsbDk, igual que con ADB. La alternativa es el camino por
+//   puerto COM (SerialClass en mtkclient): mtk/brom_serial.rs
+//   (BromSerialSession) habla el mismo protocolo por el puerto COM
+//   con serialport 4.10.1 a 115200 8N1, sin tocar el driver USB.
+//   El protocolo vive una sola vez en BromProto (abajo), sobre el
+//   trait BromTransport: el camino USB y el serie solo cambian el
+//   transporte.
+// - mtkclient además hace SET_LINE_CODING (921600 8N1) y
+//   SET_CONTROL_LINE_STATE por control transfer antes del sync.
+//   Aquí NO se hace: Ultron lo degrada a aviso cuando no está
+//   disponible y hay implementaciones que funcionan solo con bulk.
+//   TODO: añadirlo cuando se confirme la API de control transfers
+//   de nusb en este proyecto.
+//
+// Protocolo (fuentes: bkerler/mtkclient, mt6572-mainline/da-boot,
+// arzam16/empty-sixty-five, UltronTool docs/PROTOCOL.md §12,
+// blog.r0rt1z2.com "Exploiting MediaTek's Download Agent"):
+// - Sync: 4 bytes 0xA0 0x0A 0x50 0x05, enviados DE UNO EN UNO, cada
+//   uno con su eco invertido (0x5F 0xF5 0xAF 0xFA). Si se mandan los
+//   4 juntos en un solo paquete, el BROM trata el 0x0A como un
+//   comando nuevo y todo lo demás sale basura.
+// - Comandos de un byte, respuestas big-endian. En modo BROM el
+//   opcode NO se ecoa (verificado en MT6789 y en da-boot); en modo
+//   Preloader el preloader SÍ ecoa cada comando (download.c:
+//   usbdl_put_byte(cmd), salvo GET_BL_VER). Por eso la sesión lleva
+//   el flag command_echo según el modo, y se puede cambiar a mano.
+// - GET_HW_CODE 0xFD -> hwcode u16 + hw_sub_code u16 (mtkclient
+//   llama al segundo "hwver"; da-boot lo trata como status que
+//   debe ser 0: en la práctica suele ser 0, aquí se devuelve tal
+//   cual y no se rechaza).
+// - SEND_DA 0xD7: dirección/tamaño/sig_len en BE u32 con eco,
+//   status u16 (0x1D0D = SLA bloqueado), datos en trozos del tamaño
+//   de paquete del endpoint con ZLP cada 0x2000 bytes y uno final,
+//   checksum XOR de palabras LE u16 enviado como BE u16, y al final
+//   el equipo devuelve su checksum u16 + status u16.
+// - JUMP_DA 0xD5: dirección BE u32 con eco + status u16.
+//
+// Límites honestos:
+// - Chips nuevos con bootrom parcheado (MT6781, MT6789, MT6855,
+//   MT6886, MT6895, MT6983, MT8985...) usan el protocolo V6 con un
+//   loader: este módulo solo cubre el BROM/Preloader clásico.
+// - El DA va firmado por chip (DAA): sin el DA correcto y firmado
+//   para ese SoC, el BROM lo rechaza. Este módulo no sortea eso.
+// - Compila: `cargo check` y `cargo build` pasan (cargo 1.100.0,
+//   verificado 2026-11-17); la prueba con un equipo real sigue
+//   pendiente en Windows.
+// - La capa del DA (mtk/da) sigue tomando BulkChannel: la
+//   sesión serie entrega un SerialChannel con into_channel(), así
+//   que send_da()/jump_da() funcionan por serie, pero continuar
+//   dentro del DA por serie necesita generalizar esa capa (futuro).
+
+pub mod brom_serial;
+pub mod da;
+
+pub use brom_serial::{BromSerialCandidate, BromSerialSession, SerialChannel};
+
+use std::time::Duration;
+
+use nusb::{DeviceInfo, MaybeFuture};
+
+use crate::core::bulk_channel::{BulkChannel, ChannelError, DEFAULT_TIMEOUT};
+use crate::core::usb_monitor::{DeviceMode, UsbDevice, list_devices};
+
+/// VID de MediaTek.
+pub const MTK_VENDOR_ID: u16 = 0x0e8d;
+/// PID del BROM.
+pub const MTK_PID_BROM: u16 = 0x0003;
+/// PID del Preloader (el habitual).
+pub const MTK_PID_PRELOADER: u16 = 0x2000;
+/// PID alternativo del Preloader.
+pub const MTK_PID_PRELOADER_ALT: u16 = 0x2001;
+
+/// PIDs que mtkclient identifica como BROM/Preloader. Los 0xD1xx y
+/// 0xF200 vienen de mtkclient (Port.py); los dos primeros ya están
+/// en la detección de core/usb_monitor.rs.
+pub const MTK_BROM_PIDS: &[u16] = &[0x0003, 0xF200, 0xD1E9, 0xD1E2, 0xD1EC, 0xD1DD];
+pub const MTK_PRELOADER_PIDS: &[u16] = &[0x2000, 0x2001];
+
+/// Secuencia de sync del handshake: 4 bytes, uno por intercambio.
+pub const HANDSHAKE_BYTES: [u8; 4] = [0xA0, 0x0A, 0x50, 0x05];
+/// Eco invertido que devuelve el equipo por cada byte del handshake.
+pub const HANDSHAKE_ECHO: [u8; 4] = [0x5F, 0xF5, 0xAF, 0xFA];
+
+/// Tiempo máximo por byte del handshake (mtkclient usa 500 ms).
+pub const HANDSHAKE_BYTE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Intentos del handshake antes de rendirse (Ultron usa 30).
+pub const HANDSHAKE_ATTEMPTS: u32 = 30;
+/// Tamaño del trozo de subida del DA: se escribe en trozos del
+/// tamaño de paquete del endpoint (EP-paced).
+pub const DA_ZLP_INTERVAL: usize = 0x2000;
+
+/// Comandos BROM/Preloader de un byte (mtkclient Cmd, da-boot).
+pub const CMD_GET_HW_CODE: u8 = 0xFD;
+pub const CMD_GET_HW_SW_VER: u8 = 0xFC;
+pub const CMD_GET_BROM_VER: u8 = 0xFF;
+pub const CMD_GET_PRELOADER_VER: u8 = 0xFE;
+pub const CMD_GET_ME_ID: u8 = 0xE1;
+pub const CMD_GET_TARGET_CONFIG: u8 = 0xD8;
+pub const CMD_SEND_DA: u8 = 0xD7;
+pub const CMD_JUMP_DA: u8 = 0xD5;
+pub const CMD_READ32: u8 = 0xD1;
+/// Lectura de 16 bits (modo IoT, p. ej. MT6261).
+pub const CMD_READ16_A2: u8 = 0xA2;
+/// TODO: no implementados, necesitan claves del OEM.
+/// Enviar el archivo de autenticación (DAA).
+pub const CMD_SEND_AUTH: u8 = 0xE2;
+/// Respuesta firmada al reto SLA.
+pub const CMD_SLA: u8 = 0xE3;
+
+/// Respuestas de un byte del protocolo del DA (legado).
+pub const RSP_ACK: u8 = 0x5A;
+pub const RSP_NACK: u8 = 0xA5;
+pub const RSP_CONT: u8 = 0x69;
+
+/// Bits del target config (GET_TARGET_CONFIG).
+pub const TARGET_CONFIG_SBC: u32 = 0x1;
+pub const TARGET_CONFIG_SLA: u32 = 0x2;
+pub const TARGET_CONFIG_DAA: u32 = 0x4;
+
+/// Status que devuelve SEND_DA cuando el SLA bloquea la subida.
+pub const STATUS_SLA_LOCKED: u16 = 0x1D0D;
+
+/// Magic del USBDL del BROM (referencia, mtkclient).
+pub const USBDL_MAGIC: u32 = 0x444C_0000;
+/// Registro del HW code, para el camino legacy por lectura directa.
+pub const HW_CODE_REGISTER: u32 = 0x8001_0008;
+
+/// Cabecera del fichero DA: 0x6C bytes, con el magic al principio.
+pub const DA_HEADER_LEN: usize = 0x6C;
+pub const DA_MAGIC_LEGACY: &[u8] = b"MTK_DOWNLOAD_AGENT";
+pub const DA_MAGIC_V6: &[u8] = b"MTK_DA_v6";
+
+/// Modo en el que está el equipo MediaTek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BromMode {
+    Brom,
+    Preloader,
+}
+
+impl BromMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BromMode::Brom => "BROM",
+            BromMode::Preloader => "Preloader",
+        }
+    }
+
+    /// Modo según el PID, si es uno conocido de MediaTek.
+    pub fn from_pid(pid: u16) -> Option<Self> {
+        if MTK_BROM_PIDS.contains(&pid) {
+            Some(BromMode::Brom)
+        } else if MTK_PRELOADER_PIDS.contains(&pid) {
+            Some(BromMode::Preloader)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for BromMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// Configuración de seguridad del equipo (GET_TARGET_CONFIG).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetConfig {
+    pub raw: u32,
+    /// Secure Boot Control: el boot está firmado.
+    pub secure_boot: bool,
+    /// Serial Link Authorization: hace falta reto firmado.
+    pub sla: bool,
+    /// Download Agent Authentication: el DA va firmado por chip.
+    pub daa: bool,
+}
+
+impl TargetConfig {
+    pub fn from_raw(raw: u32) -> Self {
+        Self {
+            raw,
+            secure_boot: raw & TARGET_CONFIG_SBC != 0,
+            sla: raw & TARGET_CONFIG_SLA != 0,
+            daa: raw & TARGET_CONFIG_DAA != 0,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        format!(
+            "target config 0x{:08x} (secure boot: {}, SLA: {}, DAA: {})",
+            self.raw, self.secure_boot, self.sla, self.daa
+        )
+    }
+}
+
+/// Identificación completa del chip.
+#[derive(Debug, Clone)]
+pub struct ChipInfo {
+    /// Código del chip, p. ej. 0x6789 = MT6789.
+    pub hw_code: u16,
+    /// Segunda palabra de GET_HW_CODE (mtkclient: hwver).
+    pub hw_sub_code: u16,
+    /// De GET_HW_SW_VER.
+    pub hw_ver: u16,
+    /// De GET_HW_SW_VER.
+    pub sw_ver: u16,
+    /// De GET_TARGET_CONFIG; None si el equipo no lo devolvió.
+    pub target_config: Option<TargetConfig>,
+    /// De GET_BROM_VER; None si no se pudo leer.
+    pub brom_version: Option<u8>,
+    /// De GET_PRELOADER_VER; None si no se pudo leer.
+    pub preloader_version: Option<u8>,
+}
+
+impl ChipInfo {
+    /// Nombre conocido del chip, si está en la tabla. La tabla solo
+    /// tiene los códigos verificados en esta sesión; que no salga
+    /// no significa que el chip no exista.
+    pub fn chip_name(&self) -> Option<&'static str> {
+        chip_name(self.hw_code)
+    }
+
+    pub fn display(&self) -> String {
+        let name = self
+            .chip_name()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        let config = self
+            .target_config
+            .map(|c| format!(", {}", c.display()))
+            .unwrap_or_default();
+        let brom = self
+            .brom_version
+            .map(|v| format!(", brom ver 0x{v:02x}"))
+            .unwrap_or_default();
+        let preloader = self
+            .preloader_version
+            .map(|v| format!(", preloader ver 0x{v:02x}"))
+            .unwrap_or_default();
+        format!(
+            "hw code 0x{:04x}{} sub 0x{:04x} hw ver 0x{:04x} sw ver 0x{:04x}{}{}{}",
+            self.hw_code, name, self.hw_sub_code, self.hw_ver, self.sw_ver, config, brom,
+            preloader
+        )
+    }
+}
+
+/// Nombre del chip para los HW codes verificados en esta sesión.
+/// 0x6789 y 0x1296 salen de logs reales de mtkclient/DeepEyeUnlocker;
+/// 0x6580, 0x6582, 0x6573 y 0x6250, de empty-sixty-five.
+pub fn chip_name(hw_code: u16) -> Option<&'static str> {
+    match hw_code {
+        0x6789 => Some("MT6789 Helio G99"),
+        0x1296 => Some("MT6985 Dimensity 9200/9200+"),
+        0x6580 => Some("MT6580"),
+        0x6582 => Some("MT6582"),
+        0x6573 => Some("MT6573"),
+        0x6250 => Some("MT6252"),
+        _ => None,
+    }
+}
+
+/// Variante del fichero DA según su magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaKind {
+    /// DA clásico (MTK_AllInOne_DA.bin y compañía).
+    Legacy,
+    /// DA XML V6 (chips modernos, Dimensity / Helio nuevos).
+    V6,
+    /// No empieza por un magic conocido.
+    Unknown,
+}
+
+/// Clasifica un fichero DA por su magic. Para parsear la cabecera
+/// completa (0x6C bytes, entradas por SoC y regiones) y elegir la
+/// región del hw_code que toca con su dirección de carga y sig_len,
+/// usa mtk::da::parse_da_file().
+pub fn da_file_kind(data: &[u8]) -> DaKind {
+    if data.starts_with(DA_MAGIC_V6) {
+        DaKind::V6
+    } else if data.starts_with(DA_MAGIC_LEGACY) {
+        DaKind::Legacy
+    } else {
+        DaKind::Unknown
+    }
+}
+
+/// Checksum de subida del DA: XOR de los datos como palabras
+/// little-endian de 16 bits. Si sobra un byte impar, entra como
+/// palabra con el byte alto a 0. (Ultron §12, desde mtkclient.)
+pub fn da_checksum(data: &[u8]) -> u16 {
+    let mut checksum: u16 = 0;
+    for pair in data.chunks(2) {
+        let word = if pair.len() == 2 {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_le_bytes([pair[0], 0])
+        };
+        checksum ^= word;
+    }
+    checksum
+}
+
+/// True si el dispositivo es un MediaTek en BROM o Preloader:
+/// VID 0x0e8d y modo detectado, o PID de la lista conocida.
+pub fn is_mediatek_device(device: &UsbDevice) -> bool {
+    if device.vendor_id != MTK_VENDOR_ID {
+        return false;
+    }
+    matches!(device.mode, DeviceMode::Brom | DeviceMode::Preloader)
+        || MTK_BROM_PIDS.contains(&device.product_id)
+        || MTK_PRELOADER_PIDS.contains(&device.product_id)
+}
+
+/// Dispositivos MediaTek en BROM/Preloader conectados ahora mismo.
+pub fn find_mediatek_devices() -> Vec<UsbDevice> {
+    list_devices()
+        .into_iter()
+        .filter(is_mediatek_device)
+        .collect()
+}
+
+/// Sesión con un equipo MediaTek en BROM o Preloader.
+/// Guarda el canal bulk y el modo; el canal se presta solo a esta
+/// sesión, igual que AdbConnection presta el suyo.
+pub struct BromSession {
+    channel: BulkChannel,
+    device: UsbDevice,
+    mode: BromMode,
+    /// Si el equipo ecoa cada opcode (Preloader sí, BROM no, según
+    /// las fuentes; se puede cambiar con set_command_echo()).
+    command_echo: bool,
+}
+
+/// Parámetros del handshake de sincronización. La secuencia de
+/// bytes es la misma por USB que por serie (A0 0A 50 05 con ecos
+/// inversos), pero el resto difiere: ver Port.py, run_handshake
+/// (USB) frente a run_serial_handshake + serial_handshake (serie).
+pub(crate) struct HandshakeConfig {
+    /// Intentos antes de rendirse.
+    pub(crate) attempts: u32,
+    /// Tiempo máximo por byte del handshake (USB: 500 ms;
+    /// serie: 20 ms, como mtkclient).
+    pub(crate) byte_timeout: Duration,
+    /// Si un eco no coincide, volver al primer byte dentro del
+    /// mismo intento (serie, mtkclient) en vez de fallar el
+    /// intento (USB).
+    pub(crate) restart_on_mismatch: bool,
+    /// Pausa entre intentos (serie: 0,1 s como mtkclient;
+    /// USB: ninguna).
+    pub(crate) retry_delay: Duration,
+    /// Tope de bytes de sync por intento cuando se reinicia
+    /// (serie: 64; USB: sin tope, el intento falla al primer eco
+    /// que no coincide). Sin tope, un equipo que emitiese basura
+    /// sin parar reiniciaría el intento para siempre: mtkclient
+    /// no lo tiene; aquí es una guarda de seguridad.
+    pub(crate) max_bytes_per_attempt: usize,
+}
+
+/// El protocolo BROM/Preloader, una sola vez, sobre cualquier
+/// transporte. BromSession (USB) y BromSerialSession (serie) son
+/// cáscaras finas encima: abren su transporte, guardan el modo y
+/// delegan aquí. El comportamiento del camino USB es el mismo de
+/// antes: los métodos de BromSession llaman a estos con los
+/// parámetros USB de siempre y el mismo orden de operaciones.
+pub(crate) struct BromProto<'a> {
+    transport: &'a mut dyn BromTransport,
+    command_echo: bool,
+}
+
+impl<'a> BromProto<'a> {
+    pub(crate) fn new(transport: &'a mut dyn BromTransport, command_echo: bool) -> Self {
+        Self {
+            transport,
+            command_echo,
+        }
+    }
+
+    /// El handshake, con el número de intentos que se pida.
+    /// Cada intento manda los 4 bytes DE UNO EN UNO y espera el eco
+    /// invertido de cada uno. Si un intento falla, se drenan los
+    /// bytes que queden en el canal antes de reintentar.
+    pub(crate) fn handshake_with_attempts(
+        &mut self,
+        config: HandshakeConfig,
+    ) -> Result<(), ChannelError> {
+        for _ in 0..config.attempts {
+            match self.handshake_once(&config) {
+                Ok(()) => return Ok(()),
+                Err(_) => {
+                    self.drain_stale();
+                    if !config.retry_delay.is_zero() {
+                        std::thread::sleep(config.retry_delay);
+                    }
+                }
+            }
+        }
+        Err(ChannelError::Auth(format!(
+            "BROM handshake failed after {} attempts: no inverted echo (wrong mode? device already in DA mode?)",
+            config.attempts
+        )))
+    }
+
+    fn handshake_once(&mut self, config: &HandshakeConfig) -> Result<(), ChannelError> {
+        let mut index = 0usize;
+        let mut bytes_sent = 0usize;
+        while index < HANDSHAKE_BYTES.len() {
+            let byte = HANDSHAKE_BYTES[index];
+            // Un solo byte por transferencia: si se mandan los 4
+            // juntos, el BROM trata el 0x0A como un comando nuevo.
+            self.transport
+                .write_timeout(&[byte], config.byte_timeout)?;
+            let reply = self
+                .transport
+                .read_exact_timeout(1, config.byte_timeout)?;
+            if reply[0] != HANDSHAKE_ECHO[index] {
+                if config.restart_on_mismatch {
+                    // Como mtkclient (run_serial_handshake): el
+                    // intento vuelve a empezar desde el primer
+                    // byte, sin salir al bucle exterior.
+                    bytes_sent += 1;
+                    if bytes_sent >= config.max_bytes_per_attempt {
+                        return Err(ChannelError::Protocol(format!(
+                            "handshake restart limit reached ({bytes_sent} bytes): device keeps answering without the inverted echo"
+                        )));
+                    }
+                    index = 0;
+                    continue;
+                }
+                return Err(ChannelError::Protocol(format!(
+                    "handshake echo mismatch on byte {}: sent 0x{:02x}, got 0x{:02x}, expected 0x{:02x}",
+                    index, byte, reply[0], HANDSHAKE_ECHO[index]
+                )));
+            }
+            bytes_sent += 1;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// Lee y descarta los bytes que queden en el canal, con
+    /// timeout corto, para dejarlo limpio tras un intento fallido.
+    fn drain_stale(&mut self) {
+        for _ in 0..16 {
+            match self
+                .transport
+                .read_exact_timeout(1, Duration::from_millis(20))
+            {
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Envía un opcode de un byte y, si el modo lo pide, lee y
+    /// verifica su eco.
+    fn send_opcode(&mut self, opcode: u8) -> Result<(), ChannelError> {
+        self.transport.write(&[opcode])?;
+        if self.command_echo {
+            let echo = self.transport.read_exact(1)?;
+            if echo[0] != opcode {
+                return Err(ChannelError::Protocol(format!(
+                    "command echo mismatch: sent 0x{opcode:02x}, got 0x{:02x}",
+                    echo[0]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lee un u16 big-endian.
+    fn read_u16_be(&mut self) -> Result<u16, ChannelError> {
+        let bytes = self.transport.read_exact(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// Lee un u16 big-endian y exige que sea 0 (status de éxito).
+    fn read_status(&mut self) -> Result<(), ChannelError> {
+        let status = self.read_u16_be()?;
+        if status != 0 {
+            return Err(ChannelError::Protocol(format!(
+                "device status error: 0x{status:04x}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Envía un u32 big-endian y verifica su eco (SEND_DA/JUMP_DA).
+    fn write_u32_be_echo(&mut self, value: u32) -> Result<(), ChannelError> {
+        let bytes = value.to_be_bytes();
+        self.transport.write(&bytes)?;
+        let echo = self.transport.read_exact(4)?;
+        if echo != bytes {
+            return Err(ChannelError::Protocol(format!(
+                "parameter echo mismatch: sent 0x{value:08x}, got 0x{:02x}{:02x}{:02x}{:02x}",
+                echo[0], echo[1], echo[2], echo[3]
+            )));
+        }
+        Ok(())
+    }
+
+    /// HW code del chip (GET_HW_CODE 0xFD). Respuesta: hwcode u16
+    /// + segunda palabra u16, ambas big-endian.
+    pub(crate) fn hw_code(&mut self) -> Result<u16, ChannelError> {
+        self.send_opcode(CMD_GET_HW_CODE)?;
+        let bytes = self.transport.read_exact(4)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// HW subcode, HW version y SW version (GET_HW_SW_VER 0xFC).
+    /// Respuesta: 4 palabras u16 big-endian; la cuarta es el status
+    /// y debe ser 0 (Ultron dice 4 u16; otras fuentes solo listan
+    /// las 3 primeras: la cuarta es el status, como en el resto de
+    /// comandos).
+    pub(crate) fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
+        self.send_opcode(CMD_GET_HW_SW_VER)?;
+        let bytes = self.transport.read_exact(8)?;
+        let sub = u16::from_be_bytes([bytes[0], bytes[1]]);
+        let ver = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let sw = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let status = u16::from_be_bytes([bytes[6], bytes[7]]);
+        if status != 0 {
+            return Err(ChannelError::Protocol(format!(
+                "GET_HW_SW_VER status error: 0x{status:04x}"
+            )));
+        }
+        Ok((sub, ver, sw))
+    }
+
+    /// Identificación completa: HW code, versiones y, si el equipo
+    /// las da, target config y versiones del BROM/Preloader.
+    pub(crate) fn chip_info(&mut self) -> Result<ChipInfo, ChannelError> {
+        self.send_opcode(CMD_GET_HW_CODE)?;
+        let bytes = self.transport.read_exact(4)?;
+        let hw_code = u16::from_be_bytes([bytes[0], bytes[1]]);
+        let hw_sub_code = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let (hw_ver, sw_ver) = match self.hw_sw_ver() {
+            Ok((_, ver, sw)) => (ver, sw),
+            Err(_) => (0, 0),
+        };
+        let target_config = self.target_config().ok();
+        let brom_version = self.brom_version().ok();
+        let preloader_version = self.preloader_version().ok();
+        Ok(ChipInfo {
+            hw_code,
+            hw_sub_code,
+            hw_ver,
+            sw_ver,
+            target_config,
+            brom_version,
+            preloader_version,
+        })
+    }
+
+    /// Target config (GET_TARGET_CONFIG 0xD8): u32 big-endian con los
+    /// bits SBC/SLA/DAA + status u16 que debe ser 0.
+    pub(crate) fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+        self.send_opcode(CMD_GET_TARGET_CONFIG)?;
+        let bytes = self.transport.read_exact(6)?;
+        let raw = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let status = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if status != 0 {
+            return Err(ChannelError::Protocol(format!(
+                "GET_TARGET_CONFIG status error: 0x{status:04x}"
+            )));
+        }
+        Ok(TargetConfig::from_raw(raw))
+    }
+
+    /// ME ID (GET_ME_ID 0xE1): longitud u32 big-endian, N bytes de
+    /// identificador y status u16 que debe ser 0. Solo en equipos
+    /// modernos; en legacy no existe.
+    pub(crate) fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
+        self.send_opcode(CMD_GET_ME_ID)?;
+        let len_bytes = self.transport.read_exact(4)?;
+        let len = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
+        if len as usize > 1024 {
+            return Err(ChannelError::Protocol(format!(
+                "ME ID length out of range: {len}"
+            )));
+        }
+        let id = self.transport.read_exact(len as usize)?;
+        self.read_status()?;
+        Ok(id)
+    }
+
+    /// Versión del BROM (GET_BROM_VER 0xFF): 1 byte. Si devuelve
+    /// 0xFF, el equipo está en modo Preloader, no BROM.
+    pub(crate) fn brom_version(&mut self) -> Result<u8, ChannelError> {
+        self.send_opcode(CMD_GET_BROM_VER)?;
+        let bytes = self.transport.read_exact(1)?;
+        Ok(bytes[0])
+    }
+
+    /// Versión del Preloader (GET_PRELOADER_VER 0xFE): 1 byte. Si
+    /// devuelve 0xFE, el equipo está en modo BROM, no Preloader.
+    pub(crate) fn preloader_version(&mut self) -> Result<u8, ChannelError> {
+        self.send_opcode(CMD_GET_PRELOADER_VER)?;
+        let bytes = self.transport.read_exact(1)?;
+        Ok(bytes[0])
+    }
+
+    /// Lee dwords de 32 bits de la memoria del equipo (READ32 0xD1):
+    /// dirección y cantidad como u32 big-endian, y devuelve los
+    /// valores como u32 big-endian.
+    /// TODO: verificar en hardware que los parámetros no llevan eco
+    /// y que no hay status final; las fuentes consultadas no lo
+    /// dicen y aquí se asume el flujo mínimo (da-boot).
+    pub(crate) fn read32(&mut self, address: u32, dwords: u32) -> Result<Vec<u32>, ChannelError> {
+        if dwords == 0 {
+            return Ok(Vec::new());
+        }
+        self.send_opcode(CMD_READ32)?;
+        self.transport.write(&address.to_be_bytes())?;
+        self.transport.write(&dwords.to_be_bytes())?;
+        let bytes = self.transport.read_exact(dwords as usize * 4)?;
+        let mut out = Vec::with_capacity(dwords as usize);
+        for word in bytes.chunks_exact(4) {
+            out.push(u32::from_be_bytes([word[0], word[1], word[2], word[3]]));
+        }
+        Ok(out)
+    }
+
+    /// Sube un Download Agent (SEND_DA 0xD7).
+    ///
+    /// `address` es la dirección de carga en SRAM/DRAM y `sig_len`
+    /// la longitud de la firma que va al final de los datos (0 si el
+    /// DA no va firmado). Ambos salen del fichero DA: extrae la
+    /// región que toca para este hw_code con
+    /// mtk::da::parse_da_file().
+    /// `da` son los bytes ya extraídos de esa región, no el fichero
+    /// entero.
+    ///
+    /// Flujo verificado (Ultron §12, da-boot, DeepEyeUnlocker):
+    /// opcode, dirección/tamaño/sig_len BE u32 con eco, status u16
+    /// (0x1D0D = SLA bloqueado), datos en trozos del tamaño de
+    /// paquete con ZLP cada 0x2000 bytes y uno final, checksum XOR
+    /// de palabras LE u16 como BE u16, y al final el equipo devuelve
+    /// su checksum u16 + status u16.
+    /// Nota: DeepEyeUnlocker documenta la respuesta final como
+    /// 0x5A 0xA5 (ACK/NACK); aquí se sigue a da-boot/Ultron (u16
+    /// checksum + u16 status). Si en un chip la respuesta final es
+    /// distinta, este es el primer sitio que hay que revisar.
+    /// En serie no hay ZLP (el transporte lo ignora) y el trozo es
+    /// de 512 bytes; el resto del flujo es idéntico, porque
+    /// mtkclient usa la misma abstracción (usbread/usbwrite) para
+    /// los dos transportes.
+    pub(crate) fn send_da(&mut self, address: u32, da: &[u8], sig_len: u32) -> Result<(), ChannelError> {
+        if da.is_empty() {
+            return Err(ChannelError::Protocol("empty DA".to_string()));
+        }
+        if sig_len as usize > da.len() {
+            return Err(ChannelError::Protocol(format!(
+                "DA signature length {sig_len} exceeds DA size {}",
+                da.len()
+            )));
+        }
+        // Si el equipo tiene SLA/DAA, la subida se rechaza con el
+        // status 0x1D0D de abajo. Quien llama puede leer antes el
+        // target_config() para avisar sin subir nada.
+        self.send_opcode(CMD_SEND_DA)?;
+        self.write_u32_be_echo(address)?;
+        self.write_u32_be_echo(da.len() as u32)?;
+        self.write_u32_be_echo(sig_len)?;
+        let status = self.read_u16_be()?;
+        if status == STATUS_SLA_LOCKED {
+            return Err(ChannelError::Auth(
+                "SEND_DA refused: SLA locked (0x1D0D), needs signed auth".to_string(),
+            ));
+        }
+        if status != 0 {
+            return Err(ChannelError::Protocol(format!(
+                "SEND_DA header status error: 0x{status:04x}"
+            )));
+        }
+        // Subida: trozos del tamaño de paquete del transporte, ZLP
+        // cada 0x2000 bytes acumulados y un ZLP final (en serie el
+        // ZLP no hace nada: no hay paquetes que delimitar).
+        let mut since_zlp: usize = 0;
+        for chunk in da.chunks(self.transport.max_packet_size()) {
+            self.transport.write(chunk)?;
+            since_zlp += chunk.len();
+            if since_zlp >= DA_ZLP_INTERVAL {
+                self.transport.write_zlp()?;
+                since_zlp = 0;
+            }
+        }
+        self.transport.write_zlp()?;
+        // Checksum y respuesta final del equipo.
+        let checksum = da_checksum(da);
+        self.transport.write(&checksum.to_be_bytes())?;
+        let reply = self.transport.read_exact(4)?;
+        let device_checksum = u16::from_be_bytes([reply[0], reply[1]]);
+        let final_status = u16::from_be_bytes([reply[2], reply[3]]);
+        if device_checksum != checksum {
+            return Err(ChannelError::Protocol(format!(
+                "SEND_DA checksum mismatch: device 0x{device_checksum:04x}, expected 0x{checksum:04x}"
+            )));
+        }
+        if final_status != 0 {
+            return Err(ChannelError::Protocol(format!(
+                "SEND_DA final status error: 0x{final_status:04x}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Salta a ejecutar el DA subido (JUMP_DA 0xD5): dirección BE
+    /// u32 con eco + status u16. Tras esto el equipo ya no habla el
+    /// protocolo BROM: habla el protocolo del DA (DA1Setup con sync
+    /// 0xC0 y luego legacy/XFlash/XML según el DA, en mtk/da/).
+    /// El canal se entrega con into_channel().
+    pub(crate) fn jump_da(&mut self, address: u32) -> Result<(), ChannelError> {
+        self.send_opcode(CMD_JUMP_DA)?;
+        self.write_u32_be_echo(address)?;
+        self.read_status()?;
+        Ok(())
+    }
+}
+
+impl BromSession {
+    /// Abre el transporte bulk del equipo. No hace el handshake:
+    /// llama a handshake() después. Falla con WrongMode si el
+    /// equipo no es BROM/Preloader.
+    pub fn open(info: &DeviceInfo) -> Result<Self, ChannelError> {
+        let device = UsbDevice::from_info(info);
+        let mode = BromMode::from_pid(device.product_id).ok_or_else(|| {
+            ChannelError::WrongMode(format!(
+                "expected MediaTek BROM/Preloader, got {:04x}:{:04x} mode={}",
+                device.vendor_id, device.product_id, device.mode
+            ))
+        })?;
+        // La interfaz que lleva los datos es la de datos CDC
+        // (0x0A, 0x00, 0x00); si el BROM expone una interfaz
+        // vendor-specific sin clase fija, vale cualquier interfaz
+        // con un par bulk IN + OUT (ver open_interface_matching
+        // en core/bulk_channel.rs).
+        let channel = BulkChannel::open_interface_matching_any_bulk(
+            info,
+            "no CDC data interface found",
+            |class, subclass, protocol| (class, subclass, protocol) == (0x0a, 0x00, 0x00),
+        )?;
+        // El Preloader ecoa cada comando (download.c); el BROM no
+        // (verificado en MT6789 y en da-boot). Se puede cambiar a
+        // mano si un chip se comporta distinto.
+        let command_echo = mode == BromMode::Preloader;
+        Ok(Self {
+            channel,
+            device,
+            mode,
+            command_echo,
+        })
+    }
+
+    /// Abre el primer MediaTek en BROM/Preloader conectado.
+    pub fn open_first() -> Result<Self, ChannelError> {
+        let devices = find_mediatek_devices();
+        let device = devices
+            .into_iter()
+            .next()
+            .ok_or_else(|| ChannelError::NotFound("no MediaTek BROM/Preloader device found".to_string()))?;
+        let info = crate::core::usb_monitor::find_device_info(device.id)
+            .ok_or_else(|| ChannelError::NotFound("device disappeared".to_string()))?;
+        Self::open(&info)
+    }
+
+    pub fn mode(&self) -> BromMode {
+        self.mode
+    }
+
+    pub fn device(&self) -> &UsbDevice {
+        &self.device
+    }
+
+    /// Entrega el canal bulk de esta sesión, para seguir hablando
+    /// con el equipo tras jump_da(): el DA corre en el equipo y
+    /// habla por el mismo canal. Consume la sesión.
+    pub fn into_channel(self) -> BulkChannel {
+        self.channel
+    }
+
+    /// Cambia el comportamiento del eco de comandos. Úsalo si un
+    /// chip ecoa (o no ecoa) distinto de lo esperado: el primer
+    /// comando fallaría con echo mismatch y aquí se corrige.
+    pub fn set_command_echo(&mut self, echo: bool) {
+        self.command_echo = echo;
+    }
+
+    pub fn display(&self) -> String {
+        format!("MediaTek {} {}", self.mode, self.device.display())
+    }
+
+    /// Handshake de sincronización con los reintentos habituales
+    /// (30 intentos, drenando bytes viejos entre intentos).
+    /// La lógica vive en BromProto; aquí solo van los parámetros
+    /// USB (500 ms por byte, sin reinicio al fallar un eco).
+    pub fn handshake(&mut self) -> Result<(), ChannelError> {
+        self.handshake_with_attempts(HANDSHAKE_ATTEMPTS)
+    }
+
+    /// El handshake, con el número de intentos que se pida.
+    /// Cada intento manda los 4 bytes DE UNO EN UNO y espera el eco
+    /// invertido de cada uno (500 ms por byte). Si un intento falla,
+    /// se drenan los bytes que queden en el canal antes de reintentar.
+    pub fn handshake_with_attempts(&mut self, attempts: u32) -> Result<(), ChannelError> {
+        self.proto().handshake_with_attempts(HandshakeConfig {
+            attempts,
+            byte_timeout: HANDSHAKE_BYTE_TIMEOUT,
+            restart_on_mismatch: false,
+            retry_delay: Duration::from_millis(0),
+            max_bytes_per_attempt: usize::MAX,
+        })
+    }
+
+    /// El protocolo sobre este canal, con el eco de comandos de
+    /// esta sesión. Todos los comandos de abajo delegan aquí.
+    fn proto(&mut self) -> BromProto<'_> {
+        BromProto::new(&mut self.channel, self.command_echo)
+    }
+
+    /// HW code del chip (GET_HW_CODE 0xFD). Respuesta: hwcode u16
+    /// + segunda palabra u16, ambas big-endian.
+    pub fn hw_code(&mut self) -> Result<u16, ChannelError> {
+        self.proto().hw_code()
+    }
+
+    /// HW subcode, HW version y SW version (GET_HW_SW_VER 0xFC).
+    /// Respuesta: 4 palabras u16 big-endian; la cuarta es el status
+    /// y debe ser 0 (Ultron dice 4 u16; otras fuentes solo listan
+    /// las 3 primeras: la cuarta es el status, como en el resto de
+    /// comandos).
+    pub fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
+        self.proto().hw_sw_ver()
+    }
+
+    /// Identificación completa: HW code, versiones y, si el equipo
+    /// las da, target config y versiones del BROM/Preloader.
+    pub fn chip_info(&mut self) -> Result<ChipInfo, ChannelError> {
+        self.proto().chip_info()
+    }
+
+    /// Target config (GET_TARGET_CONFIG 0xD8): u32 big-endian con los
+    /// bits SBC/SLA/DAA + status u16 que debe ser 0.
+    pub fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+        self.proto().target_config()
+    }
+
+    /// ME ID (GET_ME_ID 0xE1): longitud u32 big-endian, N bytes de
+    /// identificador y status u16 que debe ser 0. Solo en equipos
+    /// modernos; en legacy no existe.
+    pub fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
+        self.proto().me_id()
+    }
+
+    /// Versión del BROM (GET_BROM_VER 0xFF): 1 byte. Si devuelve
+    /// 0xFF, el equipo está en modo Preloader, no BROM.
+    pub fn brom_version(&mut self) -> Result<u8, ChannelError> {
+        self.proto().brom_version()
+    }
+
+    /// Versión del Preloader (GET_PRELOADER_VER 0xFE): 1 byte. Si
+    /// devuelve 0xFE, el equipo está en modo BROM, no Preloader.
+    pub fn preloader_version(&mut self) -> Result<u8, ChannelError> {
+        self.proto().preloader_version()
+    }
+
+    /// Lee dwords de 32 bits de la memoria del equipo (READ32 0xD1):
+    /// dirección y cantidad como u32 big-endian, y devuelve los
+    /// valores como u32 big-endian.
+    /// TODO: verificar en hardware que los parámetros no llevan eco
+    /// y que no hay status final; las fuentes consultadas no lo
+    /// dicen y aquí se asume el flujo mínimo (da-boot).
+    pub fn read32(&mut self, address: u32, dwords: u32) -> Result<Vec<u32>, ChannelError> {
+        self.proto().read32(address, dwords)
+    }
+
+    /// Sube un Download Agent (SEND_DA 0xD7).
+    ///
+    /// `address` es la dirección de carga en SRAM/DRAM y `sig_len`
+    /// la longitud de la firma que va al final de los datos (0 si el
+    /// DA no va firmado). Ambos salen del fichero DA: extrae la
+    /// región que toca para este hw_code con
+    /// mtk::da::parse_da_file().
+    /// `da` son los bytes ya extraídos de esa región, no el fichero
+    /// entero.
+    ///
+    /// Flujo verificado (Ultron §12, da-boot, DeepEyeUnlocker):
+    /// opcode, dirección/tamaño/sig_len BE u32 con eco, status u16
+    /// (0x1D0D = SLA bloqueado), datos en trozos del tamaño de
+    /// paquete con ZLP cada 0x2000 bytes y uno final, checksum XOR
+    /// de palabras LE u16 como BE u16, y al final el equipo devuelve
+    /// su checksum u16 + status u16.
+    /// Nota: DeepEyeUnlocker documenta la respuesta final como
+    /// 0x5A 0xA5 (ACK/NACK); aquí se sigue a da-boot/Ultron (u16
+    /// checksum + u16 status). Si en un chip la respuesta final es
+    /// distinta, este es el primer sitio que hay que revisar.
+    pub fn send_da(&mut self, address: u32, da: &[u8], sig_len: u32) -> Result<(), ChannelError> {
+        self.proto().send_da(address, da, sig_len)
+    }
+
+    /// Salta a ejecutar el DA subido (JUMP_DA 0xD5): dirección BE
+    /// u32 con eco + status u16. Tras esto el equipo ya no habla el
+    /// protocolo BROM: habla el protocolo del DA (DA1Setup con sync
+    /// 0xC0 y luego legacy/XFlash/XML según el DA, en mtk/da/).
+    /// El canal se entrega con into_channel().
+    pub fn jump_da(&mut self, address: u32) -> Result<(), ChannelError> {
+        self.proto().jump_da(address)
+    }
+}
+
+/// Transporte mínimo que necesita el protocolo BROM/Preloader.
+///
+/// El protocolo (handshake, comandos de un byte, SEND_DA/JUMP_DA)
+/// es el mismo por USB bulk que por puerto serie: solo cambia cómo
+/// se mueven los bytes. BromProto (abajo) implementa el protocolo
+/// una sola vez sobre este trait; BulkChannel (USB, en
+/// core/bulk_channel.rs) y SerialChannel (serie, en brom_serial.rs)
+/// son los dos transportes.
+///
+/// - `write_zlp` en USB manda un paquete vacío; en serie no hay
+///   paquetes y es un no-op (mtkclient escribe un búfer vacío).
+/// - `max_packet_size` en USB es el del endpoint; en serie es el
+///   trozo de escritura de mtkclient (512 bytes).
+pub trait BromTransport {
+    fn write(&mut self, data: &[u8]) -> Result<(), ChannelError>;
+    fn write_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), ChannelError>;
+    fn write_zlp(&mut self) -> Result<(), ChannelError>;
+    fn read_exact(&mut self, needed: usize) -> Result<Vec<u8>, ChannelError>;
+    fn read_exact_timeout(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError>;
+    fn max_packet_size(&self) -> usize;
+}
+
+impl BromTransport for BulkChannel {
+    // OJO: estas llamadas usan la ruta cualificada al método
+    // inherente de BulkChannel, no al del trait: si se llamasen
+    // como self.write(...) resolverían igual al inherente por
+    // precedencia, pero aquí queda explícito y no hay recursión.
+    fn write(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+        BulkChannel::write(self, data)
+    }
+
+    fn write_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), ChannelError> {
+        BulkChannel::write_timeout(self, data, timeout)
+    }
+
+    fn write_zlp(&mut self) -> Result<(), ChannelError> {
+        BulkChannel::write_empty_timeout(self, DEFAULT_TIMEOUT)
+    }
+
+    fn read_exact(&mut self, needed: usize) -> Result<Vec<u8>, ChannelError> {
+        BulkChannel::read_exact(self, needed)
+    }
+
+    fn read_exact_timeout(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+        BulkChannel::read_exact_timeout(self, needed, timeout)
+    }
+
+    fn max_packet_size(&self) -> usize {
+        self.max_packet_size
+    }
+}
+
+/// El canal bulk USB de BROM/Preloader es BulkChannel
+/// (core/bulk_channel.rs): se abre con
+/// open_interface_matching_any_bulk() para la interfaz de datos
+/// CDC (0x0A, 0x00, 0x00), con el respaldo de cualquier interfaz
+/// con un par bulk IN + OUT (algunos BROM exponen una interfaz
+/// vendor-specific). El MtkChannel que había aquí era la misma
+/// apertura y las mismas lecturas/escrituras duplicadas, y se
+/// borró en la consolidación de transportes (2026-11-17). La
+/// lógica de protocolo vive en BromProto, no aquí; la capa del
+/// DA toma el mismo BulkChannel con into_channel().
+
+/// Busca el DeviceInfo del primer MediaTek en ese modo.
+pub fn find_first_device_info(mode: BromMode) -> Option<DeviceInfo> {
+    match nusb::list_devices().wait() {
+        Ok(mut list) => list.find(|info| {
+            BromMode::from_pid(info.product_id()) == Some(mode)
+                && info.vendor_id() == MTK_VENDOR_ID
+        }),
+        Err(_) => None,
+    }
+}

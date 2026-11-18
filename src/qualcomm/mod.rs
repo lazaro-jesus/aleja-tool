@@ -1,0 +1,87 @@
+// qualcomm — Qualcomm EDL (Sahara + Firehose), con Rust y nusb 0.2.9
+//
+// Habla con un teléfono Qualcomm en modo Emergency Download (EDL,
+// normalmente VID 0x05c6 PID 0x9008) para subir un programmer (loader)
+// con Sahara y después flashear, leer o borrar particiones con
+// Firehose, todo por los mismos endpoints bulk.
+//
+// Flujo completo:
+//   1. El equipo arranca en Sahara: envía HELLO, el host responde
+//      HELLO_RESP, el equipo pide el loader con READ_DATA y el host
+//      envía los bytes pedidos, hasta END_OF_IMAGE. El host responde
+//      DONE y el equipo confirma con DONE_RESP (sahara.rs).
+//   2. El loader arranca y habla Firehose: XML por bulk. El host
+//      envía <configure>, y después <program>, <read>, <erase>,
+//      <patch>... El equipo responde con líneas <log> y un
+//      <response value="ACK"|"NAK"> (firehose.rs).
+// El transporte bulk de la interfaz EDL vive en transport.rs.
+//
+// Fuentes verificadas (2026-11-17): qdl sahara.c / firehose.c
+// (Linaro, linux-msm/qdl, BSD-3-Clause); UltronTool docs/PROTOCOL.md;
+// bkerler/edl; documentación del protocolo Sahara (Qualcomm).
+//
+// Límites conocidos:
+// - El loader (.mbn/.elf) es específico del SoC y a menudo va firmado
+//   (secure boot): este módulo lo sube, no lo consigue ni lo firma.
+// - No hay soporte de VIP (digest tables firmadas) ni de autenticación
+//   del programmer: algunos loaders lo exigen y fallan sin él.
+// - Sin modo Memory Debug / ramdump (0x900e): no se implementa.
+// - Sin multi-imagen Sahara: upload_loader() sube un solo loader.
+// - El paquete ZLP de escritura (vacío) tras un chunk múltiplo del
+//   max packet size se envía con un Buffer vacío de nusb; no se ha
+//   podido verificar que nusb lo acepte en Windows (sin cargo aquí).
+//
+// Uso mínimo (en main.rs, con los módulos declarados):
+//   let mut sahara = qualcomm::SaharaSession::open_first()?;
+//   let hello = sahara.hello_handshake()?;
+//   sahara.upload_loader(&loader_bytes)?;
+//   let firehose = qualcomm::FirehoseSession::start(
+//       sahara.into_transport(),
+//       qualcomm::FirehoseConfig::default(),
+//   )?;
+//   let boot = firehose.read_partition("boot")?;
+
+pub mod firehose;
+pub mod sahara;
+mod transport;
+
+pub use self::firehose::{FirehoseConfig, FirehoseSession, Partition};
+pub use self::sahara::{ChipId, SaharaHello, SaharaMode, SaharaSession};
+pub use self::transport::EdlTransport;
+
+use nusb::{DeviceInfo, MaybeFuture};
+
+use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+
+/// Vendor ID de Qualcomm.
+pub const EDL_VENDOR_ID: u16 = 0x05c6;
+/// PID clásico de EDL (QDLoader 9008).
+pub const EDL_PRODUCT_ID_9008: u16 = 0x9008;
+
+/// Otros PID EDL conocidos (qdl acepta cualquier PID con VID 0x05c6;
+/// 0x900e es ramdump, no subida de loader). core/usb_monitor.rs hoy solo
+/// reconoce 0x9008: habría que añadir estos allí (ver informe).
+pub const KNOWN_EDL_PRODUCT_IDS: &[u16] = &[0x9006, EDL_PRODUCT_ID_9008, 0x900e, 0x901d, 0x90db];
+
+// Primeros 4 bytes de un saludo Firehose ("<?xm").
+pub const FIREHOSE_GREETING_MAGIC: [u8; 4] = [b'<', b'?', b'x', b'm'];
+
+/// True si el UsbDevice es un equipo Qualcomm en EDL (por VID y PID
+/// conocido, o por el modo Edl que ya detecta core/usb_monitor.rs).
+pub fn is_edl_device(device: &UsbDevice) -> bool {
+    device.vendor_id == EDL_VENDOR_ID
+        && (device.mode == DeviceMode::Edl
+            || KNOWN_EDL_PRODUCT_IDS.contains(&device.product_id))
+}
+
+/// Busca el DeviceInfo del primer equipo EDL conectado.
+pub fn find_first_edl_device_info() -> Option<DeviceInfo> {
+    match nusb::list_devices().wait() {
+        Ok(mut list) => list.find(|info| {
+            info.vendor_id() == EDL_VENDOR_ID
+                && (UsbDevice::from_info(info).mode == DeviceMode::Edl
+                    || KNOWN_EDL_PRODUCT_IDS.contains(&info.product_id()))
+        }),
+        Err(_) => None,
+    }
+}

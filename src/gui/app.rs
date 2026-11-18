@@ -256,6 +256,16 @@ pub struct GuiApp {
     pub busy: Option<String>,
     /// Panel visible en la zona central.
     pub panel: Panel,
+    /// Acordeones de la barra lateral: uno por sección
+    /// (Section::index()), true si está abierta. Es la
+    /// fuente de verdad dentro de la sesión: al pintar se
+    /// pasa como `default_open` del CollapsingHeader y el
+    /// clic en la cabecera actualiza el bool (ver
+    /// show_side_panel). Al arrancar todas están abiertas,
+    /// como antes, y la sección del panel activo nunca
+    /// arranca cerrada. Entre ejecuciones no se guarda:
+    /// eframe se compila sin la feature "persistence".
+    pub sections_open: [bool; Section::ALL.len()],
     /// Equipos USB conectados (se refresca desde el panel
     /// de dispositivos).
     pub devices: Vec<UsbDevice>,
@@ -294,7 +304,8 @@ pub struct GuiApp {
 
 impl GuiApp {
     /// Crea la app: canal de trabajos, panel inicial
-    /// (Devices) y estados de paneles en su Default.
+    /// (Devices) y estados de paneles en su Default. Todos
+    /// los acordeones de la barra lateral arrancan abiertos.
     pub fn new(key_path: Option<PathBuf>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
@@ -302,6 +313,7 @@ impl GuiApp {
             dry_run: false,
             busy: None,
             panel: Panel::default(),
+            sections_open: [true; Section::ALL.len()],
             devices: Vec::new(),
             selected: None,
             key_path,
@@ -408,8 +420,15 @@ impl GuiApp {
     }
 
     /// Añade una línea al registro (descarta las más antiguas
-    /// al pasar de MAX_LOG_LINES).
+    /// al pasar de MAX_LOG_LINES). Es el embudo único de todo
+    /// lo que llega al panel Registro — líneas de trabajos
+    /// (vía log_job_line) y mensajes directos de los paneles
+    /// (app.log_line) — así que aquí mismo se escribe también
+    /// al archivo de registro de la sesión (file_log): el
+    /// archivo recibe exactamente las mismas líneas que la
+    /// pantalla, una sola vez cada una.
     pub fn log_line(&mut self, line: String) {
+        crate::core::file_log::write_global_line(&line);
         self.log.push(line);
         if self.log.len() > MAX_LOG_LINES {
             let excess = self.log.len() - MAX_LOG_LINES;
@@ -494,36 +513,69 @@ impl GuiApp {
     }
 
     /// Barra lateral AGRUPADA por sección (navigation.rs):
-    /// una cabecera por sección y, debajo, sus paneles. Las
-    /// mismas secciones que el menú de consola.
+    /// cada sección es un acordeón (CollapsingHeader) con
+    /// sus paneles dentro, y todo el contenido va en un
+    /// ScrollArea vertical para que ningún panel quede fuera
+    /// de alcance. Las mismas secciones que el menú de
+    /// consola.
+    ///
+    /// El estado abierto/cerrado vive en GuiApp
+    /// (`sections_open`): se pasa como `default_open` y el
+    /// clic en la cabecera invierte el bool. No se usa
+    /// `.open(Some(_))`: en egui 0.37 eso ignora los clics
+    /// y el acordeón dejaría de plegarse a mano. El estado
+    /// implícito de egui (por Id de cabecera) existe igual
+    /// por debajo, pero la fuente de verdad es el bool de
+    /// GuiApp: así el acordeón sobrevive a los cambios de
+    /// panel y se puede abrir por código (p. ej. al elegir
+    /// un panel, su sección se marca abierta).
     fn show_side_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("side_panel")
             .resizable(false)
             .default_size(220.0)
             .show(ui, |ui| {
-                ui.heading("ALEJA Tool");
-                ui.separator();
-                for section in Section::ALL {
-                    ui.strong(section.label());
-                    for panel in Panel::ALL {
-                        if panel.section() != section {
-                            continue;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("ALEJA Tool");
+                        ui.separator();
+                        for section in Section::ALL {
+                            let index = section.index();
+                            // Cuerpo sin sangría extra: los
+                            // paneles ya llevan su sangría de
+                            // 12 px, como antes del acordeón.
+                            let response = egui::CollapsingHeader::new(section.label())
+                                .default_open(self.sections_open[index])
+                                .show_unindented(ui, |ui| {
+                                    for panel in Panel::ALL {
+                                        if panel.section() != section {
+                                            continue;
+                                        }
+                                        // Sangría del grupo: el panel queda
+                                        // dentro de su sección.
+                                        let clicked = ui
+                                            .horizontal(|ui| {
+                                                ui.add_space(12.0);
+                                                ui.selectable_label(self.panel == panel, panel.title())
+                                                    .clicked()
+                                            })
+                                            .inner;
+                                        if clicked {
+                                            self.panel = panel;
+                                            // El panel elegido es visible,
+                                            // así que su sección queda
+                                            // abierta.
+                                            self.sections_open[index] = true;
+                                        }
+                                    }
+                                });
+                            if response.header_response.clicked() {
+                                self.sections_open[index] =
+                                    !self.sections_open[index];
+                            }
+                            ui.add_space(4.0);
                         }
-                        // Sangría del grupo: el panel queda
-                        // dentro de su sección.
-                        let clicked = ui
-                            .horizontal(|ui| {
-                                ui.add_space(12.0);
-                                ui.selectable_label(self.panel == panel, panel.title())
-                                    .clicked()
-                            })
-                            .inner;
-                        if clicked {
-                            self.panel = panel;
-                        }
-                    }
-                    ui.add_space(4.0);
-                }
+                    });
             });
     }
 
@@ -565,14 +617,39 @@ impl eframe::App for GuiApp {
         self.drain_jobs();
     }
 
+    /// Al cerrar la ventana: vaciar lo pendiente del archivo
+    /// de registro de la sesión (cada línea ya hizo flush al
+    /// escribirse, así que esto es solo el cierre ordenado).
+    /// eframe 0.37 con backend glow: la firma lleva el
+    /// contexto glow (Option<&eframe::glow::Context>).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::core::file_log::flush_global_file_log();
+    }
+
     /// Layout: barra superior, lateral, registro inferior y
-    /// panel central según `self.panel`.
+    /// panel central según `self.panel`. El cuerpo central
+    /// va en un ScrollArea vertical: los paneles largos
+    /// (FRP 14/15, EDL, MTK, seccfg) se desplazan hasta
+    /// abajo. Cada panel tiene su propio Id de scroll, así
+    /// que cada uno recuerda su posición al volver a él.
+    ///
+    /// Los ScrollArea internos de algunos paneles (salida
+    /// de jobs con max_height 220, lista de dispositivos,
+    /// registro de Vigilar) siguen funcionando dentro del
+    /// scroll exterior: el contenido de un ScrollArea tiene
+    /// altura finita (la del viewport), así que el interno
+    /// toma como mucho esa altura y desplaza por su cuenta.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show_top_bar(ui);
         self.show_side_panel(ui);
         self.show_log_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| {
-            self.show_current_panel(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(self.panel)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.show_current_panel(ui);
+                });
         });
     }
 }
@@ -698,5 +775,16 @@ mod tests {
         assert!(samsung.contains(&Panel::OdinLz4));
         assert!(samsung.contains(&Panel::FrpAt));
         assert!(samsung.contains(&Panel::Frp14));
+    }
+
+    #[test]
+    fn all_sections_open_by_default() {
+        // Los acordeones de la barra lateral arrancan todos
+        // abiertos, como antes, y la sección del panel
+        // inicial (General, con Devices) está abierta.
+        let app = super::GuiApp::new(None);
+        assert_eq!(app.sections_open.len(), Section::ALL.len());
+        assert!(app.sections_open.iter().all(|open| *open));
+        assert!(app.sections_open[app.panel.section().index()]);
     }
 }

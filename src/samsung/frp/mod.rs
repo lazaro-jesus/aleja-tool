@@ -83,6 +83,7 @@ use std::time::{Duration, Instant};
 
 use crate::adb::AdbConnection;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::usb_monitor::{InterfaceSummary, UsbDevice, list_devices};
 
 /// VID USB de Samsung (el mismo que usa el resto del proyecto).
 pub const SAMSUNG_VENDOR_ID: u16 = 0x04e8;
@@ -547,6 +548,10 @@ impl FrpAtSession {
     /// sesión como sondeada para que `enable_adb()` pueda correr.
     /// El resultado se informa y no es fatal: el propio original
     /// dice que esta comprobación no funcionaba en su Samsung.
+    /// Quien necesite la confirmación (la GUI exige el modo de
+    /// prueba antes de la fase 2) debe mirar `result.success`:
+    /// un sondeo con ERROR no confirma nada, aunque el transporte
+    /// fuera bien.
     pub fn probe_test_mode(&mut self) -> Result<AtResult, ChannelError> {
         let result = self.send(AT_PROBE_TEST_MODE)?;
         self.test_mode_probed = true;
@@ -646,6 +651,123 @@ impl ManualFrpReport {
     }
 }
 
+/// Visibilidad ADB: detección por interfaz, no por `mode`.
+///
+/// El bug real de la prueba del A505G (2026-11-18, log
+/// last-logs_7_fdbt.txt): el ADB sí se activó — Lachi lo
+/// comprobó con `adb devices` antes y después, y el equipo
+/// salió autorizado — pero la herramienta dijo "no ADB device
+/// appeared". El fallo está en la clasificación, no en el bus:
+///
+/// - Un Samsung compuesto en AT+MTP+ADB sigue con el PID
+///   0x6860, y `detect_mode` (usb_monitor.rs) lo clasifica como
+///   MTP antes de mirar el ADB: el paso 0 devuelve Mtp si hay
+///   alguna interfaz de clase 0x06, y el paso 2 se queda con la
+///   primera interfaz que casa (MTP o CDC antes que el ADB).
+/// - `find_adb_devices()` filtra por `mode == Adb`, así que no
+///   ve el equipo; la espera de la fase 2 nunca intenta conectar.
+/// - Y aunque lo encontrara, `AdbConnection::connect` y
+///   `handshake_once` (adb/mod.rs) vuelven a exigir
+///   `mode == Adb` y lo rechazarían con WrongMode.
+///
+/// El resumen de interfaces (`UsbDevice::interfaces`, que sale
+/// del descriptor de configuración y no necesita reclamar nada)
+/// sí trae la interfaz ADB aunque el driver sea el de Samsung:
+/// la detección MTP del 2026-11-17 ya demostró que
+/// `interfaces()` funciona en ese Windows. Por eso estas
+/// funciones buscan la interfaz ADB (0xff, subclase 0x42,
+/// protocolo 0x01) directamente en el resumen, sin fiarse del
+/// `mode` clasificado. No arreglan la conexión — eso exige
+/// que `detect_mode` prefiera la interfaz ADB en compuestos
+/// (usb_monitor.rs) y que el handshake acepte el equipo
+/// (adb/mod.rs) — pero sí dicen con precisión dónde se pierde
+/// el dispositivo: en el bus no hay interfaz ADB, o la hay y
+/// la app no puede abrirla (ver `adb_connect_hint`).
+///
+/// Lo que queda por comprobar en hardware, tras arreglar la
+/// clasificación: reclamar la interfaz ADB con el driver de
+/// Samsung ligado puede fallar con "incompatible driver is
+/// installed for this interface" (nusb 0.2.9, Windows: la
+/// interfaz hija de usbccgp exige servicio WinUSB). Si falla,
+/// el remedio es Zadig/WinUSB para la interfaz ADB — y cambiar
+/// el driver puede afectar al adb de platform-tools, así que
+/// es decisión del usuario, no automática.
+
+/// Terna de la interfaz ADB (la misma que usan `detect_mode` y
+/// `BulkChannel::open`).
+pub const ADB_INTERFACE_CLASS: u8 = 0xff;
+pub const ADB_INTERFACE_SUBCLASS: u8 = 0x42;
+pub const ADB_INTERFACE_PROTOCOL: u8 = 0x01;
+
+/// True si alguna interfaz del resumen es la interfaz ADB.
+/// Función pura: no toca USB, solo el resumen ya enumerado.
+pub fn has_adb_interface(interfaces: &[InterfaceSummary]) -> bool {
+    interfaces.iter().any(|iface| {
+        iface.class == ADB_INTERFACE_CLASS
+            && iface.subclass == ADB_INTERFACE_SUBCLASS
+            && iface.protocol == ADB_INTERFACE_PROTOCOL
+    })
+}
+
+/// True si el equipo expone la interfaz ADB, aunque su `mode`
+/// clasificado sea otro (MTP en un Samsung compuesto). El
+/// `is_adb()` cubre el caso en que el resumen de interfaces
+/// viene vacío pero el modo sí salió ADB.
+pub fn device_has_adb_interface(device: &UsbDevice) -> bool {
+    device.is_adb() || has_adb_interface(&device.interfaces)
+}
+
+/// Filtra una lista ya enumerada quedándose con los equipos que
+/// exponen la interfaz ADB. Recibe la lista para no enumerar
+/// dos veces cuando el llamador ya la tiene (el panel FRP
+/// refresca `app.devices` con la misma enumeración).
+pub fn filter_devices_with_adb_interface(devices: Vec<UsbDevice>) -> Vec<UsbDevice> {
+    devices
+        .into_iter()
+        .filter(device_has_adb_interface)
+        .collect()
+}
+
+/// Equipos conectados ahora mismo que exponen la interfaz ADB,
+/// según su resumen de interfaces (sin abrir nada), no según su
+/// `mode` clasificado.
+pub fn find_devices_with_adb_interface() -> Vec<UsbDevice> {
+    filter_devices_with_adb_interface(list_devices())
+}
+
+/// Pista legible para un fallo al abrir/conectar por ADB, según
+/// el error. Distingue los dos casos que se pueden distinguir
+/// sin hardware:
+///
+/// - `WrongMode` ("expected ADB, got Mtp"): la app clasifica el
+///   equipo como no-ADB y se niega a abrirlo aunque la interfaz
+///   ADB esté en el bus. Problema de clasificación
+///   (`detect_mode`), no del driver todavía.
+/// - `Usb` con "incompatible driver": la interfaz ADB está ligada
+///   a un driver que nusb no puede usar; necesita WinUSB
+///   (Zadig para la interfaz ADB). Cambiar el driver puede
+///   afectar al adb de platform-tools.
+///
+/// Devuelve None para el resto de errores (autorización,
+/// transporte, protocolo): ahí no hay pista que dar.
+pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
+    match error {
+        ChannelError::WrongMode(_) => Some(
+            "the app classifies this device as non-ADB (see its mode in the device list) \
+             and refuses to open it, even though the ADB interface is on the bus: \
+             mode detection (detect_mode) must prefer the ADB interface on composite \
+             devices. This is a classification problem, not a driver problem yet.",
+        ),
+        ChannelError::Usb(message) if message.contains("incompatible driver") => Some(
+            "the ADB interface is bound to a driver nusb cannot use: it needs WinUSB, \
+             installable with Zadig for the ADB interface. Note: changing the driver \
+             may affect platform-tools adb, which uses its own driver for the same \
+             interface — switching it is your call, not automatic.",
+        ),
+        _ => None,
+    }
+}
+
 /// Bypass manual de FRP por ADB, como `manualFRPBypass` del
 /// original: ejecuta los comandos de settings por
 /// `AdbConnection::shell()`, espera 5 s, abre Ajustes, espera
@@ -691,4 +813,126 @@ pub fn run_manual_frp_bypass(
         reboot_requested: true,
         reboot_output,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::usb_monitor::InterfaceSummary;
+
+    fn iface(class: u8, subclass: u8, protocol: u8) -> InterfaceSummary {
+        InterfaceSummary {
+            number: 0,
+            class,
+            subclass,
+            protocol,
+        }
+    }
+
+    /// Resumen del A505G en AT+MTP+ADB: MTP, módem CDC y ADB,
+    /// en el orden en que las enumera el descriptor.
+    fn composite_interfaces() -> Vec<InterfaceSummary> {
+        vec![
+            iface(0x06, 0x01, 0x01),
+            iface(0x02, 0x02, 0x01),
+            iface(0xff, 0x42, 0x01),
+        ]
+    }
+
+    #[test]
+    fn adb_interface_found_in_composite() {
+        assert!(has_adb_interface(&composite_interfaces()));
+    }
+
+    #[test]
+    fn adb_interface_absent_without_adb() {
+        let interfaces = vec![iface(0x06, 0x01, 0x01), iface(0x02, 0x02, 0x01)];
+        assert!(!has_adb_interface(&interfaces));
+    }
+
+    #[test]
+    fn adb_interface_absent_when_empty() {
+        assert!(!has_adb_interface(&[]));
+    }
+
+    #[test]
+    fn fastboot_interface_is_not_adb() {
+        let interfaces = vec![iface(0xff, 0x42, 0x03)];
+        assert!(!has_adb_interface(&interfaces));
+    }
+
+    #[test]
+    fn adb_hint_for_wrong_mode_points_at_classification() {
+        let error = ChannelError::WrongMode("expected ADB, got Mtp".to_string());
+        let hint = adb_connect_hint(&error).unwrap_or("");
+        assert!(
+            hint.contains("classifies"),
+            "hint should blame classification: {hint}"
+        );
+    }
+
+    #[test]
+    fn adb_hint_for_incompatible_driver_points_at_winusb() {
+        let error = ChannelError::Usb(
+            "incompatible driver is installed for this interface".to_string(),
+        );
+        let hint = adb_connect_hint(&error).unwrap_or("");
+        assert!(hint.contains("WinUSB"), "hint should mention WinUSB: {hint}");
+        let error = ChannelError::Usb(
+            "incompatible driver is installed for this device".to_string(),
+        );
+        assert!(adb_connect_hint(&error).is_some());
+    }
+
+    #[test]
+    fn adb_hint_none_for_other_errors() {
+        assert!(adb_connect_hint(&ChannelError::Auth("denied".to_string())).is_none());
+        assert!(adb_connect_hint(&ChannelError::NotFound("gone".to_string())).is_none());
+    }
+
+    // El clasificador NO se toca: estos dos tests fijan el
+    // comportamiento confirmado por Lachi el 2026-11-18, para
+    // que nadie vuelva a tratar las líneas CME como fallo.
+    #[test]
+    fn cme_line_with_ok_is_success() {
+        // Respuesta real del log (last-logs_7_fdbt.txt): la línea
+        // "+CME Error:PACM(AP),PROTECTED_NO_TOK" es una
+        // notificación intercalada, no el resultado del comando.
+        // Lachi comprobó con `adb devices` que el ADB sí se
+        // activó tras esta secuencia, así que es éxito.
+        let reply = "AT+SWATD=0\r\n+CME Error:PACM(AP),PROTECTED_NO_TOK\r\nOK\r\n";
+        assert!(classify_reply("AT+SWATD=0", reply));
+        let reply = "AT+ACTIVATE=0,0,0\r\n+CME Error:PACM(AP),PROTECTED_NO_TOK\r\nOK\r\n";
+        assert!(classify_reply("AT+ACTIVATE=0,0,0", reply));
+    }
+
+    #[test]
+    fn probe_error_without_ok_is_failure() {
+        // Sondeo real del log: ERROR sin OK. Es lo que alimenta
+        // la puerta de la fase 1 en la GUI.
+        let reply = "AT+KSTRINGB=0,3\r\n\r\nERROR\r\n";
+        assert!(!classify_reply("AT+KSTRINGB=0,3", reply));
+        let reply = "AT+DUMPCTRL=1,0\r\nDUMPCTRL:OK\r\nOK\r\n";
+        assert!(classify_reply("AT+DUMPCTRL=1,0", reply));
+    }
+
+    #[test]
+    fn enable_adb_report_fails_with_one_failed_command() {
+        let report = EnableAdbReport {
+            results: vec![
+                AtResult {
+                    command: "AT+DUMPCTRL=1,0".to_string(),
+                    reply: "OK\r\n".to_string(),
+                    success: true,
+                },
+                AtResult {
+                    command: "AT+KSTRINGB=0,3".to_string(),
+                    reply: "ERROR\r\n".to_string(),
+                    success: false,
+                },
+            ],
+        };
+        assert!(!report.all_succeeded());
+        assert_eq!(report.failed().len(), 1);
+    }
 }

@@ -40,10 +40,14 @@ mod xiaomi;
 use std::thread;
 use std::time::Duration;
 
+// `clog!` (core/file_log.rs, #[macro_export]) vive en la
+// raíz del crate y se usa sin importar en este fichero;
+// menu.rs sí lo importa con `use crate::clog;`.
+
 use adb::{AdbAuthOptions, AdbConnection, AdbEvent, find_adb_devices, probe_adb_device, spawn_adb_watcher};
 use adb::auth::AdbKey;
 use adb::sync::SyncClient;
-use core::device_info::{read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info, read_samsung_mtp_info, read_spd_info};
+use core::device_info::{read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info, read_samsung_device_info, read_samsung_mtp_info, read_spd_info};
 use core::gpt::parse_gpt;
 use core::usb_monitor::{DeviceMode, UsbDevice, UsbEvent, find_device_info, format_table, list_devices, spawn_usb_watcher};
 use fastboot::{FastbootConnection, FastbootEvent, find_fastboot_devices, probe_fastboot_device, spawn_fastboot_watcher};
@@ -51,7 +55,9 @@ use mtk::{BromSession, DaKind, da_file_kind};
 use mtk::da::{DaSession, FlashInfo, FlashKind, LegacyFlashType, XmlSession, parse_da_file};
 use qualcomm::SaharaSession;
 use samsung::{MTP_PARENT_ROOT, MtpSession, OdinSession};
-use samsung::frp::{FrpAtSession, run_manual_frp_bypass};
+use samsung::frp::{
+    FrpAtSession, adb_connect_hint, find_devices_with_adb_interface, run_manual_frp_bypass,
+};
 use spreadtrum::SpdSession;
 
 /// Arranque en Windows (solo cfg(windows); en Linux este módulo
@@ -130,6 +136,12 @@ mod console_startup {
 }
 
 fn main() {
+    // Registro persistente en archivo (core/file_log.rs):
+    // se inicializa UNA vez aquí, antes de despachar a GUI
+    // o consola (los dos modos son excluyentes y comparten
+    // el mismo archivo de sesión). Si no se puede crear,
+    // el programa sigue sin registro en archivo.
+    crate::core::file_log::init_global_file_log();
     // Arranque en Windows (ver console_startup): decide GUI o
     // consola ANTES de cualquier uso de stdin/stdout. En Linux
     // este bloque no existe y se sigue el camino de siempre.
@@ -148,12 +160,14 @@ fn main() {
     {
         if has_flag("--gui") {
             crate::gui::run_gui(key_path.clone());
+            crate::core::file_log::flush_global_file_log();
             return;
         }
         if has_flag("--frp") || has_flag("--watch") {
             console_startup::ensure_console();
         } else if !console_startup::attach_parent_console() {
             crate::gui::run_gui(key_path.clone());
+            crate::core::file_log::flush_global_file_log();
             return;
         }
         // Con consola padre: se sigue al menú de consola de abajo.
@@ -161,8 +175,8 @@ fn main() {
 
     // Lista inicial: VID/PID y modo de todo lo conectado ahora mismo.
     let devices = list_devices();
-    println!("Connected USB devices ({}):", devices.len());
-    println!("{}", format_table(&devices));
+    clog!("Connected USB devices ({}):", devices.len());
+    clog!("{}", format_table(&devices));
 
     // Clave RSA del host para ADB: la carga si existe, o genera una
     // nueva de 2048 bits y la guarda en %USERPROFILE%\.android\adbkey
@@ -170,16 +184,16 @@ fn main() {
     let key = match &key_path {
         Some(path) => match AdbKey::load_or_generate(path) {
             Ok(key) => {
-                println!("ADB key ready: {}", path.display());
+                clog!("ADB key ready: {}", path.display());
                 Some(key)
             }
             Err(error) => {
-                println!("ADB key unavailable: {error} (probing without auth)");
+                clog!("ADB key unavailable: {error} (probing without auth)");
                 None
             }
         },
         None => {
-            println!("ADB key unavailable: no home directory (probing without auth)");
+            clog!("ADB key unavailable: no home directory (probing without auth)");
             None
         }
     };
@@ -188,6 +202,7 @@ fn main() {
     // luego por ADB; sale al terminar, no vigila.
     if std::env::args().any(|arg| arg == "--frp") {
         probe_samsung_frp(key.as_ref());
+        crate::core::file_log::flush_global_file_log();
         return;
     }
 
@@ -204,11 +219,13 @@ fn main() {
     // recibe su ruta y cada trabajo la carga en su hilo.
     if std::env::args().any(|arg| arg == "--gui") {
         crate::gui::run_gui(key_path);
+        crate::core::file_log::flush_global_file_log();
         return;
     }
 
     // Por defecto: menú interactivo de consola (menu.rs).
     menu::run(key.as_ref());
+    crate::core::file_log::flush_global_file_log();
 }
 
 /// Modo automático (antes era todo main()): lista los equipos
@@ -217,14 +234,14 @@ fn main() {
 fn watch_mode(key: Option<&AdbKey>) {
     // ADB y Fastboot por separado, con prueba al conectar.
     let adb_devices = find_adb_devices();
-    println!("ADB devices ({}):", adb_devices.len());
+    clog!("ADB devices ({}):", adb_devices.len());
     for device in &adb_devices {
-        println!("  {}", device.display_detailed());
+        clog!("  {}", device.display_detailed());
     }
     let fastboot_devices = find_fastboot_devices();
-    println!("Fastboot devices ({}):", fastboot_devices.len());
+    clog!("Fastboot devices ({}):", fastboot_devices.len());
     for device in &fastboot_devices {
-        println!("  {}", device.display_detailed());
+        clog!("  {}", device.display_detailed());
     }
 
     let (adb_tx, adb_rx) = std::sync::mpsc::channel();
@@ -234,12 +251,12 @@ fn watch_mode(key: Option<&AdbKey>) {
     let _fastboot_handle = spawn_fastboot_watcher(fastboot_tx);
     let _usb_handle = spawn_usb_watcher(usb_tx);
 
-    println!("Monitoring ADB, Fastboot, MTP, Download, EDL, Spreadtrum and MTK. Connect / disconnect a device...");
+    clog!("Monitoring ADB, Fastboot, MTP, Download, EDL, Spreadtrum and MTK. Connect / disconnect a device...");
     loop {
         while let Ok(event) = adb_rx.try_recv() {
             match event {
                 AdbEvent::Connected(device) => {
-                    println!("[+] ADB CONNECTED {}", device.display_detailed());
+                    clog!("[+] ADB CONNECTED {}", device.display_detailed());
                     match key {
                         Some(key) => {
                             match AdbConnection::connect_with_auth_by_id(
@@ -248,95 +265,106 @@ fn watch_mode(key: Option<&AdbKey>) {
                                 AdbAuthOptions::default(),
                             ) {
                                 Ok(mut connection) => {
-                                    println!("    {}", connection.display());
+                                    clog!("    {}", connection.display());
                                     match connection.shell("getprop ro.product.model") {
                                         Ok(output) => {
-                                            println!("    model: {}", output.trim());
+                                            clog!("    model: {}", output.trim());
                                         }
                                         Err(error) => {
-                                            println!("    shell failed: {error}");
+                                            clog!("    shell failed: {error}");
                                         }
                                     }
                                     match SyncClient::open(&mut connection) {
                                         Ok(mut sync) => {
                                             match sync.list_dir("/sdcard") {
                                                 Ok(entries) => {
-                                                    println!(
+                                                    clog!(
                                                         "    /sdcard ({} entries):",
                                                         entries.len()
                                                     );
                                                     for entry in entries.iter().take(10) {
-                                                        println!(
+                                                        clog!(
                                                             "      {} ({} bytes)",
                                                             entry.name, entry.size
                                                         );
                                                     }
                                                 }
                                                 Err(error) => {
-                                                    println!("    sync list failed: {error}");
+                                                    clog!("    sync list failed: {error}");
                                                 }
                                             }
                                             let _ = sync.quit();
                                         }
                                         Err(error) => {
-                                            println!("    sync failed: {error}");
+                                            clog!("    sync failed: {error}");
                                         }
                                     }
                                     match read_adb_info(&mut connection) {
-                                        Ok(info) => println!("    device info:\n{}", info.display()),
+                                        Ok(info) => clog!("    device info:\n{}", info.display()),
                                         Err(error) => {
-                                            println!("    device info failed: {error}")
+                                            clog!("    device info failed: {error}")
                                         }
                                     }
                                 }
-                                Err(error) => println!("    probe failed: {error}"),
+                                Err(error) => clog!("    probe failed: {error}"),
                             }
                         }
                         None => match probe_adb_device(&device) {
-                            Ok(report) => println!("    {}", report),
-                            Err(error) => println!("    probe failed: {error}"),
+                            Ok(report) => clog!("    {}", report),
+                            Err(error) => clog!("    probe failed: {error}"),
                         },
                     }
                 }
                 AdbEvent::Disconnected(id) => {
-                    println!("[-] ADB DISCONNECTED {:?}", id);
+                    clog!("[-] ADB DISCONNECTED {:?}", id);
                 }
             }
         }
         while let Ok(event) = fastboot_rx.try_recv() {
             match event {
                 FastbootEvent::Connected(device) => {
-                    println!("[+] FASTBOOT CONNECTED {}", device.display_detailed());
+                    clog!("[+] FASTBOOT CONNECTED {}", device.display_detailed());
                     match probe_fastboot_device(&device) {
-                        Ok(report) => println!("    {}", report),
-                        Err(error) => println!("    probe failed: {error}"),
+                        Ok(report) => clog!("    {}", report),
+                        Err(error) => clog!("    probe failed: {error}"),
                     }
                     match FastbootConnection::open_by_id(device.id) {
                         Ok(mut connection) => match read_fastboot_info(&mut connection) {
-                            Ok(info) => println!("    device info:\n{}", info.display()),
-                            Err(error) => println!("    device info failed: {error}"),
+                            Ok(info) => clog!("    device info:\n{}", info.display()),
+                            Err(error) => clog!("    device info failed: {error}"),
                         },
-                        Err(error) => println!("    fastboot info open failed: {error}"),
+                        Err(error) => clog!("    fastboot info open failed: {error}"),
                     }
                 }
                 FastbootEvent::Disconnected(id) => {
-                    println!("[-] FASTBOOT DISCONNECTED {:?}", id);
+                    clog!("[-] FASTBOOT DISCONNECTED {:?}", id);
                 }
             }
         }
         while let Ok(event) = usb_rx.try_recv() {
             match event {
-                UsbEvent::Connected(device) => match device.mode {
-                    DeviceMode::Mtp => probe_mtp(&device),
-                    DeviceMode::DownloadMode => probe_download(&device),
-                    DeviceMode::Edl => probe_edl(&device),
-                    DeviceMode::Spreadtrum => probe_spreadtrum(&device),
-                    DeviceMode::Preloader | DeviceMode::Brom => probe_mediatek(&device),
-                    // ADB y Fastboot ya los cubren sus watchers.
-                    _ => {}
-                },
+                UsbEvent::Connected(device) => {
+                    // Un compuesto AT+MTP+ADB ya no llega como Mtp:
+                    // el watcher ADB lo prueba por ADB. Su MTP se
+                    // prueba aquí aparte para no perder el listado
+                    // que antes disparaba la rama Mtp; probe_mtp
+                    // abre por id (MtpSession::open_by_id), sin
+                    // mirar el modo.
+                    if device.mode != DeviceMode::Mtp && device.has_mtp_interface() {
+                        probe_mtp(&device);
+                    }
+                    match device.mode {
+                        DeviceMode::Mtp => probe_mtp(&device),
+                        DeviceMode::DownloadMode => probe_download(&device),
+                        DeviceMode::Edl => probe_edl(&device),
+                        DeviceMode::Spreadtrum => probe_spreadtrum(&device),
+                        DeviceMode::Preloader | DeviceMode::Brom => probe_mediatek(&device),
+                        // ADB y Fastboot ya los cubren sus watchers.
+                        _ => {}
+                    }
+                }
                 UsbEvent::Disconnected(id) => {
-                    println!("[-] USB DISCONNECTED {:?}", id);
+                    clog!("[-] USB DISCONNECTED {:?}", id);
                 }
             }
         }
@@ -345,129 +373,142 @@ fn watch_mode(key: Option<&AdbKey>) {
 }
 
 fn probe_mtp(device: &UsbDevice) {
-    println!("[+] MTP CONNECTED {}", device.display_detailed());
+    clog!("[+] MTP CONNECTED {}", device.display_detailed());
     match MtpSession::open_by_id(device.id, 1) {
         Ok(mut session) => {
-            println!("    {}", session.device_info.display());
+            clog!("    {}", session.device_info.display());
             match session.storages() {
                 Ok(storages) => {
                     for storage in &storages {
-                        println!("    {}", storage.display());
+                        clog!("    {}", storage.display());
                         match session.list_objects(storage.id, MTP_PARENT_ROOT) {
                             Ok(objects) => {
                                 for object in objects.iter().take(10) {
-                                    println!("      {} ({} bytes)", object.filename, object.size);
+                                    clog!("      {} ({} bytes)", object.filename, object.size);
                                 }
                             }
-                            Err(error) => println!("    MTP list failed: {error}"),
+                            Err(error) => clog!("    MTP list failed: {error}"),
                         }
                     }
                 }
-                Err(error) => println!("    MTP storages failed: {error}"),
+                Err(error) => clog!("    MTP storages failed: {error}"),
             }
             // Como menu.rs y el panel Info: Samsung en MTP,
             // módem AT primero y fusión con MTP; sin módem,
             // aviso y solo MTP. El listado de arriba es aparte.
+            // La sesión ya está abierta, así que el fallo de
+            // driver no puede ocurrir aquí: se usa la variante
+            // con sesión, sin reabrir el MTP.
             match read_samsung_mtp_info(&session) {
-                Ok(info) => println!("    device info:\n{}", info.display()),
-                Err(error) => println!("    device info failed: {error}"),
+                Ok(info) => clog!("    device info:\n{}", info.display()),
+                Err(error) => clog!("    device info failed: {error}"),
             }
             let _ = session.close();
         }
-        Err(error) => println!("    MTP failed: {error}"),
+        Err(error) => {
+            clog!("    MTP failed: {error}");
+            // El listado MTP no puede hacerse sin sesión, pero la
+            // información del equipo sí: el módem AT no necesita
+            // MTP, así que se intenta igual (es el caso del log
+            // real: 13 "No se pudo abrir MTP" con COM229 libre).
+            match read_samsung_device_info(device) {
+                Ok(info) => clog!("    device info (modem AT):\n{}", info.display()),
+                Err(error) => clog!("    device info failed: {error}"),
+            }
+        }
     }
 }
 
 fn probe_download(device: &UsbDevice) {
-    println!("[+] DOWNLOAD CONNECTED {}", device.display_detailed());
+    clog!("[+] DOWNLOAD CONNECTED {}", device.display_detailed());
     match OdinSession::begin_by_id(device.id) {
         Ok(mut session) => {
-            println!("    Odin protocol v{}", session.protocol_version);
+            clog!("    Odin protocol v{}", session.protocol_version);
             match read_odin_info(&mut session) {
-                Ok(info) => println!("    device info:\n{}", info.display()),
-                Err(error) => println!("    device info failed: {error}"),
+                Ok(info) => clog!("    device info:\n{}", info.display()),
+                Err(error) => clog!("    device info failed: {error}"),
             }
             let _ = session.end_session();
         }
-        Err(error) => println!("    Odin failed: {error}"),
+        Err(error) => clog!("    Odin failed: {error}"),
     }
 }
 
 fn probe_edl(device: &UsbDevice) {
-    println!("[+] EDL CONNECTED {}", device.display_detailed());
+    clog!("[+] EDL CONNECTED {}", device.display_detailed());
     match SaharaSession::open_by_id(device.id) {
         Ok(mut session) => {
             match read_edl_info(&mut session) {
-                Ok(info) => println!("    device info:\n{}", info.display()),
-                Err(error) => println!("    device info failed: {error}"),
+                Ok(info) => clog!("    device info:\n{}", info.display()),
+                Err(error) => clog!("    device info failed: {error}"),
             }
             // El loader (programador Firehose) es específico del SoC;
             // sin él no se puede subir Firehose desde este ejemplo.
         }
-        Err(error) => println!("    Sahara failed: {error}"),
+        Err(error) => clog!("    Sahara failed: {error}"),
     }
 }
 
 fn probe_spreadtrum(device: &UsbDevice) {
-    println!("[+] SPREADTRUM CONNECTED {}", device.display_detailed());
+    clog!("[+] SPREADTRUM CONNECTED {}", device.display_detailed());
     let Some(info) = find_device_info(device.id) else {
-        println!("    device not found");
+        clog!("    device not found");
         return;
     };
     match SpdSession::connect(&info) {
         Ok(session) => {
-            println!("    version: {}", session.version().unwrap_or("unknown"));
+            clog!("    version: {}", session.version().unwrap_or("unknown"));
             match read_spd_info(&session) {
-                Ok(info) => println!("    device info:\n{}", info.display()),
-                Err(error) => println!("    device info failed: {error}"),
+                Ok(info) => clog!("    device info:\n{}", info.display()),
+                Err(error) => clog!("    device info failed: {error}"),
             }
             // FDL1/FDL2 salen del .pac del equipo; sin ellos no se
             // puede leer ni escribir flash desde este ejemplo.
         }
-        Err(error) => println!("    Spreadtrum failed: {error}"),
+        Err(error) => clog!("    Spreadtrum failed: {error}"),
     }
 }
 
 fn probe_mediatek(device: &UsbDevice) {
-    println!("[+] MTK CONNECTED {}", device.display_detailed());
+    clog!("[+] MTK CONNECTED {}", device.display_detailed());
     let Some(info) = find_device_info(device.id) else {
-        println!("    device not found");
+        clog!("    device not found");
         return;
     };
     match BromSession::open(&info) {
         Ok(mut session) => {
             match session.handshake() {
-                Ok(()) => println!("    handshake ok ({})", session.display()),
+                Ok(()) => clog!("    handshake ok ({})", session.display()),
                 Err(error) => {
-                    println!("    handshake failed: {error}");
+                    clog!("    handshake failed: {error}");
                     return;
                 }
             }
             let hw_code = match session.chip_info() {
                 Ok(info) => {
-                    println!("    {}", info.display());
+                    clog!("    {}", info.display());
                     info.hw_code
                 }
                 Err(error) => {
-                    println!("    chip info failed: {error}");
+                    clog!("    chip info failed: {error}");
                     return;
                 }
             };
             match session.target_config() {
                 Ok(config) if config.sla || config.daa => {
-                    println!("    locked: {}", config.display());
+                    clog!("    locked: {}", config.display());
                 }
                 Ok(_) => {}
-                Err(error) => println!("    target config failed: {error}"),
+                Err(error) => clog!("    target config failed: {error}"),
             }
             match read_mtk_info(&mut session) {
-                Ok(info) => println!("    device info:\n{}", info.display()),
-                Err(error) => println!("    device info failed: {error}"),
+                Ok(info) => clog!("    device info:\n{}", info.display()),
+                Err(error) => clog!("    device info failed: {error}"),
             }
             const DA_FILE: &str = "MTK_AllInOne_DA.bin";
             probe_da(session, hw_code, DA_FILE);
         }
-        Err(error) => println!("    MTK failed: {error}"),
+        Err(error) => clog!("    MTK failed: {error}"),
     }
 }
 
@@ -490,22 +531,22 @@ fn probe_gpt(da: &mut DaSession, flash_info: &FlashInfo) {
         match da.read_flash(0, bytes_needed as u32) {
             Ok(bytes) => match parse_gpt(&bytes, sector_size) {
                 Ok(table) => {
-                    println!(
+                    clog!(
                         "    GPT ({} partitions, sector {}):",
                         table.partitions.len(),
                         sector_size
                     );
                     for partition in &table.partitions {
-                        println!("      {}", partition.display());
+                        clog!("      {}", partition.display());
                     }
                     return;
                 }
                 Err(error) => {
-                    println!("    GPT parse failed (sector {sector_size}): {error}");
+                    clog!("    GPT parse failed (sector {sector_size}): {error}");
                 }
             },
             Err(error) => {
-                println!("    GPT read failed (sector {sector_size}): {error}");
+                clog!("    GPT read failed (sector {sector_size}): {error}");
                 return;
             }
         }
@@ -518,12 +559,12 @@ fn probe_gpt(da: &mut DaSession, flash_info: &FlashInfo) {
 fn probe_pmt(da: &mut DaSession) {
     match da.read_pmt() {
         Ok(table) => {
-            println!("    PMT ({} partitions):", table.partitions.len());
+            clog!("    PMT ({} partitions):", table.partitions.len());
             for partition in &table.partitions {
-                println!("      {}", partition.display());
+                clog!("      {}", partition.display());
             }
         }
-        Err(error) => println!("    PMT read failed: {error}"),
+        Err(error) => clog!("    PMT read failed: {error}"),
     }
 }
 
@@ -535,27 +576,27 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
     let da_file = match std::fs::read(da_path) {
         Ok(bytes) => bytes,
         Err(_) => {
-            println!("    no DA file ({da_path}) — skipping DA");
+            clog!("    no DA file ({da_path}) — skipping DA");
             return;
         }
     };
     let da = match parse_da_file(&da_file) {
         Ok(da) => da,
         Err(error) => {
-            println!("    DA file parse failed: {error}");
+            clog!("    DA file parse failed: {error}");
             return;
         }
     };
     let Some(entry) = da.find_entry(hw_code) else {
-        println!("    no DA entry for hw_code 0x{hw_code:04x}");
+        clog!("    no DA entry for hw_code 0x{hw_code:04x}");
         return;
     };
     let Some(region) = entry.regions.get(entry.da1_index()) else {
-        println!("    DA entry has no DA1 region");
+        clog!("    DA entry has no DA1 region");
         return;
     };
     let Some(da1) = da.da1_bytes(&da_file, entry) else {
-        println!("    DA entry has no DA1 bytes");
+        clog!("    DA entry has no DA1 bytes");
         return;
     };
     let da2 = da.da2_bytes(&da_file, entry);
@@ -566,35 +607,35 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
     let brom_ver = match session.brom_version() {
         Ok(v) => v,
         Err(error) => {
-            println!("    BROM version read failed: {error} (using 0)");
+            clog!("    BROM version read failed: {error} (using 0)");
             0
         }
     };
     let bl_ver = match session.preloader_version() {
         Ok(v) => v,
         Err(error) => {
-            println!("    preloader version read failed: {error} (using 0)");
+            clog!("    preloader version read failed: {error} (using 0)");
             0
         }
     };
     if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
-        println!("    send_da failed: {error}");
+        clog!("    send_da failed: {error}");
         return;
     }
     if let Err(error) = session.jump_da(region.load_address) {
-        println!("    jump_da failed: {error}");
+        clog!("    jump_da failed: {error}");
         return;
     }
-    println!("    DA uploaded, jumping to 0x{:08x}", region.load_address);
+    clog!("    DA uploaded, jumping to 0x{:08x}", region.load_address);
     let channel = session.into_channel();
     match da_file_kind(&da_file) {
         DaKind::Legacy => match DaSession::start(channel) {
             Ok(mut da) => {
                 if let Some(info) = &da.info {
-                    println!("    {}", info.display());
+                    clog!("    {}", info.display());
                 }
                 if let Some(da1_info) = &da.da1_info {
-                    println!("    {}", da1_info.display());
+                    clog!("    {}", da1_info.display());
                 }
                 // Flujo completo de la DA1 legacy: setup →
                 // SOC_OK → DA2 → read_flash_info (punto 7, es
@@ -614,22 +655,22 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
                     if let Err(error) =
                         da.send_setup(hw_code, brom_ver, bl_ver, flash_type)
                     {
-                        println!("    DA setup failed: {error}");
+                        clog!("    DA setup failed: {error}");
                     } else if let Err(error) = da.expect_soc_ok() {
-                        println!("    DA setup not accepted (SOC_OK): {error}");
+                        clog!("    DA setup not accepted (SOC_OK): {error}");
                     } else if let Err(error) = da.boot_to_da2(da2, da2_region.load_address) {
-                        println!("    DA2 boot failed: {error}");
+                        clog!("    DA2 boot failed: {error}");
                     } else {
                         da2_running = true;
-                        println!("    DA2 running");
+                        clog!("    DA2 running");
                     }
                 } else {
-                    println!("    DA entry has no DA2 bytes");
+                    clog!("    DA entry has no DA2 bytes");
                 }
                 if da2_running {
                     match da.read_flash_info() {
                         Ok(flash_info) => {
-                            println!("    {}", flash_info.display());
+                            clog!("    {}", flash_info.display());
                             if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
                                 probe_gpt(&mut da, &flash_info);
                             }
@@ -641,31 +682,31 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
                             }
                         }
                         Err(error) => {
-                            println!("    read_flash_info failed: {error}");
+                            clog!("    read_flash_info failed: {error}");
                         }
                     }
                 }
                 match da.finish() {
-                    Ok(()) => println!("    DA finished"),
-                    Err(error) => println!("    DA finish failed: {error}"),
+                    Ok(()) => clog!("    DA finished"),
+                    Err(error) => clog!("    DA finish failed: {error}"),
                 }
             }
-            Err(error) => println!("    DA start failed: {error}"),
+            Err(error) => clog!("    DA start failed: {error}"),
         },
         DaKind::V6 => {
             let mut xml = XmlSession::start(channel);
             match xml.wait_start() {
                 Ok(()) => {
-                    println!("    XML DA ready");
+                    clog!("    XML DA ready");
                     match xml.set_runtime_parameter() {
-                        Ok(()) => println!("    runtime parameter set"),
-                        Err(error) => println!("    set runtime parameter failed: {error}"),
+                        Ok(()) => clog!("    runtime parameter set"),
+                        Err(error) => clog!("    set runtime parameter failed: {error}"),
                     }
                 }
-                Err(error) => println!("    XML DA start failed: {error}"),
+                Err(error) => clog!("    XML DA start failed: {error}"),
             }
         }
-        DaKind::Unknown => println!("    unknown DA kind"),
+        DaKind::Unknown => clog!("    unknown DA kind"),
     }
     // XFlash (V5): XFlashSession existe en mtk/da/xflash.rs, pero el
     // fichero DA no trae un marcador fiable V3/V5, así que este
@@ -682,64 +723,81 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
 /// antes de arrancar; Android 13 es lo probado por los autores
 /// originales. No escribe flash: solo comandos AT y de settings.
 fn probe_samsung_frp(key: Option<&AdbKey>) {
-    println!("[*] Samsung FRP (AT): the device must already expose its modem/AT port (modem mode)");
+    clog!("[*] Samsung FRP (AT): the device must already expose its modem/AT port (modem mode)");
     let mut session = match FrpAtSession::open() {
         Ok(session) => session,
         Err(error) => {
-            println!("    FRP AT failed: {error}");
+            clog!("    FRP AT failed: {error}");
             return;
         }
     };
-    println!("    modem port: {}", session.port_name());
+    clog!("    modem port: {}", session.port_name());
     match session.probe_test_mode() {
-        Ok(result) => println!("    {}", result.display()),
+        Ok(result) => {
+            clog!("    {}", result.display());
+            if !result.success {
+                // No se rompe el flujo de consola (el usuario ya
+                // entra *#0*# a mano entre fases), pero no corre
+                // a ciegas: si el sondeo dijo ERROR, el modo de
+                // prueba no estaba activo todavía.
+                clog!("    WARNING: test mode not detected (probe answered ERROR): enter *#0*# in the emergency dialer before continuing — otherwise the modem will likely reject the enable-ADB sequence");
+            }
+        }
         Err(error) => {
-            println!("    test mode probe failed: {error}");
+            clog!("    test mode probe failed: {error}");
             return;
         }
     }
     // Información del equipo por AT antes del bypass: fabricante,
     // modelo, revisión e IMEI si el módem los da.
     match read_at_info(&mut session) {
-        Ok(info) => println!("    device info:\n{}", info.display()),
-        Err(error) => println!("    device info failed: {error}"),
+        Ok(info) => clog!("    device info:\n{}", info.display()),
+        Err(error) => clog!("    device info failed: {error}"),
     }
-    println!("    Enter *#0*# in the emergency dialer, then press Enter here.");
+    clog!("    Enter *#0*# in the emergency dialer, then press Enter here.");
     let mut line = String::new();
     if std::io::stdin().read_line(&mut line).is_err() {
-        println!("    stdin read failed");
+        clog!("    stdin read failed");
         return;
     }
     match session.enable_adb() {
         Ok(report) => {
-            println!("    enable-ADB report:\n{}", report.display());
+            clog!("    enable-ADB report:\n{}", report.display());
             if !report.all_succeeded() {
-                println!("    some AT commands failed — ADB may not be enabled");
+                clog!("    some AT commands failed — ADB may not be enabled");
                 return;
             }
         }
         Err(error) => {
-            println!("    enable ADB failed: {error}");
+            clog!("    enable ADB failed: {error}");
             return;
         }
     }
     // Espera a que el equipo aparezca por ADB (hasta 60 s) y corre
-    // el bypass manual por settings con la conexión ADB.
-    println!("    waiting for the device to appear over ADB...");
+    // el bypass manual por settings con la conexión ADB. La espera
+    // es POR INTERFAZ (ff:42:01), no por `mode`: un Samsung
+    // compuesto se clasifica como MTP y el filtro mode==Adb no lo
+    // vería aunque el ADB esté activo (ver frp/mod.rs).
+    clog!("    waiting for the device to appear over ADB...");
     let mut adb_device = None;
     for _ in 0..30 {
-        if let Some(device) = find_adb_devices().into_iter().next() {
+        if let Some(device) = find_devices_with_adb_interface().into_iter().next() {
             adb_device = Some(device);
             break;
         }
         thread::sleep(Duration::from_secs(2));
     }
     let Some(device) = adb_device else {
-        println!("    no ADB device appeared (unplug/replug the USB cable and retry)");
+        clog!("    no ADB device appeared: no ADB interface (ff:42:01) was seen on the bus — the phone did not expose ADB. Check *#0*# and the AT replies above; if `adb devices` (platform-tools) does see it, this app is not seeing the interface (mode detection / driver)");
         return;
     };
+    clog!(
+        "    ADB interface found: {} (classified as {})",
+        device.display(),
+        device.mode.label()
+    );
     let Some(key) = key else {
-        println!("    ADB key unavailable: cannot open the ADB connection");
+        clog!("    ADB key unavailable: cannot open the ADB connection");
         return;
     };
     match AdbConnection::connect_with_auth_by_id(
@@ -748,9 +806,14 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
         AdbAuthOptions::default(),
     ) {
         Ok(mut connection) => match run_manual_frp_bypass(&mut connection) {
-            Ok(report) => println!("    {}", report.display()),
-            Err(error) => println!("    manual FRP bypass failed: {error}"),
+            Ok(report) => clog!("    {}", report.display()),
+            Err(error) => clog!("    manual FRP bypass failed: {error}"),
         },
-        Err(error) => println!("    ADB connect failed: {error}"),
+        Err(error) => {
+            clog!("    ADB connect failed: {error}");
+            if let Some(hint) = adb_connect_hint(&error) {
+                clog!("    {hint}");
+            }
+        }
     }
 }

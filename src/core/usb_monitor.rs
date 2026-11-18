@@ -12,18 +12,26 @@
 //
 // Listado VID/PID y modo:
 // - list_devices() enumera lo conectado ahora mismo, ordenado por VID/PID.
-// - El modo se detecta en tres pasos, en este orden:
-//   0. PID ambiguo: Samsung 0x6860 es MTP si alguna interfaz
+// - El modo se detecta en cuatro pasos, en este orden:
+//   0. Interfaz ADB/Fastboot (0xFF, 0x42, 0x01/0x03): esa terna no
+//      la usa ningún otro modo, así que si está en el resumen de
+//      interfaces es evidencia positiva y gana al PID. Esto cubre
+//      los compuestos (p. ej. un Samsung AT+MTP+ADB con PID
+//      0x6860): antes el paso del PID MTP se lo quedaba y el ADB
+//      no se veía nunca (2026-11-18, A505G). Si no hay interfaces
+//      listadas, este paso no dispara y manda el PID.
+//   1. PID ambiguo: Samsung 0x6860 es MTP si alguna interfaz
 //      es clase 0x06 (el PID solo no desambigua de Download).
-//   1. VID/PID exacto conocido (EDL, Preloader, BROM, Download, Spreadtrum).
+//   2. VID/PID exacto conocido (EDL, Preloader, BROM, Download, Spreadtrum).
 //      Esto cubre los modos que en Windows no exponen interfaces, porque
 //      todo el dispositivo queda ligado a un driver específico.
-//   2. Interfaces (DeviceInfo::interfaces()): ADB es clase 0xFF,
-//      subclase 0x42, protocolo 0x01; Fastboot es el mismo par con
-//      protocolo 0x03. MTP es clase 0x06, Mass Storage 0x08, CDC 0x02/0x0A.
+//   3. Resto de interfaces (DeviceInfo::interfaces()): MTP es clase
+//      0x06, Mass Storage 0x08, CDC 0x02/0x0A. ADB/Fastboot ya se
+//      resolvieron en el paso 0, así que aquí el orden de la lista
+//      ya no puede esconderlos detrás del MTP o del CDC.
 //   En Windows, interfaces() solo está disponible para dispositivos
 //   compuestos ligados a usbccgp; si está vacío, la detección cae al
-//   paso 1 y a la clase del dispositivo.
+//   paso 2 y a la clase del dispositivo.
 // - En Windows, manufacturer_string() siempre devuelve None: Windows no
 //   guarda en caché esa cadena. El nombre visible sale de product_string().
 //
@@ -55,8 +63,10 @@ use nusb::{DeviceId, DeviceInfo, InterfaceInfo, MaybeFuture};
 use crate::xiaomi::XIAOMI_VENDOR_ID;
 
 /// Modo del dispositivo, según VID/PID e interfaces.
-/// La detección por VID/PID exacto tiene prioridad sobre las interfaces,
-/// porque en Windows las interfaces pueden no estar disponibles.
+/// La interfaz ADB/Fastboot (terna 0xFF/0x42/0x01/0x03) tiene
+/// prioridad cuando está presente en el resumen, porque ningún
+/// otro modo usa esa terna; la detección por VID/PID exacto
+/// manda cuando en Windows las interfaces no están disponibles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMode {
     Adb,
@@ -223,9 +233,30 @@ impl UsbDevice {
         self.mode == DeviceMode::Adb
     }
 
+    /// True si el resumen trae alguna interfaz MTP (clase 0x06).
+    /// Un compuesto AT+MTP+ADB la trae aunque su modo sea Adb:
+    /// el listado MTP filtra por esto, no solo por el modo.
+    pub fn has_mtp_interface(&self) -> bool {
+        self.interfaces.iter().any(|iface| iface.class == 0x06)
+    }
+
     pub fn is_fastboot(&self) -> bool {
         self.mode == DeviceMode::Fastboot
     }
+}
+
+/// True si alguna interfaz del resumen tiene esa
+/// clase/subclase/protocolo. Función pura: no toca USB, solo el
+/// resumen ya enumerado.
+pub fn has_interface(
+    interfaces: &[InterfaceSummary],
+    class: u8,
+    subclass: u8,
+    protocol: u8,
+) -> bool {
+    interfaces.iter().any(|iface| {
+        iface.class == class && iface.subclass == subclass && iface.protocol == protocol
+    })
 }
 
 /// Detecta el modo sin abrir el dispositivo.
@@ -236,7 +267,28 @@ pub fn detect_mode(
     device_class: u8,
     interfaces: &[InterfaceSummary],
 ) -> DeviceMode {
-    // Paso 0: PID ambiguo. Samsung 0x6860 es el PID de MTP del
+    // Paso 0: interfaz ADB/Fastboot, antes que cualquier PID.
+    // Decisión de diseño (2026-11-18, A505G en AT+MTP+ADB):
+    // la terna (0xFF, 0x42, 0x01/0x03) no la usa ningún otro
+    // modo — ni EDL (subclase 0xFF), ni BROM/Preloader, ni
+    // Download (clase 0x0A), ni MTP/CDC — así que su presencia
+    // en el resumen es evidencia positiva y gana al PID. El
+    // problema que arregla: el paso del PID 0x6860 devolvía Mtp
+    // en cuanto veía una clase 0x06, y el bucle de interfaces
+    // devolvía la primera que casaba (MTP o CDC antes que el
+    // ADB), así que el paso ADB nunca se alcanzaba en un
+    // compuesto y find_adb_devices() / connect() lo rechazaban
+    // con WrongMode. Si el resumen viene vacío (Windows con
+    // driver específico, sin usbccgp), este paso no dispara y
+    // manda el PID como antes.
+    if has_interface(interfaces, 0xff, 0x42, 0x01) {
+        return DeviceMode::Adb;
+    }
+    if has_interface(interfaces, 0xff, 0x42, 0x03) {
+        return DeviceMode::Fastboot;
+    }
+
+    // Paso 1: PID ambiguo. Samsung 0x6860 es el PID de MTP del
     // teléfono encendido, pero el doc de odin4 también lo lista
     // como Download: el PID solo no desambigua. Las interfaces
     // sí: clase 0x06 = MTP. Comprobado con hardware real
@@ -244,7 +296,9 @@ pub fn detect_mode(
     // 06:01:01 + 02:02:01, se clasificaba como Download y
     // "Información del equipo" intentaba abrirlo como Odin.
     // Sin interfaz MTP, el PID sigue cayendo a Download en el
-    // paso 1 (un Download real no expone clase 0x06).
+    // paso 2 (un Download real no expone clase 0x06). Un
+    // compuesto con ADB ya salió por el paso 0, así que este
+    // paso solo ve MTP sin ADB.
     if vendor_id == 0x04e8
         && product_id == 0x6860
         && interfaces.iter().any(|iface| iface.class == 0x06)
@@ -252,8 +306,9 @@ pub fn detect_mode(
         return DeviceMode::Mtp;
     }
 
-    // Paso 1: VID/PID exacto conocido. Prioridad máxima: cubre los modos
-    // que en Windows no exponen interfaces (driver específico).
+    // Paso 2: VID/PID exacto conocido. Prioridad máxima cuando
+    // no hay interfaces: cubre los modos que en Windows no
+    // exponen interfaces (driver específico).
     match (vendor_id, product_id) {
         // Qualcomm EDL (9008 y otros PIDs EDL; 0x900e es el modo
         // ramdump / Memory Debug, que también habla Sahara).
@@ -272,7 +327,7 @@ pub fn detect_mode(
         | (0x0e8d, 0xD1DD) => return DeviceMode::Brom,
         // Samsung Download / Odin (PIDs del doc de odin4). El
         // 0x6860 se queda aquí solo para equipos sin interfaz
-        // MTP: con clase 0x06 el paso 0 ya devolvió Mtp.
+        // MTP: con clase 0x06 el paso 1 ya devolvió Mtp.
         (0x04e8, 0x685d)
         | (0x04e8, 0x6860)
         | (0x04e8, 0x6601)
@@ -287,12 +342,12 @@ pub fn detect_mode(
         _ => {}
     }
 
-    // Paso 2: interfaces. ADB y Fastboot comparten clase 0xFF y
-    // subclase 0x42; solo cambia el protocolo (0x01 ADB, 0x03 Fastboot).
+    // Paso 3: resto de interfaces. ADB y Fastboot ya se
+    // resolvieron en el paso 0, así que aquí el orden en que
+    // Windows enumera las interfaces ya no puede esconderlos
+    // detrás del MTP o del CDC en un compuesto.
     for iface in interfaces {
         match (iface.class, iface.subclass, iface.protocol) {
-            (0xff, 0x42, 0x01) => return DeviceMode::Adb,
-            (0xff, 0x42, 0x03) => return DeviceMode::Fastboot,
             (0x06, _, _) => return DeviceMode::Mtp,
             (0x08, _, _) => return DeviceMode::MassStorage,
             (0x02, _, _) | (0x0a, _, _) => return DeviceMode::Serial,
@@ -301,7 +356,7 @@ pub fn detect_mode(
         }
     }
 
-    // Paso 3: clase del dispositivo, cuando no hay interfaces listadas.
+    // Paso 4: clase del dispositivo, cuando no hay interfaces listadas.
     match device_class {
         0x06 => DeviceMode::Mtp,
         0x08 => DeviceMode::MassStorage,
@@ -447,5 +502,151 @@ pub fn watch_blocking() {
             UsbEvent::Connected(d) => println!("[+] {}", d.display()),
             UsbEvent::Disconnected(id) => println!("[-] {:?}", id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iface(number: u8, class: u8, subclass: u8, protocol: u8) -> InterfaceSummary {
+        InterfaceSummary {
+            number,
+            class,
+            subclass,
+            protocol,
+        }
+    }
+
+    // El caso real (2026-11-18, A505G): Samsung 0x6860 con MTP,
+    // CDC (módem AT) y ADB a la vez. El MTP va primero en la
+    // lista, como lo enumera Windows: antes salía Mtp.
+    #[test]
+    fn samsung_composite_mtp_adb_is_adb() {
+        let interfaces = [
+            iface(0, 0x06, 0x01, 0x01),
+            iface(1, 0x02, 0x02, 0x01),
+            iface(2, 0xff, 0x42, 0x01),
+        ];
+        assert_eq!(
+            detect_mode(0x04e8, 0x6860, 0x00, &interfaces),
+            DeviceMode::Adb
+        );
+    }
+
+    // Lo mismo con el ADB primero: el resultado no depende del
+    // orden en que Windows enumera las interfaces.
+    #[test]
+    fn samsung_composite_adb_first_is_adb() {
+        let interfaces = [
+            iface(0, 0xff, 0x42, 0x01),
+            iface(1, 0x06, 0x01, 0x01),
+            iface(2, 0x02, 0x02, 0x01),
+        ];
+        assert_eq!(
+            detect_mode(0x04e8, 0x6860, 0x00, &interfaces),
+            DeviceMode::Adb
+        );
+    }
+
+    // Samsung solo en MTP (sin interfaz ADB): sigue siendo Mtp,
+    // como lo dejó la corrección del 2026-11-17.
+    #[test]
+    fn samsung_mtp_only_is_mtp() {
+        let interfaces = [iface(0, 0x06, 0x01, 0x01), iface(1, 0x02, 0x02, 0x01)];
+        assert_eq!(
+            detect_mode(0x04e8, 0x6860, 0x00, &interfaces),
+            DeviceMode::Mtp
+        );
+    }
+
+    // Samsung en Download con el PID 0x6860 y sin interfaz MTP:
+    // sigue cayendo a Download (un Download real no expone
+    // clase 0x06). Con solo CDC también es Download, no Mtp.
+    #[test]
+    fn samsung_download_6860_without_mtp_interface_is_download() {
+        assert_eq!(
+            detect_mode(0x04e8, 0x6860, 0x00, &[]),
+            DeviceMode::DownloadMode
+        );
+        let interfaces = [iface(0, 0x02, 0x02, 0x01)];
+        assert_eq!(
+            detect_mode(0x04e8, 0x6860, 0x00, &interfaces),
+            DeviceMode::DownloadMode
+        );
+    }
+
+    // Samsung en Download con otro PID de la tabla Odin.
+    #[test]
+    fn samsung_download_other_pid_is_download() {
+        assert_eq!(
+            detect_mode(0x04e8, 0x685d, 0x00, &[]),
+            DeviceMode::DownloadMode
+        );
+    }
+
+    // ADB normal (PID sin tabla) con la interfaz ADB.
+    #[test]
+    fn plain_adb_is_adb() {
+        let interfaces = [iface(0, 0xff, 0x42, 0x01)];
+        assert_eq!(
+            detect_mode(0x18d1, 0x4ee1, 0x00, &interfaces),
+            DeviceMode::Adb
+        );
+    }
+
+    // Compuesto genérico (no Samsung): MTP listado antes que el
+    // ADB. Antes el bucle devolvía la primera que casaba (MTP).
+    #[test]
+    fn generic_composite_mtp_adb_is_adb() {
+        let interfaces = [iface(0, 0x06, 0x01, 0x01), iface(1, 0xff, 0x42, 0x01)];
+        assert_eq!(
+            detect_mode(0x18d1, 0x4ee1, 0x00, &interfaces),
+            DeviceMode::Adb
+        );
+    }
+
+    // Fastboot por PID conocido y por interfaz en un compuesto.
+    #[test]
+    fn fastboot_is_fastboot() {
+        assert_eq!(
+            detect_mode(0x18d1, 0x4ee0, 0x00, &[]),
+            DeviceMode::Fastboot
+        );
+        let interfaces = [iface(0, 0x06, 0x01, 0x01), iface(1, 0xff, 0x42, 0x03)];
+        assert_eq!(
+            detect_mode(0x18d1, 0x4ee1, 0x00, &interfaces),
+            DeviceMode::Fastboot
+        );
+    }
+
+    // EDL por PID, sin interfaces: el paso 0 no lo toca.
+    #[test]
+    fn edl_by_pid_is_edl() {
+        assert_eq!(
+            detect_mode(0x05c6, 0x9008, 0x00, &[]),
+            DeviceMode::Edl
+        );
+    }
+
+    // MTP genérico sin ADB: sigue siendo Mtp.
+    #[test]
+    fn mtp_without_adb_is_mtp() {
+        let interfaces = [iface(0, 0x06, 0x01, 0x01)];
+        assert_eq!(
+            detect_mode(0x18d1, 0x4ee1, 0x00, &interfaces),
+            DeviceMode::Mtp
+        );
+    }
+
+    // has_interface: la terna exacta casa; otra subclase o
+    // protocolo no.
+    #[test]
+    fn has_interface_matches_exact_triple() {
+        let interfaces = [iface(0, 0xff, 0x42, 0x01)];
+        assert!(has_interface(&interfaces, 0xff, 0x42, 0x01));
+        assert!(!has_interface(&interfaces, 0xff, 0x42, 0x03));
+        assert!(!has_interface(&interfaces, 0xff, 0xff, 0x01));
+        assert!(!has_interface(&[], 0xff, 0x42, 0x01));
     }
 }

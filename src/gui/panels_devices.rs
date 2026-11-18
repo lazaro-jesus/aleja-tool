@@ -18,14 +18,14 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::core::device_info::{
-    read_adb_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
-    read_samsung_mtp_info, read_spd_info,
+    read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
+    read_odin_info, read_samsung_device_info, read_spd_info,
 };
 use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
 use crate::fastboot::FastbootConnection;
 use crate::mtk::BromSession;
 use crate::qualcomm::SaharaSession;
-use crate::samsung::{MtpSession, OdinSession};
+use crate::samsung::OdinSession;
 use crate::spreadtrum::SpdSession;
 
 use super::app::{GuiApp, JobOutput};
@@ -273,15 +273,33 @@ fn read_device_info_job(
     tx: &Sender<String>,
 ) {
     match device.mode {
-        DeviceMode::Adb => match connect_adb_by_id(device.id, key_path, tx) {
-            Ok(mut connection) => match read_adb_info(&mut connection) {
-                Ok(info) => send_block(tx, &info.display()),
-                Err(error) => {
-                    send_line(tx, &format!("No se pudo leer la información: {error}"))
+        DeviceMode::Adb => {
+            match connect_adb_by_id(device.id, key_path, tx) {
+                Ok(mut connection) => match read_adb_info(&mut connection) {
+                    Ok(info) => send_block(tx, &info.display()),
+                    Err(error) => {
+                        send_line(tx, &format!("No se pudo leer la información: {error}"))
+                    }
+                },
+                Err(error) => send_line(tx, &format!("No se pudo conectar por ADB: {error}")),
+            }
+            // Samsung compuesto AT+MTP+ADB (como menu.rs): la
+            // info por ADB no trae el IMEI ni la revisión de
+            // firmware, que solo salen del módem AT. Se añade
+            // esa lectura tras la de ADB, exista o falle esta;
+            // si el complemento falla, aviso y la info ADB
+            // (si la hubo) queda intacta.
+            if device.vendor_id == 0x04e8 && device.has_mtp_interface() {
+                send_line(tx, "--- Información Samsung por módem/MTP ---");
+                match read_samsung_device_info(device) {
+                    Ok(info) => send_block(tx, &info.display()),
+                    Err(error) => send_line(
+                        tx,
+                        &format!("No se pudo leer la información por módem/MTP: {error}"),
+                    ),
                 }
-            },
-            Err(error) => send_line(tx, &format!("No se pudo conectar por ADB: {error}")),
-        },
+            }
+        }
         DeviceMode::Fastboot => match FastbootConnection::open_by_id(device.id) {
             Ok(mut connection) => match read_fastboot_info(&mut connection) {
                 Ok(info) => send_block(tx, &info.display()),
@@ -293,20 +311,17 @@ fn read_device_info_job(
                 send_line(tx, &format!("No se pudo conectar por Fastboot: {error}"))
             }
         },
-        DeviceMode::Mtp => match MtpSession::open_by_id(device.id, 1) {
-            Ok(mut session) => {
-                // Como menu.rs: Samsung en MTP, módem AT primero
-                // y fusión con MTP; sin módem, aviso y solo MTP.
-                match read_samsung_mtp_info(&session) {
-                    Ok(info) => send_block(tx, &info.display()),
-                    Err(error) => {
-                        send_line(tx, &format!("No se pudo leer la información: {error}"))
-                    }
+        DeviceMode::Mtp => {
+            // Como menu.rs: Samsung en MTP, módem AT primero
+            // y fusión con MTP; si el MTP no abre, la info AT
+            // sale igual con aviso.
+            match read_samsung_device_info(device) {
+                Ok(info) => send_block(tx, &info.display()),
+                Err(error) => {
+                    send_line(tx, &format!("No se pudo leer la información: {error}"))
                 }
-                let _ = session.close();
             }
-            Err(error) => send_line(tx, &format!("No se pudo abrir MTP: {error}")),
-        },
+        }
         DeviceMode::DownloadMode => match OdinSession::begin_by_id(device.id) {
             Ok(mut session) => {
                 match read_odin_info(&mut session) {
@@ -367,6 +382,20 @@ fn read_device_info_job(
                 Err(error) => send_line(tx, &format!("No se pudo abrir BROM: {error}")),
             }
         }
+        DeviceMode::Serial | DeviceMode::Unknown => match read_at_only_info() {
+            // Sin lector propio: un Samsung que solo expone el
+            // módem aparece como Serial, y sin interfaces legibles
+            // como Unknown. Se intenta la lectura por AT.
+            Ok(info) => send_block(tx, &info.display()),
+            Err(error) => send_line(
+                tx,
+                &format!(
+                    "El modo {} no tiene lector de información directo. Tampoco se pudo leer por el módem AT ({}); revisa que el equipo exponga el puerto módem Samsung y que ningún programa lo tenga abierto.",
+                    device.mode.label(),
+                    error
+                ),
+            ),
+        },
         _ => send_line(
             tx,
             &format!(

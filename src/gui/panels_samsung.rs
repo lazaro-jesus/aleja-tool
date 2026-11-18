@@ -97,6 +97,27 @@ fn selected_device_in_mode(app: &GuiApp, mode: DeviceMode) -> Result<UsbDevice, 
     Ok(device)
 }
 
+/// El equipo seleccionado, exigiendo que exponga MTP: o su modo
+/// es Mtp, o su resumen trae una interfaz de clase 0x06. Un
+/// Samsung compuesto AT+MTP+ADB ya no se clasifica Mtp
+/// (detect_mode prefiere el ADB), pero su MTP sigue ahí y el job
+/// abre la sesión por id (MtpSession::open_by_id), sin mirar el
+/// modo. Sin esto, el compuesto dejaba de poder listarse desde
+/// este panel al reclasificarse como Adb.
+fn selected_device_with_mtp(app: &GuiApp) -> Result<UsbDevice, String> {
+    let Some(device) = selected_device(app) else {
+        return Err("No device selected: pick one in the device list first.".to_string());
+    };
+    if device.mode != DeviceMode::Mtp && !device.has_mtp_interface() {
+        return Err(format!(
+            "Selected device is in mode {} ({}), and exposes no MTP interface.",
+            device.mode.label(),
+            device.display()
+        ));
+    }
+    Ok(device)
+}
+
 /// Una línea con el equipo seleccionado (o su ausencia), para la
 /// cabecera de cada panel.
 fn selected_device_line(app: &GuiApp) -> String {
@@ -145,7 +166,7 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("List MTP root"))
         .clicked()
     {
-        match selected_device_in_mode(app, DeviceMode::Mtp) {
+        match selected_device_with_mtp(app) {
             Ok(device) => {
                 app.spawn_job("MTP list root", JobOutput::Mtp, move |tx| {
                     mtp_list_root_job(&tx, device);

@@ -3,3 +3,9 @@
 
 # Copias de seguridad de rustfmt
 **/*.rs.bk
+
+# Registro persistente en archivo (core/file_log.rs): un .txt
+# por sesión en logs/ junto al ejecutable; nunca se sube.
+# La carpeta logs junto al .exe entregado queda fuera del
+# repo; esto cubre el caso de ejecutar desde el árbol fuente.
+/logs/

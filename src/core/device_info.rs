@@ -5,16 +5,27 @@
 //! módulo más seguro del proyecto.
 //!
 //! Un lector por modo (fuente entre paréntesis):
-//! - ADB (`AdbConnection::shell`, un `getprop` y parseo de las
-//!   líneas `[clave]: [valor]`).
+//! - ADB (`AdbConnection::shell`: un `getprop` y parseo de las
+//!   líneas `[clave]: [valor]`, `service call iphonesubinfo 1`
+//!   para el IMEI y `which su` para la detección de root).
 //! - Fastboot (`FastbootConnection::get_var`, un getvar por variable).
 //! - MTP (campo `MtpSession.device_info`, ya leído al abrir la
 //!   sesión; aquí no se manda nada nuevo).
-//! - Samsung en modo MTP (`read_samsung_mtp_info`): el módem AT
-//!   primero (`FrpAtSession::open` + `read_at_info`) y fusión
-//!   con lo básico de MTP GetDeviceInfo; si no hay módem o está
-//!   ocupado, aviso y solo MTP. El listado MTP de archivos no
+//! - Samsung en modo MTP/normal (`read_samsung_device_info`):
+//!   el módem AT primero (`FrpAtSession::open` + `read_at_info`)
+//!   y fusión con lo básico de MTP GetDeviceInfo; si el MTP no
+//!   abre (driver incompatible, sin WinUSB), aviso y solo AT; si
+//!   no hay módem o está ocupado, aviso y solo MTP. La variante
+//!   `read_samsung_mtp_info` es la misma fusión pero con la
+//!   sesión MTP ya abierta (la usa el modo automático, que ya la
+//!   abrió para listar archivos). El listado MTP de archivos no
 //!   pasa por aquí: eso sigue siendo solo MTP.
+//! - Serial/Unknown (`read_at_only_info`): el equipo no se
+//!   detecta en un modo con lector propio (p. ej. un Samsung que
+//!   solo expone el módem, o sin interfaces legibles); se intenta
+//!   la lectura por AT del módem y, si no hay módem, Err con el
+//!   motivo. MassStorage e HID siguen sin lector: no hay fuente
+//!   de datos para ellos.
 //! - Download/Odin (`OdinSession::dump_pit` + `device_model_code`;
 //!   Download no tiene una consulta de info como getvar, así que
 //!   el PIT es lo más parecido a un inventario del equipo).
@@ -45,11 +56,17 @@
 //!   sesión distinta que se abre tras `jump_da`.
 //! - La shell de ADB es v1: no devuelve código de salida. Una
 //!   respuesta vacía de `getprop` es un aviso, no un fallo.
-//! - El IMEI solo sale por AT (AT+CGSN). Por ADB no hay forma
-//!   fiable de leerlo sin permisos de telefonía. Y aun por AT
-//!   puede no contestar: en un SM-A505G real el módem contestó
-//!   AT+CGMI/CGMM/CGMR pero no AT+CGSN; en ese caso el IMEI
-//!   queda en None con su aviso y el resto se lee igual.
+//! - El IMEI por ADB se intenta con el método clásico
+//!   `service call iphonesubinfo 1` (parseo defensivo del
+//!   Parcel: solo se aceptan 14-16 dígitos). En Android 10+ la
+//!   shell ADB normalmente no puede leerlo y queda en None con
+//!   aviso; la fuente fiable sigue siendo AT (AT+CGSN). Y aun
+//!   por AT puede no contestar: en un SM-A505G real el módem
+//!   contestó AT+CGMI/CGMM/CGMR pero no AT+CGSN; en ese caso el
+//!   IMEI queda en None con su aviso y el resto se lee igual.
+//! - La detección de root por ADB es solo eso, detección:
+//!   `which su` y ro.build.tags (test-keys). No ejecuta nada
+//!   como root ni intenta elevar privilegios.
 //! - En EDL, el chip id (`SaharaSession::chip_id`) necesita el
 //!   modo comando de Sahara y queda fuera de este lector: el HELLO
 //!   no lo anuncia.
@@ -66,7 +83,7 @@ use crate::qualcomm::SaharaSession;
 use crate::samsung::{MtpSession, OdinSession};
 use crate::samsung::frp::FrpAtSession;
 use crate::spreadtrum::SpdSession;
-use crate::core::usb_monitor::DeviceMode;
+use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 
 /// Información leída de un equipo en un modo. Los campos que no se
 /// pudieron leer quedan en None y el motivo en `warnings`; `extra`
@@ -81,7 +98,8 @@ pub struct DeviceInfo {
     pub model: Option<String>,
     /// Número de serie (ADB: ro.serialno; MTP: serial_number).
     pub serial: Option<String>,
-    /// IMEI (solo AT: AT+CGSN).
+    /// IMEI (AT: AT+CGSN; ADB: service call iphonesubinfo 1,
+    /// restringido en Android 10+).
     pub imei: Option<String>,
     /// Versión de Android (ADB: ro.build.version.release).
     pub android_version: Option<String>,
@@ -95,7 +113,8 @@ pub struct DeviceInfo {
     pub baseband_version: Option<String>,
     /// Código del chip (MediaTek: hw_code, p. ej. 0x6789).
     pub hw_code: Option<u16>,
-    /// Nombre del chip, si se conoce (MediaTek: MT6789...).
+    /// Nombre del chip/hardware, si se conoce (ADB: ro.hardware,
+    /// p. ej. exynos7885; MediaTek: MT6789...).
     pub chip: Option<String>,
     /// Detalles propios del modo, como pares clave/valor.
     pub extra: Vec<(String, String)>,
@@ -239,6 +258,24 @@ fn take_extra(extra: &mut Vec<(String, String)>, label: &str, value: Option<&str
     }
 }
 
+/// Guarda el valor en `extra` si no viene vacío; si no, aviso.
+/// Para los detalles pedidos (build id, marca, SIM, operadora,
+/// flavor, parche, bloqueo, arranque verificado): si faltan se
+/// avisa, igual que los campos obligatorios.
+fn take_extra_or_warn(
+    extra: &mut Vec<(String, String)>,
+    warnings: &mut Vec<String>,
+    label: &str,
+    value: Option<&str>,
+) {
+    match value {
+        Some(value) if !value.trim().is_empty() => {
+            extra.push((label.to_string(), value.trim().to_string()));
+        }
+        _ => warnings.push(format!("{label} not available")),
+    }
+}
+
 /// Parsea la salida de `getprop`: líneas `[clave]: [valor]` en una
 /// lista de pares. Las líneas con otro formato se ignoran.
 fn parse_getprop(output: &str) -> Vec<(String, String)> {
@@ -270,45 +307,113 @@ fn prop<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-/// Información por ADB: un `getprop` por shell y parseo de las
-/// líneas `[clave]: [valor]`. La shell v1 no da código de salida:
-/// una respuesta vacía es un aviso, no un fallo. Solo un error de
-/// transporte (la llamada a shell) devuelve Err.
-pub fn read_adb_info(conn: &mut AdbConnection) -> Result<DeviceInfo, ChannelError> {
-    let mut info = DeviceInfo::new(DeviceMode::Adb);
-    let output = conn.shell("getprop")?;
-    if output.trim().is_empty() {
-        info.warnings
-            .push("getprop returned no output".to_string());
-        return Ok(info);
+/// Extrae el IMEI del volcado de un Parcel de `service call
+/// iphonesubinfo 1`: cada línea trae palabras de 32 bits en
+/// hexadecimal (little-endian) y el IMEI va como texto UTF-16LE
+/// tras el código de excepción y la longitud. Solo se acepta una
+/// ristra de 14 a 16 dígitos: un Parcel vacío o restringido (todo
+/// ceros, lo habitual en Android 10+) no trae dígitos y devuelve
+/// None. Nunca inventa un valor ni rellena con ceros.
+fn parse_iphonesubinfo_parcel(output: &str) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for line in output.lines() {
+        let Some((_, rest)) = line.split_once(':') else {
+            continue;
+        };
+        // La columna ASCII entre comillas no se parsea: ahí los
+        // bytes cero salen como puntos y romperían los dígitos.
+        let hex_part = match rest.split('\'').next() {
+            Some(part) => part,
+            None => rest,
+        };
+        for word in hex_part.split_whitespace() {
+            if word.len() != 8 || !word.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Ok(value) = u32::from_str_radix(word, 16) {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
     }
-    let props = parse_getprop(&output);
-    if props.is_empty() {
-        info.warnings
-            .push("getprop output had no [key]: [value] lines".to_string());
-        return Ok(info);
+    // Decodifica los bytes como unidades UTF-16LE y busca la
+    // primera ristra de dígitos con longitud de IMEI (14-16).
+    // Una ristra más larga no es un IMEI y se salta.
+    let mut run = String::new();
+    let mut found: Option<String> = None;
+    for unit in bytes.chunks_exact(2) {
+        let code = u16::from_le_bytes([unit[0], unit[1]]);
+        if (0x0030..=0x0039).contains(&code) {
+            if found.is_none() {
+                run.push((code as u8) as char);
+            }
+        } else if (14..=16).contains(&run.len()) && found.is_none() {
+            found = Some(std::mem::take(&mut run));
+        } else {
+            run.clear();
+        }
     }
+    if found.is_none() && (14..=16).contains(&run.len()) {
+        found = Some(run);
+    }
+    found
+}
+
+/// Detección de root, solo lectura: la salida de `which su`
+/// (vacía = no encontrado) y ro.build.tags (test-keys). No
+/// ejecuta nada como root ni intenta elevar privilegios: esto
+/// solo dice si se encontró alguna señal, no prueba que el
+/// equipo no tenga root por otro camino.
+fn detect_root(props: &[(String, String)], which_su_output: &str) -> String {
+    let mut signals: Vec<String> = Vec::new();
+    if let Some(path) = which_su_output
+        .lines()
+        .next()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+    {
+        signals.push(format!("su found at {path}"));
+    }
+    if let Some(tags) = prop(props, "ro.build.tags") {
+        if tags.split(',').any(|tag| tag.trim() == "test-keys") {
+            signals.push("test-keys build".to_string());
+        }
+    }
+    if signals.is_empty() {
+        "not detected".to_string()
+    } else {
+        signals.join("; ")
+    }
+}
+
+/// Rellena los campos de un DeviceInfo con las propiedades de
+/// `getprop` (función pura para poder probarla sin equipo). Cada
+/// propiedad que falta deja su aviso y el resto se lee igual;
+/// los detalles de `extra` que no son del conjunto pedido
+/// (device, fingerprint, platform) se omiten sin aviso, como
+/// antes. El IMEI y el root no van aquí: salen de comandos
+/// aparte en `read_adb_info`.
+fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
     take_field(
         &mut info.manufacturer,
         &mut info.warnings,
         "manufacturer",
-        prop(&props, "ro.product.manufacturer"),
+        prop(props, "ro.product.manufacturer"),
     );
     take_field(
         &mut info.model,
         &mut info.warnings,
         "model",
-        prop(&props, "ro.product.model"),
+        prop(props, "ro.product.model"),
     );
-    let serial = prop(&props, "ro.serialno").or_else(|| prop(&props, "ro.boot.serialno"));
+    let serial = prop(props, "ro.serialno").or_else(|| prop(props, "ro.boot.serialno"));
     take_field(&mut info.serial, &mut info.warnings, "serial", serial);
     take_field(
         &mut info.android_version,
         &mut info.warnings,
         "android version",
-        prop(&props, "ro.build.version.release"),
+        prop(props, "ro.build.version.release"),
     );
-    match prop(&props, "ro.build.version.sdk") {
+    match prop(props, "ro.build.version.sdk") {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u32>() {
             Ok(sdk) => info.sdk = Some(sdk),
             Err(_) => {
@@ -326,34 +431,145 @@ pub fn read_adb_info(conn: &mut AdbConnection) -> Result<DeviceInfo, ChannelErro
         &mut info.bootloader_version,
         &mut info.warnings,
         "bootloader version",
-        prop(&props, "ro.bootloader"),
+        prop(props, "ro.bootloader"),
     );
-    let baseband = prop(&props, "gsm.version.baseband")
-        .or_else(|| prop(&props, "ro.build.version.baseband"));
+    let baseband = prop(props, "gsm.version.baseband")
+        .or_else(|| prop(props, "ro.build.version.baseband"));
     take_field(
         &mut info.baseband_version,
         &mut info.warnings,
         "baseband version",
         baseband,
     );
-    take_extra(&mut info.extra, "device", prop(&props, "ro.product.device"));
-    take_extra(&mut info.extra, "brand", prop(&props, "ro.product.brand"));
+    take_field(
+        &mut info.chip,
+        &mut info.warnings,
+        "chipset",
+        prop(props, "ro.hardware"),
+    );
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "build id",
+        prop(props, "ro.build.id"),
+    );
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "brand",
+        prop(props, "ro.product.brand"),
+    );
+    take_extra(&mut info.extra, "device", prop(props, "ro.product.device"));
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "flavor",
+        prop(props, "ro.build.flavor"),
+    );
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "security patch",
+        prop(props, "ro.build.version.security_patch"),
+    );
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "sim state",
+        prop(props, "gsm.sim.state"),
+    );
+    // Operadora: el nombre si está; si no, el código numérico
+    // (MCC+MNC). Solo se avisa si no hay ninguno de los dos.
+    let operator = prop(props, "gsm.operator.alpha")
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            prop(props, "gsm.operator.numeric").filter(|value| !value.trim().is_empty())
+        });
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "operator",
+        operator,
+    );
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "flash locked",
+        prop(props, "ro.boot.flash.locked"),
+    );
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "verified boot state",
+        prop(props, "ro.boot.verifiedbootstate"),
+    );
     take_extra(
         &mut info.extra,
         "fingerprint",
-        prop(&props, "ro.build.fingerprint"),
+        prop(props, "ro.build.fingerprint"),
     );
-    take_extra(
-        &mut info.extra,
-        "security patch",
-        prop(&props, "ro.build.version.security_patch"),
-    );
-    take_extra(&mut info.extra, "hardware", prop(&props, "ro.hardware"));
     take_extra(
         &mut info.extra,
         "platform",
-        prop(&props, "ro.board.platform"),
+        prop(props, "ro.board.platform"),
     );
+}
+
+/// Información por ADB: un `getprop` por shell y parseo de las
+/// líneas `[clave]: [valor]` (serie, fabricante, marca, modelo,
+/// build, SIM, operadora, hardware, baseband, versión de Android,
+/// flavor, parche, bloqueo y arranque verificado), `service call
+/// iphonesubinfo 1` para el IMEI y `which su` para la detección
+/// de root. La shell v1 no da código de salida: una respuesta
+/// vacía es un aviso, no un fallo. Solo un error de transporte
+/// en el `getprop` devuelve Err; los dos comandos extra que
+/// fallen quedan en aviso y el resto se lee igual.
+pub fn read_adb_info(conn: &mut AdbConnection) -> Result<DeviceInfo, ChannelError> {
+    let mut info = DeviceInfo::new(DeviceMode::Adb);
+    let output = conn.shell("getprop")?;
+    let props = if output.trim().is_empty() {
+        info.warnings
+            .push("getprop returned no output".to_string());
+        Vec::new()
+    } else {
+        let parsed = parse_getprop(&output);
+        if parsed.is_empty() {
+            info.warnings
+                .push("getprop output had no [key]: [value] lines".to_string());
+        }
+        parsed
+    };
+    if !props.is_empty() {
+        fill_adb_info(&mut info, &props);
+    }
+    // IMEI por el método clásico de ADB. En Android 10+ la shell
+    // normalmente no puede leerlo: el Parcel viene vacío o todo
+    // ceros y el IMEI queda en None con su aviso, nunca inventado.
+    match conn.shell("service call iphonesubinfo 1") {
+        Ok(reply) => match parse_iphonesubinfo_parcel(&reply) {
+            Some(imei) => info.imei = Some(imei),
+            None => info.warnings.push(
+                "imei not available via ADB: service call iphonesubinfo returned \
+                 no digits (restricted on Android 10+)"
+                    .to_string(),
+            ),
+        },
+        Err(error) => info.warnings.push(format!(
+            "imei lookup (service call iphonesubinfo) failed: {error}"
+        )),
+    }
+    // Root: solo detección. `which su` vacío = no encontrado;
+    // ro.build.tags con test-keys es la otra señal (ver
+    // detect_root). Un fallo del comando queda en aviso.
+    match conn.shell("which su") {
+        Ok(output) => {
+            let status = detect_root(&props, output.trim());
+            info.extra.push(("root".to_string(), status));
+        }
+        Err(error) => info
+            .warnings
+            .push(format!("root check (which su) failed: {error}")),
+    }
     Ok(info)
 }
 
@@ -560,6 +776,125 @@ pub fn read_samsung_mtp_info(session: &MtpSession) -> Result<DeviceInfo, Channel
             Ok(mtp_info)
         }
     }
+}
+
+/// Combina las dos fuentes de información de un Samsung en modo
+/// normal/MTP, cada una opcional con su error si falló:
+///
+/// - Ambas: fusión con `merge_device_info` (AT manda, MTP rellena
+///   huecos), modo Mtp.
+/// - Solo AT (el MTP no abrió: driver incompatible, sin WinUSB):
+///   Ok con la info AT, modo Mtp y un aviso con el motivo del MTP.
+/// - Solo MTP (sin módem o ocupado): Ok con la info MTP y un aviso
+///   con el motivo del módem.
+/// - Ninguna: Err con el motivo de ambos.
+///
+/// Función pura (sin hardware) para poder probarla sin equipo: los
+/// lectores reales solo rellenan los cuatro argumentos.
+pub fn combine_samsung_info(
+    at: Option<DeviceInfo>,
+    at_error: Option<ChannelError>,
+    mtp: Option<DeviceInfo>,
+    mtp_error: Option<ChannelError>,
+) -> Result<DeviceInfo, ChannelError> {
+    match (at, mtp) {
+        (Some(at_info), Some(mtp_info)) => {
+            let mut merged = merge_device_info(at_info, mtp_info);
+            merged.mode = DeviceMode::Mtp;
+            Ok(merged)
+        }
+        (Some(mut at_info), None) => {
+            if let Some(error) = mtp_error {
+                at_info.warnings.push(format!(
+                    "MTP info not available ({error}); AT info only"
+                ));
+            }
+            // El equipo está en modo MTP: el AT solo da la
+            // lectura, no cambia el modo que se muestra.
+            at_info.mode = DeviceMode::Mtp;
+            Ok(at_info)
+        }
+        (None, Some(mut mtp_info)) => {
+            if let Some(error) = at_error {
+                mtp_info.warnings.push(format!(
+                    "Samsung modem port not available ({error}); MTP info only"
+                ));
+            }
+            Ok(mtp_info)
+        }
+        (None, None) => Err(ChannelError::NotFound(format!(
+            "no device info: modem AT failed ({}) and MTP failed ({})",
+            at_error
+                .as_ref()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no modem info".to_string()),
+            mtp_error
+                .as_ref()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no MTP info".to_string()),
+        ))),
+    }
+}
+
+/// Información de un Samsung en modo normal/MTP: intenta PRIMERO
+/// el puerto módem AT y luego el MTP como relleno, sin necesitar
+/// ninguna sesión abierta de antemano.
+///
+/// Orden y retrocesos (lo que el log real pedía: 13 "No se pudo
+/// abrir MTP" con el módem COM229 disponible en la misma sesión):
+/// 1. Módem AT (`FrpAtSession::open` + `read_at_info`): la única
+///    fuente del IMEI y de la revisión de firmware.
+/// 2. MTP (`MtpSession::open_by_id` + `read_mtp_info`): rellena
+///    lo que el AT no trajo, sobre todo el número de serie.
+/// Si el MTP no abre (driver incompatible, sin WinUSB), se
+/// devuelve la info AT con un aviso, NO un error. Si no hay
+/// módem o está ocupado, se devuelve solo MTP con un aviso
+/// (comportamiento anterior). Si AMBOS fallan, Err con el motivo
+/// de ambos. El modo del resultado es siempre Mtp.
+///
+/// No toca el listado MTP de archivos ni el flujo FRP AT: solo
+/// abre el puerto, lee cuatro comandos de información y lo
+/// cierra al soltar la sesión; la sesión MTP se cierra tras leer
+/// su GetDeviceInfo.
+pub fn read_samsung_device_info(
+    device: &UsbDevice,
+) -> Result<DeviceInfo, ChannelError> {
+    let (at, at_error) = match FrpAtSession::open() {
+        Ok(mut session) => match read_at_info(&mut session) {
+            Ok(info) => (Some(info), None),
+            Err(error) => (None, Some(error)),
+        },
+        Err(error) => (None, Some(error)),
+    };
+    let (mtp, mtp_error) = match MtpSession::open_by_id(device.id, 1) {
+        Ok(mut session) => {
+            let info = read_mtp_info(&session);
+            let _ = session.close();
+            match info {
+                Ok(info) => (Some(info), None),
+                Err(error) => (None, Some(error)),
+            }
+        }
+        Err(error) => (None, Some(error)),
+    };
+    combine_samsung_info(at, at_error, mtp, mtp_error)
+}
+
+/// Información solo por el módem AT, para equipos que no se
+/// detectan en un modo con lector propio: Serial (CDC), cuando
+/// el equipo solo expone el módem (un Samsung en modo módem
+/// aparece así), y Unknown, cuando no se pudo clasificar (sin
+/// interfaces legibles, p. ej. durante un cambio de modo o con
+/// el driver a medias). Intenta abrir el puerto módem Samsung
+/// y leer por AT; si no hay módem o falla la lectura, Err con
+/// el motivo y el llamador mantiene su mensaje con una pista
+/// accionable. El modo del resultado es Serial: la lectura salió
+/// por el puerto serie, aunque la detección USB dijera otra
+/// cosa. No inventa lectores para modos sin fuente de datos:
+/// MassStorage e HID siguen sin lector.
+pub fn read_at_only_info() -> Result<DeviceInfo, ChannelError> {
+    let mut session = FrpAtSession::open()?;
+    read_at_info(&mut session)
 }
 
 /// Información por Download/Odin: versión del protocolo negociada,
@@ -1010,6 +1345,120 @@ mod tests {
     }
 
     #[test]
+    fn combine_both_sources_merges_at_first() {
+        let result =
+            combine_samsung_info(Some(at_info()), None, Some(mtp_info()), None);
+        assert!(result.is_ok(), "both sources present: {result:?}");
+        if let Ok(merged) = result {
+            assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
+            assert_eq!(merged.model.as_deref(), Some("SM-A505G"));
+            assert_eq!(merged.serial.as_deref(), Some("R28M326Z4AB"));
+            assert_eq!(merged.mode, DeviceMode::Mtp);
+            assert!(
+                merged
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("AT+CGSN")),
+                "warnings: {:?}",
+                merged.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn combine_at_only_when_mtp_fails() {
+        // El caso del log real: MTP no abre (driver incompatible)
+        // pero el módem COM229 estaba disponible.
+        let result = combine_samsung_info(
+            Some(at_info()),
+            None,
+            None,
+            Some(ChannelError::Usb(
+                "incompatible driver is installed for this device".to_string(),
+            )),
+        );
+        assert!(result.is_ok(), "AT alone must succeed: {result:?}");
+        if let Ok(merged) = result {
+            assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
+            assert_eq!(merged.model.as_deref(), Some("SM-A505G"));
+            assert_eq!(merged.serial, None);
+            assert_eq!(merged.mode, DeviceMode::Mtp);
+            assert!(
+                merged
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("MTP info not available")),
+                "warnings: {:?}",
+                merged.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn combine_mtp_only_when_modem_fails() {
+        // Comportamiento anterior: sin módem, solo MTP con aviso.
+        let result = combine_samsung_info(
+            None,
+            Some(ChannelError::NotFound(
+                "no Samsung modem/AT serial port found".to_string(),
+            )),
+            Some(mtp_info()),
+            None,
+        );
+        assert!(result.is_ok(), "MTP alone must succeed: {result:?}");
+        if let Ok(merged) = result {
+            assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
+            assert_eq!(merged.serial.as_deref(), Some("R28M326Z4AB"));
+            assert_eq!(merged.mode, DeviceMode::Mtp);
+            assert!(
+                merged
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("MTP info only")),
+                "warnings: {:?}",
+                merged.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn combine_neither_fails_with_both_reasons() {
+        let result = combine_samsung_info(
+            None,
+            Some(ChannelError::NotFound(
+                "no Samsung modem/AT serial port found".to_string(),
+            )),
+            None,
+            Some(ChannelError::Usb(
+                "incompatible driver is installed for this device".to_string(),
+            )),
+        );
+        assert!(result.is_err(), "both sources failed: {result:?}");
+        if let Err(error) = result {
+            let message = error.to_string();
+            assert!(message.contains("modem AT failed"), "error: {message}");
+            assert!(message.contains("MTP failed"), "error: {message}");
+            assert!(
+                message.contains("incompatible driver"),
+                "error: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn combine_neither_without_details_still_fails() {
+        // Defensa: aunque no vengan los errores, el fallo es Err.
+        let result = combine_samsung_info(None, None, None, None);
+        assert!(result.is_err(), "no source at all: {result:?}");
+        if let Err(error) = result {
+            assert!(
+                error.to_string().contains("no device info"),
+                "error: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn at_value_parses_plain_and_prefixed_lines() {
         assert_eq!(
             at_value("AT+CGMI\r\nSAMSUNG\r\nOK\r\n", "AT+CGMI").as_deref(),
@@ -1029,5 +1478,226 @@ mod tests {
         assert_eq!(at_value("", "AT+CGSN"), None);
         // ERROR: tampoco.
         assert_eq!(at_value("AT+CGSN\r\nERROR\r\n", "AT+CGSN"), None);
+    }
+
+    /// Fixture getprop: lo que contestaría un SM-A205U (Android
+    /// 10, parche 2023-02-01) con todas las propiedades pedidas.
+    /// Los valores de baseband y bootloader son inventados pero
+    /// con formato real; el IMEI no sale por getprop. Incluye
+    /// dos líneas con mal formato, que el parser debe ignorar.
+    fn adb_getprop_full() -> &'static str {
+        concat!(
+            "[ro.serialno]: [R58MB4D497M]\n",
+            "[ro.build.id]: [QP1A.190711.020]\n",
+            "[ro.product.manufacturer]: [samsung]\n",
+            "[ro.product.brand]: [samsung]\n",
+            "[ro.product.model]: [SM-A205U]\n",
+            "[ro.product.device]: [a20]\n",
+            "[gsm.sim.state]: [READY]\n",
+            "[gsm.operator.alpha]: [T-Mobile]\n",
+            "[gsm.operator.numeric]: [310260]\n",
+            "[ro.hardware]: [exynos7885]\n",
+            "[gsm.version.baseband]: [A205USQS9CWB1]\n",
+            "[ro.build.version.release]: [10]\n",
+            "[ro.build.version.sdk]: [29]\n",
+            "[ro.build.flavor]: [a20ue-user]\n",
+            "[ro.build.version.security_patch]: [2023-02-01]\n",
+            "[ro.boot.flash.locked]: [1]\n",
+            "[ro.boot.verifiedbootstate]: [green]\n",
+            "[ro.build.tags]: [release-keys]\n",
+            "[ro.bootloader]: [A205USQS9CWB1]\n",
+            "[ro.build.fingerprint]: [samsung/a20ue/a20:10/QP1A.190711.020/A205USQS9CWB1:user/release-keys]\n",
+            "[ro.board.platform]: [exynos7885]\n",
+            "this line has no brackets\n",
+            "[broken line\n",
+        )
+    }
+
+    #[test]
+    fn adb_info_reads_full_getprop() {
+        let props = parse_getprop(adb_getprop_full());
+        let mut info = DeviceInfo::new(DeviceMode::Adb);
+        fill_adb_info(&mut info, &props);
+        assert_eq!(info.manufacturer.as_deref(), Some("samsung"));
+        assert_eq!(info.model.as_deref(), Some("SM-A205U"));
+        assert_eq!(info.serial.as_deref(), Some("R58MB4D497M"));
+        assert_eq!(info.android_version.as_deref(), Some("10"));
+        assert_eq!(info.sdk, Some(29));
+        assert_eq!(
+            info.bootloader_version.as_deref(),
+            Some("A205USQS9CWB1")
+        );
+        assert_eq!(
+            info.baseband_version.as_deref(),
+            Some("A205USQS9CWB1")
+        );
+        assert_eq!(info.chip.as_deref(), Some("exynos7885"));
+        // El IMEI no sale por getprop: lo da el service call.
+        assert_eq!(info.imei, None);
+        let extra = |key: &str| {
+            info.extra
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(extra("build id"), Some("QP1A.190711.020"));
+        assert_eq!(extra("brand"), Some("samsung"));
+        assert_eq!(extra("device"), Some("a20"));
+        assert_eq!(extra("flavor"), Some("a20ue-user"));
+        assert_eq!(extra("security patch"), Some("2023-02-01"));
+        assert_eq!(extra("sim state"), Some("READY"));
+        assert_eq!(extra("operator"), Some("T-Mobile"));
+        assert_eq!(extra("flash locked"), Some("1"));
+        assert_eq!(extra("verified boot state"), Some("green"));
+        assert!(info.warnings.is_empty(), "warnings: {:?}", info.warnings);
+        // display() muestra los extras.
+        let shown = info.display();
+        assert!(shown.contains("operator: T-Mobile"), "display:\n{shown}");
+        assert!(
+            shown.contains("security patch: 2023-02-01"),
+            "display:\n{shown}"
+        );
+        assert!(shown.contains("chip: exynos7885"), "display:\n{shown}");
+    }
+
+    #[test]
+    fn adb_info_missing_props_warn_each_field() {
+        let props = parse_getprop("[ro.product.model]: [SM-A205U]\n");
+        let mut info = DeviceInfo::new(DeviceMode::Adb);
+        fill_adb_info(&mut info, &props);
+        assert_eq!(info.model.as_deref(), Some("SM-A205U"));
+        assert_eq!(info.manufacturer, None);
+        assert_eq!(info.serial, None);
+        assert_eq!(info.chip, None);
+        assert!(info.extra.is_empty(), "extras: {:?}", info.extra);
+        for label in [
+            "manufacturer",
+            "serial",
+            "android version",
+            "sdk",
+            "bootloader version",
+            "baseband version",
+            "chipset",
+            "build id",
+            "brand",
+            "flavor",
+            "security patch",
+            "sim state",
+            "operator",
+            "flash locked",
+            "verified boot state",
+        ] {
+            assert!(
+                info.warnings
+                    .iter()
+                    .any(|warning| warning == &format!("{label} not available")),
+                "missing warning for {label}: {:?}",
+                info.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn adb_info_operator_falls_back_to_numeric() {
+        let props = parse_getprop(
+            "[gsm.operator.numeric]: [310260]\n[ro.product.model]: [SM-A205U]\n",
+        );
+        let mut info = DeviceInfo::new(DeviceMode::Adb);
+        fill_adb_info(&mut info, &props);
+        let operator = info
+            .extra
+            .iter()
+            .find(|(name, _)| name == "operator")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(operator, Some("310260"));
+        assert!(
+            !info.warnings.iter().any(|w| w.contains("operator")),
+            "warnings: {:?}",
+            info.warnings
+        );
+    }
+
+    /// Volcado de `service call iphonesubinfo 1` con el IMEI
+    /// 354462102486010 como texto UTF-16LE (dos dígitos por
+    /// palabra de 32 bits little-endian, tras el código de
+    /// excepción 0 y la longitud 15).
+    fn iphonesubinfo_parcel_with_imei() -> &'static str {
+        concat!(
+            "Result: Parcel(\n",
+            "  0x00000000: 00000000 0000000f 00350033 00340034 '........3.5.4.4.'\n",
+            "  0x00000010: 00320036 00300031 00340032 00360038 '6.2.1.0.2.4.8.6.'\n",
+            "  0x00000020: 00310030 00000030 00000000 00000000 '0.1.0.......'\n",
+            ")\n",
+        )
+    }
+
+    /// Parcel restringido (Android 10+): todo ceros, sin dígitos.
+    fn iphonesubinfo_parcel_restricted() -> &'static str {
+        concat!(
+            "Result: Parcel(\n",
+            "  0x00000000: 00000000 00000000 00000000 00000000 '................'\n",
+            "  0x00000010: 00000000 00000000 00000000 00000000 '................'\n",
+            ")\n",
+        )
+    }
+
+    #[test]
+    fn iphonesubinfo_parcel_extracts_imei() {
+        assert_eq!(
+            parse_iphonesubinfo_parcel(iphonesubinfo_parcel_with_imei()).as_deref(),
+            Some("354462102486010")
+        );
+    }
+
+    #[test]
+    fn iphonesubinfo_parcel_restricted_or_empty_is_none() {
+        assert_eq!(
+            parse_iphonesubinfo_parcel(iphonesubinfo_parcel_restricted()),
+            None
+        );
+        assert_eq!(parse_iphonesubinfo_parcel(""), None);
+        assert_eq!(parse_iphonesubinfo_parcel("Result: Parcel(\n)\n"), None);
+    }
+
+    #[test]
+    fn iphonesubinfo_parcel_rejects_wrong_digit_runs() {
+        // Una cadena de 5 dígitos no es un IMEI.
+        let short = concat!(
+            "Result: Parcel(\n",
+            "  0x00000000: 00000000 00000005 00320031 00340033 '........1.2.3.4.'\n",
+            "  0x00000010: 00000035 00000000 00000000 00000000 '5.......'\n",
+            ")\n",
+        );
+        assert_eq!(parse_iphonesubinfo_parcel(short), None);
+        // Una ristra de 17 dígitos tampoco: más larga que un IMEI.
+        let long = concat!(
+            "Result: Parcel(\n",
+            "  0x00000000: 00000000 00000011 00320031 00340033 '........1.2.3.4.'\n",
+            "  0x00000010: 00360035 00380037 00300039 00320031 '5.6.7.8.9.0.1.2.'\n",
+            "  0x00000020: 00340033 00360035 00000037 00000000 '3.4.5.6.7...'\n",
+            ")\n",
+        );
+        assert_eq!(parse_iphonesubinfo_parcel(long), None);
+    }
+
+    #[test]
+    fn root_detection_signals() {
+        let props = parse_getprop("[ro.build.tags]: [release-keys]\n");
+        // Sin su y con release-keys: no detectado.
+        assert_eq!(detect_root(&props, ""), "not detected");
+        assert_eq!(detect_root(&props, "\n"), "not detected");
+        // su encontrado: se muestra la ruta.
+        assert_eq!(
+            detect_root(&props, "/system/xbin/su\n"),
+            "su found at /system/xbin/su"
+        );
+        // test-keys sin su: también es señal.
+        let test_keys = parse_getprop("[ro.build.tags]: [test-keys]\n");
+        assert_eq!(detect_root(&test_keys, ""), "test-keys build");
+        // Ambas señales a la vez.
+        assert_eq!(
+            detect_root(&test_keys, "/system/bin/su\n"),
+            "su found at /system/bin/su; test-keys build"
+        );
     }
 }

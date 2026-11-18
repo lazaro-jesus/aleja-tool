@@ -72,6 +72,21 @@ impl Section {
         }
     }
 
+    /// Índice de la sección en `Section::ALL`: para guardar
+    /// el estado abierto/cerrado de los acordeones de la
+    /// barra lateral de la GUI (`GuiApp::sections_open`).
+    pub fn index(&self) -> usize {
+        match self {
+            Section::General => 0,
+            Section::AdbFastboot => 1,
+            Section::Samsung => 2,
+            Section::QualcommEdl => 3,
+            Section::Spreadtrum => 4,
+            Section::Mtk => 5,
+            Section::Xiaomi => 6,
+        }
+    }
+
     /// Acciones de consola de la sección, en orden, con la
     /// misma redacción que tenían en la lista plana. El menú
     /// añade "Volver" al final; estas etiquetas son la fuente
@@ -163,6 +178,15 @@ mod tests {
         let labels: HashSet<&str> =
             Section::ALL.iter().map(|section| section.label()).collect();
         assert_eq!(labels.len(), Section::ALL.len());
+    }
+
+    #[test]
+    fn section_index_matches_all_position() {
+        // El índice es la posición en ALL: lo usa la GUI
+        // para guardar el acordeón de cada sección.
+        for (index, section) in Section::ALL.iter().enumerate() {
+            assert_eq!(section.index(), index);
+        }
     }
 
     #[test]

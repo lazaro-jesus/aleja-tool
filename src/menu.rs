@@ -19,14 +19,15 @@
 
 use dialoguer::{Input, Select};
 
+use crate::clog;
 use crate::adb::{AdbAuthOptions, AdbConnection};
 use crate::adb::auth::AdbKey;
 use crate::adb::sync::SyncClient;
 use crate::adb::sync2::SyncClientV2;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::device_info::{
-    read_adb_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
-    read_samsung_mtp_info, read_spd_info,
+    read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
+    read_odin_info, read_samsung_device_info, read_spd_info,
 };
 use crate::fastboot::FastbootConnection;
 use crate::mtk::BromSerialSession;
@@ -59,8 +60,8 @@ pub fn run(key: Option<&AdbKey>) {
     // menú para que no se reinicie en cada uso.
     let mut frp14_attempts = Frp14AttemptLog::new();
     loop {
-        println!();
-        println!("================ ALEJA Tool ================");
+        clog!();
+        clog!("================ ALEJA Tool ================");
         // Menú principal: las secciones, el toggle de dry-run
         // (global, no de ninguna sección), la GUI y Salir.
         let mut items: Vec<String> = Section::ALL
@@ -84,13 +85,13 @@ pub fn run(key: Option<&AdbKey>) {
             Ok(Some(index)) => index,
             // Esc: salir limpio.
             Ok(None) => {
-                println!("Adiós.");
+                clog!("Adiós.");
                 return;
             }
             // Sin terminal interactiva (o Ctrl+C): salir limpio
             // en vez de quedarse en un bucle sin entrada.
             Err(_) => {
-                println!("Sin terminal interactiva, saliendo.");
+                clog!("Sin terminal interactiva, saliendo.");
                 return;
             }
         };
@@ -99,12 +100,12 @@ pub fn run(key: Option<&AdbKey>) {
             // Submenú de la sección; al volver se sigue en el
             // principal, y solo se sale si no hay terminal.
             if run_section(Section::ALL[index], key, &mut dry_run, &mut frp14_attempts) {
-                println!("Sin terminal interactiva, saliendo.");
+                clog!("Sin terminal interactiva, saliendo.");
                 return;
             }
         } else if index == section_count {
             dry_run = !dry_run;
-            println!(
+            clog!(
                 "Modo dry-run {}.",
                 if dry_run {
                     "ACTIVADO: las operaciones de escritura validan y anotan el plan sin tocar el equipo"
@@ -119,7 +120,7 @@ pub fn run(key: Option<&AdbKey>) {
             // dentro de su hilo.
             crate::gui::run_gui(AdbKey::default_path());
         } else {
-            println!("Adiós.");
+            clog!("Adiós.");
             return;
         }
     }
@@ -135,8 +136,8 @@ fn run_section(
     frp14_attempts: &mut Frp14AttemptLog,
 ) -> bool {
     loop {
-        println!();
-        println!("--- {} ---", section.label());
+        clog!();
+        clog!("--- {} ---", section.label());
         let mut items: Vec<String> = section
             .console_items()
             .iter()
@@ -200,7 +201,7 @@ fn run_section_action(
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
-        _ => println!("Acción no válida."),
+        _ => clog!("Acción no válida."),
     }
 }
 
@@ -213,7 +214,7 @@ fn pick_xiaomi_device(mode: DeviceMode) -> Option<UsbDevice> {
         .filter(|device| device.mode == mode && is_xiaomi_device(device.vendor_id))
         .collect();
     if devices.is_empty() {
-        println!("No hay ningún Xiaomi (VID 0x2717) en modo {}.", mode.label());
+        clog!("No hay ningún Xiaomi (VID 0x2717) en modo {}.", mode.label());
         return None;
     }
     pick_device(&devices)
@@ -258,7 +259,7 @@ fn ask_or_cancel(prompt: &str, default: &str) -> Option<String> {
 /// copia del equipo elegido.
 fn pick_device(devices: &[UsbDevice]) -> Option<UsbDevice> {
     if devices.is_empty() {
-        println!("No hay dispositivos conectados.");
+        clog!("No hay dispositivos conectados.");
         return None;
     }
     let mut items: Vec<String> = devices
@@ -285,7 +286,7 @@ fn pick_device_by_mode(mode: DeviceMode) -> Option<UsbDevice> {
         .filter(|device| device.mode == mode)
         .collect();
     if devices.is_empty() {
-        println!("No hay ningún dispositivo en modo {}.", mode.label());
+        clog!("No hay ningún dispositivo en modo {}.", mode.label());
         return None;
     }
     pick_device(&devices)
@@ -298,7 +299,25 @@ fn pick_device_by_modes(modes: &[DeviceMode]) -> Option<UsbDevice> {
         .filter(|device| modes.contains(&device.mode))
         .collect();
     if devices.is_empty() {
-        println!("No hay ningún dispositivo en esos modos.");
+        clog!("No hay ningún dispositivo en esos modos.");
+        return None;
+    }
+    pick_device(&devices)
+}
+
+/// Elige un dispositivo que exponga MTP: o su modo es Mtp, o su
+/// resumen trae una interfaz de clase 0x06. Un Samsung compuesto
+/// AT+MTP+ADB ya no se clasifica Mtp (detect_mode prefiere el
+/// ADB), pero su MTP sigue ahí y MtpSession::open_by_id lo abre
+/// por id, sin mirar el modo. Sin esto, el compuesto dejaba de
+/// aparecer en "MTP: listar" al reclasificarse como Adb.
+fn pick_device_with_mtp() -> Option<UsbDevice> {
+    let devices: Vec<UsbDevice> = list_devices()
+        .into_iter()
+        .filter(|device| device.mode == DeviceMode::Mtp || device.has_mtp_interface())
+        .collect();
+    if devices.is_empty() {
+        clog!("No hay ningún dispositivo con MTP.");
         return None;
     }
     pick_device(&devices)
@@ -320,8 +339,8 @@ fn connect_adb(device: &UsbDevice, key: Option<&AdbKey>) -> Result<AdbConnection
 /// 1. Lista lo conectado ahora mismo (VID/PID y modo).
 fn list_usb_devices() {
     let devices = list_devices();
-    println!("Dispositivos USB conectados ({}):", devices.len());
-    println!("{}", format_table(&devices));
+    clog!("Dispositivos USB conectados ({}):", devices.len());
+    clog!("{}", format_table(&devices));
 }
 
 /// 2. Información del equipo: abre el equipo elegido con el
@@ -333,85 +352,111 @@ fn show_device_info(key: Option<&AdbKey>) {
         return;
     };
     match device.mode {
-        DeviceMode::Adb => match connect_adb(&device, key) {
-            Ok(mut connection) => match read_adb_info(&mut connection) {
-                Ok(info) => println!("{}", info.display()),
-                Err(error) => println!("No se pudo leer la información: {error}"),
-            },
-            Err(error) => println!("No se pudo conectar por ADB: {error}"),
-        },
+        DeviceMode::Adb => {
+            match connect_adb(&device, key) {
+                Ok(mut connection) => match read_adb_info(&mut connection) {
+                    Ok(info) => clog!("{}", info.display()),
+                    Err(error) => clog!("No se pudo leer la información: {error}"),
+                },
+                Err(error) => clog!("No se pudo conectar por ADB: {error}"),
+            }
+            // Samsung compuesto AT+MTP+ADB: antes se clasificaba
+            // Mtp y caía en la rama de abajo; ahora es Adb y la
+            // info por ADB no trae el IMEI ni la revisión de
+            // firmware, que solo salen del módem AT. Se añade esa
+            // lectura (módem primero, MTP de relleno, por id y sin
+            // mirar el modo) para que siga alcanzable, sin tocar
+            // la de ADB.
+            if device.vendor_id == 0x04e8 && device.has_mtp_interface() {
+                clog!("--- Información Samsung por módem/MTP ---");
+                match read_samsung_device_info(&device) {
+                    Ok(info) => clog!("{}", info.display()),
+                    Err(error) => {
+                        clog!("No se pudo leer la información por módem/MTP: {error}")
+                    }
+                }
+            }
+        }
         DeviceMode::Fastboot => match FastbootConnection::open_by_id(device.id) {
             Ok(mut connection) => match read_fastboot_info(&mut connection) {
-                Ok(info) => println!("{}", info.display()),
-                Err(error) => println!("No se pudo leer la información: {error}"),
+                Ok(info) => clog!("{}", info.display()),
+                Err(error) => clog!("No se pudo leer la información: {error}"),
             },
-            Err(error) => println!("No se pudo conectar por Fastboot: {error}"),
+            Err(error) => clog!("No se pudo conectar por Fastboot: {error}"),
         },
-        DeviceMode::Mtp => match MtpSession::open_by_id(device.id, 1) {
-            Ok(mut session) => {
-                // Samsung en MTP: módem AT primero y fusión con
-                // MTP (read_samsung_mtp_info); sin módem, aviso
-                // y solo MTP. El listado de archivos sigue aparte.
-                match read_samsung_mtp_info(&session) {
-                    Ok(info) => println!("{}", info.display()),
-                    Err(error) => println!("No se pudo leer la información: {error}"),
-                }
-                let _ = session.close();
+        DeviceMode::Mtp => {
+            // Samsung en MTP: módem AT primero y fusión con MTP
+            // (read_samsung_device_info abre lo que haga falta);
+            // si el MTP no abre, la info AT sale igual con aviso.
+            // El listado de archivos sigue aparte.
+            match read_samsung_device_info(&device) {
+                Ok(info) => clog!("{}", info.display()),
+                Err(error) => clog!("No se pudo leer la información: {error}"),
             }
-            Err(error) => println!("No se pudo abrir MTP: {error}"),
-        },
+        }
         DeviceMode::DownloadMode => match OdinSession::begin_by_id(device.id) {
             Ok(mut session) => {
                 match read_odin_info(&mut session) {
-                    Ok(info) => println!("{}", info.display()),
-                    Err(error) => println!("No se pudo leer la información: {error}"),
+                    Ok(info) => clog!("{}", info.display()),
+                    Err(error) => clog!("No se pudo leer la información: {error}"),
                 }
                 let _ = session.end_session();
             }
-            Err(error) => println!("No se pudo abrir Download/Odin: {error}"),
+            Err(error) => clog!("No se pudo abrir Download/Odin: {error}"),
         },
         DeviceMode::Edl => match SaharaSession::open_by_id(device.id) {
             Ok(mut session) => match read_edl_info(&mut session) {
-                Ok(info) => println!("{}", info.display()),
-                Err(error) => println!("No se pudo leer la información: {error}"),
+                Ok(info) => clog!("{}", info.display()),
+                Err(error) => clog!("No se pudo leer la información: {error}"),
             },
-            Err(error) => println!("No se pudo abrir EDL: {error}"),
+            Err(error) => clog!("No se pudo abrir EDL: {error}"),
         },
         DeviceMode::Spreadtrum => {
             let Some(info) = find_device_info(device.id) else {
-                println!("El dispositivo se desconectó.");
+                clog!("El dispositivo se desconectó.");
                 return;
             };
             match SpdSession::connect(&info) {
                 Ok(session) => match read_spd_info(&session) {
-                    Ok(info) => println!("{}", info.display()),
-                    Err(error) => println!("No se pudo leer la información: {error}"),
+                    Ok(info) => clog!("{}", info.display()),
+                    Err(error) => clog!("No se pudo leer la información: {error}"),
                 },
-                Err(error) => println!("No se pudo conectar a Spreadtrum: {error}"),
+                Err(error) => clog!("No se pudo conectar a Spreadtrum: {error}"),
             }
         }
         DeviceMode::Preloader | DeviceMode::Brom => {
             let Some(info) = find_device_info(device.id) else {
-                println!("El dispositivo se desconectó.");
+                clog!("El dispositivo se desconectó.");
                 return;
             };
             match BromSession::open(&info) {
                 Ok(mut session) => {
                     if let Err(error) = session.handshake() {
-                        println!("Handshake BROM falló: {error}");
+                        clog!("Handshake BROM falló: {error}");
                     } else {
                         match read_mtk_info(&mut session) {
-                            Ok(info) => println!("{}", info.display()),
+                            Ok(info) => clog!("{}", info.display()),
                             Err(error) => {
-                                println!("No se pudo leer la información: {error}")
+                                clog!("No se pudo leer la información: {error}")
                             }
                         }
                     }
                 }
-                Err(error) => println!("No se pudo abrir BROM: {error}"),
+                Err(error) => clog!("No se pudo abrir BROM: {error}"),
             }
         }
-        _ => println!(
+        DeviceMode::Serial | DeviceMode::Unknown => match read_at_only_info() {
+            // Sin lector propio: un Samsung que solo expone el
+            // módem aparece como Serial, y sin interfaces legibles
+            // como Unknown. Se intenta la lectura por AT.
+            Ok(info) => clog!("{}", info.display()),
+            Err(error) => clog!(
+                "El modo {} no tiene lector de información directo. Tampoco se pudo leer por el módem AT ({}); revisa que el equipo exponga el puerto módem Samsung y que ningún programa lo tenga abierto.",
+                device.mode.label(),
+                error
+            ),
+        },
+        _ => clog!(
             "El modo {} no tiene lector de información.",
             device.mode.label()
         ),
@@ -427,19 +472,19 @@ fn adb_shell(key: Option<&AdbKey>) {
     let mut connection = match connect_adb(&device, key) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por ADB: {error}");
+            clog!("No se pudo conectar por ADB: {error}");
             return;
         }
     };
-    println!("Conectado a {}. Línea vacía para salir.", device.display());
+    clog!("Conectado a {}. Línea vacía para salir.", device.display());
     loop {
         let command = ask("shell> ");
         if command.is_empty() {
             return;
         }
         match connection.shell(&command) {
-            Ok(output) => println!("{output}"),
-            Err(error) => println!("shell falló: {error}"),
+            Ok(output) => clog!("{output}"),
+            Err(error) => clog!("shell falló: {error}"),
         }
     }
 }
@@ -454,12 +499,12 @@ fn adb_shell_v2(key: Option<&AdbKey>) {
     let mut connection = match connect_adb(&device, key) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por ADB: {error}");
+            clog!("No se pudo conectar por ADB: {error}");
             return;
         }
     };
     if !connection.has_feature("shell_v2") {
-        println!("El equipo no anuncia shell_v2; usa la shell v1 (sección ADB/Fastboot).");
+        clog!("El equipo no anuncia shell_v2; usa la shell v1 (sección ADB/Fastboot).");
         return;
     }
     let command = ask("Comando shell v2: ");
@@ -468,19 +513,19 @@ fn adb_shell_v2(key: Option<&AdbKey>) {
     }
     match connection.shell_v2(&command) {
         Ok(result) => {
-            println!("stdout:");
-            println!("{}", result.stdout_string());
+            clog!("stdout:");
+            clog!("{}", result.stdout_string());
             let stderr = result.stderr_string();
             if !stderr.is_empty() {
-                println!("stderr:");
-                println!("{stderr}");
+                clog!("stderr:");
+                clog!("{stderr}");
             }
             match result.exit_code {
-                Some(code) => println!("exit code: {code}"),
-                None => println!("exit code: sin respuesta del equipo"),
+                Some(code) => clog!("exit code: {code}"),
+                None => clog!("exit code: sin respuesta del equipo"),
             }
         }
-        Err(error) => println!("shell v2 falló: {error}"),
+        Err(error) => clog!("shell v2 falló: {error}"),
     }
 }
 
@@ -493,7 +538,7 @@ fn adb_list_sdcard(key: Option<&AdbKey>) {
     let mut connection = match connect_adb(&device, key) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por ADB: {error}");
+            clog!("No se pudo conectar por ADB: {error}");
             return;
         }
     };
@@ -507,7 +552,7 @@ fn adb_list_sdcard(key: Option<&AdbKey>) {
             Ok(mut sync) => {
                 match sync.list_dir(&path) {
                     Ok(entries) => {
-                        println!("{path} ({} entradas, sync v2):", entries.len());
+                        clog!("{path} ({} entradas, sync v2):", entries.len());
                         for entry in &entries {
                             let kind = if entry.is_dir() { "dir" } else { "archivo" };
                             let mark = if entry.has_error() {
@@ -515,35 +560,35 @@ fn adb_list_sdcard(key: Option<&AdbKey>) {
                             } else {
                                 ""
                             };
-                            println!(
+                            clog!(
                                 "  {} ({} bytes, {}){mark}",
                                 entry.name, entry.size, kind
                             );
                         }
                     }
-                    Err(error) => println!("No se pudo listar {path} (sync v2): {error}"),
+                    Err(error) => clog!("No se pudo listar {path} (sync v2): {error}"),
                 }
                 let _ = sync.quit();
                 return;
             }
-            Err(error) => println!("sync v2 falló ({error}); probando sync v1."),
+            Err(error) => clog!("sync v2 falló ({error}); probando sync v1."),
         }
     }
     match SyncClient::open(&mut connection) {
         Ok(mut sync) => {
             match sync.list_dir(&path) {
                 Ok(entries) => {
-                    println!("{path} ({} entradas):", entries.len());
+                    clog!("{path} ({} entradas):", entries.len());
                     for entry in &entries {
                         let kind = if entry.is_dir() { "dir" } else { "archivo" };
-                        println!("  {} ({} bytes, {})", entry.name, entry.size, kind);
+                        clog!("  {} ({} bytes, {})", entry.name, entry.size, kind);
                     }
                 }
-                Err(error) => println!("No se pudo listar {path}: {error}"),
+                Err(error) => clog!("No se pudo listar {path}: {error}"),
             }
             let _ = sync.quit();
         }
-        Err(error) => println!("No se pudo abrir sync: {error}"),
+        Err(error) => clog!("No se pudo abrir sync: {error}"),
     }; // El ; hace que el temporal del Result se suelte antes
     // que `connection` (si el match es la última expresión,
     // el temporal viviría hasta el final de la función).
@@ -558,7 +603,7 @@ fn fastboot_getvar() {
     let mut connection = match FastbootConnection::open_by_id(device.id) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por Fastboot: {error}");
+            clog!("No se pudo conectar por Fastboot: {error}");
             return;
         }
     };
@@ -577,14 +622,14 @@ fn fastboot_getvar() {
         ];
         for var in COMMON_VARS {
             match connection.get_var(var) {
-                Ok(value) => println!("  {var} = {value}"),
-                Err(error) => println!("  {var}: {error}"),
+                Ok(value) => clog!("  {var} = {value}"),
+                Err(error) => clog!("  {var}: {error}"),
             }
         }
     } else {
         match connection.get_var(&name) {
-            Ok(value) => println!("  {name} = {value}"),
-            Err(error) => println!("  {name}: {error}"),
+            Ok(value) => clog!("  {name} = {value}"),
+            Err(error) => clog!("  {name}: {error}"),
         }
     }
 }
@@ -592,35 +637,35 @@ fn fastboot_getvar() {
 /// 6. MTP: información del equipo, almacenamientos y la raíz de
 /// cada uno (hasta 50 objetos por almacenamiento).
 fn mtp_list_root() {
-    let Some(device) = pick_device_by_mode(DeviceMode::Mtp) else {
+    let Some(device) = pick_device_with_mtp() else {
         return;
     };
     let mut session = match MtpSession::open_by_id(device.id, 1) {
         Ok(session) => session,
         Err(error) => {
-            println!("No se pudo abrir MTP: {error}");
+            clog!("No se pudo abrir MTP: {error}");
             return;
         }
     };
-    println!("{}", session.device_info.display());
+    clog!("{}", session.device_info.display());
     match session.storages() {
         Ok(storages) => {
             for storage in &storages {
-                println!("  {}", storage.display());
+                clog!("  {}", storage.display());
                 match session.list_objects(storage.id, MTP_PARENT_ROOT) {
                     Ok(objects) => {
                         for object in objects.iter().take(50) {
-                            println!("    {} ({} bytes)", object.filename, object.size);
+                            clog!("    {} ({} bytes)", object.filename, object.size);
                         }
                         if objects.len() > 50 {
-                            println!("    ... y {} más", objects.len() - 50);
+                            clog!("    ... y {} más", objects.len() - 50);
                         }
                     }
-                    Err(error) => println!("    No se pudo listar: {error}"),
+                    Err(error) => clog!("    No se pudo listar: {error}"),
                 }
             }
         }
-        Err(error) => println!("No se pudo leer los almacenamientos: {error}"),
+        Err(error) => clog!("No se pudo leer los almacenamientos: {error}"),
     }
     let _ = session.close();
 }
@@ -633,14 +678,14 @@ fn odin_dump_pit() {
     let mut session = match OdinSession::begin_by_id(device.id) {
         Ok(session) => session,
         Err(error) => {
-            println!("No se pudo abrir Download/Odin: {error}");
+            clog!("No se pudo abrir Download/Odin: {error}");
             return;
         }
     };
-    println!("Odin protocol v{}", session.protocol_version);
+    clog!("Odin protocol v{}", session.protocol_version);
     match session.dump_pit() {
-        Ok(pit) => println!("{}", pit.display()),
-        Err(error) => println!("No se pudo volcar el PIT: {error}"),
+        Ok(pit) => clog!("{}", pit.display()),
+        Err(error) => clog!("No se pudo volcar el PIT: {error}"),
     }
     let _ = session.end_session();
 }
@@ -662,31 +707,31 @@ fn odin_flash_lz4(dry_run: bool) {
     let mut session = match OdinSession::begin_by_id(device.id) {
         Ok(session) => session,
         Err(error) => {
-            println!("No se pudo abrir Download/Odin: {error}");
+            clog!("No se pudo abrir Download/Odin: {error}");
             return;
         }
     };
-    println!("Odin protocol v{}", session.protocol_version);
+    clog!("Odin protocol v{}", session.protocol_version);
     session.set_dry_run(dry_run);
     if dry_run {
-        println!("DRY-RUN activado: no se escribe nada en el equipo.");
+        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
     }
     let pit = match session.dump_pit() {
         Ok(pit) => pit,
         Err(error) => {
-            println!("No se pudo volcar el PIT: {error}");
+            clog!("No se pudo volcar el PIT: {error}");
             let _ = session.end_session();
             return;
         }
     };
-    println!("{}", pit.display());
+    clog!("{}", pit.display());
     let name = ask("Partición a flashear (nombre del PIT, p. ej. BOOT): ");
     if name.is_empty() {
         let _ = session.end_session();
         return;
     }
     let Some(entry) = pit.find_entry(&name) else {
-        println!("No hay ninguna partición {name} en el PIT.");
+        clog!("No hay ninguna partición {name} en el PIT.");
         let _ = session.end_session();
         return;
     };
@@ -698,7 +743,7 @@ fn odin_flash_lz4(dry_run: bool) {
     let compressed = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            println!("No se pudo leer {path}: {error}");
+            clog!("No se pudo leer {path}: {error}");
             let _ = session.end_session();
             return;
         }
@@ -710,9 +755,9 @@ fn odin_flash_lz4(dry_run: bool) {
     // antes, y ahí sí hace falta el tamaño esperado.
     let passthrough = session.accepts_lz4_passthrough(&compressed);
     if passthrough {
-        println!("  LZ4 passthrough: el equipo lo soporta y el frame cumple el sobre; LOKE descomprime.");
+        clog!("  LZ4 passthrough: el equipo lo soporta y el frame cumple el sobre; LOKE descomprime.");
     } else {
-        println!("  Sin passthrough: se descomprime en el host.");
+        clog!("  Sin passthrough: se descomprime en el host.");
     }
     let expected_size = if passthrough {
         None
@@ -725,19 +770,19 @@ fn odin_flash_lz4(dry_run: bool) {
             match expected_text.parse::<u64>() {
                 Ok(size) => Some(size),
                 Err(_) => {
-                    println!("Tamaño no válido: {expected_text}");
+                    clog!("Tamaño no válido: {expected_text}");
                     let _ = session.end_session();
                     return;
                 }
             }
         }
     };
-    println!("  {}", entry.display());
-    println!("  fichero: {path} ({} bytes comprimidos)", compressed.len());
+    clog!("  {}", entry.display());
+    clog!("  fichero: {path} ({} bytes comprimidos)", compressed.len());
     if let Some(size) = expected_size {
-        println!("  tamaño descomprimido esperado: {size} bytes");
+        clog!("  tamaño descomprimido esperado: {size} bytes");
     }
-    println!(
+    clog!(
         "  {}",
         if dry_run {
             "dry-run: solo se valida y se anota el plan"
@@ -747,7 +792,7 @@ fn odin_flash_lz4(dry_run: bool) {
     );
     let answer = ask("¿Flashear? (s para sí): ");
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
-        println!("Cancelado.");
+        clog!("Cancelado.");
         let _ = session.end_session();
         return;
     }
@@ -759,13 +804,13 @@ fn odin_flash_lz4(dry_run: bool) {
     match result {
         Ok(()) => {
             if dry_run {
-                println!("Dry-run OK (nada escrito):");
-                println!("{}", session.dry_run_plan());
+                clog!("Dry-run OK (nada escrito):");
+                clog!("{}", session.dry_run_plan());
             } else {
-                println!("Flasheo OK. Reinicia el teléfono a mano para aplicar el cambio.");
+                clog!("Flasheo OK. Reinicia el teléfono a mano para aplicar el cambio.");
             }
         }
-        Err(error) => println!("Flasheo falló: {error}"),
+        Err(error) => clog!("Flasheo falló: {error}"),
     }
     let _ = session.end_session();
 }
@@ -780,17 +825,17 @@ fn odin_flash_lz4(dry_run: bool) {
 /// única confirmación real de que el bypass aplicó.
 fn frp14_guide(key: Option<&AdbKey>, attempts: &mut Frp14AttemptLog) {
     let guide = Frp14Guide::new();
-    println!("{}", guide.display());
-    println!("{}", attempts.display());
+    clog!("{}", guide.display());
+    clog!("{}", attempts.display());
     let answer = ask(
         "¿Completaste los pasos manuales y el equipo tiene ADB activo? (s para seguir): ",
     );
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
-        println!("Cuando el equipo tenga ADB activo, vuelve a entrar aquí.");
+        clog!("Cuando el equipo tenga ADB activo, vuelve a entrar aquí.");
         return;
     }
     if let Err(message) = attempts.record_attempt() {
-        println!("{message}");
+        clog!("{message}");
         return;
     }
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
@@ -799,20 +844,20 @@ fn frp14_guide(key: Option<&AdbKey>, attempts: &mut Frp14AttemptLog) {
     let mut connection = match connect_adb(&device, key) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por ADB: {error}");
+            clog!("No se pudo conectar por ADB: {error}");
             return;
         }
     };
     match run_frp14_adb_bypass(&mut connection) {
         Ok(report) => {
-            println!("{}", report.display());
+            clog!("{}", report.display());
             if !report.all_settings_delivered() {
-                println!("No todos los ajustes se entregaron; el bypass puede no haber aplicado.");
+                clog!("No todos los ajustes se entregaron; el bypass puede no haber aplicado.");
                 return;
             }
         }
         Err(error) => {
-            println!("Bypass FRP 14/15 falló: {error}");
+            clog!("Bypass FRP 14/15 falló: {error}");
             return;
         }
     }
@@ -822,7 +867,7 @@ fn frp14_guide(key: Option<&AdbKey>, attempts: &mut Frp14AttemptLog) {
         "¿Reconectaste el equipo tras el reinicio y quieres verificar los flags? (s para sí): ",
     );
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
-        println!("Verifica los flags cuando reconectes: vuelve aquí y elige esta opción.");
+        clog!("Verifica los flags cuando reconectes: vuelve aquí y elige esta opción.");
         return;
     }
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
@@ -831,17 +876,17 @@ fn frp14_guide(key: Option<&AdbKey>, attempts: &mut Frp14AttemptLog) {
     let mut connection = match connect_adb(&device, key) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por ADB: {error}");
+            clog!("No se pudo conectar por ADB: {error}");
             return;
         }
     };
     match verify_setup_flags(&mut connection) {
         Ok(checks) => {
             for check in checks {
-                println!("  {}", check.display());
+                clog!("  {}", check.display());
             }
         }
-        Err(error) => println!("No se pudieron leer los flags: {error}"),
+        Err(error) => clog!("No se pudieron leer los flags: {error}"),
     }
 }
 
@@ -853,19 +898,19 @@ fn edl_sahara_hello() {
     let mut session = match SaharaSession::open_by_id(device.id) {
         Ok(session) => session,
         Err(error) => {
-            println!("No se pudo abrir EDL: {error}");
+            clog!("No se pudo abrir EDL: {error}");
             return;
         }
     };
     match session.hello_handshake() {
         Ok(hello) => {
-            println!("Sahara HELLO:");
-            println!("  versión: {}", hello.version);
-            println!("  compatible: {}", hello.compatible);
-            println!("  paquete máximo: {}", hello.max_length);
-            println!("  modo: {:?}", hello.mode);
+            clog!("Sahara HELLO:");
+            clog!("  versión: {}", hello.version);
+            clog!("  compatible: {}", hello.compatible);
+            clog!("  paquete máximo: {}", hello.max_length);
+            clog!("  modo: {:?}", hello.mode);
         }
-        Err(error) => println!("Handshake Sahara falló: {error}"),
+        Err(error) => clog!("Handshake Sahara falló: {error}"),
     }
 }
 
@@ -875,16 +920,16 @@ fn spd_version() {
         return;
     };
     let Some(info) = find_device_info(device.id) else {
-        println!("El dispositivo se desconectó.");
+        clog!("El dispositivo se desconectó.");
         return;
     };
     match SpdSession::connect(&info) {
         Ok(session) => {
             let version = session.version().unwrap_or("desconocida");
-            println!("Versión Spreadtrum: {version}");
-            println!("Fase: {:?}", session.stage());
+            clog!("Versión Spreadtrum: {version}");
+            clog!("Fase: {:?}", session.stage());
         }
-        Err(error) => println!("No se pudo conectar a Spreadtrum: {error}"),
+        Err(error) => clog!("No se pudo conectar a Spreadtrum: {error}"),
     }
 }
 
@@ -896,20 +941,20 @@ fn spd_partitions() {
         return;
     };
     let Some(info) = find_device_info(device.id) else {
-        println!("El dispositivo se desconectó.");
+        clog!("El dispositivo se desconectó.");
         return;
     };
     match SpdSession::connect(&info) {
         Ok(mut session) => match session.partition_list() {
             Ok(partitions) => {
-                println!("Particiones Spreadtrum ({}):", partitions.len());
+                clog!("Particiones Spreadtrum ({}):", partitions.len());
                 for part in &partitions {
-                    println!("  {} ({} bytes)", part.name, part.size);
+                    clog!("  {} ({} bytes)", part.name, part.size);
                 }
             }
-            Err(error) => println!("No se pudo listar particiones: {error}"),
+            Err(error) => clog!("No se pudo listar particiones: {error}"),
         },
-        Err(error) => println!("No se pudo conectar a Spreadtrum: {error}"),
+        Err(error) => clog!("No se pudo conectar a Spreadtrum: {error}"),
     }
 }
 
@@ -936,19 +981,19 @@ fn spd_erase(dry_run: bool) {
         return;
     };
     let Some(info) = find_device_info(device.id) else {
-        println!("El dispositivo se desconectó.");
+        clog!("El dispositivo se desconectó.");
         return;
     };
     let mut session = match SpdSession::connect(&info) {
         Ok(session) => session,
         Err(error) => {
-            println!("No se pudo conectar a Spreadtrum: {error}");
+            clog!("No se pudo conectar a Spreadtrum: {error}");
             return;
         }
     };
     session.set_dry_run(dry_run);
     if dry_run {
-        println!("DRY-RUN activado: no se escribe nada en el equipo.");
+        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
     }
     let address_text = ask("Dirección (hex 0x... o decimal): ");
     if address_text.is_empty() {
@@ -961,36 +1006,36 @@ fn spd_erase(dry_run: bool) {
     let address = match parse_u32(&address_text) {
         Some(value) => value,
         None => {
-            println!("Dirección no válida: {address_text}");
+            clog!("Dirección no válida: {address_text}");
             return;
         }
     };
     let size = match parse_u32(&size_text) {
         Some(value) => value,
         None => {
-            println!("Tamaño no válido: {size_text}");
+            clog!("Tamaño no válido: {size_text}");
             return;
         }
     };
-    println!(
+    clog!(
         "  borrar 0x{address:08x} (+{size} bytes) {}",
         if dry_run { "(dry-run)" } else { "DE VERDAD" }
     );
     let answer = ask("¿Borrar? (s para sí): ");
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
-        println!("Cancelado.");
+        clog!("Cancelado.");
         return;
     }
     match session.erase(address, size) {
         Ok(()) => {
             if dry_run {
-                println!("Dry-run OK (nada escrito):");
-                println!("{}", session.dry_run_plan());
+                clog!("Dry-run OK (nada escrito):");
+                clog!("{}", session.dry_run_plan());
             } else {
-                println!("Borrado OK. Lee la zona de vuelta para confirmar.");
+                clog!("Borrado OK. Lee la zona de vuelta para confirmar.");
             }
         }
-        Err(error) => println!("Borrado falló: {error}"),
+        Err(error) => clog!("Borrado falló: {error}"),
     }
 }
 
@@ -1001,42 +1046,42 @@ fn mtk_brom_info() {
         return;
     };
     let Some(info) = find_device_info(device.id) else {
-        println!("El dispositivo se desconectó.");
+        clog!("El dispositivo se desconectó.");
         return;
     };
     let mut session = match BromSession::open(&info) {
         Ok(session) => session,
         Err(error) => {
-            println!("No se pudo abrir BROM: {error}");
+            clog!("No se pudo abrir BROM: {error}");
             return;
         }
     };
     if let Err(error) = session.handshake() {
-        println!("Handshake BROM falló: {error}");
+        clog!("Handshake BROM falló: {error}");
         return;
     }
-    println!("Handshake BROM ok ({})", session.display());
+    clog!("Handshake BROM ok ({})", session.display());
     match session.chip_info() {
-        Ok(info) => println!("{}", info.display()),
+        Ok(info) => clog!("{}", info.display()),
         Err(error) => {
-            println!("chip info falló: {error}");
+            clog!("chip info falló: {error}");
             return;
         }
     }
     match session.target_config() {
-        Ok(config) => println!("target config: {}", config.display()),
-        Err(error) => println!("target config falló: {error}"),
+        Ok(config) => clog!("target config: {}", config.display()),
+        Err(error) => clog!("target config falló: {error}"),
     }
     match session.me_id() {
         Ok(me_id) => {
             let hex: String = me_id.iter().map(|byte| format!("{byte:02x}")).collect();
-            println!("ME ID: {hex}");
+            clog!("ME ID: {hex}");
         }
-        Err(error) => println!("ME ID falló: {error}"),
+        Err(error) => clog!("ME ID falló: {error}"),
     }
     match read_mtk_info(&mut session) {
-        Ok(info) => println!("{}", info.display()),
-        Err(error) => println!("Información del equipo falló: {error}"),
+        Ok(info) => clog!("{}", info.display()),
+        Err(error) => clog!("Información del equipo falló: {error}"),
     }
 }
 
@@ -1051,7 +1096,7 @@ fn mtk_brom_serial_info() {
     let mut session = match BromSerialSession::open() {
         Ok(session) => session,
         Err(error) => {
-            println!("No se encontró ningún puerto serie MTK: {error}");
+            clog!("No se encontró ningún puerto serie MTK: {error}");
             let name = ask("Puerto COM a mano (p. ej. COM3, vacío para cancelar): ");
             if name.is_empty() {
                 return;
@@ -1059,35 +1104,35 @@ fn mtk_brom_serial_info() {
             match BromSerialSession::open_named_unchecked(&name) {
                 Ok(session) => session,
                 Err(error) => {
-                    println!("No se pudo abrir {name}: {error}");
+                    clog!("No se pudo abrir {name}: {error}");
                     return;
                 }
             }
         }
     };
-    println!("Puerto serie: {}", session.port_name());
+    clog!("Puerto serie: {}", session.port_name());
     if let Err(error) = session.handshake() {
-        println!("Handshake BROM por serie falló: {error}");
+        clog!("Handshake BROM por serie falló: {error}");
         return;
     }
-    println!("Handshake BROM por serie ok ({})", session.display());
+    clog!("Handshake BROM por serie ok ({})", session.display());
     match session.chip_info() {
-        Ok(info) => println!("{}", info.display()),
+        Ok(info) => clog!("{}", info.display()),
         Err(error) => {
-            println!("chip info falló: {error}");
+            clog!("chip info falló: {error}");
             return;
         }
     }
     match session.target_config() {
-        Ok(config) => println!("target config: {}", config.display()),
-        Err(error) => println!("target config falló: {error}"),
+        Ok(config) => clog!("target config: {}", config.display()),
+        Err(error) => clog!("target config falló: {error}"),
     }
     match session.me_id() {
         Ok(me_id) => {
             let hex: String = me_id.iter().map(|byte| format!("{byte:02x}")).collect();
-            println!("ME ID: {hex}");
+            clog!("ME ID: {hex}");
         }
-        Err(error) => println!("ME ID falló: {error}"),
+        Err(error) => clog!("ME ID falló: {error}"),
     }
     // read_mtk_info solo acepta BromSession (USB): por serie no
     // hay lector de información todavía.
@@ -1101,7 +1146,7 @@ fn mtk_da_flash_info() {
         return;
     };
     let Some(info) = find_device_info(device.id) else {
-        println!("El dispositivo se desconectó.");
+        clog!("El dispositivo se desconectó.");
         return;
     };
     let Some(path) = ask_or_cancel("Ruta del fichero DA", "MTK_AllInOne_DA.bin") else {
@@ -1110,21 +1155,21 @@ fn mtk_da_flash_info() {
     let mut session = match BromSession::open(&info) {
         Ok(session) => session,
         Err(error) => {
-            println!("No se pudo abrir BROM: {error}");
+            clog!("No se pudo abrir BROM: {error}");
             return;
         }
     };
     if let Err(error) = session.handshake() {
-        println!("Handshake BROM falló: {error}");
+        clog!("Handshake BROM falló: {error}");
         return;
     }
     let hw_code = match session.chip_info() {
         Ok(info) => {
-            println!("{}", info.display());
+            clog!("{}", info.display());
             info.hw_code
         }
         Err(error) => {
-            println!("chip info falló: {error}");
+            clog!("chip info falló: {error}");
             return;
         }
     };
@@ -1142,13 +1187,13 @@ fn xiaomi_device_info_action() {
     let mut connection = match FastbootConnection::open_by_id(device.id) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por Fastboot: {error}");
+            clog!("No se pudo conectar por Fastboot: {error}");
             return;
         }
     };
     match xiaomi_device_info(&mut connection) {
-        Ok(info) => println!("{}", info.display()),
-        Err(error) => println!("No se pudo leer el estado del bootloader: {error}"),
+        Ok(info) => clog!("{}", info.display()),
+        Err(error) => clog!("No se pudo leer el estado del bootloader: {error}"),
     }
 }
 
@@ -1162,14 +1207,14 @@ fn xiaomi_anti_action() {
     let mut connection = match FastbootConnection::open_by_id(device.id) {
         Ok(connection) => connection,
         Err(error) => {
-            println!("No se pudo conectar por Fastboot: {error}");
+            clog!("No se pudo conectar por Fastboot: {error}");
             return;
         }
     };
     match anti_rollback(&mut connection) {
-        Ok(Some(level)) => println!("Xiaomi anti-rollback: {level}"),
-        Ok(None) => println!("Xiaomi anti-rollback: sin dato (el bootloader no devolvió un número)"),
-        Err(error) => println!("No se pudo leer el anti-rollback: {error}"),
+        Ok(Some(level)) => clog!("Xiaomi anti-rollback: {level}"),
+        Ok(None) => clog!("Xiaomi anti-rollback: sin dato (el bootloader no devolvió un número)"),
+        Err(error) => clog!("No se pudo leer el anti-rollback: {error}"),
     }
 }
 
@@ -1204,15 +1249,15 @@ fn xiaomi_enter_edl_action(key: Option<&AdbKey>) {
             let mut connection = match connect_adb(&device, key) {
                 Ok(connection) => connection,
                 Err(error) => {
-                    println!("No se pudo conectar por ADB: {error}");
+                    clog!("No se pudo conectar por ADB: {error}");
                     return;
                 }
             };
             match enter_edl_via_adb(&mut connection) {
-                Ok(()) => println!(
+                Ok(()) => clog!(
                     "Orden de reinicio a EDL enviada. Cuando el equipo aparezca como 9008, usa la sección Qualcomm (EDL)."
                 ),
-                Err(error) => println!("No se pudo entrar a EDL por ADB: {error}"),
+                Err(error) => clog!("No se pudo entrar a EDL por ADB: {error}"),
             }
         }
         1 => {
@@ -1222,17 +1267,17 @@ fn xiaomi_enter_edl_action(key: Option<&AdbKey>) {
             let mut connection = match FastbootConnection::open_by_id(device.id) {
                 Ok(connection) => connection,
                 Err(error) => {
-                    println!("No se pudo conectar por Fastboot: {error}");
+                    clog!("No se pudo conectar por Fastboot: {error}");
                     return;
                 }
             };
             match enter_edl_via_fastboot(&mut connection) {
-                Ok(()) => println!(
+                Ok(()) => clog!(
                     "Orden de entrada a EDL enviada. Cuando el equipo aparezca como 9008, usa la sección Qualcomm (EDL)."
                 ),
-                Err(error) => println!("No se pudo entrar a EDL por Fastboot: {error}"),
+                Err(error) => clog!("No se pudo entrar a EDL por Fastboot: {error}"),
             }
         }
-        _ => println!("Cancelado."),
+        _ => clog!("Cancelado."),
     }
 }

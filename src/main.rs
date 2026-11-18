@@ -47,6 +47,7 @@ use std::time::Duration;
 use adb::{AdbAuthOptions, AdbConnection, AdbEvent, find_adb_devices, probe_adb_device, spawn_adb_watcher};
 use adb::auth::AdbKey;
 use adb::sync::SyncClient;
+use core::bulk_channel::ChannelError;
 use core::device_info::{read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info, read_samsung_device_info, read_samsung_mtp_info, read_spd_info};
 use core::gpt::parse_gpt;
 use core::usb_monitor::{DeviceMode, UsbDevice, UsbEvent, find_device_info, format_table, list_devices, spawn_usb_watcher};
@@ -56,7 +57,8 @@ use mtk::da::{DaSession, FlashInfo, FlashKind, LegacyFlashType, XmlSession, pars
 use qualcomm::SaharaSession;
 use samsung::{MTP_PARENT_ROOT, MtpSession, OdinSession};
 use samsung::frp::{
-    FrpAtSession, adb_connect_hint, find_devices_with_adb_interface, run_manual_frp_bypass,
+    FrpAtSession, MAX_ENABLE_ADB_ROUNDS, adb_connect_hint, find_devices_with_adb_interface,
+    run_manual_frp_bypass,
 };
 use spreadtrum::SpdSession;
 
@@ -715,6 +717,39 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
     // xflash_param.py.
 }
 
+/// Pregunta sí/no por stdin; por defecto NO: vacío, EOF,
+/// error de lectura o cualquier respuesta que no sea sí es no.
+/// El prompt se escribe sin salto de línea y con flush, para
+/// que se vea antes de bloquear en la lectura.
+fn ask_yes_no(question: &str) -> bool {
+    use std::io::Write;
+    print!("{question} (y/N): ");
+    if std::io::stdout().flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(_) => matches!(
+            line.trim().to_lowercase().as_str(),
+            "y" | "yes" | "s" | "si" | "sí"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Reabre el puerto módem FRP una sola vez tras perderlo por
+/// transporte (re-enumeración al activarse el ADB): primero por
+/// el mismo nombre, y si ya no existe — el COM puede cambiar
+/// de número al re-enumerar — con el único candidato a módem
+/// Samsung, si hay exactamente uno. Devuelve Err si no hay
+/// puerto que abrir.
+fn reopen_frp_session(port_name: &str) -> Result<FrpAtSession, ChannelError> {
+    match FrpAtSession::open_named(port_name) {
+        Ok(session) => Ok(session),
+        Err(_) => FrpAtSession::open(),
+    }
+}
+
 /// Flujo FRP Samsung por comandos AT (`cargo run -- --frp`): abre
 /// el puerto módem, sondea el modo de test, espera a que entres
 /// `*#0*#` en el marcador de emergencia, activa ADB y, cuando el
@@ -722,6 +757,14 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
 /// El equipo debe estar ya en modo módem (su puerto AT expuesto)
 /// antes de arrancar; Android 13 es lo probado por los autores
 /// originales. No escribe flash: solo comandos AT y de settings.
+///
+/// La fase 2 es el modo rápido (ver `enable_adb_repeated`): la
+/// secuencia se manda en rondas hasta que aparece el ADB o se
+/// llega al tope (15), como el "rapid mode" del log de SamFw.
+/// Si el sondeo contestó ERROR, no se bloquea: se pregunta si
+/// continuar igualmente (por defecto NO) y, si el usuario dice
+/// que sí, se pasa a la fase 2 con aviso — el sondeo no es
+/// fiable en todos los Samsung y SamFw ni lo comprueba.
 fn probe_samsung_frp(key: Option<&AdbKey>) {
     clog!("[*] Samsung FRP (AT): the device must already expose its modem/AT port (modem mode)");
     let mut session = match FrpAtSession::open() {
@@ -736,11 +779,17 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
         Ok(result) => {
             clog!("    {}", result.display());
             if !result.success {
-                // No se rompe el flujo de consola (el usuario ya
-                // entra *#0*# a mano entre fases), pero no corre
-                // a ciegas: si el sondeo dijo ERROR, el modo de
-                // prueba no estaba activo todavía.
+                // El sondeo dijo ERROR, pero eso no confirma que
+                // el exploit no funcione: en el A505G el sondeo
+                // da ERROR aunque la secuencia activa el ADB
+                // (y SamFw ni comprueba el modo de prueba). Se
+                // pregunta, por defecto NO, en vez de bloquear.
                 clog!("    WARNING: test mode not detected (probe answered ERROR): enter *#0*# in the emergency dialer before continuing — otherwise the modem will likely reject the enable-ADB sequence");
+                if !ask_yes_no("    Continue anyway?") {
+                    clog!("    stopped: rerun after entering *#0*# in the emergency dialer");
+                    return;
+                }
+                clog!("    continuing anyway (user choice): the enable-ADB sequence may still work — the probe is not reliable on every Samsung");
             }
         }
         Err(error) => {
@@ -760,25 +809,105 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
         clog!("    stdin read failed");
         return;
     }
-    match session.enable_adb() {
-        Ok(report) => {
-            clog!("    enable-ADB report:\n{}", report.display());
-            if !report.all_succeeded() {
-                clog!("    some AT commands failed — ADB may not be enabled");
-                return;
+    // Fase 2, modo rápido: rondas de la secuencia hasta que
+    // aparece el ADB o se llega al tope (15). El `check_adb`
+    // mira el bus por interfaz (ff:42:01), no por `mode`.
+    let mut check_adb = || !find_devices_with_adb_interface().is_empty();
+    let pause_between_rounds = Duration::from_secs(1);
+    let mut on_round = |round: u8| {
+        clog!(
+            "    Ronda {round}/{MAX_ENABLE_ADB_ROUNDS} — sending enable-ADB sequence..."
+        );
+    };
+    let mut report = session.enable_adb_repeated_up_to(
+        MAX_ENABLE_ADB_ROUNDS,
+        &mut check_adb,
+        pause_between_rounds,
+        &mut on_round,
+    );
+    let mut total_rounds = report.rounds_done;
+    let mut adb_appeared = report.adb_appeared;
+    if report.transport_failed && !adb_appeared {
+        // El puerto se perdió a mitad (el COM desaparece un
+        // momento al re-enumerar cuando se activa el ADB):
+        // primero se mira si el ADB ya apareció pese al fallo
+        // de transporte, y si no, se reabre UNA vez y se sigue
+        // con las rondas restantes (nunca más del tope total).
+        if !find_devices_with_adb_interface().is_empty() {
+            adb_appeared = true;
+        } else {
+            let remaining = (MAX_ENABLE_ADB_ROUNDS as usize).saturating_sub(total_rounds);
+            if remaining > 0 {
+                let reason = report
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "transport error".to_string());
+                clog!(
+                    "    modem port lost during rounds ({reason}) — reopening once and resuming with the remaining {remaining} round(s)..."
+                );
+                let port_name = session.port_name().to_string();
+                drop(session);
+                // La re-enumeración tarda un momento: se espera
+                // antes de reabrir, o el puerto aún no existe.
+                thread::sleep(Duration::from_secs(2));
+                match reopen_frp_session(&port_name) {
+                    Ok(mut new_session) => match new_session.probe_test_mode() {
+                        Ok(probe) => {
+                            if !probe.success {
+                                clog!("    WARNING: probe after reopen answered ERROR — continuing anyway (rapid mode does not rely on the probe)");
+                            }
+                            let done_before = total_rounds;
+                            let mut on_round_resumed = move |round: u8| {
+                                clog!(
+                                    "    Ronda {}/{MAX_ENABLE_ADB_ROUNDS} — sending enable-ADB sequence...",
+                                    done_before + round as usize
+                                );
+                            };
+                            let resumed = new_session.enable_adb_repeated_up_to(
+                                remaining as u8,
+                                &mut check_adb,
+                                pause_between_rounds,
+                                &mut on_round_resumed,
+                            );
+                            total_rounds += resumed.rounds_done;
+                            if resumed.adb_appeared {
+                                adb_appeared = true;
+                            }
+                            report = resumed;
+                        }
+                        Err(error) => {
+                            clog!("    probe after reopen failed: {error}");
+                        }
+                    },
+                    Err(error) => {
+                        clog!("    could not reopen modem port {port_name}: {error}");
+                    }
+                }
             }
         }
-        Err(error) => {
-            clog!("    enable ADB failed: {error}");
-            return;
-        }
     }
-    // Espera a que el equipo aparezca por ADB (hasta 60 s) y corre
-    // el bypass manual por settings con la conexión ADB. La espera
-    // es POR INTERFAZ (ff:42:01), no por `mode`: un Samsung
-    // compuesto se clasifica como MTP y el filtro mode==Adb no lo
-    // vería aunque el ADB esté activo (ver frp/mod.rs).
+    if !adb_appeared && find_devices_with_adb_interface().is_empty() {
+        clog!("    ADB was not enabled after {total_rounds} round(s)");
+        clog!("    last rounds report:\n{}", report.display());
+        return;
+    }
+    clog!("    ADB appeared after {total_rounds} round(s)");
+    wait_for_adb_and_run_bypass(
+        key,
+        "Check *#0*# and the AT replies above; if `adb devices` (platform-tools) does see it, this app is not seeing the interface (mode detection / driver)",
+    );
+}
+
+/// Espera a que el equipo aparezca por ADB (hasta 60 s) y corre
+/// el bypass manual por settings con la conexión ADB. La espera
+/// es POR INTERFAZ (ff:42:01), no por `mode`: un Samsung
+/// compuesto se clasifica como MTP y el filtro mode==Adb no lo
+/// vería aunque el ADB esté activo (ver frp/mod.rs).
+/// `no_adb_hint` es la pista que se imprime si no aparece
+/// ningún ADB (distinta si el método usaba *#0*# o no).
+fn wait_for_adb_and_run_bypass(key: Option<&AdbKey>, no_adb_hint: &str) {
     clog!("    waiting for the device to appear over ADB...");
+    clog!("    Check the phone screen: tap Allow on the USB debugging authorization dialog. If the dialog does not appear, unplug the USB cable and plug it back in.");
     let mut adb_device = None;
     for _ in 0..30 {
         if let Some(device) = find_devices_with_adb_interface().into_iter().next() {
@@ -788,7 +917,7 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
         thread::sleep(Duration::from_secs(2));
     }
     let Some(device) = adb_device else {
-        clog!("    no ADB device appeared: no ADB interface (ff:42:01) was seen on the bus — the phone did not expose ADB. Check *#0*# and the AT replies above; if `adb devices` (platform-tools) does see it, this app is not seeing the interface (mode detection / driver)");
+        clog!("    no ADB device appeared: no ADB interface (ff:42:01) was seen on the bus — the phone did not expose ADB. {no_adb_hint}");
         return;
     };
     clog!(

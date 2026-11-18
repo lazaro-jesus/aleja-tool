@@ -114,6 +114,13 @@ pub const ENABLE_ADB_COMMANDS: &[&str] = &[
     "AT+SWATD=1",
     "AT+DEBUGLVC=0,5",
 ];
+/// Tope de rondas del modo rápido (`enable_adb_repeated`): el
+/// log de SamFw muestra su "rapid mode" mandando la secuencia
+/// unas 18 veces seguidas hasta que aparece el ADB, sin
+/// comprobar el modo de prueba. Aquí el tope es 15 y es
+/// compartido: ninguna repetición corre sin tope, ni en consola
+/// ni en la GUI (ambas usan esta constante).
+pub const MAX_ENABLE_ADB_ROUNDS: u8 = 15;
 
 /// Comandos de settings del bypass manual por ADB, en orden, como
 /// en `manualFRPBypass` del original. Se ejecutan con
@@ -339,6 +346,124 @@ impl EnableAdbReport {
             .collect::<Vec<String>>()
             .join("\n")
     }
+}
+
+/// Resultado del modo rápido: la secuencia de activación de ADB
+/// mandada en rondas hasta que aparece el ADB o se llega al
+/// tope (`MAX_ENABLE_ADB_ROUNDS`). Una ronda es una llamada a
+/// `enable_adb()` (los seis comandos en orden); una ronda con
+/// comandos en ERROR no corta las rondas — solo el ADB
+/// apareciendo, el tope o un fallo de transporte las cortan
+/// (las líneas "+CME Error:PACM(AP),PROTECTED_NO_TOK" son
+/// notificaciones intercaladas, no fallos: ver `classify_reply`).
+#[derive(Debug, Clone)]
+pub struct EnableAdbRoundsReport {
+    /// Una entrada por ronda completada, en orden. La ronda que
+    /// falló por transporte no está aquí: no completó.
+    pub rounds: Vec<EnableAdbReport>,
+    /// Rondas completadas (igual a `rounds.len()`).
+    pub rounds_done: usize,
+    /// True si el ADB apareció (el `check_adb` del llamador
+    /// devolvió true) tras alguna ronda.
+    pub adb_appeared: bool,
+    /// True si una ronda se cortó por fallo de transporte
+    /// (puerto cerrado, desconexión, re-enumeración). El
+    /// llamador puede reabrir el puerto y seguir con las
+    /// rondas restantes; la API no reintenta dentro.
+    pub transport_failed: bool,
+    /// Mensaje del error que cortó las rondas, si lo hubo
+    /// (transporte u otro: p. ej. la secuencia sin sondeo
+    /// previo, que es un error de protocolo, no de transporte).
+    pub error: Option<String>,
+}
+
+impl EnableAdbRoundsReport {
+    /// El informe de la última ronda completada, si hubo alguna.
+    pub fn last_round(&self) -> Option<&EnableAdbReport> {
+        self.rounds.last()
+    }
+
+    /// Un resumen legible: rondas, si apareció el ADB y el
+    /// motivo del corte, más el detalle de la última ronda.
+    pub fn display(&self) -> String {
+        let mut lines = vec![format!(
+            "rounds done: {}/{}; ADB appeared: {}; transport failed: {}",
+            self.rounds_done,
+            MAX_ENABLE_ADB_ROUNDS,
+            if self.adb_appeared { "yes" } else { "no" },
+            if self.transport_failed { "yes" } else { "no" },
+        )];
+        if let Some(error) = &self.error {
+            lines.push(format!("stopped by error: {error}"));
+        }
+        if let Some(last) = self.last_round() {
+            lines.push(format!("last round:\n{}", last.display()));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Núcleo del modo rápido, sin hardware: repite rondas hasta
+/// que aparece el ADB, se llega al tope o una ronda falla. Es
+/// una función libre para poder probarlo con un `run_round`
+/// y un `check_adb` falsos; `enable_adb_repeated()` es la
+/// envoltura que lo conecta con la sesión real.
+///
+/// - `run_round` manda una ronda y devuelve su informe; un
+///   Err corta las rondas (transporte u otro: el llamador
+///   decide con `transport_failed` si reabre el puerto).
+/// - `check_adb` se llama tras cada ronda completada; si
+///   devuelve true, las rondas paran ahí.
+/// - `pause` es la pausa entre rondas (no tras la última).
+/// - `on_round` se llama antes de cada ronda con su número
+///   (1..=max_rounds): el llamador imprime el progreso.
+/// - `max_rounds` nunca pasa de `MAX_ENABLE_ADB_ROUNDS`.
+fn run_enable_adb_rounds(
+    run_round: &mut dyn FnMut() -> Result<EnableAdbReport, ChannelError>,
+    check_adb: &mut dyn FnMut() -> bool,
+    pause: Duration,
+    max_rounds: u8,
+    on_round: &mut dyn FnMut(u8),
+) -> EnableAdbRoundsReport {
+    let max_rounds = max_rounds.min(MAX_ENABLE_ADB_ROUNDS);
+    let mut report = EnableAdbRoundsReport {
+        rounds: Vec::new(),
+        rounds_done: 0,
+        adb_appeared: false,
+        transport_failed: false,
+        error: None,
+    };
+    for round in 1..=max_rounds {
+        on_round(round);
+        match run_round() {
+            Ok(round_report) => {
+                report.rounds.push(round_report);
+                report.rounds_done += 1;
+                if check_adb() {
+                    report.adb_appeared = true;
+                    break;
+                }
+            }
+            Err(error) => {
+                // Fallo de transporte (puerto cerrado,
+                // desconexión): se para y se devuelve lo hecho
+                // hasta ahí; el llamador decide si reabre el
+                // puerto y sigue. Cualquier otro error también
+                // para (no tiene sentido seguir mandando), pero
+                // no se marca como transporte.
+                report.transport_failed = matches!(
+                    error,
+                    ChannelError::Usb(_) | ChannelError::Transfer(_)
+                );
+                report.error = Some(error.to_string());
+                break;
+            }
+        }
+        if round < max_rounds && !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+    }
+    report
 }
 
 /// Sesión AT sobre el puerto módem de un Samsung. El puerto se
@@ -581,6 +706,57 @@ impl FrpAtSession {
         }
         Ok(EnableAdbReport { results })
     }
+
+    /// Modo rápido: repite la secuencia que activa ADB hasta
+    /// que aparece el ADB (`check_adb` devuelve true tras una
+    /// ronda) o hasta el tope `MAX_ENABLE_ADB_ROUNDS` (15).
+    /// Como el "rapid mode" del log de SamFw: manda la
+    /// secuencia una y otra vez sin comprobar el modo de
+    /// prueba entre rondas (el sondeo previo lo exige igual
+    /// `enable_adb()` en la primera ronda), y para en cuanto
+    /// aparece el ADB. `pause` es la pausa entre rondas. Si
+    /// una ronda falla por transporte, se para y se devuelve
+    /// lo hecho hasta ahí con `transport_failed = true`: el
+    /// llamador puede reabrir el puerto y seguir con las
+    /// rondas restantes (ver `enable_adb_repeated_up_to`);
+    /// esta API nunca reintenta dentro en bucle infinito.
+    pub fn enable_adb_repeated(
+        &mut self,
+        check_adb: &mut dyn FnMut() -> bool,
+        pause: Duration,
+    ) -> EnableAdbRoundsReport {
+        let mut no_progress = |_round: u8| {};
+        self.enable_adb_repeated_up_to(
+            MAX_ENABLE_ADB_ROUNDS,
+            check_adb,
+            pause,
+            &mut no_progress,
+        )
+    }
+
+    /// Como `enable_adb_repeated`, pero con tope propio
+    /// (`max_rounds`, nunca más de `MAX_ENABLE_ADB_ROUNDS`) y
+    /// un aviso antes de cada ronda (`on_round` recibe el
+    /// número de ronda dentro de esta llamada, 1..=max_rounds).
+    /// Es la variante para reanudar tras reabrir el puerto:
+    /// el llamador pasa las rondas que quedan y suma el
+    /// desplazamiento al número que imprime.
+    pub fn enable_adb_repeated_up_to(
+        &mut self,
+        max_rounds: u8,
+        check_adb: &mut dyn FnMut() -> bool,
+        pause: Duration,
+        on_round: &mut dyn FnMut(u8),
+    ) -> EnableAdbRoundsReport {
+        run_enable_adb_rounds(
+            &mut || self.enable_adb(),
+            check_adb,
+            pause,
+            max_rounds,
+            on_round,
+        )
+    }
+
 }
 
 /// Resultado de un paso del bypass manual por ADB.
@@ -935,4 +1111,113 @@ mod tests {
         assert!(!report.all_succeeded());
         assert_eq!(report.failed().len(), 1);
     }
+
+    // Modo rápido (run_enable_adb_rounds, sin hardware): la
+    // ronda y el check_adb son falsos; la pausa es cero para
+    // que los tests no duerman.
+    fn ok_round() -> EnableAdbReport {
+        EnableAdbReport { results: Vec::new() }
+    }
+
+    #[test]
+    fn rapid_mode_cap_is_15() {
+        assert_eq!(MAX_ENABLE_ADB_ROUNDS, 15);
+    }
+
+    #[test]
+    fn rapid_rounds_stop_when_adb_appears() {
+        use std::cell::Cell;
+        let calls = Cell::new(0usize);
+        let mut run_round = || {
+            calls.set(calls.get() + 1);
+            Ok(ok_round())
+        };
+        // El ADB "aparece" tras la tercera ronda.
+        let mut check_adb = || calls.get() >= 3;
+        let mut seen_rounds = Vec::new();
+        let mut on_round = |round: u8| seen_rounds.push(round);
+        let report = run_enable_adb_rounds(
+            &mut run_round,
+            &mut check_adb,
+            Duration::from_millis(0),
+            MAX_ENABLE_ADB_ROUNDS,
+            &mut on_round,
+        );
+        assert_eq!(report.rounds_done, 3);
+        assert_eq!(report.rounds.len(), 3);
+        assert!(report.adb_appeared);
+        assert!(!report.transport_failed);
+        assert_eq!(seen_rounds, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn rapid_rounds_stop_at_cap_when_adb_never_appears() {
+        let mut run_round = || Ok(ok_round());
+        let mut check_adb = || false;
+        let mut no_progress = |_round: u8| {};
+        let report = run_enable_adb_rounds(
+            &mut run_round,
+            &mut check_adb,
+            Duration::from_millis(0),
+            MAX_ENABLE_ADB_ROUNDS,
+            &mut no_progress,
+        );
+        // El tope se respeta: nunca más de 15 rondas.
+        assert_eq!(report.rounds_done, MAX_ENABLE_ADB_ROUNDS as usize);
+        assert_eq!(report.rounds.len(), MAX_ENABLE_ADB_ROUNDS as usize);
+        assert!(!report.adb_appeared);
+        assert!(!report.transport_failed);
+        assert!(report.error.is_none());
+    }
+
+    #[test]
+    fn rapid_rounds_stop_on_transport_failure() {
+        use std::cell::Cell;
+        let calls = Cell::new(0usize);
+        let mut run_round = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                Err(ChannelError::Usb("Access is denied".to_string()))
+            } else {
+                Ok(ok_round())
+            }
+        };
+        let mut check_adb = || false;
+        let mut no_progress = |_round: u8| {};
+        let report = run_enable_adb_rounds(
+            &mut run_round,
+            &mut check_adb,
+            Duration::from_millis(0),
+            MAX_ENABLE_ADB_ROUNDS,
+            &mut no_progress,
+        );
+        // Se devuelve lo hecho hasta ahí (1 ronda) y el
+        // llamador decide si reabre el puerto; no se sigue.
+        assert_eq!(report.rounds_done, 1);
+        assert!(!report.adb_appeared);
+        assert!(report.transport_failed);
+        assert!(report.error.is_some());
+    }
+
+    #[test]
+    fn rapid_rounds_stop_on_non_transport_error_without_transport_flag() {
+        let mut run_round = || {
+            Err(ChannelError::Protocol(
+                "run probe_test_mode() first".to_string(),
+            ))
+        };
+        let mut check_adb = || false;
+        let mut no_progress = |_round: u8| {};
+        let report = run_enable_adb_rounds(
+            &mut run_round,
+            &mut check_adb,
+            Duration::from_millis(0),
+            MAX_ENABLE_ADB_ROUNDS,
+            &mut no_progress,
+        );
+        assert_eq!(report.rounds_done, 0);
+        assert!(!report.transport_failed);
+        assert!(report.error.is_some());
+    }
+
 }

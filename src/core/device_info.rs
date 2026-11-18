@@ -10,6 +10,11 @@
 //! - Fastboot (`FastbootConnection::get_var`, un getvar por variable).
 //! - MTP (campo `MtpSession.device_info`, ya leído al abrir la
 //!   sesión; aquí no se manda nada nuevo).
+//! - Samsung en modo MTP (`read_samsung_mtp_info`): el módem AT
+//!   primero (`FrpAtSession::open` + `read_at_info`) y fusión
+//!   con lo básico de MTP GetDeviceInfo; si no hay módem o está
+//!   ocupado, aviso y solo MTP. El listado MTP de archivos no
+//!   pasa por aquí: eso sigue siendo solo MTP.
 //! - Download/Odin (`OdinSession::dump_pit` + `device_model_code`;
 //!   Download no tiene una consulta de info como getvar, así que
 //!   el PIT es lo más parecido a un inventario del equipo).
@@ -41,7 +46,10 @@
 //! - La shell de ADB es v1: no devuelve código de salida. Una
 //!   respuesta vacía de `getprop` es un aviso, no un fallo.
 //! - El IMEI solo sale por AT (AT+CGSN). Por ADB no hay forma
-//!   fiable de leerlo sin permisos de telefonía.
+//!   fiable de leerlo sin permisos de telefonía. Y aun por AT
+//!   puede no contestar: en un SM-A505G real el módem contestó
+//!   AT+CGMI/CGMM/CGMR pero no AT+CGSN; en ese caso el IMEI
+//!   queda en None con su aviso y el resto se lee igual.
 //! - En EDL, el chip id (`SaharaSession::chip_id`) necesita el
 //!   modo comando de Sahara y queda fuera de este lector: el HELLO
 //!   no lo anuncia.
@@ -470,6 +478,90 @@ pub fn read_mtp_info(session: &MtpSession) -> Result<DeviceInfo, ChannelError> {
     Ok(info)
 }
 
+/// Fusiona dos lecturas del mismo equipo: `primary` manda en
+/// cada campo y `fallback` rellena lo que `primary` no trajo.
+/// Los detalles de `extra` se juntan (primero los de `primary`;
+/// si una clave ya existe, la de `fallback` no se duplica) y los
+/// avisos se concatenan en el mismo orden. El `mode` lo decide
+/// el llamador: esta fusión no lo toca.
+///
+/// Función pura (sin hardware) para poder probarla sin equipo:
+/// el caso real es AT (primary) + MTP (fallback) en un Samsung
+/// en modo normal.
+pub fn merge_device_info(primary: DeviceInfo, fallback: DeviceInfo) -> DeviceInfo {
+    let mut merged = DeviceInfo::new(fallback.mode);
+    merged.manufacturer = primary.manufacturer.or(fallback.manufacturer);
+    merged.model = primary.model.or(fallback.model);
+    merged.serial = primary.serial.or(fallback.serial);
+    merged.imei = primary.imei.or(fallback.imei);
+    merged.android_version = primary.android_version.or(fallback.android_version);
+    merged.sdk = primary.sdk.or(fallback.sdk);
+    merged.bootloader_version = primary
+        .bootloader_version
+        .or(fallback.bootloader_version);
+    merged.baseband_version = primary.baseband_version.or(fallback.baseband_version);
+    merged.hw_code = primary.hw_code.or(fallback.hw_code);
+    merged.chip = primary.chip.or(fallback.chip);
+    merged.extra = primary.extra;
+    for (key, value) in fallback.extra {
+        if !merged.extra.iter().any(|(name, _)| name == &key) {
+            merged.extra.push((key, value));
+        }
+    }
+    merged.warnings = primary.warnings;
+    merged.warnings.extend(fallback.warnings);
+    merged
+}
+
+/// Información de un Samsung en modo MTP/normal: intenta
+/// PRIMERO el puerto módem AT y fusiona con lo básico de MTP.
+///
+/// El GetDeviceInfo de MTP (0x1001) ya se leyó al abrir la
+/// sesión, así que no manda nada nuevo por MTP; lo que se
+/// intenta primero es el módem, porque es la única fuente del
+/// IMEI y de la revisión de firmware. La fusión da prioridad
+/// al AT en cada campo y MTP rellena lo que el AT no trajo
+/// (sobre todo el número de serie, que AT no da).
+///
+/// Retroceso sin romper nada: si no hay puerto módem, si hay
+/// varios y no se puede elegir solo, o si está ocupado (otro
+/// programa lo tiene abierto, p. ej. SamFw), queda un aviso y
+/// se devuelve solo la información MTP. Si el módem abre pero
+/// la lectura AT falla entera, lo mismo: aviso y solo MTP.
+/// Cada comando AT que falla por separado ya deja su propio
+/// aviso dentro de `read_at_info` (p. ej. AT+CGSN sin
+/// respuesta: IMEI en None, resto intacto).
+///
+/// No toca el listado MTP de archivos ni el flujo FRP AT: solo
+/// abre el puerto, lee cuatro comandos de información y lo
+/// cierra al soltar la sesión.
+pub fn read_samsung_mtp_info(session: &MtpSession) -> Result<DeviceInfo, ChannelError> {
+    let mut mtp_info = read_mtp_info(session)?;
+    match FrpAtSession::open() {
+        Ok(mut at_session) => match read_at_info(&mut at_session) {
+            Ok(at_info) => {
+                let mut merged = merge_device_info(at_info, mtp_info);
+                // El equipo está en modo MTP: el AT solo enriquece
+                // la lectura, no cambia el modo que se muestra.
+                merged.mode = DeviceMode::Mtp;
+                Ok(merged)
+            }
+            Err(error) => {
+                mtp_info.warnings.push(format!(
+                    "modem AT info failed ({error}); MTP info only"
+                ));
+                Ok(mtp_info)
+            }
+        },
+        Err(error) => {
+            mtp_info.warnings.push(format!(
+                "Samsung modem port not available ({error}); MTP info only"
+            ));
+            Ok(mtp_info)
+        }
+    }
+}
+
 /// Información por Download/Odin: versión del protocolo negociada,
 /// soporte LZ4 y tamaño de paquete (campos de la sesión), código
 /// de modelo si el equipo lo da y resumen del PIT (número de
@@ -742,7 +834,13 @@ fn at_query(
     match session.send(command) {
         Ok(result) => {
             if !result.success {
-                warnings.push(format!("{command} failed: {}", result.reply.trim()));
+                if result.reply.trim().is_empty() {
+                    // El módem no contestó nada (ni OK ni ERROR):
+                    // pasa con AT+CGSN en algunos módems Samsung.
+                    warnings.push(format!("{command} failed: no reply from modem"));
+                } else {
+                    warnings.push(format!("{command} failed: {}", result.reply.trim()));
+                }
                 return None;
             }
             match at_value(&result.reply, command) {
@@ -803,4 +901,133 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
         info.imei = Some(value);
     }
     finish(info, first_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fixture AT: lo que contestó el módem de un SM-A505G real
+    /// salvo el IMEI (AT+CGSN no contestó).
+    fn at_info() -> DeviceInfo {
+        let mut info = DeviceInfo::new(DeviceMode::Serial);
+        info.manufacturer = Some("SAMSUNG".to_string());
+        info.model = Some("SM-A505G".to_string());
+        info.extra
+            .push(("firmware revision".to_string(), "A505GUBS...".to_string()));
+        info.warnings
+            .push("AT+CGSN failed: no reply from modem".to_string());
+        info
+    }
+
+    /// Fixture MTP: lo que da GetDeviceInfo (0x1001) del mismo
+    /// equipo.
+    fn mtp_info() -> DeviceInfo {
+        let mut info = DeviceInfo::new(DeviceMode::Mtp);
+        info.manufacturer = Some("SAMSUNG".to_string());
+        info.model = Some("SM-A505G".to_string());
+        info.serial = Some("R28M326Z4AB".to_string());
+        info.extra
+            .push(("device version".to_string(), "9".to_string()));
+        info.extra
+            .push(("mtp version".to_string(), "1.00".to_string()));
+        info
+    }
+
+    #[test]
+    fn merge_prefers_at_and_fills_gaps_from_mtp() {
+        let merged = merge_device_info(at_info(), mtp_info());
+        // El AT manda en fabricante y modelo; el IMEI solo lo
+        // tiene el AT; la serie solo la tiene MTP.
+        assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
+        assert_eq!(merged.model.as_deref(), Some("SM-A505G"));
+        assert_eq!(merged.serial.as_deref(), Some("R28M326Z4AB"));
+        assert_eq!(merged.imei, None);
+        // El modo es el del fallback (MTP): el llamador lo fija.
+        assert_eq!(merged.mode, DeviceMode::Mtp);
+        // Extras: primero los del AT, luego los de MTP.
+        let keys: Vec<&str> = merged
+            .extra
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, ["firmware revision", "device version", "mtp version"]);
+        // El aviso del AT+CGSN que no contestó sigue presente.
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("AT+CGSN")),
+            "warnings: {:?}",
+            merged.warnings
+        );
+    }
+
+    #[test]
+    fn merge_with_empty_primary_keeps_fallback() {
+        // El módem no contestó nada: el AT trae solo avisos.
+        let mut at = DeviceInfo::new(DeviceMode::Serial);
+        at.warnings
+            .push("AT+CGMI failed: no reply from modem".to_string());
+        let merged = merge_device_info(at, mtp_info());
+        assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
+        assert_eq!(merged.model.as_deref(), Some("SM-A505G"));
+        assert_eq!(merged.serial.as_deref(), Some("R28M326Z4AB"));
+        assert_eq!(merged.imei, None);
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("AT+CGMI")),
+            "warnings: {:?}",
+            merged.warnings
+        );
+    }
+
+    #[test]
+    fn merge_does_not_duplicate_extra_keys() {
+        let mut at = at_info();
+        at.extra
+            .push(("device version".to_string(), "from AT".to_string()));
+        let merged = merge_device_info(at, mtp_info());
+        let versions: Vec<&(String, String)> = merged
+            .extra
+            .iter()
+            .filter(|(key, _)| key == "device version")
+            .collect();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].1, "from AT");
+    }
+
+    #[test]
+    fn merge_keeps_imei_when_at_answers_it() {
+        let mut at = at_info();
+        at.imei = Some("354462102486010".to_string());
+        at.warnings.clear();
+        let merged = merge_device_info(at, mtp_info());
+        assert_eq!(merged.imei.as_deref(), Some("354462102486010"));
+        assert!(merged.warnings.is_empty());
+    }
+
+    #[test]
+    fn at_value_parses_plain_and_prefixed_lines() {
+        assert_eq!(
+            at_value("AT+CGMI\r\nSAMSUNG\r\nOK\r\n", "AT+CGMI").as_deref(),
+            Some("SAMSUNG")
+        );
+        assert_eq!(
+            at_value("AT+CGSN\r\n+CGSN: 354462102486010\r\nOK\r\n", "AT+CGSN").as_deref(),
+            Some("354462102486010")
+        );
+    }
+
+    #[test]
+    fn at_value_returns_none_without_a_value() {
+        // Solo eco y OK: el comando no trajo valor.
+        assert_eq!(at_value("AT+CGSN\r\nOK\r\n", "AT+CGSN"), None);
+        // Sin respuesta: tampoco hay valor.
+        assert_eq!(at_value("", "AT+CGSN"), None);
+        // ERROR: tampoco.
+        assert_eq!(at_value("AT+CGSN\r\nERROR\r\n", "AT+CGSN"), None);
+    }
 }

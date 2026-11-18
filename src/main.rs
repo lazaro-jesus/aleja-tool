@@ -31,6 +31,7 @@ mod fastboot;
 mod gui;
 mod mtk;
 mod menu;
+mod navigation;
 mod qualcomm;
 mod samsung;
 mod spreadtrum;
@@ -42,7 +43,7 @@ use std::time::Duration;
 use adb::{AdbAuthOptions, AdbConnection, AdbEvent, find_adb_devices, probe_adb_device, spawn_adb_watcher};
 use adb::auth::AdbKey;
 use adb::sync::SyncClient;
-use core::device_info::{read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtp_info, read_mtk_info, read_odin_info, read_spd_info};
+use core::device_info::{read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info, read_samsung_mtp_info, read_spd_info};
 use core::gpt::parse_gpt;
 use core::usb_monitor::{DeviceMode, UsbDevice, UsbEvent, find_device_info, format_table, list_devices, spawn_usb_watcher};
 use fastboot::{FastbootConnection, FastbootEvent, find_fastboot_devices, probe_fastboot_device, spawn_fastboot_watcher};
@@ -364,7 +365,10 @@ fn probe_mtp(device: &UsbDevice) {
                 }
                 Err(error) => println!("    MTP storages failed: {error}"),
             }
-            match read_mtp_info(&session) {
+            // Como menu.rs y el panel Info: Samsung en MTP,
+            // módem AT primero y fusión con MTP; sin módem,
+            // aviso y solo MTP. El listado de arriba es aparte.
+            match read_samsung_mtp_info(&session) {
                 Ok(info) => println!("    device info:\n{}", info.display()),
                 Err(error) => println!("    device info failed: {error}"),
             }

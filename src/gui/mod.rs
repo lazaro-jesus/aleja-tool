@@ -26,6 +26,9 @@
 //                      escritura con sus guardas).
 //   panels_frp.rs      (workers B/C) FRP por AT, FRP 14/15 y
 //                      vigilancia.
+//   panels_xiaomi.rs   (este lote) Xiaomi: estado del
+//                      bootloader, anti-rollback y entrada a
+//                      EDL (reusa fastboot/ y adb/).
 //
 // Dependencia (Cargo.toml): eframe 0.37.0 con
 // default-features = false y features ["glow",
@@ -46,5 +49,6 @@ pub mod panels_mtk;
 pub mod panels_mtk_seccfg;
 pub mod panels_samsung;
 pub mod panels_spd;
+pub mod panels_xiaomi;
 
 pub use app::run_gui;

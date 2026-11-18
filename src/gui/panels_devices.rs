@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::core::device_info::{
-    read_adb_info, read_edl_info, read_fastboot_info, read_mtp_info, read_mtk_info,
-    read_odin_info, read_spd_info,
+    read_adb_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
+    read_samsung_mtp_info, read_spd_info,
 };
 use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
 use crate::fastboot::FastbootConnection;
@@ -295,7 +295,9 @@ fn read_device_info_job(
         },
         DeviceMode::Mtp => match MtpSession::open_by_id(device.id, 1) {
             Ok(mut session) => {
-                match read_mtp_info(&session) {
+                // Como menu.rs: Samsung en MTP, módem AT primero
+                // y fusión con MTP; sin módem, aviso y solo MTP.
+                match read_samsung_mtp_info(&session) {
                     Ok(info) => send_block(tx, &info.display()),
                     Err(error) => {
                         send_line(tx, &format!("No se pudo leer la información: {error}"))

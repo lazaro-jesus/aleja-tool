@@ -1,11 +1,15 @@
 // Menú interactivo de consola (CMD) para la herramienta de
 // desbloqueo y gestión de móviles.
 //
-// Selección con flechas y Enter (dialoguer 0.12.0); Esc cancela
-// y vuelve al menú. Solo pregunta, elige y despacha: toda la
-// lógica de cada operación vive en los módulos (adb/, adb/sync.rs,
-// fastboot/, samsung/, qualcomm/, spreadtrum/, mtk/, xiaomi/,
-// mtk/da/, core/device_info.rs),
+// Selección con flechas y Enter (dialoguer 0.12.0), en DOS
+// NIVELES: el menú principal lista las secciones de
+// navigation.rs (General, ADB/Fastboot, Samsung, Qualcomm
+// EDL, Spreadtrum, MTK, Xiaomi); elegir una abre un submenú
+// con sus acciones + "Volver". Esc en el principal sale; Esc
+// en un submenú vuelve al principal. Solo pregunta, elige y
+// despacha: toda la lógica de cada operación vive en los
+// módulos (adb/, adb/sync.rs, fastboot/, samsung/, qualcomm/,
+// spreadtrum/, mtk/, xiaomi/, mtk/da/, core/device_info.rs),
 // así la futura interfaz gráfica puede llamar a las mismas
 // funciones. Ninguna operación cierra el programa: si algo falla
 // se imprime el error y se vuelve al menú. Sin unwrap/expect/
@@ -21,12 +25,13 @@ use crate::adb::sync::SyncClient;
 use crate::adb::sync2::SyncClientV2;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::device_info::{
-    read_adb_info, read_edl_info, read_fastboot_info, read_mtp_info, read_mtk_info,
-    read_odin_info, read_spd_info,
+    read_adb_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
+    read_samsung_mtp_info, read_spd_info,
 };
 use crate::fastboot::FastbootConnection;
 use crate::mtk::BromSerialSession;
 use crate::mtk::BromSession;
+use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{MTP_PARENT_ROOT, MtpSession, OdinSession};
 use crate::samsung::{
@@ -34,15 +39,20 @@ use crate::samsung::{
 };
 use crate::spreadtrum::SpdSession;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, format_table, list_devices};
+use crate::xiaomi::{
+    anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb,
+    enter_edl_via_fastboot, is_xiaomi_device,
+};
 
 /// Bucle principal del menú. `key` es la clave RSA del host para
 /// ADB (None si no se pudo cargar ni generar: las operaciones ADB
 /// se intentan sin autenticar y el equipo puede rechazarlas).
 pub fn run(key: Option<&AdbKey>) {
-    // El dry-run se activa desde el menú y se pasa a las
-    // operaciones de escritura que lo soportan (hoy, el flasheo
-    // Odin): con dry-run, la operación valida y anota el plan
-    // sin escribir nada en el equipo. Nace desactivado.
+    // El dry-run se activa desde el menú principal y se pasa
+    // a las operaciones de escritura que lo soportan (hoy, el
+    // flasheo Odin y el borrado Spreadtrum): con dry-run, la
+    // operación valida y anota el plan sin escribir nada en
+    // el equipo. Nace desactivado.
     let mut dry_run = false;
     // Intentos FRP 14/15 de hoy (máximo 3 por equipo y día,
     // práctica del PRD de frp-freedom): vive en el bucle del
@@ -51,35 +61,22 @@ pub fn run(key: Option<&AdbKey>) {
     loop {
         println!();
         println!("================ ALEJA Tool ================");
-        let items: Vec<String> = vec![
-            "Listar dispositivos USB conectados".to_string(),
-            "Información del equipo".to_string(),
-            "ADB: ejecutar un comando shell".to_string(),
-            "ADB: shell v2 (con exit code)".to_string(),
-            "ADB: listar /sdcard (sync)".to_string(),
-            "Fastboot: getvar".to_string(),
-            "MTP: listar almacenamientos y raíz".to_string(),
-            "Download/Odin: volcar el PIT".to_string(),
-            "Download/Odin: flashear .lz4".to_string(),
-            "EDL: handshake Sahara".to_string(),
-            "Spreadtrum: pedir versión".to_string(),
-            "Spreadtrum: listar particiones".to_string(),
-            "Spreadtrum: borrar zona flash".to_string(),
-            "MTK: handshake BROM + chip info + ME ID".to_string(),
-            "MTK: handshake BROM por puerto serie COM".to_string(),
-            "MTK: subir DA y leer flash info".to_string(),
-            "FRP Samsung por AT".to_string(),
-            "FRP Samsung TalkBack/Chrome (Android 14/15)".to_string(),
-            format!(
-                "Modo dry-run: {}",
-                if dry_run { "ACTIVADO" } else { "desactivado" }
-            ),
-            "Vigilar conexiones (modo automático)".to_string(),
-            "Abrir interfaz gráfica (GUI)".to_string(),
-            "Salir".to_string(),
-        ];
+        // Menú principal: las secciones, el toggle de dry-run
+        // (global, no de ninguna sección), la GUI y Salir.
+        let mut items: Vec<String> = Section::ALL
+            .iter()
+            .map(|section| {
+                format!("{} ({} acciones)", section.label(), section.console_items().len())
+            })
+            .collect();
+        items.push(format!(
+            "Modo dry-run: {}",
+            if dry_run { "ACTIVADO" } else { "desactivado" }
+        ));
+        items.push("Abrir interfaz gráfica (GUI)".to_string());
+        items.push("Salir".to_string());
         let selection = Select::new()
-            .with_prompt("Elige una opción (flechas + Enter, Esc para salir)")
+            .with_prompt("Elige una sección (flechas + Enter, Esc para salir)")
             .items(&items)
             .default(0)
             .interact_opt();
@@ -97,49 +94,129 @@ pub fn run(key: Option<&AdbKey>) {
                 return;
             }
         };
-        match index {
-            0 => list_usb_devices(),
-            1 => show_device_info(key),
-            2 => adb_shell(key),
-            3 => adb_shell_v2(key),
-            4 => adb_list_sdcard(key),
-            5 => fastboot_getvar(),
-            6 => mtp_list_root(),
-            7 => odin_dump_pit(),
-            8 => odin_flash_lz4(dry_run),
-            9 => edl_sahara_hello(),
-            10 => spd_version(),
-            11 => spd_partitions(),
-            12 => spd_erase(dry_run),
-            13 => mtk_brom_info(),
-            14 => mtk_brom_serial_info(),
-            15 => mtk_da_flash_info(),
-            16 => crate::probe_samsung_frp(key),
-            17 => frp14_guide(key, &mut frp14_attempts),
-            18 => {
-                dry_run = !dry_run;
-                println!(
-                    "Modo dry-run {}.",
-                    if dry_run {
-                        "ACTIVADO: las operaciones de escritura validan y anotan el plan sin tocar el equipo"
-                    } else {
-                        "desactivado: las operaciones de escritura escriben de verdad"
-                    }
-                );
+        let section_count = Section::ALL.len();
+        if index < section_count {
+            // Submenú de la sección; al volver se sigue en el
+            // principal, y solo se sale si no hay terminal.
+            if run_section(Section::ALL[index], key, &mut dry_run, &mut frp14_attempts) {
+                println!("Sin terminal interactiva, saliendo.");
+                return;
             }
-            // El modo automático no vuelve: vigila hasta Ctrl+C.
-            19 => crate::watch_mode(key),
+        } else if index == section_count {
+            dry_run = !dry_run;
+            println!(
+                "Modo dry-run {}.",
+                if dry_run {
+                    "ACTIVADO: las operaciones de escritura validan y anotan el plan sin tocar el equipo"
+                } else {
+                    "desactivado: las operaciones de escritura escriben de verdad"
+                }
+            );
+        } else if index == section_count + 1 {
             // La GUI vuelve al menú al cerrar su ventana; la
             // clave ADB no se pasa: la GUI solo recibe su ruta
             // (AdbKey::default_path) y cada trabajo la carga
             // dentro de su hilo.
-            20 => crate::gui::run_gui(AdbKey::default_path()),
-            _ => {
-                println!("Adiós.");
-                return;
-            }
+            crate::gui::run_gui(AdbKey::default_path());
+        } else {
+            println!("Adiós.");
+            return;
         }
     }
+}
+
+/// Lo que devuelve un submenú de sección: false = volver al
+/// menú principal, true = salir del programa (sin terminal
+/// interactiva: no tiene sentido volver a preguntar).
+fn run_section(
+    section: Section,
+    key: Option<&AdbKey>,
+    dry_run: &mut bool,
+    frp14_attempts: &mut Frp14AttemptLog,
+) -> bool {
+    loop {
+        println!();
+        println!("--- {} ---", section.label());
+        let mut items: Vec<String> = section
+            .console_items()
+            .iter()
+            .map(|item| item.to_string())
+            .collect();
+        items.push("Volver al menú principal".to_string());
+        let selection = Select::new()
+            .with_prompt("Elige una acción (flechas + Enter, Esc para volver)")
+            .items(&items)
+            .default(0)
+            .interact_opt();
+        let index = match selection {
+            Ok(Some(index)) => index,
+            // Esc: volver al menú principal.
+            Ok(None) => return false,
+            // Sin terminal interactiva (o Ctrl+C): salir.
+            Err(_) => return true,
+        };
+        if index == items.len() - 1 {
+            return false;
+        }
+        run_section_action(section, index, key, *dry_run, frp14_attempts);
+    }
+}
+
+/// Despacha una acción de un submenú por (sección, índice):
+/// el índice es la posición en Section::console_items(). Tras
+/// la acción se vuelve al submenú (salvo Vigilar, que no
+/// vuelve nunca: vigila hasta Ctrl+C).
+fn run_section_action(
+    section: Section,
+    index: usize,
+    key: Option<&AdbKey>,
+    dry_run: bool,
+    frp14_attempts: &mut Frp14AttemptLog,
+) {
+    match (section, index) {
+        (Section::General, 0) => list_usb_devices(),
+        (Section::General, 1) => show_device_info(key),
+        // El modo automático no vuelve: vigila hasta Ctrl+C.
+        (Section::General, 2) => crate::watch_mode(key),
+        (Section::AdbFastboot, 0) => adb_shell(key),
+        (Section::AdbFastboot, 1) => adb_shell_v2(key),
+        (Section::AdbFastboot, 2) => adb_list_sdcard(key),
+        (Section::AdbFastboot, 3) => fastboot_getvar(),
+        (Section::Samsung, 0) => mtp_list_root(),
+        (Section::Samsung, 1) => odin_dump_pit(),
+        (Section::Samsung, 2) => odin_flash_lz4(dry_run),
+        (Section::Samsung, 3) => crate::probe_samsung_frp(key),
+        (Section::Samsung, 4) => frp14_guide(key, frp14_attempts),
+        (Section::QualcommEdl, 0) => edl_sahara_hello(),
+        (Section::Spreadtrum, 0) => spd_version(),
+        (Section::Spreadtrum, 1) => spd_partitions(),
+        (Section::Spreadtrum, 2) => spd_erase(dry_run),
+        (Section::Mtk, 0) => mtk_brom_info(),
+        (Section::Mtk, 1) => mtk_brom_serial_info(),
+        (Section::Mtk, 2) => mtk_da_flash_info(),
+        (Section::Xiaomi, 0) => xiaomi_device_info_action(),
+        (Section::Xiaomi, 1) => xiaomi_anti_action(),
+        (Section::Xiaomi, 2) => xiaomi_enter_edl_action(key),
+        // Índice fuera de rango: no debería pasar (el submenú
+        // solo ofrece los índices de console_items), pero si
+        // pasa, se ignora en vez de cerrar el programa.
+        _ => println!("Acción no válida."),
+    }
+}
+
+/// Elige un Xiaomi en el modo dado (VID 0x2717). Si no hay
+/// ningún Xiaomi en ese modo, lo dice y devuelve None (los
+/// comandos de xiaomi/ solo tienen sentido en un Xiaomi).
+fn pick_xiaomi_device(mode: DeviceMode) -> Option<UsbDevice> {
+    let devices: Vec<UsbDevice> = list_devices()
+        .into_iter()
+        .filter(|device| device.mode == mode && is_xiaomi_device(device.vendor_id))
+        .collect();
+    if devices.is_empty() {
+        println!("No hay ningún Xiaomi (VID 0x2717) en modo {}.", mode.label());
+        return None;
+    }
+    pick_device(&devices)
 }
 
 /// Pregunta un texto y devuelve la respuesta recortada. Si se
@@ -272,7 +349,10 @@ fn show_device_info(key: Option<&AdbKey>) {
         },
         DeviceMode::Mtp => match MtpSession::open_by_id(device.id, 1) {
             Ok(mut session) => {
-                match read_mtp_info(&session) {
+                // Samsung en MTP: módem AT primero y fusión con
+                // MTP (read_samsung_mtp_info); sin módem, aviso
+                // y solo MTP. El listado de archivos sigue aparte.
+                match read_samsung_mtp_info(&session) {
                     Ok(info) => println!("{}", info.display()),
                     Err(error) => println!("No se pudo leer la información: {error}"),
                 }
@@ -379,7 +459,7 @@ fn adb_shell_v2(key: Option<&AdbKey>) {
         }
     };
     if !connection.has_feature("shell_v2") {
-        println!("El equipo no anuncia shell_v2; usa la shell v1 (opción 2).");
+        println!("El equipo no anuncia shell_v2; usa la shell v1 (sección ADB/Fastboot).");
         return;
     }
     let command = ask("Comando shell v2: ");
@@ -1049,4 +1129,110 @@ fn mtk_da_flash_info() {
         }
     };
     crate::probe_da(session, hw_code, &path);
+}
+
+/// Xiaomi: estado del bootloader con `fastboot oem
+/// device-info` (solo lectura: bloqueado/desbloqueado,
+/// critical y charger screen). El equipo tiene que estar en
+/// Fastboot y ser un Xiaomi (VID 0x2717).
+fn xiaomi_device_info_action() {
+    let Some(device) = pick_xiaomi_device(DeviceMode::Fastboot) else {
+        return;
+    };
+    let mut connection = match FastbootConnection::open_by_id(device.id) {
+        Ok(connection) => connection,
+        Err(error) => {
+            println!("No se pudo conectar por Fastboot: {error}");
+            return;
+        }
+    };
+    match xiaomi_device_info(&mut connection) {
+        Ok(info) => println!("{}", info.display()),
+        Err(error) => println!("No se pudo leer el estado del bootloader: {error}"),
+    }
+}
+
+/// Xiaomi: nivel de anti-rollback con `fastboot getvar anti`
+/// (solo lectura). Sin dato si el bootloader contesta pero el
+/// valor no parsea; error si no conoce la variable.
+fn xiaomi_anti_action() {
+    let Some(device) = pick_xiaomi_device(DeviceMode::Fastboot) else {
+        return;
+    };
+    let mut connection = match FastbootConnection::open_by_id(device.id) {
+        Ok(connection) => connection,
+        Err(error) => {
+            println!("No se pudo conectar por Fastboot: {error}");
+            return;
+        }
+    };
+    match anti_rollback(&mut connection) {
+        Ok(Some(level)) => println!("Xiaomi anti-rollback: {level}"),
+        Ok(None) => println!("Xiaomi anti-rollback: sin dato (el bootloader no devolvió un número)"),
+        Err(error) => println!("No se pudo leer el anti-rollback: {error}"),
+    }
+}
+
+/// Xiaomi: entrar a EDL (Qualcomm 9008). Pregunta la vía: por
+/// ADB (`reboot edl`, equipo arrancado y con ADB autorizado)
+/// o por Fastboot (`oem edl`, equipo en Fastboot; con el
+/// bootloader bloqueado el comando puede estar deshabilitado
+/// y devuelve FAIL). Una vez en EDL, el que habla es la
+/// sección Qualcomm (EDL) con Sahara + Firehose. No hay
+/// desbloqueo de bootloader aquí: eso exige cuenta Mi y es
+/// decisión del servidor de Xiaomi (ver xiaomi/mod.rs).
+fn xiaomi_enter_edl_action(key: Option<&AdbKey>) {
+    let options = [
+        "Por ADB (adb reboot edl)",
+        "Por Fastboot (fastboot oem edl)",
+        "Cancelar",
+    ];
+    let selection = Select::new()
+        .with_prompt("¿Por qué vía entras a EDL? (Esc para cancelar)")
+        .items(&options)
+        .default(0)
+        .interact_opt();
+    let choice = match selection {
+        Ok(Some(choice)) => choice,
+        _ => return,
+    };
+    match choice {
+        0 => {
+            let Some(device) = pick_xiaomi_device(DeviceMode::Adb) else {
+                return;
+            };
+            let mut connection = match connect_adb(&device, key) {
+                Ok(connection) => connection,
+                Err(error) => {
+                    println!("No se pudo conectar por ADB: {error}");
+                    return;
+                }
+            };
+            match enter_edl_via_adb(&mut connection) {
+                Ok(()) => println!(
+                    "Orden de reinicio a EDL enviada. Cuando el equipo aparezca como 9008, usa la sección Qualcomm (EDL)."
+                ),
+                Err(error) => println!("No se pudo entrar a EDL por ADB: {error}"),
+            }
+        }
+        1 => {
+            let Some(device) = pick_xiaomi_device(DeviceMode::Fastboot) else {
+                return;
+            };
+            let mut connection = match FastbootConnection::open_by_id(device.id) {
+                Ok(connection) => connection,
+                Err(error) => {
+                    println!("No se pudo conectar por Fastboot: {error}");
+                    return;
+                }
+            };
+            match enter_edl_via_fastboot(&mut connection) {
+                Ok(()) => println!(
+                    "Orden de entrada a EDL enviada. Cuando el equipo aparezca como 9008, usa la sección Qualcomm (EDL)."
+                ),
+                Err(error) => println!("No se pudo entrar a EDL por Fastboot: {error}"),
+            }
+        }
+        _ => println!("Cancelado."),
+    }
 }

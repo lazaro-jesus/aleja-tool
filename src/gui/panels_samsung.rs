@@ -265,13 +265,14 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
 /// DESTRUCTIVO e irreversible: sin dry-run, pide confirmación
 /// en una ventana antes de borrar de verdad. Con dry-run solo
 /// valida y anota el plan (también pasa por la ventana, para
-/// que el aviso se vea siempre). No reinicia el equipo.
+/// que el aviso se vea siempre). Tras un borrado real, el
+/// equipo se reinicia solo al sistema.
 pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Download / Odin: erase userdata");
     ui.label(selected_device_line(app));
     ui.colored_label(
         egui::Color32::LIGHT_RED,
-        "WARNING: this erases ALL user data on the device (factory reset). There is no undo: back up anything important first.",
+        "WARNING: this erases ALL user data on the device (factory reset). There is no undo: back up anything important first. After the erase the phone restarts to the system on its own.",
     );
     if app.dry_run {
         ui.colored_label(
@@ -321,6 +322,8 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label("Back up anything important before erasing.");
             if dry_run {
                 ui.label("DRY-RUN is on: confirming only plans the erase, nothing is erased.");
+            } else {
+                ui.label("After the erase, the phone restarts to the system on its own.");
             }
             ui.horizontal(|ui| {
                 let label = if dry_run {
@@ -355,7 +358,9 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job de borrado de userdata (hilo de trabajo,
 /// nunca UI). Espejo de menu.rs::odin_erase_userdata: abre la
-/// sesión Odin, borra (o anota el plan en dry-run) y cierra.
+/// sesión Odin, borra (o anota el plan en dry-run), cierra la
+/// sesión y reinicia el equipo al sistema si el borrado fue
+/// real. Si el borrado falla, no se reinicia.
 fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool) {
     send_line(
         tx,
@@ -373,19 +378,30 @@ fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is erased.");
     }
-    match session.erase_userdata() {
-        Ok(sectors) => {
+    // El helper ya cierra la sesión tras un borrado real
+    // (antes de reiniciar); en dry-run o si el borrado falla
+    // la sesión sigue abierta y se cierra aquí.
+    let mut session_closed = false;
+    match session.erase_userdata_and_reboot() {
+        Ok(outcome) => {
             if dry_run {
                 send_line(tx, "Dry-run OK (nothing erased):");
                 send_block(tx, &session.dry_run_plan());
             } else {
-                send_line(tx, &format!("Erase OK (device erase sector size: {sectors})."));
-                send_line(tx, "The device is factory reset. Reboot the phone by hand.");
+                session_closed = true;
+                send_line(tx, &format!("Erase OK (device erase sector size: {}).", outcome.sectors));
+                if outcome.reboot_sent {
+                    send_line(tx, "Reboot sent: the phone restarts to the system.");
+                } else {
+                    send_line(tx, "The reboot command could not be sent; the erase already succeeded, reboot the phone by hand.");
+                }
             }
         }
         Err(error) => send_line(tx, &format!("Erase failed: {error}")),
     }
-    let _ = session.end_session();
+    if !session_closed {
+        let _ = session.end_session();
+    }
 }
 
 /// Download/Odin: flashea una partición desde un fichero .lz4,

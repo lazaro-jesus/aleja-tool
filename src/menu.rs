@@ -761,8 +761,9 @@ fn odin_flash_lz4(dry_run: bool) {
 /// (factory reset, 0x64/0x07). DESTRUCTIVO e irreversible:
 /// pide confirmación explícita (por defecto NO) antes de
 /// borrar de verdad; en dry-run solo valida y anota el plan,
-/// sin enviar nada. No reinicia el equipo: tras un borrado
-/// real hay que reiniciarlo a mano.
+/// sin enviar nada. Tras un borrado real el equipo se
+/// reinicia solo al sistema; si el borrado falla, no se
+/// reinicia.
 fn odin_erase_userdata(dry_run: bool) {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
@@ -779,24 +780,36 @@ fn odin_erase_userdata(dry_run: bool) {
     if dry_run {
         clog!("DRY-RUN activado: no se borra nada en el equipo.");
     }
-    clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");
+    clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes. Tras el borrado, el equipo se reinicia solo al sistema.");
     if !crate::ask_yes_no("¿Borrar TODOS los datos de usuario?") {
         clog!("Cancelado.");
         let _ = session.end_session();
         return;
     }
-    match session.erase_userdata() {
-        Ok(sectors) => {
+    // El helper ya cierra la sesión tras un borrado real
+    // (antes de reiniciar); en dry-run o si el borrado falla
+    // la sesión sigue abierta y se cierra aquí.
+    let mut session_closed = false;
+    match session.erase_userdata_and_reboot() {
+        Ok(outcome) => {
             if dry_run {
                 clog!("Dry-run OK (nada borrado):");
                 clog!("{}", session.dry_run_plan());
             } else {
-                clog!("Borrado OK (tamaño de sector de borrado del equipo: {sectors}). El equipo quedó restablecido de fábrica. Reinicia el teléfono a mano.");
+                session_closed = true;
+                clog!("Borrado OK (tamaño de sector de borrado del equipo: {}). El equipo quedó restablecido de fábrica.", outcome.sectors);
+                if outcome.reboot_sent {
+                    clog!("Reinicio enviado: el teléfono arranca al sistema.");
+                } else {
+                    clog!("No se pudo mandar el reinicio; el borrado ya se hizo, reinicia el teléfono a mano.");
+                }
             }
         }
         Err(error) => clog!("Borrado falló: {error}"),
     }
-    let _ = session.end_session();
+    if !session_closed {
+        let _ = session.end_session();
+    }
 }
 
 /// 13. FRP Samsung TalkBack/Chrome (Android 14/15): imprime la

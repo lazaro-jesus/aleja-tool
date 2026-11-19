@@ -838,6 +838,18 @@ pub struct OdinSession {
     dry_run: DryRun,
 }
 
+/// Resultado de erase_userdata_and_reboot(): el tamaño de
+/// sector de borrado y si el reinicio se mandó al sistema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EraseUserdataOutcome {
+    /// Tamaño de sector de borrado que contestó el equipo
+    /// (0 en dry-run, sin tamaño conocido).
+    pub sectors: u32,
+    /// True si se mandó el reinicio al sistema (solo en
+    /// borrado real; en dry-run siempre false).
+    pub reboot_sent: bool,
+}
+
 impl OdinSession {
     /// Tamaño máximo de un slice de flasheo (30 MiB).
     pub const MAX_SLICE_SIZE: usize = ODIN_MAX_SLICE_SIZE;
@@ -1016,10 +1028,11 @@ impl OdinSession {
     /// Activa o desactiva el dry-run. Desactivarlo es la
     /// confirmación explícita del que llama para escribir de
     /// verdad (§13.4, mismo patrón que DaSession/XFlashSession).
-    /// En dry-run, flash(), flash_lz4(), send_pit() y
-    /// erase_userdata() validan todo (límites, tamaños,
-    /// partición destino) y anotan la acción en el plan, sin
-    /// tráfico USB. La sesión nace con dry-run DESACTIVADO.
+    /// En dry-run, flash(), flash_lz4(), send_pit(),
+    /// erase_userdata() y erase_userdata_and_reboot() validan
+    /// todo (límites, tamaños, partición destino) y anotan la
+    /// acción en el plan, sin tráfico USB. La sesión nace con
+    /// dry-run DESACTIVADO.
     ///
     /// Fuera del dry-run (no se guardan, por diseño): begin()
     /// (el handshake es necesario para crear la sesión, como en
@@ -1092,6 +1105,32 @@ impl OdinSession {
             ODIN_ERASE_TIMEOUT,
         )
     }
+
+/// Borra TODOS los datos de usuario (0x64/0x07) y, si el
+/// borrado fue real, cierra la sesión y reinicia el equipo
+/// al sistema (0x67/0x01). Si el borrado falla, NO se
+/// reinicia. En dry-run no se borra ni se reinicia: solo
+/// anota el plan (lo hace erase_userdata()). El fallo del
+/// reinicio no invalida el borrado ya hecho: se refleja en
+/// reboot_sent y se devuelve el tamaño igual.
+pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, ChannelError> {
+    let sectors = self.erase_userdata()?;
+    if self.dry_run.is_enabled() {
+        return Ok(EraseUserdataOutcome {
+            sectors,
+            reboot_sent: false,
+        });
+    }
+    // Como Heimdall: la sesión se termina siempre antes de
+    // reiniciar. Ambos pasos son best-effort: el borrado ya
+    // se hizo, y el que llama registra el resultado.
+    let _ = self.end_session();
+    let reboot_sent = self.reboot_device().is_ok();
+    Ok(EraseUserdataOutcome {
+        sectors,
+        reboot_sent,
+    })
+}
 
     /// Descarga el PIT del equipo (0x65/0x01 tamaño, bloques de 500
     /// bytes con 0x65/0x02, fin con 0x65/0x03) y lo parsea y valida.
@@ -1700,6 +1739,84 @@ mod tests {
     fn erase_userdata_subcommand_is_seven() {
         assert_eq!(ODIN_SESSION_ERASE_USERDATA, 0x07);
         assert_eq!(ODIN_CMD_SESSION, 0x64);
+    }
+
+    /// Caja de comando en `written` en el índice `n` (tras el
+    /// "ODIN" inicial de 4 bytes): devuelve (id, subcomando).
+    fn written_box(bytes: &[u8], n: usize) -> (u32, u32) {
+        let base = 4 + n * ODIN_REQUEST_SIZE;
+        let id = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
+        let sub = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap());
+        (id, sub)
+    }
+
+    /// Sesión falsa con handshake de protocolo 2 + LZ4 (como
+    /// begin_with_transport_handshake_proto2): consume las dos
+    /// respuestas del inicio y deja `exact_replies` para el
+    /// resto. Devuelve la sesión y el búfer de lo escrito.
+    fn fake_session_with_replies(
+        exact_replies: Vec<Vec<u8>>,
+    ) -> (OdinSession, std::rc::Rc<std::cell::RefCell<Vec<u8>>>) {
+        let mut replies = vec![
+            odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+            odin_response(ODIN_CMD_SESSION, 0),
+        ];
+        replies.extend(exact_replies);
+        let fake = FakeOdinTransport::new(vec![b"LOKE".to_vec()], replies);
+        let written = fake.written_handle();
+        let session = OdinSession::begin_with_transport(Box::new(fake)).unwrap();
+        (session, written)
+    }
+
+    #[test]
+    fn erase_and_reboot_dry_run_writes_nothing() {
+        // En dry-run no se borra ni se reinicia: el helper
+        // anota el plan y no manda ni la caja 0x64/0x07 ni
+        // el cierre ni el reinicio.
+        let (mut session, written) = fake_session_with_replies(vec![]);
+        session.set_dry_run(true);
+        let before = written.borrow().len();
+        let outcome = session.erase_userdata_and_reboot().unwrap();
+        assert_eq!(outcome.sectors, 0);
+        assert!(!outcome.reboot_sent);
+        assert_eq!(written.borrow().len(), before);
+        assert!(session.dry_run_plan().contains("odin erase userdata"));
+    }
+
+    #[test]
+    fn erase_and_reboot_real_sends_reboot() {
+        // Borrado real: caja 0x64/0x07, cierre 0x67/0x00 y
+        // reinicio 0x67/0x01, en ese orden; el tamaño de
+        // sector viene del ack del borrado.
+        let (mut session, written) = fake_session_with_replies(vec![
+            odin_response(ODIN_CMD_SESSION, 512),
+            odin_response(ODIN_CMD_CLOSE, 0),
+        ]);
+        let outcome = session.erase_userdata_and_reboot().unwrap();
+        assert_eq!(outcome.sectors, 512);
+        assert!(outcome.reboot_sent);
+        let bytes = written.borrow();
+        // "ODIN" + inicio (0x64/0x00, 0x64/0x05) + borrado
+        // (0x64/0x07) + cierre (0x67/0x00) + reinicio
+        // (0x67/0x01): 5 cajas.
+        assert_eq!(bytes.len(), 4 + 5 * ODIN_REQUEST_SIZE);
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x07));
+        assert_eq!(written_box(&bytes, 3), (0x67, 0x00));
+        assert_eq!(written_box(&bytes, 4), (0x67, 0x01));
+    }
+
+    #[test]
+    fn erase_failure_sends_no_reboot() {
+        // Si el borrado falla, no se manda ni el cierre ni
+        // el reinicio: el equipo se queda en Download.
+        let (mut session, written) = fake_session_with_replies(vec![
+            odin_response(0xffff_ffff, 0),
+        ]);
+        let result = session.erase_userdata_and_reboot();
+        assert!(result.is_err());
+        let bytes = written.borrow();
+        assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x07));
     }
 
     #[test]

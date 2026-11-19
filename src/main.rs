@@ -805,7 +805,7 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
         return;
     }
     // Modo rápido: rondas de la secuencia hasta que
-    // aparece el ADB o se llega al tope (15). El `check_adb`
+    // aparece el ADB o se llega al tope (10). El `check_adb`
     // mira el bus por interfaz (ff:42:01), no por `mode`.
     let mut check_adb = || !find_devices_with_adb_interface().is_empty();
     let pause_between_rounds = Duration::from_secs(1);

@@ -117,10 +117,10 @@ pub const ENABLE_ADB_COMMANDS: &[&str] = &[
 /// Tope de rondas del modo rápido (`enable_adb_repeated`): el
 /// log de SamFw muestra su "rapid mode" mandando la secuencia
 /// unas 18 veces seguidas hasta que aparece el ADB, sin
-/// comprobar el modo de prueba. Aquí el tope es 15 y es
+/// comprobar el modo de prueba. Aquí el tope es 10 y es
 /// compartido: ninguna repetición corre sin tope, ni en consola
 /// ni en la GUI (ambas usan esta constante).
-pub const MAX_ENABLE_ADB_ROUNDS: u8 = 15;
+pub const MAX_ENABLE_ADB_ROUNDS: u8 = 10;
 
 /// Comandos de settings del bypass manual por ADB, en orden, como
 /// en `manualFRPBypass` del original. Se ejecutan con
@@ -1133,8 +1133,8 @@ mod tests {
     }
 
     #[test]
-    fn rapid_mode_cap_is_15() {
-        assert_eq!(MAX_ENABLE_ADB_ROUNDS, 15);
+    fn rapid_mode_cap_is_10() {
+        assert_eq!(MAX_ENABLE_ADB_ROUNDS, 10);
     }
 
     #[test]
@@ -1175,7 +1175,7 @@ mod tests {
             MAX_ENABLE_ADB_ROUNDS,
             &mut no_progress,
         );
-        // El tope se respeta: nunca más de 15 rondas.
+        // El tope se respeta: nunca más de 10 rondas.
         assert_eq!(report.rounds_done, MAX_ENABLE_ADB_ROUNDS as usize);
         assert_eq!(report.rounds.len(), MAX_ENABLE_ADB_ROUNDS as usize);
         assert!(!report.adb_appeared);

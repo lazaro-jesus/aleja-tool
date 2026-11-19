@@ -51,7 +51,7 @@ use crate::gui::panels_mtk::MtkState;
 use crate::gui::panels_samsung::SamsungState;
 use crate::gui::panels_spd::SpdState;
 use crate::gui::panels_xiaomi::XiaomiState;
-use crate::gui::{panels_adb, panels_devices, panels_edl, panels_edl_firehose, panels_frp, panels_mtk, panels_mtk_seccfg, panels_samsung, panels_spd, panels_xiaomi};
+use crate::gui::{panels_adb, panels_devices, panels_edl, panels_edl_firehose, panels_frp, panels_mtk, panels_mtk_seccfg, panels_samsung, panels_spd, panels_test_adb, panels_xiaomi};
 
 /// Paneles de la barra lateral (uno por operación del menú).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -85,12 +85,13 @@ pub enum Panel {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
+    TestAdb,
 }
 
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 28] = [
+    pub const ALL: [Panel; 29] = [
         Panel::Devices,
         Panel::Info,
         Panel::AdbShell,
@@ -119,6 +120,7 @@ impl Panel {
         Panel::XiaomiDeviceInfo,
         Panel::XiaomiAnti,
         Panel::XiaomiEdl,
+        Panel::TestAdb,
     ];
 
     /// Sección de navegación del panel (navigation.rs): la
@@ -129,7 +131,9 @@ impl Panel {
     pub fn section(&self) -> Section {
         match self {
             Panel::Devices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbShell | Panel::AdbList | Panel::Fastboot => Section::AdbFastboot,
+            Panel::AdbShell | Panel::AdbList | Panel::Fastboot | Panel::TestAdb => {
+                Section::AdbFastboot
+            }
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -185,6 +189,7 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
             Panel::XiaomiEdl => "Xiaomi: entrar a EDL",
+            Panel::TestAdb => "ADB: probar métodos (Test ADB)",
         }
     }
 }
@@ -242,6 +247,7 @@ pub enum JobOutput {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
+    TestAdb,
 }
 
 /// Estado de la aplicación GUI.
@@ -357,6 +363,9 @@ impl GuiApp {
             push_panel_line(output, message);
             return;
         }
+        // Un trabajo nuevo empieza sin Stop pendiente: el
+        // token se limpia al lanzar, no al terminar.
+        crate::core::cancel::clear_cancel();
         self.busy = Some(label.to_string());
         self.job_output = Some(target);
         self.output_for_mut(target).clear();
@@ -401,6 +410,7 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &mut self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &mut self.xiaomi_state.edl_output,
+            JobOutput::TestAdb => &mut self.adb_state.test_output,
         }
     }
 
@@ -487,6 +497,7 @@ impl GuiApp {
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
             Panel::XiaomiAnti => panels_xiaomi::show_xiaomi_anti(self, ui),
             Panel::XiaomiEdl => panels_xiaomi::show_xiaomi_edl(self, ui),
+            Panel::TestAdb => panels_test_adb::show_test_adb(self, ui),
         }
     }
 
@@ -497,9 +508,20 @@ impl GuiApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.dry_run, "Dry-run");
                 ui.label("Las operaciones de escritura validan y anotan el plan sin tocar el equipo.");
+                // Clonado: el match no puede pedir prestado
+                // `self.busy` mientras el botón Stop escribe en
+                // el registro con `self.log_line`.
+                let busy = self.busy.clone();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match &self.busy {
+                    match busy {
                         Some(label) => {
+                            if ui.button("Stop").clicked() {
+                                crate::core::cancel::request_cancel();
+                                self.log_line(
+                                    "Stop solicitado: el trabajo en curso se detiene en el próximo punto de control."
+                                        .to_string(),
+                                );
+                            }
                             ui.spinner();
                             ui.label(format!("Trabajando: {label}…"));
                         }
@@ -718,7 +740,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 28);
+        assert_eq!(Panel::ALL.len(), 29);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -732,10 +754,10 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 3, ADB/Fastboot 3, Samsung 5, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3 = 28.
+        // General 3, ADB/Fastboot 4, Samsung 5, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3 = 29.
         assert_eq!(panels_in(Section::General).len(), 3);
-        assert_eq!(panels_in(Section::AdbFastboot).len(), 3);
+        assert_eq!(panels_in(Section::AdbFastboot).len(), 4);
         assert_eq!(panels_in(Section::Samsung).len(), 5);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);

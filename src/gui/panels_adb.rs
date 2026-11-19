@@ -2,29 +2,34 @@
 // (getvar) para la GUI egui.
 //
 // Espejo de menu.rs (adb_shell, adb_list_sdcard,
-// fastboot_getvar): llaman a las MISMAS APIs (AdbConnection,
-// SyncClient, FastbootConnection), pero todo el trabajo USB que
-// bloquea va por GuiApp::spawn_job, nunca en el hilo de UI. Los
-// resultados del job llegan al log de GuiApp por el canal y a la
-// salida propia del panel (ver show_output en
-// panels_devices.rs): el truncado del registro global no puede
-// desplazarla.
+// fastboot_getvar): llaman a las MISMAS APIs, pero todo el
+// trabajo USB que bloquea va por GuiApp::spawn_job, nunca en
+// el hilo de UI. Los resultados del job llegan al log de
+// GuiApp por el canal y a la salida propia del panel (ver
+// show_output en panels_devices.rs): el truncado del registro
+// global no puede desplazarla.
+//
+// El ADB va por la cadena completa (transport::open_adb_shell):
+// adb.exe primero (embebido o instalado), USB propio de
+// respaldo, recuperación automática con kill-server/
+// start-server. El listado /sdcard usa `ls` del CLI cuando la
+// vía es CLI y el sync propio solo como respaldo USB (no se
+// duplica la lógica que el CLI ya cubre).
 //
 // La clave RSA del host nunca vive en GuiApp: cada job la carga
-// dentro del hilo con AdbKey::load_or_generate, desde una copia
-// del PathBuf (app.key_path o la ruta por defecto).
+// dentro de su hilo con AdbKey::load_or_generate, desde una copia
+// del PathBuf (app.key_path o la ruta por defecto de adb).
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
-use nusb::DeviceId;
 
-use crate::adb::sync::SyncClient;
-use crate::adb::{AdbAuthOptions, AdbConnection};
 use crate::adb::auth::AdbKey;
+use crate::adb::sync::SyncClient;
+use crate::adb::transport::{AdbShell, AdbTransport, OpenedAdbShell, open_adb_shell};
 use crate::core::bulk_channel::ChannelError;
-use crate::core::usb_monitor::DeviceMode;
+use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::fastboot::FastbootConnection;
 
 use super::app::{GuiApp, JobOutput};
@@ -48,6 +53,8 @@ pub struct AdbState {
     pub fastboot_var: String,
     /// Salida propia del último getvar.
     pub fastboot_output: Vec<String>,
+    /// Salida propia del último Test ADB.
+    pub test_output: Vec<String>,
 }
 
 impl Default for AdbState {
@@ -59,6 +66,7 @@ impl Default for AdbState {
             list_output: Vec::new(),
             fastboot_var: String::new(),
             fastboot_output: Vec::new(),
+            test_output: Vec::new(),
         }
     }
 }
@@ -77,33 +85,42 @@ pub(crate) fn send_block(tx: &Sender<String>, block: &str) {
     }
 }
 
-/// Abre una conexión ADB al equipo, con autenticación RSA si hay
-/// clave y sin ella si no hay clave o no se pudo cargar (como
-/// menu.rs::connect_adb). La clave se carga dentro del job, desde
-/// app.key_path o la ruta por defecto de adb.
-pub(crate) fn connect_adb_by_id(
-    device_id: DeviceId,
+/// Abre una shell ADB para el equipo elegido con la cadena
+/// completa (transport::open_adb_shell): adb.exe primero
+/// (embebido o instalado), USB propio de respaldo, recuperación
+/// automática con kill-server/start-server + reintento. La clave
+/// RSA solo la usa el USB propio: si no se puede cargar, se
+/// avisa y se sigue (el CLI no la necesita). La usa también
+/// panels_devices (info), panels_frp (bypass) y panels_xiaomi
+/// (EDL por ADB): un solo sitio para la cadena, sin duplicarla.
+pub(crate) fn open_adb_shell_for(
+    device: &UsbDevice,
     key_path: Option<PathBuf>,
     tx: &Sender<String>,
-) -> Result<AdbConnection, ChannelError> {
-    let path = key_path.or_else(AdbKey::default_path);
-    match path {
+) -> Result<OpenedAdbShell, ChannelError> {
+    let key = match key_path.or_else(AdbKey::default_path) {
         Some(path) => match AdbKey::load_or_generate(&path) {
-            Ok(key) => AdbConnection::connect_with_auth_by_id(
-                device_id,
-                &key,
-                AdbAuthOptions::default(),
-            ),
+            Ok(key) => Some(key),
             Err(error) => {
                 send_line(
                     tx,
-                    &format!("ADB key unavailable ({error}); trying without auth"),
+                    &format!(
+                        "ADB key unavailable ({error}); USB propio sin clave (el CLI no la necesita)"
+                    ),
                 );
-                AdbConnection::connect_by_id(device_id)
+                None
             }
         },
-        None => AdbConnection::connect_by_id(device_id),
-    }
+        None => None,
+    };
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let mut log = |line: &str| send_line(tx, line);
+    let opened = open_adb_shell(device.id, &serial, key.as_ref(), &mut log)?;
+    send_line(
+        tx,
+        &format!("ADB por {} (serie {})", opened.via.label(), opened.serial),
+    );
+    Ok(opened)
 }
 
 /// Panel de shell ADB: entrada de comando + botón Ejecutar.
@@ -137,11 +154,10 @@ pub fn show_adb_shell(app: &mut GuiApp, ui: &mut egui::Ui) {
         )
         .clicked()
     {
-        let device_id = device.id;
         let key_path = app.key_path.clone();
         app.spawn_job("ADB shell", JobOutput::AdbShell, move |tx| {
-            match connect_adb_by_id(device_id, key_path, &tx) {
-                Ok(mut connection) => match connection.shell(&command) {
+            match open_adb_shell_for(&device, key_path, &tx) {
+                Ok(mut opened) => match opened.shell.shell(&command) {
                     Ok(output) => {
                         send_line(&tx, &format!("$ {command}"));
                         send_block(&tx, &output);
@@ -162,9 +178,9 @@ pub fn show_adb_shell(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_output(ui, &app.adb_state.shell_output, app.is_busy());
 }
 
-/// Panel de listado ADB por sync: botón Listar /sdcard. Abre
-/// SyncClient y lista la ruta con list_dir, como
-/// menu.rs::adb_list_sdcard (sync v1).
+/// Panel de listado ADB: botón Listar /sdcard. Por CLI lista con
+/// `adb shell ls`; por USB (respaldo) abre SyncClient y lista la
+/// ruta con list_dir, como menu.rs::adb_list_sdcard (sync v1).
 pub fn show_adb_list(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("ADB: listar /sdcard");
     ui.label(selected_device_line(app));
@@ -190,40 +206,65 @@ pub fn show_adb_list(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy && !path.is_empty(), egui::Button::new("Listar"))
         .clicked()
     {
-        let device_id = device.id;
         let key_path = app.key_path.clone();
         app.spawn_job("ADB list", JobOutput::AdbList, move |tx| {
-            match connect_adb_by_id(device_id, key_path, &tx) {
-                Ok(mut connection) => match SyncClient::open(&mut connection) {
-                    Ok(mut sync) => {
-                        match sync.list_dir(&path) {
-                            Ok(entries) => {
-                                send_line(
-                                    &tx,
-                                    &format!("{path} ({} entradas):", entries.len()),
-                                );
-                                for entry in &entries {
-                                    let kind = if entry.is_dir() {
-                                        "dir"
-                                    } else {
-                                        "archivo"
-                                    };
-                                    send_line(
+            match open_adb_shell_for(&device, key_path, &tx) {
+                Ok(opened) => match opened.shell {
+                    // Vía CLI: el listado es `ls` por adb.exe.
+                    AdbTransport::Cli(mut cli) => {
+                        match cli.shell(&format!("ls -la {path}")) {
+                            Ok(output) => {
+                                send_line(&tx, &format!("{path} (por adb.exe, ls):"));
+                                send_block(&tx, &output);
+                            }
+                            Err(error) => send_line(
+                                &tx,
+                                &format!("No se pudo listar {path}: {error}"),
+                            ),
+                        }
+                    }
+                    // Vía USB (respaldo): el sync propio, como
+                    // antes. Es el único uso que queda del
+                    // SyncClient en los paneles.
+                    AdbTransport::Usb(mut connection) => {
+                        match SyncClient::open(&mut connection) {
+                            Ok(mut sync) => {
+                                match sync.list_dir(&path) {
+                                    Ok(entries) => {
+                                        send_line(
+                                            &tx,
+                                            &format!(
+                                                "{path} ({} entradas, por USB propio):",
+                                                entries.len()
+                                            ),
+                                        );
+                                        for entry in &entries {
+                                            let kind = if entry.is_dir() {
+                                                "dir"
+                                            } else {
+                                                "archivo"
+                                            };
+                                            send_line(
+                                                &tx,
+                                                &format!(
+                                                    "  {} ({} bytes, {})",
+                                                    entry.name, entry.size, kind
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    Err(error) => send_line(
                                         &tx,
-                                        &format!(
-                                            "  {} ({} bytes, {})",
-                                            entry.name, entry.size, kind
-                                        ),
-                                    );
+                                        &format!("No se pudo listar {path}: {error}"),
+                                    ),
                                 }
+                                let _ = sync.quit();
                             }
                             Err(error) => {
-                                send_line(&tx, &format!("No se pudo listar {path}: {error}"))
+                                send_line(&tx, &format!("No se pudo abrir sync: {error}"))
                             }
                         }
-                        let _ = sync.quit();
                     }
-                    Err(error) => send_line(&tx, &format!("No se pudo abrir sync: {error}")),
                 },
                 Err(error) => {
                     send_line(&tx, &format!("No se pudo conectar por ADB: {error}"))

@@ -20,8 +20,10 @@
 use dialoguer::{Input, Select};
 
 use crate::clog;
+use crate::adb::test::run_adb_tests;
 use crate::adb::{AdbAuthOptions, AdbConnection};
 use crate::adb::auth::AdbKey;
+use crate::adb::transport::{AdbShell, OpenedAdbShell, open_adb_shell};
 use crate::adb::sync::SyncClient;
 use crate::adb::sync2::SyncClientV2;
 use crate::core::bulk_channel::ChannelError;
@@ -183,6 +185,7 @@ fn run_section_action(
         (Section::AdbFastboot, 1) => adb_shell_v2(key),
         (Section::AdbFastboot, 2) => adb_list_sdcard(key),
         (Section::AdbFastboot, 3) => fastboot_getvar(),
+        (Section::AdbFastboot, 4) => adb_test(),
         (Section::Samsung, 0) => mtp_list_root(),
         (Section::Samsung, 1) => odin_dump_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
@@ -324,7 +327,10 @@ fn pick_device_with_mtp() -> Option<UsbDevice> {
 }
 
 /// Abre una conexión ADB al equipo elegido: con autenticación
-/// RSA si hay clave, sin ella si no.
+/// RSA si hay clave, sin ella si no. SOLO para lo que es
+/// intrínsecamente USB: shell v2 (protocolo propio) y sync
+/// (listar /sdcard). Todo lo demás usa la cadena completa
+/// (open_adb_shell_console, abajo).
 fn connect_adb(device: &UsbDevice, key: Option<&AdbKey>) -> Result<AdbConnection, ChannelError> {
     match key {
         Some(key) => AdbConnection::connect_with_auth_by_id(
@@ -334,6 +340,27 @@ fn connect_adb(device: &UsbDevice, key: Option<&AdbKey>) -> Result<AdbConnection
         ),
         None => AdbConnection::connect_by_id(device.id),
     }
+}
+
+/// Abre una shell ADB para el equipo elegido con la cadena
+/// completa (transport::open_adb_shell): adb.exe primero
+/// (embebido o instalado), USB propio de respaldo, recuperación
+/// automática con kill-server/start-server + reintento. La clave
+/// RSA solo la usa el USB propio (el CLI no la necesita, así
+/// que None no bloquea nada). Los intentos quedan en el log.
+fn open_adb_shell_console(
+    device: &UsbDevice,
+    key: Option<&AdbKey>,
+) -> Result<OpenedAdbShell, ChannelError> {
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let mut log = |line: &str| clog!("    {line}");
+    let opened = open_adb_shell(device.id, &serial, key, &mut log)?;
+    clog!(
+        "ADB por {} (serie {})",
+        opened.via.label(),
+        opened.serial
+    );
+    Ok(opened)
 }
 
 /// 1. Lista lo conectado ahora mismo (VID/PID y modo).
@@ -353,8 +380,8 @@ fn show_device_info(key: Option<&AdbKey>) {
     };
     match device.mode {
         DeviceMode::Adb => {
-            match connect_adb(&device, key) {
-                Ok(mut connection) => match read_adb_info(&mut connection) {
+            match open_adb_shell_console(&device, key) {
+                Ok(mut opened) => match read_adb_info(&mut opened.shell) {
                     Ok(info) => clog!("{}", info.display()),
                     Err(error) => clog!("No se pudo leer la información: {error}"),
                 },
@@ -469,8 +496,8 @@ fn adb_shell(key: Option<&AdbKey>) {
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
         return;
     };
-    let mut connection = match connect_adb(&device, key) {
-        Ok(connection) => connection,
+    let mut opened = match open_adb_shell_console(&device, key) {
+        Ok(opened) => opened,
         Err(error) => {
             clog!("No se pudo conectar por ADB: {error}");
             return;
@@ -482,7 +509,7 @@ fn adb_shell(key: Option<&AdbKey>) {
         if command.is_empty() {
             return;
         }
-        match connection.shell(&command) {
+        match opened.shell.shell(&command) {
             Ok(output) => clog!("{output}"),
             Err(error) => clog!("shell falló: {error}"),
         }
@@ -492,6 +519,8 @@ fn adb_shell(key: Option<&AdbKey>) {
 /// 3. Shell ADB v2 (un solo comando): stdout y stderr por
 /// separado y el exit code del equipo (Android 7+). Si el
 /// equipo no anuncia shell_v2, lo dice y no intenta nada.
+/// USB propio SIEMPRE (shell_v2 es una característica del
+/// protocolo USB, no del CLI): no pasa por la cadena completa.
 fn adb_shell_v2(key: Option<&AdbKey>) {
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
         return;
@@ -529,8 +558,21 @@ fn adb_shell_v2(key: Option<&AdbKey>) {
     }
 }
 
+/// Test ADB: prueba cada método de trabajar con ADB en
+/// este PC (USB propio, adb.exe embebido, adb.exe instalado,
+/// kill-server/start-server + reintento, cliente 5037,
+/// fastboot, estado del driver) e imprime el informe con
+/// pasa/falla y motivo de cada uno. No necesita equipo: si no
+/// hay ninguno, cada método lo dice y falla con su motivo.
+fn adb_test() {
+    let mut log = |line: &str| clog!("{line}");
+    let report = run_adb_tests(&mut log);
+    clog!("{}", report.display());
+}
+
 /// 4. Lista un directorio del equipo por sync (por defecto
-/// /sdcard).
+/// /sdcard). USB propio SIEMPRE (el sync es protocolo propio):
+/// no pasa por la cadena completa.
 fn adb_list_sdcard(key: Option<&AdbKey>) {
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
         return;
@@ -841,14 +883,14 @@ fn frp14_guide(key: Option<&AdbKey>, attempts: &mut Frp14AttemptLog) {
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
         return;
     };
-    let mut connection = match connect_adb(&device, key) {
-        Ok(connection) => connection,
+    let mut opened = match open_adb_shell_console(&device, key) {
+        Ok(opened) => opened,
         Err(error) => {
             clog!("No se pudo conectar por ADB: {error}");
             return;
         }
     };
-    match run_frp14_adb_bypass(&mut connection) {
+    match run_frp14_adb_bypass(&mut opened.shell) {
         Ok(report) => {
             clog!("{}", report.display());
             if !report.all_settings_delivered() {
@@ -873,14 +915,14 @@ fn frp14_guide(key: Option<&AdbKey>, attempts: &mut Frp14AttemptLog) {
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
         return;
     };
-    let mut connection = match connect_adb(&device, key) {
-        Ok(connection) => connection,
+    let mut opened = match open_adb_shell_console(&device, key) {
+        Ok(opened) => opened,
         Err(error) => {
             clog!("No se pudo conectar por ADB: {error}");
             return;
         }
     };
-    match verify_setup_flags(&mut connection) {
+    match verify_setup_flags(&mut opened.shell) {
         Ok(checks) => {
             for check in checks {
                 clog!("  {}", check.display());
@@ -1246,14 +1288,14 @@ fn xiaomi_enter_edl_action(key: Option<&AdbKey>) {
             let Some(device) = pick_xiaomi_device(DeviceMode::Adb) else {
                 return;
             };
-            let mut connection = match connect_adb(&device, key) {
-                Ok(connection) => connection,
+            let mut opened = match open_adb_shell_console(&device, key) {
+                Ok(opened) => opened,
                 Err(error) => {
                     clog!("No se pudo conectar por ADB: {error}");
                     return;
                 }
             };
-            match enter_edl_via_adb(&mut connection) {
+            match enter_edl_via_adb(&mut opened.shell) {
                 Ok(()) => clog!(
                     "Orden de reinicio a EDL enviada. Cuando el equipo aparezca como 9008, usa la sección Qualcomm (EDL)."
                 ),

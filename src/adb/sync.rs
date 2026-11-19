@@ -233,6 +233,9 @@ impl<'a> SyncClient<'a> {
         let deadline = Instant::now() + timeout;
         let mut entries = Vec::new();
         loop {
+            if crate::core::cancel::cancel_requested() {
+                return Err(ChannelError::Protocol("stopped by user".to_string()));
+            }
             let id = self.read_id(deadline)?;
             if id == ID_DENT {
                 let mode = self.read_u32(deadline)?;
@@ -352,6 +355,9 @@ impl<'a> SyncClient<'a> {
         let deadline = Instant::now() + timeout;
         let mut total: u64 = 0;
         loop {
+            if crate::core::cancel::cancel_requested() {
+                return Err(ChannelError::Protocol("stopped by user".to_string()));
+            }
             let id = self.read_id(deadline)?;
             if id == ID_DATA {
                 let len = self.read_u32(deadline)? as usize;
@@ -463,6 +469,9 @@ impl<'a> SyncClient<'a> {
         let spec = format!("{remote_path},{mode}");
         self.send_message(&ID_SEND, spec.as_bytes())?;
         for chunk in data.chunks(SYNC_DATA_MAX) {
+            if crate::core::cancel::cancel_requested() {
+                return Err(ChannelError::Protocol("stopped by user".to_string()));
+            }
             self.send_message(&ID_DATA, chunk)?;
         }
         // DONE sin payload: el mtime va escondido en el campo de

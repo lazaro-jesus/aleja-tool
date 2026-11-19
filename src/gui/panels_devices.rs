@@ -29,7 +29,7 @@ use crate::samsung::OdinSession;
 use crate::spreadtrum::SpdSession;
 
 use super::app::{GuiApp, JobOutput};
-use super::panels_adb::{connect_adb_by_id, send_block, send_line};
+use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 
 /// Estado propio de los paneles de dispositivos (lo guarda
 /// GuiApp en `devices_state`).
@@ -274,8 +274,8 @@ fn read_device_info_job(
 ) {
     match device.mode {
         DeviceMode::Adb => {
-            match connect_adb_by_id(device.id, key_path, tx) {
-                Ok(mut connection) => match read_adb_info(&mut connection) {
+            match open_adb_shell_for(device, key_path, tx) {
+                Ok(mut opened) => match read_adb_info(&mut opened.shell) {
                     Ok(info) => send_block(tx, &info.display()),
                     Err(error) => {
                         send_line(tx, &format!("No se pudo leer la información: {error}"))

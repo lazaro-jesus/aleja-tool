@@ -16,7 +16,7 @@
 // el equipo puede mandarlo o no, así que el parser lo acepta en
 // ambos casos y es insensible a mayúsculas en claves y valores.
 
-use crate::adb::AdbConnection;
+use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
 use crate::fastboot::FastbootConnection;
 
@@ -160,8 +160,8 @@ pub fn enter_edl_via_fastboot(
 /// Reinicia el equipo a EDL (Qualcomm 9008) por ADB (`reboot edl`).
 /// El equipo tiene que estar arrancado y con ADB autorizado. Una
 /// vez en EDL, el que habla es qualcomm::SaharaSession.
-pub fn enter_edl_via_adb(connection: &mut AdbConnection) -> Result<(), ChannelError> {
-    connection.shell("reboot edl")?;
+pub fn enter_edl_via_adb<S: AdbShell>(shell: &mut S) -> Result<(), ChannelError> {
+    shell.shell("reboot edl")?;
     Ok(())
 }
 

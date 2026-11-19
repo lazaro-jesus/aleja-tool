@@ -45,6 +45,7 @@ use std::time::Duration;
 // menu.rs sí lo importa con `use crate::clog;`.
 
 use adb::{AdbAuthOptions, AdbConnection, AdbEvent, find_adb_devices, probe_adb_device, spawn_adb_watcher};
+use adb::transport::open_adb_shell;
 use adb::auth::AdbKey;
 use adb::sync::SyncClient;
 use core::bulk_channel::ChannelError;
@@ -925,19 +926,21 @@ fn wait_for_adb_and_run_bypass(key: Option<&AdbKey>, no_adb_hint: &str) {
         device.display(),
         device.mode.label()
     );
-    let Some(key) = key else {
-        clog!("    ADB key unavailable: cannot open the ADB connection");
-        return;
-    };
-    match AdbConnection::connect_with_auth_by_id(
-        device.id,
-        key,
-        AdbAuthOptions::default(),
-    ) {
-        Ok(mut connection) => match run_manual_frp_bypass(&mut connection) {
-            Ok(report) => clog!("    {}", report.display()),
-            Err(error) => clog!("    manual FRP bypass failed: {error}"),
-        },
+    // La clave RSA solo la usa el USB propio: si no hay clave,
+    // el CLI no la necesita y la cadena sigue igual. El bypass
+    // corre por adb.exe cuando el USB no abre el ADB (el caso
+    // del A505G): la cadena lo intenta todo y registra cada
+    // intento, con recuperación automática incluida.
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let mut log = |line: &str| clog!("    {line}");
+    match open_adb_shell(device.id, &serial, key, &mut log) {
+        Ok(mut opened) => {
+            clog!("    ADB por {} (serie {})", opened.via.label(), opened.serial);
+            match run_manual_frp_bypass(&mut opened.shell) {
+                Ok(report) => clog!("    {}", report.display()),
+                Err(error) => clog!("    manual FRP bypass failed: {error}"),
+            }
+        }
         Err(error) => {
             clog!("    ADB connect failed: {error}");
             if let Some(hint) = adb_connect_hint(&error) {

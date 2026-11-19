@@ -21,6 +21,19 @@ Windows sigue pendiente `cargo build` y la prueba con un equipo real.
 - Un solo cliente a la vez: si `adb.exe` (o el servidor ADB) tiene el
   equipo abierto, la reclamación falla con *Busy*; antes hay que
   cerrar el otro cliente (`adb kill-server`).
+- ADB por `adb.exe` embebido: el `build.rs` descarga el zip oficial
+  de platform-tools de Google y embebe `adb.exe`, `fastboot.exe`,
+  `AdbWinApi.dll` y `AdbWinUsbApi.dll` (nunca van al repositorio); en
+  ejecución se extraen junto al `.exe` o a `%LOCALAPPDATA%\ALEJA Tool\platform-tools`
+  y son la vía principal de ADB, con el USB propio de respaldo y
+  recuperación automática (`kill-server`/`start-server` sin pasos
+  manuales). Licencia: `adb`/`fastboot` son componentes Apache 2.0
+  de AOSP, pero los términos del SDK (§3.4) prohíben redistribuir el
+  SDK mientras §3.5 remite a la licencia de cada componente — zona
+  gris, por eso el repo solo guarda fuentes y el build descarga los
+  binarios. El panel "Test ADB" (menú ADB/Fastboot) compara los 7
+  métodos de ADB en el PC (USB propio, adb.exe embebido/instalado,
+  kill-server/start-server, cliente 5037, fastboot, driver).
 
 ## Arranque (Windows)
 

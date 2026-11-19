@@ -101,8 +101,13 @@
 //   }
 
 pub mod auth;
+pub mod cli;
+pub mod embedded;
+pub mod server;
 pub mod sync;
 pub mod sync2;
+pub mod test;
+pub mod transport;
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;

@@ -88,6 +88,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::core::bulk_channel::{ChannelError, DEFAULT_TIMEOUT};
+use crate::core::usb_monitor::is_phone_serial_port;
 
 use super::{
     BromMode, BromProto, BromTransport, ChipInfo, HandshakeConfig, TargetConfig, MTK_BROM_PIDS,
@@ -256,6 +257,7 @@ pub fn find_mediatek_serial_ports() -> Result<Vec<BromSerialCandidate>, ChannelE
     let ports = serialport::available_ports().map_err(serial_err)?;
     let mut candidates: Vec<BromSerialCandidate> = ports
         .iter()
+        .filter(|info| is_phone_serial_port(info))
         .filter_map(|info| {
             let score = score_mtk_port(info);
             if score >= 2 {
@@ -439,8 +441,11 @@ impl BromSerialSession {
         match candidates.len() {
             0 => {
                 let all = serialport::available_ports().map_err(serial_err)?;
-                let names: Vec<String> =
-                    all.iter().map(|info| info.port_name.clone()).collect();
+                let names: Vec<String> = all
+                    .iter()
+                    .filter(|info| is_phone_serial_port(info))
+                    .map(|info| info.port_name.clone())
+                    .collect();
                 let available = if names.is_empty() {
                     "none".to_string()
                 } else {

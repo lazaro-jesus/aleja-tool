@@ -28,7 +28,7 @@ use crate::xiaomi::{
     enter_edl_via_fastboot, is_xiaomi_device,
 };
 
-use super::panels_adb::{connect_adb_by_id, send_line};
+use super::panels_adb::{open_adb_shell_for, send_line};
 use super::panels_devices::{
     selected_device_in_mode, selected_device_line, show_output,
 };
@@ -190,11 +190,10 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
             let Ok(device) = adb_device else {
                 return;
             };
-            let device_id = device.id;
             let key_path = app.key_path.clone();
             app.spawn_job("Xiaomi EDL por ADB", JobOutput::XiaomiEdl, move |tx| {
-                match connect_adb_by_id(device_id, key_path, &tx) {
-                    Ok(mut connection) => match enter_edl_via_adb(&mut connection) {
+                match open_adb_shell_for(&device, key_path, &tx) {
+                    Ok(mut opened) => match enter_edl_via_adb(&mut opened.shell) {
                         Ok(()) => send_line(
                             &tx,
                             "Orden de reinicio a EDL enviada. Cuando el equipo aparezca como 9008, usa la sección Qualcomm (EDL).",

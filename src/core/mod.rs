@@ -6,7 +6,9 @@
 // persistente en archivo (file_log, logs/ junto al exe).
 
 pub mod bulk_channel;
+pub mod cancel;
 pub mod device_info;
+pub mod driver;
 pub mod dry_run;
 pub mod file_log;
 pub mod gpt;

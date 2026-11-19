@@ -86,7 +86,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::adb::AdbConnection;
+use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
 use crate::samsung::frp::{
     MANUAL_FRP_OPEN_SETTINGS_COMMAND, ManualFrpReport, run_manual_frp_bypass,
@@ -546,12 +546,12 @@ impl Frp14Version {
 /// con `getprop` (mismo patrón que `read_adb_info` en
 /// device_info.rs). Solo lectura. Una propiedad vacía no es un
 /// error: queda vacía/None y el llamador decide.
-pub fn probe_android_version(
-    conn: &mut AdbConnection,
+pub fn probe_android_version<S: AdbShell>(
+    shell: &mut S,
 ) -> Result<Frp14Version, ChannelError> {
-    let release = conn.shell("getprop ro.build.version.release")?;
-    let sdk_text = conn.shell("getprop ro.build.version.sdk")?;
-    let security_patch = conn.shell("getprop ro.build.version.security_patch")?;
+    let release = shell.shell("getprop ro.build.version.release")?;
+    let sdk_text = shell.shell("getprop ro.build.version.sdk")?;
+    let security_patch = shell.shell("getprop ro.build.version.security_patch")?;
     let sdk = sdk_text.trim().parse::<u32>().ok();
     Ok(Frp14Version {
         release: release.trim().to_string(),
@@ -604,12 +604,12 @@ pub const SETUP_FLAG_COMMANDS: &[(&str, &str)] = &[
 /// no puede ir en el mismo informe. Un "0" o "null" significa
 /// que el ajuste no quedó aplicado aunque el comando se
 /// entregara (la shell v1 no da código de salida).
-pub fn verify_setup_flags(
-    conn: &mut AdbConnection,
+pub fn verify_setup_flags<S: AdbShell>(
+    shell: &mut S,
 ) -> Result<Vec<Frp14FlagCheck>, ChannelError> {
     let mut checks = Vec::with_capacity(SETUP_FLAG_COMMANDS.len());
     for (name, command) in SETUP_FLAG_COMMANDS {
-        let value = conn.shell(command)?;
+        let value = shell.shell(command)?;
         let value = value.trim().to_string();
         let ok = value == "1";
         checks.push(Frp14FlagCheck {
@@ -688,19 +688,19 @@ impl Frp14AdbReport {
 ///    reconectar, no este informe.
 ///
 /// No escribe en flash: solo comandos `settings` y `am start`.
-pub fn run_frp14_adb_bypass(
-    conn: &mut AdbConnection,
+pub fn run_frp14_adb_bypass<S: AdbShell>(
+    shell: &mut S,
 ) -> Result<Frp14AdbReport, ChannelError> {
-    let version = probe_android_version(conn)?;
-    let manual = run_manual_frp_bypass(conn)?;
+    let version = probe_android_version(shell)?;
+    let manual = run_manual_frp_bypass(shell)?;
     Ok(Frp14AdbReport { version, manual })
 }
 
 /// Abre Ajustes por ADB (mismo comando que usa
 /// `run_manual_frp_bypass`). Útil tras reconectar, para
 /// comprobar a mano que el asistente ya no bloquea.
-pub fn open_settings(conn: &mut AdbConnection) -> Result<String, ChannelError> {
-    conn.shell(MANUAL_FRP_OPEN_SETTINGS_COMMAND)
+pub fn open_settings<S: AdbShell>(shell: &mut S) -> Result<String, ChannelError> {
+    shell.shell(MANUAL_FRP_OPEN_SETTINGS_COMMAND)
 }
 
 /// Abre una URL en Chrome por ADB, con el equipo ya conectado
@@ -715,8 +715,8 @@ pub fn open_settings(conn: &mut AdbConnection) -> Result<String, ChannelError> {
 /// no hay canal por el que mandar el comando. El camino
 /// habitual a Chrome durante el bloqueo es el manual (paso 4
 /// de la guía).
-pub fn open_chrome_url(
-    conn: &mut AdbConnection,
+pub fn open_chrome_url<S: AdbShell>(
+    shell: &mut S,
     url: &str,
 ) -> Result<String, ChannelError> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -738,7 +738,7 @@ pub fn open_chrome_url(
     let command = format!(
         "am start -n {CHROME_MAIN_ACTIVITY} -a {INTENT_ACTION_VIEW} -d {url}"
     );
-    conn.shell(&command)
+    shell.shell(&command)
 }
 
 /// Día actual como días desde la época Unix, para el límite de

@@ -29,6 +29,8 @@
 //   panels_xiaomi.rs   (este lote) Xiaomi: estado del
 //                      bootloader, anti-rollback y entrada a
 //                      EDL (reusa fastboot/ y adb/).
+//   panels_test_adb.rs (este lote) Test ADB: compara todos
+//                      los métodos ADB en este PC.
 //
 // Dependencia (Cargo.toml): eframe 0.37.0 con
 // default-features = false y features ["glow",
@@ -49,6 +51,7 @@ pub mod panels_mtk;
 pub mod panels_mtk_seccfg;
 pub mod panels_samsung;
 pub mod panels_spd;
+pub mod panels_test_adb;
 pub mod panels_xiaomi;
 
 pub use app::run_gui;

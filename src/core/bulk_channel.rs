@@ -44,7 +44,7 @@ use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, ControlOut, Direction, In, Out, TransferError};
 use nusb::{DeviceInfo, Endpoint, Interface, MaybeFuture};
 
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, open_with_retry};
+use crate::core::usb_monitor::{DeviceMode, UsbDevice, is_phone_device, open_with_retry};
 
 /// Tiempo máximo de espera de una transferencia bulk.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -589,10 +589,14 @@ impl BulkChannel {
     }
 }
 
-/// Busca el DeviceInfo del primer dispositivo conectado en ese modo.
+/// Busca el DeviceInfo del primer TELÉFONO conectado en ese modo
+/// (solo teléfonos: ver is_phone_device en usb_monitor.rs).
 pub fn find_first_device_info(mode: DeviceMode) -> Option<DeviceInfo> {
     match nusb::list_devices().wait() {
-        Ok(mut list) => list.find(|info| UsbDevice::from_info(info).mode == mode),
+        Ok(mut list) => list.find(|info| {
+            let device = UsbDevice::from_info(info);
+            device.mode == mode && is_phone_device(&device)
+        }),
         Err(_) => None,
     }
 }

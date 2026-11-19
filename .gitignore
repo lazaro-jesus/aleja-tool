@@ -9,3 +9,9 @@
 # La carpeta logs junto al .exe entregado queda fuera del
 # repo; esto cubre el caso de ejecutar desde el árbol fuente.
 /logs/
+
+# Binarios de platform-tools embebidos (build.rs los descarga
+# del zip oficial de Google si faltan): adb.exe, fastboot.exe,
+# AdbWinApi.dll, AdbWinUsbApi.dll. No se suben al repo; el
+# build los descarga y el .exe los lleva embebidos.
+assets/platform-tools/

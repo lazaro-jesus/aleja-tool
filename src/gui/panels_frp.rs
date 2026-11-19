@@ -52,12 +52,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::adb::{AdbAuthOptions, AdbConnection};
-use crate::adb::auth::AdbKey;
 use crate::core::device_info::read_at_info;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice, list_devices};
 use crate::samsung::frp::{
-    EnableAdbReport, FrpAtSession, adb_connect_hint, filter_devices_with_adb_interface,
+    EnableAdbReport, FrpAtSession, filter_devices_with_adb_interface,
     find_devices_with_adb_interface, run_manual_frp_bypass,
 };
 use crate::samsung::frp::frp14::{
@@ -65,6 +63,7 @@ use crate::samsung::frp::frp14::{
     run_frp14_adb_bypass, verify_setup_flags,
 };
 
+use super::panels_adb::open_adb_shell_for;
 use crate::gui::app::{GuiApp, JobOutput};
 
 /// Fase del flujo FRP por AT. El paso manual *#0*# es del
@@ -300,43 +299,6 @@ fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
                     .interactive(false),
             );
         });
-}
-
-/// Conecta por ADB al equipo dado, con la clave RSA del host.
-/// La clave se carga dentro del job (hilo de trabajo), desde el
-/// PathBuf clonado antes de spawn_job: nunca se toma de GuiApp
-/// en el hilo de UI. Devuelve None (tras mandar el error al log)
-/// si no hay ruta de clave, si no se pudo cargar ni generar, o
-/// si la conexión falló.
-fn connect_adb_in_job(
-    tx: &Sender<String>,
-    device: &UsbDevice,
-    key_path: &Option<std::path::PathBuf>,
-) -> Option<AdbConnection> {
-    let Some(path) = key_path else {
-        send_line(tx, "ADB key unavailable: cannot open the ADB connection");
-        return None;
-    };
-    let key = match AdbKey::load_or_generate(path) {
-        Ok(key) => key,
-        Err(error) => {
-            send_line(tx, &format!("Could not load or generate the ADB key: {error}"));
-            return None;
-        }
-    };
-    match AdbConnection::connect_with_auth_by_id(device.id, &key, AdbAuthOptions::default()) {
-        Ok(connection) => Some(connection),
-        Err(error) => {
-            send_line(tx, &format!("ADB connect failed: {error}"));
-            // Pista que distingue los dos casos: la app clasifica
-            // el equipo como no-ADB (detect_mode) o el driver no
-            // se puede usar (WinUSB con Zadig). Ver frp/mod.rs.
-            if let Some(hint) = adb_connect_hint(&error) {
-                send_line(tx, hint);
-            }
-            None
-        }
-    }
 }
 
 /// FRP Samsung por AT, en DOS fases porque el paso manual *#0*#
@@ -793,7 +755,12 @@ fn frp_at_enable_adb_job(
     );
     let mut rounds = RapidRounds::new();
     let mut adb_device = None;
+    let mut stopped = false;
     while let Some(round) = rounds.next_round() {
+        if crate::core::cancel::cancel_requested() {
+            stopped = true;
+            break;
+        }
         send_line(
             tx,
             &format!("rapid mode: round {round}/{RAPID_ROUNDS_MAX} — sending the enable-ADB sequence"),
@@ -815,11 +782,20 @@ fn frp_at_enable_adb_job(
             adb_device = Some(device);
             break;
         }
+        if crate::core::cancel::cancel_requested() {
+            stopped = true;
+            break;
+        }
     }
     // A partir de aquí la sesión YA NO se devuelve al hueco en
     // ningún camino: la fase 2 terminó y el puerto se cierra al
     // soltarla; el bypass va por ADB, no por el módem.
     drop(session.take());
+    if stopped {
+        send_line(tx, "stopped by user");
+        send_line(tx, FRP_AT_SESSION_LOST);
+        return;
+    }
     send_line(
         tx,
         &format!(
@@ -851,14 +827,14 @@ fn frp_at_enable_adb_job(
         ),
     );
     send_line(tx, FRP_AT_PHASE2_OK);
-    let Some(mut connection) = connect_adb_in_job(tx, &device, &key_path) else {
+    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
         // Caso (b): hay interfaz ADB pero no se puede abrir o
-        // conectar — connect_adb_in_job ya registró el error y
-        // la pista (clasificación o driver WinUSB/Zadig).
+        // conectar — open_adb_shell_for ya registró el error
+        // (CLI, USB y recuperación automática, en ese orden).
         send_line(tx, FRP_AT_SESSION_LOST);
         return;
     };
-    match run_manual_frp_bypass(&mut connection) {
+    match run_manual_frp_bypass(&mut opened.shell) {
         Ok(report) => {
             send_block(tx, &report.display());
             send_line(tx, FRP_AT_BYPASS_OK);
@@ -969,13 +945,20 @@ fn reopen_round(
 fn wait_for_adb_interface(wait: Duration) -> Option<UsbDevice> {
     let deadline = Instant::now() + wait;
     loop {
+        if crate::core::cancel::cancel_requested() {
+            return None;
+        }
         if let Some(device) = find_devices_with_adb_interface().into_iter().next() {
             return Some(device);
         }
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        // Espera corta que se corta con Stop (el llamador
+        // distingue "parado" de "no apareció" por el token).
+        if crate::core::cancel::sleep_or_cancel(Duration::from_millis(250)) {
+            return None;
+        }
     }
 }
 
@@ -1048,7 +1031,7 @@ fn reopen_probe_enable(
 /// trabajo, nunca UI): conecta por ADB al equipo detectado en
 /// vivo y corre el bypass manual por settings. Sin sesión AT:
 /// el ADB ya está activo y el módem no pinta nada aquí. Si la
-/// conexión se niega, connect_adb_in_job registra el error y la
+/// conexión se niega, open_adb_shell_for registra el error y la
 /// pista (clasificación WrongMode o driver WinUSB/Zadig).
 fn frp_at_adb_bypass_job(
     tx: &Sender<String>,
@@ -1065,10 +1048,10 @@ fn frp_at_adb_bypass_job(
             ),
         );
     }
-    let Some(mut connection) = connect_adb_in_job(tx, &device, &key_path) else {
+    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
         return;
     };
-    match run_manual_frp_bypass(&mut connection) {
+    match run_manual_frp_bypass(&mut opened.shell) {
         Ok(report) => {
             send_block(tx, &report.display());
             send_line(tx, FRP_AT_BYPASS_OK);
@@ -1234,10 +1217,10 @@ fn frp14_probe_version_job(
     device: UsbDevice,
     key_path: Option<std::path::PathBuf>,
 ) {
-    let Some(mut connection) = connect_adb_in_job(tx, &device, &key_path) else {
+    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
         return;
     };
-    match probe_android_version(&mut connection) {
+    match probe_android_version(&mut opened.shell) {
         Ok(version) => {
             send_line(tx, &format!("device: {}", version.display()));
             if version.is_14_or_15() {
@@ -1262,10 +1245,10 @@ fn frp14_adb_bypass_job(
     device: UsbDevice,
     key_path: Option<std::path::PathBuf>,
 ) {
-    let Some(mut connection) = connect_adb_in_job(tx, &device, &key_path) else {
+    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
         return;
     };
-    match run_frp14_adb_bypass(&mut connection) {
+    match run_frp14_adb_bypass(&mut opened.shell) {
         Ok(report) => {
             send_block(tx, &report.display());
             if !report.all_settings_delivered() {
@@ -1287,10 +1270,10 @@ fn frp14_verify_flags_job(
     device: UsbDevice,
     key_path: Option<std::path::PathBuf>,
 ) {
-    let Some(mut connection) = connect_adb_in_job(tx, &device, &key_path) else {
+    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
         return;
     };
-    match verify_setup_flags(&mut connection) {
+    match verify_setup_flags(&mut opened.shell) {
         Ok(checks) => {
             for check in checks {
                 send_line(tx, &format!("  {}", check.display()));

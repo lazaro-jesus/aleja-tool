@@ -103,6 +103,7 @@ impl Section {
                 "ADB: shell v2 (con exit code)",
                 "ADB: listar /sdcard (sync)",
                 "Fastboot: getvar",
+                "ADB: probar métodos (Test ADB)",
             ],
             Section::Samsung => &[
                 "MTP: listar almacenamientos y raíz",
@@ -148,16 +149,15 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_22() {
+    fn console_action_count_is_23() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 4 ADB/Fastboot + 5 Samsung + 1 EDL +
-        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 22. Antes eran
-        // 21 acciones en la lista plana; la 22ª es la entrada
-        // a EDL de Xiaomi, que no estaba cableada.
-        assert_eq!(total, 22);
+        // 3 general + 5 ADB/Fastboot + 5 Samsung + 1 EDL +
+        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 23. La 23ª es el
+        // Test ADB (probar métodos), que no estaba cableado.
+        assert_eq!(total, 23);
     }
 
     #[test]
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn adb_fastboot_holds_both_shells_list_and_getvar() {
         let items = Section::AdbFastboot.console_items();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert!(items.iter().any(|item| item.contains("shell v2")));
         assert!(items.iter().any(|item| item.contains("/sdcard")));
         assert!(items.iter().any(|item| item.contains("getvar")));

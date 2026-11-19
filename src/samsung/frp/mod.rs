@@ -81,9 +81,9 @@ pub mod frp14;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-use crate::adb::AdbConnection;
+use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
-use crate::core::usb_monitor::{InterfaceSummary, UsbDevice, list_devices};
+use crate::core::usb_monitor::{InterfaceSummary, UsbDevice, is_phone_serial_port, list_devices};
 
 /// VID USB de Samsung (el mismo que usa el resto del proyecto).
 pub const SAMSUNG_VENDOR_ID: u16 = 0x04e8;
@@ -255,6 +255,7 @@ pub fn find_samsung_ports() -> Result<Vec<SerialCandidate>, ChannelError> {
     let ports = serialport::available_ports().map_err(serial_err)?;
     let mut candidates: Vec<SerialCandidate> = ports
         .iter()
+        .filter(|info| is_phone_serial_port(info))
         .filter_map(|info| {
             let score = score_port(info);
             if score >= 2 {
@@ -510,8 +511,11 @@ impl FrpAtSession {
         match candidates.len() {
             0 => {
                 let all = serialport::available_ports().map_err(serial_err)?;
-                let names: Vec<String> =
-                    all.iter().map(|info| info.port_name.clone()).collect();
+                let names: Vec<String> = all
+                    .iter()
+                    .filter(|info| is_phone_serial_port(info))
+                    .map(|info| info.port_name.clone())
+                    .collect();
                 let available = if names.is_empty() {
                     "none".to_string()
                 } else {
@@ -946,10 +950,15 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 
 /// Bypass manual de FRP por ADB, como `manualFRPBypass` del
 /// original: ejecuta los comandos de settings por
-/// `AdbConnection::shell()`, espera 5 s, abre Ajustes, espera
+/// `AdbShell::shell()`, espera 5 s, abre Ajustes, espera
 /// 5 s y pide el reinicio.
 ///
-/// Precondición: ADB ya está activo y `conn` es una conexión ADB
+/// Genérico sobre el transporte (USB propio o adb.exe): el
+/// llamador abre la shell con transport::open_adb_shell y aquí
+/// solo se corre el bypass. Las pausas son interrumpibles por
+/// el Stop (ver core/cancel.rs).
+///
+/// Precondición: ADB ya está activo y `shell` es una shell ADB
 /// válida (la que deja el paso AT). No se sube ni se ejecuta
 /// ningún binario: solo comandos de settings auditables.
 ///
@@ -958,27 +967,31 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 /// fallar el informe. El restablecimiento de fábrica completo
 /// ("Backup and reset > Factory data reset") es un paso manual
 /// posterior, en el equipo, y no se hace aquí.
-pub fn run_manual_frp_bypass(
-    conn: &mut AdbConnection,
+pub fn run_manual_frp_bypass<S: AdbShell>(
+    shell: &mut S,
 ) -> Result<ManualFrpReport, ChannelError> {
     let mut steps = Vec::with_capacity(MANUAL_FRP_SHELL_COMMANDS.len() + 1);
     for command in MANUAL_FRP_SHELL_COMMANDS {
-        let output = conn.shell(command)?;
+        let output = shell.shell(command)?;
         steps.push(ShellStepResult {
             command: command.to_string(),
             output,
             success: true,
         });
     }
-    std::thread::sleep(MANUAL_FRP_WAIT_AFTER_COMMANDS);
-    let output = conn.shell(MANUAL_FRP_OPEN_SETTINGS_COMMAND)?;
+    if crate::core::cancel::sleep_or_cancel(MANUAL_FRP_WAIT_AFTER_COMMANDS) {
+        return Err(ChannelError::Protocol("stopped by user".to_string()));
+    }
+    let output = shell.shell(MANUAL_FRP_OPEN_SETTINGS_COMMAND)?;
     steps.push(ShellStepResult {
         command: MANUAL_FRP_OPEN_SETTINGS_COMMAND.to_string(),
         output,
         success: true,
     });
-    std::thread::sleep(MANUAL_FRP_WAIT_AFTER_SETTINGS);
-    let reboot_output = match conn
+    if crate::core::cancel::sleep_or_cancel(MANUAL_FRP_WAIT_AFTER_SETTINGS) {
+        return Err(ChannelError::Protocol("stopped by user".to_string()));
+    }
+    let reboot_output = match shell
         .shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10))
     {
         Ok(output) => Some(output),

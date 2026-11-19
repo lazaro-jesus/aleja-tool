@@ -60,8 +60,6 @@ use std::time::Duration;
 use nusb::hotplug::HotplugEvent;
 use nusb::{DeviceId, DeviceInfo, InterfaceInfo, MaybeFuture};
 
-use crate::xiaomi::XIAOMI_VENDOR_ID;
-
 /// Modo del dispositivo, según VID/PID e interfaces.
 /// La interfaz ADB/Fastboot (terna 0xFF/0x42/0x01/0x03) tiene
 /// prioridad cuando está presente en el resumen, porque ningún
@@ -99,6 +97,25 @@ impl DeviceMode {
             DeviceMode::Hid => "HID",
             DeviceMode::Unknown => "Unknown",
         }
+    }
+
+    /// True si el modo es uno de teléfono: ADB, Fastboot, EDL,
+    /// Preloader, BROM, Download, Spreadtrum o MTP. Serial, HID,
+    /// Mass Storage y Unknown NO son modos de teléfono por sí
+    /// solos: un adaptador serie genérico, un ratón o un
+    /// pendrive caen ahí.
+    pub fn is_phone_mode(&self) -> bool {
+        matches!(
+            self,
+            DeviceMode::Adb
+                | DeviceMode::Fastboot
+                | DeviceMode::Edl
+                | DeviceMode::Preloader
+                | DeviceMode::Brom
+                | DeviceMode::DownloadMode
+                | DeviceMode::Spreadtrum
+                | DeviceMode::Mtp
+        )
     }
 
     /// True para los modos que te interesan en desbloqueo.
@@ -217,16 +234,11 @@ impl UsbDevice {
         format!("{} | {}", self.display(), interfaces)
     }
 
-    /// Filtro rápido para los modos que te interesan en desbloqueo.
-    /// Google / ADB = 0x18d1, Samsung = 0x04e8, Qualcomm EDL = 0x05c6,
-    /// MediaTek = 0x0e8d, Spreadtrum = 0x1782, Xiaomi = 0x2717
-    /// (crate::xiaomi::XIAOMI_VENDOR_ID). Amplía la lista con tus
-    /// VID/PID conocidos.
+    /// Filtro rápido para los modos que te interesan en desbloqueo:
+    /// VID de fabricante de móvil o chipset de móvil (ver
+    /// is_mobile_vid, la lista única).
     pub fn is_known_android(&self) -> bool {
-        matches!(
-            self.vendor_id,
-            0x18d1 | 0x04e8 | 0x05c6 | 0x0e8d | 0x1782 | XIAOMI_VENDOR_ID | 0x2a70
-        )
+        is_mobile_vid(self.vendor_id)
     }
 
     pub fn is_adb(&self) -> bool {
@@ -242,6 +254,65 @@ impl UsbDevice {
 
     pub fn is_fastboot(&self) -> bool {
         self.mode == DeviceMode::Fastboot
+    }
+}
+
+/// VIDs de fabricantes de móviles y de chipsets de móviles.
+/// Samsung 0x04e8, Xiaomi 0x2717, MediaTek 0x0e8d, Qualcomm
+/// 0x05c6, Spreadtrum/Unisoc 0x1782, Google 0x18d1, Huawei
+/// 0x12d1, Sony 0x0fce, LG 0x1004, Motorola 0x22b8, HTC
+/// 0x0bb4, OnePlus 0x2a70, ZTE 0x19d2, Lenovo 0x17ef,
+/// TCL/Alcatel 0x1bbb, Asus 0x0b05, Vivo 0x2b0e, Oppo 0x22d9,
+/// HMD/Nokia 0x2e85, Meizu 0x2a45. Si falta un fabricante, se
+/// añade aquí: es la lista única para USB y para COM.
+pub fn is_mobile_vid(vendor_id: u16) -> bool {
+    matches!(
+        vendor_id,
+        0x04e8
+            | 0x2717
+            | 0x0e8d
+            | 0x05c6
+            | 0x1782
+            | 0x18d1
+            | 0x12d1
+            | 0x0fce
+            | 0x1004
+            | 0x22b8
+            | 0x0bb4
+            | 0x2a70
+            | 0x19d2
+            | 0x17ef
+            | 0x1bbb
+            | 0x0b05
+            | 0x2b0e
+            | 0x22d9
+            | 0x2e85
+            | 0x2a45
+    )
+}
+
+/// Filtro solo-teléfonos (2026-11-18): la herramienta solo se
+/// ocupa de celulares. Un equipo pasa si su VID es de móvil
+/// (aunque su modo salga Unknown: un teléfono en un modo no
+/// reconocido sigue siendo un teléfono) o si su modo es uno de
+/// teléfono (cubre el caso Windows sin interfaces listadas y el
+/// de un VID no listado que expone ADB, Fastboot o MTP). Un
+/// HID, un almacenamiento masivo o un serie genérico con VID
+/// cualquiera NO pasan.
+pub fn is_phone_device(device: &UsbDevice) -> bool {
+    is_mobile_vid(device.vendor_id) || device.mode.is_phone_mode()
+}
+
+/// Filtro solo-teléfonos para puertos COM: solo pasa un puerto
+/// serie USB con VID de móvil. Un puerto virtual (com0com),
+/// Bluetooth, Arduino o un adaptador serie genérico (CH340,
+/// FTDI) NO pasa: no hay VID de móvil que lo respalde. La
+/// descripción no basta: un puerto que diga "MediaTek" con un
+/// VID cualquiera no es un teléfono.
+pub fn is_phone_serial_port(info: &serialport::SerialPortInfo) -> bool {
+    match &info.port_type {
+        serialport::SerialPortType::UsbPort(usb) => is_mobile_vid(usb.vid),
+        _ => false,
     }
 }
 
@@ -366,13 +437,17 @@ pub fn detect_mode(
     }
 }
 
-/// Enumera los dispositivos conectados ahora mismo, ordenados por VID/PID.
-/// No abre ningún dispositivo: solo usa DeviceInfo.
+/// Enumera los TELÉFONOS conectados ahora mismo, ordenados por
+/// VID/PID. Solo teléfonos (ver is_phone_device): un HID, un
+/// pendrive, una cámara sin MTP o un adaptador serie no
+/// aparecen. No abre ningún dispositivo: solo usa DeviceInfo.
 pub fn list_devices() -> Vec<UsbDevice> {
     match nusb::list_devices().wait() {
         Ok(list) => {
-            let mut devices: Vec<UsbDevice> =
-                list.map(|info| UsbDevice::from_info(&info)).collect();
+            let mut devices: Vec<UsbDevice> = list
+                .map(|info| UsbDevice::from_info(&info))
+                .filter(|device| is_phone_device(device))
+                .collect();
             devices.sort_by(|a, b| {
                 (a.vendor_id, a.product_id, a.serial_number.clone())
                     .cmp(&(b.vendor_id, b.product_id, b.serial_number.clone()))
@@ -399,7 +474,7 @@ pub fn find_device_info(id: DeviceId) -> Option<DeviceInfo> {
 /// Si la lista está vacía, devuelve una sola línea que lo dice.
 pub fn format_table(devices: &[UsbDevice]) -> String {
     if devices.is_empty() {
-        return "No USB devices found.".to_string();
+        return "No phones found.".to_string();
     }
     let mut out = String::new();
     out.push_str(&format!(
@@ -447,6 +522,9 @@ fn run_watcher(tx: Sender<UsbEvent>) {
     if let Ok(list) = nusb::list_devices().wait() {
         for info in list {
             let dev = UsbDevice::from_info(&info);
+            if !is_phone_device(&dev) {
+                continue;
+            }
             devices.insert(dev.id, dev.clone());
             let _ = tx.send(UsbEvent::Connected(dev));
         }
@@ -460,14 +538,21 @@ fn run_watcher(tx: Sender<UsbEvent>) {
                 // termine de enumerar el dispositivo compuesto.
                 thread::sleep(Duration::from_millis(200));
                 let dev = UsbDevice::from_info(&info);
+                if !is_phone_device(&dev) {
+                    continue;
+                }
                 devices.insert(dev.id, dev.clone());
                 if tx.send(UsbEvent::Connected(dev)).is_err() {
                     break;
                 }
             }
             HotplugEvent::Disconnected(id) => {
-                devices.remove(&id);
-                if tx.send(UsbEvent::Disconnected(id)).is_err() {
+                // Solo se reenvía si ese id se anunció antes: un
+                // equipo que nunca se listó no tiene desconexión
+                // que anunciar.
+                if devices.remove(&id).is_some()
+                    && tx.send(UsbEvent::Disconnected(id)).is_err()
+                {
                     break;
                 }
             }
@@ -648,5 +733,96 @@ mod tests {
         assert!(!has_interface(&interfaces, 0xff, 0x42, 0x03));
         assert!(!has_interface(&interfaces, 0xff, 0xff, 0x01));
         assert!(!has_interface(&[], 0xff, 0x42, 0x01));
+    }
+
+    // Filtro solo-teléfonos (2026-11-18): is_phone_device es
+    // `is_mobile_vid(vid) || modo.is_phone_mode()` — una línea
+    // sobre estos dos brazos, que son los que se prueban aquí
+    // (UsbDevice no se puede fabricar en un test: su DeviceId
+    // de nusb es opaco). Cada caso nombra lo que el usuario
+    // pidió: HID fuera, Samsung en MTP dentro, COM virtual fuera.
+    #[test]
+    fn phone_filter_excludes_generic_hid() {
+        // Ratón/teclado Logitech: VID no móvil, modo HID.
+        assert!(!is_mobile_vid(0x046d));
+        assert!(!DeviceMode::Hid.is_phone_mode());
+    }
+
+    #[test]
+    fn phone_filter_includes_samsung_mtp() {
+        // Samsung en MTP: VID de móvil y modo Mtp.
+        assert!(is_mobile_vid(0x04e8));
+        assert!(DeviceMode::Mtp.is_phone_mode());
+    }
+
+    #[test]
+    fn phone_filter_includes_unknown_mode_mobile_vid() {
+        // Teléfono en un modo no reconocido: el VID manda, no
+        // se esconde aunque el modo salga Unknown.
+        assert!(is_mobile_vid(0x0e8d));
+        assert!(!DeviceMode::Unknown.is_phone_mode());
+    }
+
+    #[test]
+    fn phone_filter_includes_adb_interface_unknown_vid() {
+        // VID no listado pero con interfaz ADB (modo Adb): pasa
+        // por el modo, no por el VID.
+        assert!(!is_mobile_vid(0x1234));
+        assert!(DeviceMode::Adb.is_phone_mode());
+    }
+
+    #[test]
+    fn phone_filter_excludes_generic_mass_storage() {
+        // Pendrive: VID no móvil, modo MassStorage.
+        assert!(!is_mobile_vid(0x0781));
+        assert!(!DeviceMode::MassStorage.is_phone_mode());
+    }
+
+    #[test]
+    fn phone_filter_excludes_generic_serial_mode() {
+        // Adaptador serie genérico: el modo Serial no es de
+        // teléfono por sí solo (un módem de teléfono pasa por
+        // su VID, no por el modo).
+        assert!(!DeviceMode::Serial.is_phone_mode());
+    }
+
+    fn usb_port_info(vid: u16, pid: u16) -> serialport::SerialPortInfo {
+        serialport::SerialPortInfo {
+            port_name: "COM3".to_string(),
+            port_type: serialport::SerialPortType::UsbPort(serialport::UsbPortInfo {
+                vid,
+                pid,
+                serial_number: None,
+                manufacturer: None,
+                product: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn phone_serial_filter_excludes_virtual_port() {
+        // com0com: puerto sin USB (tipo Unknown), sin VID.
+        let info = serialport::SerialPortInfo {
+            port_name: "COM142".to_string(),
+            port_type: serialport::SerialPortType::Unknown,
+        };
+        assert!(!is_phone_serial_port(&info));
+    }
+
+    #[test]
+    fn phone_serial_filter_includes_samsung_modem() {
+        assert!(is_phone_serial_port(&usb_port_info(0x04e8, 0x6860)));
+    }
+
+    #[test]
+    fn phone_serial_filter_includes_mediatek_port() {
+        assert!(is_phone_serial_port(&usb_port_info(0x0e8d, 0x0003)));
+    }
+
+    #[test]
+    fn phone_serial_filter_excludes_arduino_and_generic_adapter() {
+        // Arduino (0x2341) y CH340 (0x1a86): USB pero no de móvil.
+        assert!(!is_phone_serial_port(&usb_port_info(0x2341, 0x0043)));
+        assert!(!is_phone_serial_port(&usb_port_info(0x1a86, 0x7523)));
     }
 }

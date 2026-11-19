@@ -75,7 +75,7 @@
 //! de enumeración USB: VID/PID, interfaces): este es la identidad
 //! leída del equipo por su propio protocolo.
 
-use crate::adb::AdbConnection;
+use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
 use crate::fastboot::FastbootConnection;
 use crate::mtk::{BromSession, chip_name};
@@ -158,39 +158,49 @@ impl DeviceInfo {
             && self.extra.is_empty()
     }
 
-    /// Una línea legible por campo ("-" si falta), luego los
-    /// detalles de `extra` y al final los avisos, si los hay.
+    /// Solo lo que se pudo leer: cada campo con valor sale en
+    /// su línea; los que no se pudieron leer NO aparecen (ni
+    /// "-" ni fila vacía). Luego los detalles de `extra` y al
+    /// final los avisos, si los hay. Si no se leyó nada, un
+    /// aviso corto en vez de una lista vacía.
     pub fn display(&self) -> String {
-        let show = |value: &Option<String>| {
-            value.clone().unwrap_or_else(|| "-".to_string())
-        };
         let mut out = String::new();
         out.push_str(&format!("mode: {}\n", self.mode.label()));
-        out.push_str(&format!("manufacturer: {}\n", show(&self.manufacturer)));
-        out.push_str(&format!("model: {}\n", show(&self.model)));
-        out.push_str(&format!("serial: {}\n", show(&self.serial)));
-        out.push_str(&format!("imei: {}\n", show(&self.imei)));
-        out.push_str(&format!("android: {}\n", show(&self.android_version)));
-        out.push_str(&format!(
-            "sdk: {}\n",
-            self.sdk
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "-".to_string())
-        ));
-        out.push_str(&format!(
-            "bootloader: {}\n",
-            show(&self.bootloader_version)
-        ));
-        out.push_str(&format!("baseband: {}\n", show(&self.baseband_version)));
-        out.push_str(&format!(
-            "hw code: {}\n",
-            self.hw_code
-                .map(|value| format!("0x{value:04x}"))
-                .unwrap_or_else(|| "-".to_string())
-        ));
-        out.push_str(&format!("chip: {}\n", show(&self.chip)));
+        if let Some(value) = &self.manufacturer {
+            out.push_str(&format!("manufacturer: {value}\n"));
+        }
+        if let Some(value) = &self.model {
+            out.push_str(&format!("model: {value}\n"));
+        }
+        if let Some(value) = &self.serial {
+            out.push_str(&format!("serial: {value}\n"));
+        }
+        if let Some(value) = &self.imei {
+            out.push_str(&format!("imei: {value}\n"));
+        }
+        if let Some(value) = &self.android_version {
+            out.push_str(&format!("android: {value}\n"));
+        }
+        if let Some(value) = self.sdk {
+            out.push_str(&format!("sdk: {value}\n"));
+        }
+        if let Some(value) = &self.bootloader_version {
+            out.push_str(&format!("bootloader: {value}\n"));
+        }
+        if let Some(value) = &self.baseband_version {
+            out.push_str(&format!("baseband: {value}\n"));
+        }
+        if let Some(value) = self.hw_code {
+            out.push_str(&format!("hw code: 0x{value:04x}\n"));
+        }
+        if let Some(value) = &self.chip {
+            out.push_str(&format!("chip: {value}\n"));
+        }
         for (key, value) in &self.extra {
             out.push_str(&format!("{key}: {value}\n"));
+        }
+        if self.is_empty() {
+            out.push_str("no se pudo leer información del equipo\n");
         }
         if !self.warnings.is_empty() {
             out.push_str("warnings:\n");
@@ -524,9 +534,12 @@ fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
 /// vacía es un aviso, no un fallo. Solo un error de transporte
 /// en el `getprop` devuelve Err; los dos comandos extra que
 /// fallen quedan en aviso y el resto se lee igual.
-pub fn read_adb_info(conn: &mut AdbConnection) -> Result<DeviceInfo, ChannelError> {
+///
+/// Genérica sobre el transporte (USB propio o adb.exe): el
+/// llamador abre la shell con transport::open_adb_shell.
+pub fn read_adb_info<S: AdbShell>(shell: &mut S) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(DeviceMode::Adb);
-    let output = conn.shell("getprop")?;
+    let output = shell.shell("getprop")?;
     let props = if output.trim().is_empty() {
         info.warnings
             .push("getprop returned no output".to_string());
@@ -545,7 +558,7 @@ pub fn read_adb_info(conn: &mut AdbConnection) -> Result<DeviceInfo, ChannelErro
     // IMEI por el método clásico de ADB. En Android 10+ la shell
     // normalmente no puede leerlo: el Parcel viene vacío o todo
     // ceros y el IMEI queda en None con su aviso, nunca inventado.
-    match conn.shell("service call iphonesubinfo 1") {
+    match shell.shell("service call iphonesubinfo 1") {
         Ok(reply) => match parse_iphonesubinfo_parcel(&reply) {
             Some(imei) => info.imei = Some(imei),
             None => info.warnings.push(
@@ -561,7 +574,7 @@ pub fn read_adb_info(conn: &mut AdbConnection) -> Result<DeviceInfo, ChannelErro
     // Root: solo detección. `which su` vacío = no encontrado;
     // ro.build.tags con test-keys es la otra señal (ver
     // detect_root). Un fallo del comando queda en aviso.
-    match conn.shell("which su") {
+    match shell.shell("which su") {
         Ok(output) => {
             let status = detect_root(&props, output.trim());
             info.extra.push(("root".to_string(), status));
@@ -1558,6 +1571,66 @@ mod tests {
             "display:\n{shown}"
         );
         assert!(shown.contains("chip: exynos7885"), "display:\n{shown}");
+        // El IMEI no se leyó: no aparece ni como "-" ni como
+        // fila vacía.
+        assert!(!shown.contains("imei:"), "display:\n{shown}");
+        assert!(!shown.contains("imei: -"), "display:\n{shown}");
+    }
+
+    #[test]
+    fn display_omits_missing_fields() {
+        let mut info = DeviceInfo::new(DeviceMode::Adb);
+        info.model = Some("SM-A205U".to_string());
+        let shown = info.display();
+        assert!(shown.contains("mode: ADB"), "display:\n{shown}");
+        assert!(shown.contains("model: SM-A205U"), "display:\n{shown}");
+        // Ningún campo no leído aparece en la lista.
+        for label in [
+            "manufacturer:",
+            "serial:",
+            "imei:",
+            "android:",
+            "sdk:",
+            "bootloader:",
+            "baseband:",
+            "hw code:",
+            "chip:",
+        ] {
+            assert!(!shown.contains(label), "display:\n{shown}");
+        }
+        assert!(!shown.contains(" -"), "display:\n{shown}");
+    }
+
+    #[test]
+    fn display_empty_shows_short_notice() {
+        let mut info = DeviceInfo::new(DeviceMode::Fastboot);
+        info.warnings.push("connection timed out".to_string());
+        let shown = info.display();
+        assert!(shown.contains("mode: Fastboot"), "display:\n{shown}");
+        assert!(
+            shown.contains("no se pudo leer información del equipo"),
+            "display:\n{shown}"
+        );
+        // Lista vacía: ningún campo aparece.
+        for label in [
+            "manufacturer:",
+            "model:",
+            "serial:",
+            "imei:",
+            "android:",
+            "sdk:",
+            "bootloader:",
+            "baseband:",
+            "hw code:",
+            "chip:",
+        ] {
+            assert!(!shown.contains(label), "display:\n{shown}");
+        }
+        // El motivo sigue en los avisos.
+        assert!(
+            shown.contains("connection timed out"),
+            "display:\n{shown}"
+        );
     }
 
     #[test]

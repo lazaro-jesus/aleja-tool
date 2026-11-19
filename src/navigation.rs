@@ -15,14 +15,14 @@
 // panel que la consola no tiene, y viceversa — ver el informe
 // de la reorganización):
 //   General:        dispositivos, información, vigilar
-//   ADB:            shell, shell v2, listar /sdcard, reboot,
-//                   probar métodos (Test ADB)
+//   ADB:            reboot, leer información por ADB
 //   Fastboot:       getvar
 //   Samsung:        MTP, Odin PIT, Odin LZ4, FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar
 //   MTK:            BROM, BROM por serie, DA + flash info
 //   Xiaomi:         device-info, anti-rollback, entrar a EDL
+//   Test ADB:       probar métodos ADB
 //
 // El toggle de dry-run y la entrada a la GUI no son acciones
 // de ninguna sección: viven en el menú principal de consola
@@ -48,11 +48,17 @@ pub enum Section {
     Mtk,
     /// Xiaomi: bootloader y entrada a EDL (xiaomi/).
     Xiaomi,
+    /// Test ADB: compara los métodos de trabajar con ADB
+    /// (adb/test.rs). Sección propia desde 2026-11-19: el
+    /// módulo de diagnóstico no se borró al limpiar el
+    /// submódulo ADB, se movió aquí con su panel y su acción
+    /// intactos.
+    TestAdb,
 }
 
 impl Section {
     /// Todas las secciones, en el orden del menú principal.
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::General,
         Section::Adb,
         Section::Fastboot,
@@ -61,6 +67,7 @@ impl Section {
         Section::Spreadtrum,
         Section::Mtk,
         Section::Xiaomi,
+        Section::TestAdb,
     ];
 
     /// Etiqueta que se muestra en el menú principal y como
@@ -75,6 +82,7 @@ impl Section {
             Section::Spreadtrum => "Spreadtrum",
             Section::Mtk => "MTK",
             Section::Xiaomi => "Xiaomi",
+            Section::TestAdb => "Test ADB",
         }
     }
 
@@ -91,6 +99,7 @@ impl Section {
             Section::Spreadtrum => 5,
             Section::Mtk => 6,
             Section::Xiaomi => 7,
+            Section::TestAdb => 8,
         }
     }
 
@@ -105,13 +114,7 @@ impl Section {
                 "Información del equipo",
                 "Vigilar conexiones (modo automático)",
             ],
-            Section::Adb => &[
-                "ADB: ejecutar un comando shell",
-                "ADB: shell v2 (con exit code)",
-                "ADB: listar /sdcard (sync)",
-                "ADB: probar métodos (Test ADB)",
-                "ADB: reiniciar (reboot)",
-            ],
+            Section::Adb => &["ADB: reiniciar (reboot)", "ADB: leer información"],
             Section::Fastboot => &["Fastboot: getvar"],
             Section::Samsung => &[
                 "MTP: listar almacenamientos y raíz",
@@ -136,6 +139,7 @@ impl Section {
                 "Xiaomi: anti-rollback (getvar anti)",
                 "Xiaomi: entrar a EDL",
             ],
+            Section::TestAdb => &["ADB: probar métodos (Test ADB)"],
         }
     }
 }
@@ -157,15 +161,18 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_24() {
+    fn console_action_count_is_22() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 5 ADB + 1 Fastboot + 5 Samsung + 1 EDL +
-        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 24. La 24ª es el
-        // reboot por ADB, añadido al dividir ADB/Fastboot.
-        assert_eq!(total, 24);
+        // 3 general + 2 ADB + 1 Fastboot + 5 Samsung + 1 EDL +
+        // 3 Spreadtrum + 3 MTK + 3 Xiaomi + 1 Test ADB = 22.
+        // La limpieza del submódulo ADB (2026-11-19) quitó
+        // shell, shell v2 y /sdcard (-3), añadió leer info
+        // por ADB (+1) y movió Test ADB a sección propia (0:
+        // sale de ADB y entra en Test ADB).
+        assert_eq!(total, 22);
     }
 
     #[test]
@@ -235,14 +242,27 @@ mod tests {
     }
 
     #[test]
-    fn adb_holds_shells_list_test_and_reboot() {
+    fn adb_holds_only_reboot_and_info() {
+        // El submódulo ADB es solo reboot e info (2026-11-19):
+        // shell, shell v2 y /sdcard se quitaron; Test ADB es
+        // sección propia.
         let items = Section::Adb.console_items();
-        assert_eq!(items.len(), 5);
-        assert!(items.iter().any(|item| item.contains("shell v2")));
-        assert!(items.iter().any(|item| item.contains("/sdcard")));
-        assert!(items.iter().any(|item| item.contains("Test ADB")));
+        assert_eq!(items.len(), 2);
         assert!(items.iter().any(|item| item.contains("reboot")));
+        assert!(items.iter().any(|item| item.contains("leer información")));
+        assert!(!items.iter().any(|item| item.contains("shell")));
+        assert!(!items.iter().any(|item| item.contains("/sdcard")));
+        assert!(!items.iter().any(|item| item.contains("Test ADB")));
         assert!(!items.iter().any(|item| item.contains("getvar")));
+    }
+
+    #[test]
+    fn test_adb_is_its_own_section() {
+        // Test ADB no se borró: es sección propia con su única
+        // acción intacta.
+        let items = Section::TestAdb.console_items();
+        assert_eq!(items, &["ADB: probar métodos (Test ADB)"]);
+        assert_eq!(Section::TestAdb.label(), "Test ADB");
     }
 
     #[test]

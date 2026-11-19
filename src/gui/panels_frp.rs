@@ -26,7 +26,7 @@
 // módem, sondea (el sondeo NO es puerta: en el A505G contesta
 // ERROR aunque el exploit funcione, y SamFw ni lo comprueba —
 // si dice ERROR se avisa y se sigue), lee la info por AT y
-// manda la secuencia que activa ADB en modo rápido (hasta 15
+// manda la secuencia que activa ADB en modo rápido (hasta 10
 // rondas, parando al aparecer el ADB). La sesión vive solo
 // dentro de ese job: al terminar — éxito o fallo — se suelta y
 // el puerto se cierra; el bypass va por ADB, no por el módem.
@@ -52,8 +52,9 @@ use eframe::egui;
 use crate::core::device_info::read_at_info;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice, list_devices};
 use crate::samsung::frp::{
-    EnableAdbReport, FrpAtSession, filter_devices_with_adb_interface,
-    find_devices_with_adb_interface, run_manual_frp_bypass,
+    EnableAdbReport, FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
+    filter_devices_with_adb_interface, find_devices_with_adb_interface,
+    run_manual_frp_bypass,
 };
 use crate::samsung::frp::frp14::{
     FRP14_NOTES, Frp14AttemptLog, Frp14Guide, Frp14StepStatus, probe_android_version,
@@ -118,19 +119,18 @@ const FRP_AT_WAITING_FOR_ADB: &str = "[frp-at] waiting for ADB: ";
 /// espera. Sufijo: el equipo encontrado y su clasificación.
 const FRP_AT_ADB_FOUND: &str = "[frp-at] ADB found: ";
 
-/// Tope de rondas del modo rápido de la fase 2 (ver
-/// frp_at_enable_adb_job): la secuencia enable-ADB se repite
-/// hasta que aparece el ADB o hasta aquí, nunca sin tope.
-/// SamFw manda la secuencia ~18 veces seguidas en su "rapid
-/// mode"; aquí el tope es 15 y queda visible en el registro
-/// ("Ronda X/15").
-const RAPID_ROUNDS_MAX: u8 = 15;
+/// Tope de rondas del modo rápido: `MAX_ENABLE_ADB_ROUNDS`
+/// de frp/mod.rs (única fuente; SamFw manda la secuencia ~18
+/// veces seguidas en su "rapid mode"). El duplicado local se
+/// eliminó al unificarlo (2026-11-19): el usuario bajó el tope
+/// de 15 a 10 en 76eb53f9 y la GUI lo sigue desde el núcleo.
+/// Queda visible en el registro ("Ronda X/10").
 /// Espera por ronda del modo rápido, comprobando cada 250 ms si
 /// ya apareció la interfaz ADB (ver wait_for_adb_interface).
 const RAPID_ROUND_WAIT: Duration = Duration::from_secs(2);
 
 /// Contador de rondas del modo rápido: 1-based, con tope en
-/// RAPID_ROUNDS_MAX. Puro (sin E/S), para poder probarlo.
+/// MAX_ENABLE_ADB_ROUNDS. Puro (sin E/S), para poder probarlo.
 #[derive(Debug, Default, Clone, Copy)]
 struct RapidRounds {
     done: u8,
@@ -144,7 +144,7 @@ impl RapidRounds {
     /// La siguiente ronda si queda alguna, o None al llegar al
     /// tope.
     fn next_round(&mut self) -> Option<u8> {
-        if self.done >= RAPID_ROUNDS_MAX {
+        if self.done >= MAX_ENABLE_ADB_ROUNDS {
             None
         } else {
             self.done += 1;
@@ -249,9 +249,9 @@ fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
 /// puerto módem, sondea (sin ser puerta: si contesta ERROR
 /// se avisa y se sigue, como SamFw que ni lo comprueba), lee
 /// la info por AT y manda la secuencia que activa ADB en modo
-/// rápido: repite la secuencia hasta RAPID_ROUNDS_MAX rondas
-/// (15) o hasta que aparece la interfaz ADB, informando
-/// "Ronda X/15" en el registro; cada ronda espera unos 2 s
+/// rápido: repite la secuencia hasta MAX_ENABLE_ADB_ROUNDS rondas
+/// (10) o hasta que aparece la interfaz ADB, informando
+/// "Ronda X/10" en el registro; cada ronda espera unos 2 s
 /// comprobando si aparece el ADB. Mientras espera, el panel
 /// muestra el aviso visible de revisar la pantalla del
 /// teléfono y tocar Permitir en el diálogo de depuración USB
@@ -343,7 +343,7 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
                 egui::Color32::YELLOW,
                 "On the phone, open the emergency dialer and type *#0*# to open the test mode.",
             );
-            ui.label("Keep *#0*# active on the phone, then press Continue: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 15 rounds) and runs the FRP bypass over ADB when it appears.");
+            ui.label("Keep *#0*# active on the phone, then press Continue: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 10 rounds) and runs the FRP bypass over ADB when it appears.");
             ui.label("The phone must already expose its modem/AT port (modem mode).");
             ui.horizontal(|ui| {
                 if ui.button("Continue").clicked() {
@@ -494,10 +494,10 @@ pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
 /// funcione, y SamFw ni lo comprueba. Solo un fallo de
 /// transporte (sin respuesta) aborta el flujo.
 ///
-/// Modo rápido: la secuencia se repite hasta RAPID_ROUNDS_MAX
-/// rondas (15) o hasta que aparece la interfaz ADB, como el
+/// Modo rápido: la secuencia se repite hasta MAX_ENABLE_ADB_ROUNDS
+/// rondas (10) o hasta que aparece la interfaz ADB, como el
 /// "rapid mode" de SamFw, que la manda ~18 veces seguidas sin
-/// comprobar el modo de prueba. Cada ronda informa "Ronda X/15"
+/// comprobar el modo de prueba. Cada ronda informa "Ronda X/10"
 /// en el registro y espera unos 2 s comprobando si aparece el
 /// ADB (wait_for_adb_interface); un comando AT con ERROR en una
 /// ronda no aborta el flujo: lo que decide es si aparece el
@@ -509,7 +509,7 @@ pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
 /// no la hay, se reabre el puerto y se vuelve a sondear UNA vez
 /// por ronda (ver rapid_round), sin abortar el flujo. Los
 /// reintentos de reapertura también tienen tope: una reapertura
-/// por ronda, y 15 rondas como máximo.
+/// por ronda, y 10 rondas como máximo.
 ///
 /// Mientras dura la espera del ADB, el panel muestra el aviso
 /// visible de revisar la pantalla del teléfono (centinela
@@ -571,7 +571,7 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBu
         }
         send_line(
             tx,
-            &format!("rapid mode: round {round}/{RAPID_ROUNDS_MAX} — sending the enable-ADB sequence"),
+            &format!("rapid mode: round {round}/{MAX_ENABLE_ADB_ROUNDS} — sending the enable-ADB sequence"),
         );
         match rapid_round(tx, &mut session, &port_name, round) {
             RapidRoundOutcome::AdbFound(device) => {
@@ -609,7 +609,7 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBu
         &format!(
             "rapid mode finished: {} of {} rounds used",
             rounds.done(),
-            RAPID_ROUNDS_MAX
+            MAX_ENABLE_ADB_ROUNDS
         ),
     );
     let Some(device) = adb_device else {
@@ -1093,18 +1093,18 @@ mod tests {
         while let Some(round) = rounds.next_round() {
             seen.push(round);
         }
-        assert_eq!(seen, (1..=RAPID_ROUNDS_MAX).collect::<Vec<u8>>());
-        assert_eq!(rounds.done(), RAPID_ROUNDS_MAX);
+        assert_eq!(seen, (1..=MAX_ENABLE_ADB_ROUNDS).collect::<Vec<u8>>());
+        assert_eq!(rounds.done(), MAX_ENABLE_ADB_ROUNDS);
         assert_eq!(rounds.next_round(), None);
-        assert_eq!(rounds.done(), RAPID_ROUNDS_MAX);
+        assert_eq!(rounds.done(), MAX_ENABLE_ADB_ROUNDS);
     }
 
     #[test]
-    fn rapid_rounds_cap_is_fifteen() {
-        // El tope es explícito y visible ("Ronda X/15"): si el
-        // coordinador lo unifica con frp/mod.rs, este test marca
-        // el cambio.
-        assert_eq!(RAPID_ROUNDS_MAX, 15);
+    fn rapid_rounds_cap_is_ten() {
+        // El tope es explícito y visible ("Ronda X/10") y es
+        // LA constante del núcleo, no un duplicado local: el
+        // usuario lo bajó de 15 a 10 en 76eb53f9.
+        assert_eq!(MAX_ENABLE_ADB_ROUNDS, 10);
     }
 
     #[test]
@@ -1162,7 +1162,7 @@ mod tests {
     fn unrelated_lines_do_not_change_the_state() {
         let mut state = FrpState::default();
         note_frp_at_line(&mut state, "round 1: enable-ADB report:");
-        note_frp_at_line(&mut state, "rapid mode finished: 3 of 15 rounds used");
+        note_frp_at_line(&mut state, "rapid mode finished: 3 of 10 rounds used");
         assert!(!state.at_waiting_for_adb);
         assert!(!state.bypass_done);
     }

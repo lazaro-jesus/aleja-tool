@@ -185,15 +185,30 @@ pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
 }
 
 /// Refresca app.devices con la enumeración actual, manteniendo la
-/// selección en el mismo equipo (por DeviceId) si sigue conectado.
-fn refresh_devices(app: &mut GuiApp) {
-    let selected_id = app
+/// selección en el mismo equipo si sigue conectado. La selección
+/// NO se sigue por DeviceId (cambia al re-enumerar): se sigue
+/// por identidad (ver reselect_index en usb_monitor.rs), así que
+/// un equipo que cambia de modo al reiniciar (ADB -> Download:
+/// pierde la serie y cambia el PID) sigue seleccionado. La usa
+/// el panel de dispositivos, la vigilancia y el refresco global
+/// de la app (GuiApp::logic): la lista vive en toda la app, no
+/// solo en el panel donde se mira.
+pub(crate) fn refresh_devices(app: &mut GuiApp) {
+    refresh_devices_with(app, list_devices());
+}
+
+/// Como refresh_devices, pero con la lista ya enumerada (la
+/// vigilancia enumera una vez por tick para comparar y
+/// refrescar con la misma lista).
+pub(crate) fn refresh_devices_with(app: &mut GuiApp, devices: Vec<UsbDevice>) {
+    let previous = app
         .selected
         .and_then(|index| app.devices.get(index))
-        .map(|device| device.id);
-    app.devices = list_devices();
-    app.selected = selected_id
-        .and_then(|id| app.devices.iter().position(|device| device.id == id));
+        .map(|device| device.identity());
+    app.devices = devices;
+    let current: Vec<crate::core::usb_monitor::DeviceIdentity> =
+        app.devices.iter().map(|device| device.identity()).collect();
+    app.selected = crate::core::usb_monitor::reselect_index(previous.as_ref(), &current);
 }
 
 /// Panel de dispositivos: lista en vivo con refresco manual y
@@ -490,14 +505,11 @@ pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
             }
             // La lista viva es la misma que en el panel de
-            // dispositivos; la selección sigue al mismo equipo.
-            let selected_id = app
-                .selected
-                .and_then(|index| app.devices.get(index))
-                .map(|device| device.id);
-            app.devices = current;
-            app.selected = selected_id
-                .and_then(|id| app.devices.iter().position(|device| device.id == id));
+            // dispositivos; la selección sigue al mismo equipo
+            // (por identidad, no por DeviceId: ver
+            // refresh_devices). Se reutiliza la lista ya
+            // enumerada para este tick, sin enumerar dos veces.
+            refresh_devices_with(app, current);
             app.devices_state.watch_last_check = Some(Instant::now());
         }
     }

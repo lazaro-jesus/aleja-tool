@@ -713,7 +713,7 @@ impl FrpAtSession {
 
     /// Modo rápido: repite la secuencia que activa ADB hasta
     /// que aparece el ADB (`check_adb` devuelve true tras una
-    /// ronda) o hasta el tope `MAX_ENABLE_ADB_ROUNDS` (15).
+    /// ronda) o hasta el tope `MAX_ENABLE_ADB_ROUNDS` (10).
     /// Como el "rapid mode" del log de SamFw: manda la
     /// secuencia una y otra vez sin comprobar el modo de
     /// prueba entre rondas (el sondeo previo lo exige igual

@@ -330,6 +330,91 @@ pub fn has_interface(
     })
 }
 
+/// Identidad mínima de un equipo para seguir la selección entre
+/// re-enumeraciones (ver reselect_index): la serie sobrevive al
+/// cambio de modo en casi todos los modos, pero en Download el
+/// equipo no expone serie ("Gadget Serial" sin serie) y solo
+/// queda el VID. Sin DeviceId a propósito: el id cambia al
+/// re-enumerar, así que no sirve para seguir al mismo equipo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    /// Serie del equipo, si la expone (en Download, None).
+    pub serial_number: Option<String>,
+    /// VID del fabricante.
+    pub vendor_id: u16,
+}
+
+impl UsbDevice {
+    /// Identidad mínima para seguir la selección (ver
+    /// reselect_index).
+    pub fn identity(&self) -> DeviceIdentity {
+        DeviceIdentity {
+            serial_number: self.serial_number.clone(),
+            vendor_id: self.vendor_id,
+        }
+    }
+}
+
+/// Sigue la selección tras una re-enumeración: devuelve el
+/// índice del mismo equipo en la lista nueva, o None si ya no
+/// está (o no se puede distinguir de otro). Puro, para poder
+/// probarlo sin hardware.
+///
+/// Reglas, en orden:
+/// 1. Misma serie no vacía: el equipo sigue ahí aunque cambien
+///    su DeviceId, su PID y su modo.
+/// 2. Sin serie antes ni ahora, mismo VID y candidato único:
+///    un equipo sin serie (p. ej. en Download) que sigue en
+///    el bus.
+/// 3. Con serie antes y sin serie ahora, mismo VID, candidato
+///    único y sin rastro de la serie vieja (la regla 1 ya
+///    comprobó que no sigue en la lista): el equipo cambió de
+///    modo y perdió la serie al re-enumerar (ADB -> Download
+///    en Samsung: el PID pasa de 0x6860 a 0x685d y la serie
+///    desaparece; el único Samsung sin serie es él). Si hay dos
+///    candidatos sin serie, no se distingue y se devuelve None:
+///    mejor perder la selección que elegir otro teléfono.
+pub fn reselect_index(
+    previous: Option<&DeviceIdentity>,
+    current: &[DeviceIdentity],
+) -> Option<usize> {
+    let previous = previous?;
+    if let Some(serial) = previous.serial_number.as_ref().filter(|s| !s.is_empty()) {
+        if let Some(index) = current
+            .iter()
+            .position(|device| device.serial_number.as_deref() == Some(serial.as_str()))
+        {
+            return Some(index);
+        }
+        // Regla 3: la serie desapareció con el cambio de modo.
+        let candidates: Vec<usize> = current
+            .iter()
+            .enumerate()
+            .filter(|(_, device)| {
+                device.serial_number.is_none() && device.vendor_id == previous.vendor_id
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if candidates.len() == 1 {
+            return Some(candidates[0]);
+        }
+        return None;
+    }
+    // Regla 2: sin serie antes.
+    let candidates: Vec<usize> = current
+        .iter()
+        .enumerate()
+        .filter(|(_, device)| {
+            device.serial_number.is_none() && device.vendor_id == previous.vendor_id
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    None
+}
+
 /// Detecta el modo sin abrir el dispositivo.
 /// Función pura y testeable: no toca nusb, solo VID/PID, clase e interfaces.
 pub fn detect_mode(
@@ -670,6 +755,35 @@ mod tests {
         );
     }
 
+    // Samsung en Download con sus interfaces reales: el modo
+    // Download expone una interfaz CDC Data (0x0A, dos bulk,
+    // la que reclama el transporte Odin) y la de vendedor
+    // 0xFF/0x42/0x02 (misma subclase que ADB, protocolo 0x02:
+    // 0x01 es ADB, 0x03 es Fastboot). Ninguna de las dos puede
+    // esconder el Download: el paso 0 solo casa 0x01/0x03 y la
+    // tabla PID (paso 2) manda antes que el paso 3, que vería
+    // la 0x0A como Serial. Comprobado en el A505G (2026-11-19):
+    // el PIT se volcó de "Gadget Serial [04e8:685d]
+    // mode=Download".
+    #[test]
+    fn samsung_download_with_real_interfaces_is_download() {
+        let cdc_data = [iface(0, 0x0a, 0x00, 0x00)];
+        assert_eq!(
+            detect_mode(0x04e8, 0x685d, 0x00, &cdc_data),
+            DeviceMode::DownloadMode
+        );
+        let vendor = [iface(0, 0xff, 0x42, 0x02)];
+        assert_eq!(
+            detect_mode(0x04e8, 0x685d, 0x00, &vendor),
+            DeviceMode::DownloadMode
+        );
+        let both = [iface(0, 0xff, 0x42, 0x02), iface(1, 0x0a, 0x00, 0x00)];
+        assert_eq!(
+            detect_mode(0x04e8, 0x685d, 0x00, &both),
+            DeviceMode::DownloadMode
+        );
+    }
+
     // ADB normal (PID sin tabla) con la interfaz ADB.
     #[test]
     fn plain_adb_is_adb() {
@@ -824,5 +938,88 @@ mod tests {
         // Arduino (0x2341) y CH340 (0x1a86): USB pero no de móvil.
         assert!(!is_phone_serial_port(&usb_port_info(0x2341, 0x0043)));
         assert!(!is_phone_serial_port(&usb_port_info(0x1a86, 0x7523)));
+    }
+
+    fn identity(serial: Option<&str>, vendor_id: u16) -> DeviceIdentity {
+        DeviceIdentity {
+            serial_number: serial.map(|s| s.to_string()),
+            vendor_id,
+        }
+    }
+
+    // Regla 1: misma serie, aunque cambien el orden, el PID y
+    // el modo (el DeviceId no se compara: cambia al
+    // re-enumerar).
+    #[test]
+    fn reselect_follows_the_same_serial() {
+        let previous = identity(Some("R28M326Z4AB"), 0x04e8);
+        let current = vec![
+            identity(Some("R58MB4D497M"), 0x04e8),
+            identity(Some("R28M326Z4AB"), 0x04e8),
+        ];
+        assert_eq!(reselect_index(Some(&previous), &current), Some(1));
+    }
+
+    // Regla 2: sin serie antes ni ahora, mismo VID y candidato
+    // único (un Download que sigue en Download).
+    #[test]
+    fn reselect_follows_serialless_device_by_unique_vid() {
+        let previous = identity(None, 0x04e8);
+        let current = vec![
+            identity(Some("R58MB4D497M"), 0x04e8),
+            identity(None, 0x04e8),
+        ];
+        assert_eq!(reselect_index(Some(&previous), &current), Some(1));
+    }
+
+    // Regla 2, ambiguo: dos sin serie con el mismo VID, no se
+    // distingue y se pierde la selección.
+    #[test]
+    fn reselect_gives_up_when_two_serialless_share_vid() {
+        let previous = identity(None, 0x04e8);
+        let current = vec![identity(None, 0x04e8), identity(None, 0x04e8)];
+        assert_eq!(reselect_index(Some(&previous), &current), None);
+    }
+
+    // Regla 3 (el caso del A505G, 2026-11-19): ADB con serie
+    // R28M326Z4AB reboota a Download, pierde la serie y el PID
+    // pasa a 0x685d; el único Samsung sin serie es él.
+    #[test]
+    fn reselect_follows_adb_to_download_losing_the_serial() {
+        let previous = identity(Some("R28M326Z4AB"), 0x04e8);
+        let current = vec![
+            identity(None, 0x04e8),
+            identity(Some("R58MB4D497M"), 0x04e8),
+        ];
+        assert_eq!(reselect_index(Some(&previous), &current), Some(0));
+    }
+
+    // Regla 3, ambiguo: dos Samsung sin serie tras el cambio,
+    // no se distingue.
+    #[test]
+    fn reselect_gives_up_when_two_serialless_after_reboot() {
+        let previous = identity(Some("R28M326Z4AB"), 0x04e8);
+        let current = vec![identity(None, 0x04e8), identity(None, 0x04e8)];
+        assert_eq!(reselect_index(Some(&previous), &current), None);
+    }
+
+    // Sin serie vieja y sin candidato sin serie: la selección
+    // se pierde, no se inventa otra.
+    #[test]
+    fn reselect_gives_up_when_the_device_is_gone() {
+        let previous = identity(Some("R28M326Z4AB"), 0x04e8);
+        let current = vec![identity(Some("R58MB4D497M"), 0x04e8)];
+        assert_eq!(reselect_index(Some(&previous), &current), None);
+        assert_eq!(reselect_index(None, &current), None);
+        assert_eq!(reselect_index(Some(&previous), &[]), None);
+    }
+
+    // La serie manda sobre el VID: mismo equipo con otro VID
+    // en la lista sigue siendo él.
+    #[test]
+    fn reselect_serial_wins_over_vid() {
+        let previous = identity(Some("R28M326Z4AB"), 0x04e8);
+        let current = vec![identity(Some("R28M326Z4AB"), 0x2717)];
+        assert_eq!(reselect_index(Some(&previous), &current), Some(0));
     }
 }

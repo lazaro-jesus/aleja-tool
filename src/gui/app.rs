@@ -5,8 +5,9 @@
 // define su estado (Default) y una función show_* por panel
 // que recibe (&mut GuiApp, &mut egui::Ui):
 //   panels_devices: DevicesState, show_devices, show_info
-//   panels_adb:     AdbState, show_adb_shell, show_adb_list,
+//   panels_adb:     AdbState, show_adb_reboot (reboot e info),
 //                   show_fastboot
+//   panels_test_adb: show_test_adb (sección propia Test ADB).
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
 //                   show_odin_lz4
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
@@ -38,6 +39,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -59,8 +61,6 @@ pub enum Panel {
     #[default]
     Devices,
     Info,
-    AdbShell,
-    AdbList,
     AdbReboot,
     Fastboot,
     Mtp,
@@ -92,11 +92,9 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 30] = [
+    pub const ALL: [Panel; 28] = [
         Panel::Devices,
         Panel::Info,
-        Panel::AdbShell,
-        Panel::AdbList,
         Panel::AdbReboot,
         Panel::Fastboot,
         Panel::Mtp,
@@ -133,9 +131,8 @@ impl Panel {
     pub fn section(&self) -> Section {
         match self {
             Panel::Devices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbShell | Panel::AdbList | Panel::AdbReboot | Panel::TestAdb => {
-                Section::Adb
-            }
+            Panel::AdbReboot => Section::Adb,
+            Panel::TestAdb => Section::TestAdb,
             Panel::Fastboot => Section::Fastboot,
             Panel::Mtp
             | Panel::OdinPit
@@ -166,8 +163,6 @@ impl Panel {
         match self {
             Panel::Devices => "Dispositivos USB",
             Panel::Info => "Información del equipo",
-            Panel::AdbShell => "ADB: shell",
-            Panel::AdbList => "ADB: listar /sdcard",
             Panel::AdbReboot => "ADB: reboot e info",
             Panel::Fastboot => "Fastboot: getvar",
             Panel::Mtp => "MTP: almacenamientos",
@@ -225,8 +220,6 @@ const MAX_PANEL_OUTPUT_LINES: usize = 2000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobOutput {
     Info,
-    AdbShell,
-    AdbList,
     AdbReboot,
     Fastboot,
     Mtp,
@@ -389,8 +382,6 @@ impl GuiApp {
     fn output_for_mut(&mut self, target: JobOutput) -> &mut Vec<String> {
         match target {
             JobOutput::Info => &mut self.devices_state.info_output,
-            JobOutput::AdbShell => &mut self.adb_state.shell_output,
-            JobOutput::AdbList => &mut self.adb_state.list_output,
             JobOutput::AdbReboot => &mut self.adb_state.reboot_output,
             JobOutput::Fastboot => &mut self.adb_state.fastboot_output,
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
@@ -477,8 +468,6 @@ impl GuiApp {
         match self.panel {
             Panel::Devices => panels_devices::show_devices(self, ui),
             Panel::Info => panels_devices::show_info(self, ui),
-            Panel::AdbShell => panels_adb::show_adb_shell(self, ui),
-            Panel::AdbList => panels_adb::show_adb_list(self, ui),
             Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
             Panel::Fastboot => panels_adb::show_fastboot(self, ui),
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
@@ -641,9 +630,31 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     /// Trabajo por frame sin pintar: vaciar el canal de
-    /// trabajos (líneas al registro, JOB_DONE limpia busy).
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// trabajos (líneas al registro, JOB_DONE limpia busy) y
+    /// mantener la lista de dispositivos al día en TODA la
+    /// app, no solo en el panel de dispositivos. Antes solo
+    /// se refrescaba allí (y en Vigilar): tras un reboot a
+    /// Download el equipo re-enumeraba con otro DeviceId y
+    /// otro modo, y los demás paneles seguían viendo la
+    /// entrada vieja en ADB ("Selected device is in mode ADB,
+    /// expected Download", A505G 2026-11-19). El refresco es
+    /// solo enumeración (sin abrir ningún equipo), cada 2 s,
+    /// y respeta el interruptor de auto-refresco del panel de
+    /// dispositivos; la selección sigue al mismo equipo por
+    /// identidad (ver refresh_devices).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_jobs();
+        if self.devices_state.auto_refresh {
+            ctx.request_repaint_after(Duration::from_secs(2));
+            let due = match self.devices_state.last_refresh {
+                None => true,
+                Some(last) => last.elapsed() >= Duration::from_secs(2),
+            };
+            if due {
+                panels_devices::refresh_devices(self);
+                self.devices_state.last_refresh = Some(Instant::now());
+            }
+        }
     }
 
     /// Al cerrar la ventana: vaciar lo pendiente del archivo
@@ -747,7 +758,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 30);
+        assert_eq!(Panel::ALL.len(), 28);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -761,30 +772,33 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 3, ADB 4, Fastboot 1, Samsung 5, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3 = 30.
+        // General 3, ADB 1, Fastboot 1, Samsung 5, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3, Test ADB 1 = 28.
         assert_eq!(panels_in(Section::General).len(), 3);
-        assert_eq!(panels_in(Section::Adb).len(), 4);
+        assert_eq!(panels_in(Section::Adb).len(), 1);
         assert_eq!(panels_in(Section::Fastboot).len(), 1);
         assert_eq!(panels_in(Section::Samsung).len(), 5);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
         assert_eq!(panels_in(Section::Mtk).len(), 4);
         assert_eq!(panels_in(Section::Xiaomi).len(), 3);
+        assert_eq!(panels_in(Section::TestAdb).len(), 1);
     }
 
     #[test]
-    fn adb_section_holds_shell_list_reboot_and_test() {
-        let adb = panels_in(Section::Adb);
-        assert_eq!(
-            adb,
-            vec![
-                Panel::AdbShell,
-                Panel::AdbList,
-                Panel::AdbReboot,
-                Panel::TestAdb,
-            ]
-        );
+    fn adb_section_holds_only_reboot_and_info() {
+        // El submódulo ADB es solo reboot e info (2026-11-19):
+        // shell y /sdcard se quitaron; Test ADB es sección
+        // propia.
+        assert_eq!(panels_in(Section::Adb), vec![Panel::AdbReboot]);
+    }
+
+    #[test]
+    fn test_adb_is_its_own_section() {
+        // Test ADB no se borró: es sección propia de nivel
+        // superior, con su panel intacto.
+        assert_eq!(panels_in(Section::TestAdb), vec![Panel::TestAdb]);
+        assert_eq!(Panel::TestAdb.section(), Section::TestAdb);
     }
 
     #[test]

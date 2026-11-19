@@ -4,7 +4,7 @@
 // Selección con flechas y Enter (dialoguer 0.12.0), en DOS
 // NIVELES: el menú principal lista las secciones de
 // navigation.rs (General, ADB, Fastboot, Samsung, Qualcomm
-// EDL, Spreadtrum, MTK, Xiaomi); elegir una abre un submenú
+// EDL, Spreadtrum, MTK, Xiaomi, Test ADB); elegir una abre un submenú
 // con sus acciones + "Volver". Esc en el principal sale; Esc
 // en un submenú vuelve al principal. Solo pregunta, elige y
 // despacha: toda la lógica de cada operación vive en los
@@ -22,11 +22,8 @@ use dialoguer::{Input, Select};
 use crate::clog;
 use crate::adb::cli::{self, AdbRebootMode};
 use crate::adb::test::run_adb_tests;
-use crate::adb::{AdbAuthOptions, AdbConnection};
 use crate::adb::auth::AdbKey;
-use crate::adb::transport::{AdbShell, OpenedAdbShell, open_adb_shell};
-use crate::adb::sync::SyncClient;
-use crate::adb::sync2::SyncClientV2;
+use crate::adb::transport::{OpenedAdbShell, open_adb_shell};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
@@ -182,11 +179,9 @@ fn run_section_action(
         (Section::General, 1) => show_device_info(key),
         // El modo automático no vuelve: vigila hasta Ctrl+C.
         (Section::General, 2) => crate::watch_mode(key),
-        (Section::Adb, 0) => adb_shell(key),
-        (Section::Adb, 1) => adb_shell_v2(key),
-        (Section::Adb, 2) => adb_list_sdcard(key),
-        (Section::Adb, 3) => adb_test(),
-        (Section::Adb, 4) => adb_reboot(),
+        (Section::Adb, 0) => adb_reboot(),
+        (Section::Adb, 1) => adb_read_info(key),
+        (Section::TestAdb, 0) => adb_test(),
         (Section::Fastboot, 0) => fastboot_getvar(),
         (Section::Samsung, 0) => mtp_list_root(),
         (Section::Samsung, 1) => odin_dump_pit(),
@@ -326,22 +321,6 @@ fn pick_device_with_mtp() -> Option<UsbDevice> {
         return None;
     }
     pick_device(&devices)
-}
-
-/// Abre una conexión ADB al equipo elegido: con autenticación
-/// RSA si hay clave, sin ella si no. SOLO para lo que es
-/// intrínsecamente USB: shell v2 (protocolo propio) y sync
-/// (listar /sdcard). Todo lo demás usa la cadena completa
-/// (open_adb_shell_console, abajo).
-fn connect_adb(device: &UsbDevice, key: Option<&AdbKey>) -> Result<AdbConnection, ChannelError> {
-    match key {
-        Some(key) => AdbConnection::connect_with_auth_by_id(
-            device.id,
-            key,
-            AdbAuthOptions::default(),
-        ),
-        None => AdbConnection::connect_by_id(device.id),
-    }
 }
 
 /// Abre una shell ADB para el equipo elegido con la cadena
@@ -492,74 +471,6 @@ fn show_device_info(key: Option<&AdbKey>) {
     }
 }
 
-/// 3. Shell ADB interactiva: conecta una vez y ejecuta los
-/// comandos que escribas hasta dejar la línea vacía.
-fn adb_shell(key: Option<&AdbKey>) {
-    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
-        return;
-    };
-    let mut opened = match open_adb_shell_console(&device, key) {
-        Ok(opened) => opened,
-        Err(error) => {
-            clog!("No se pudo conectar por ADB: {error}");
-            return;
-        }
-    };
-    clog!("Conectado a {}. Línea vacía para salir.", device.display());
-    loop {
-        let command = ask("shell> ");
-        if command.is_empty() {
-            return;
-        }
-        match opened.shell.shell(&command) {
-            Ok(output) => clog!("{output}"),
-            Err(error) => clog!("shell falló: {error}"),
-        }
-    }
-}
-
-/// 3. Shell ADB v2 (un solo comando): stdout y stderr por
-/// separado y el exit code del equipo (Android 7+). Si el
-/// equipo no anuncia shell_v2, lo dice y no intenta nada.
-/// USB propio SIEMPRE (shell_v2 es una característica del
-/// protocolo USB, no del CLI): no pasa por la cadena completa.
-fn adb_shell_v2(key: Option<&AdbKey>) {
-    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
-        return;
-    };
-    let mut connection = match connect_adb(&device, key) {
-        Ok(connection) => connection,
-        Err(error) => {
-            clog!("No se pudo conectar por ADB: {error}");
-            return;
-        }
-    };
-    if !connection.has_feature("shell_v2") {
-        clog!("El equipo no anuncia shell_v2; usa la shell v1 (sección ADB).");
-        return;
-    }
-    let command = ask("Comando shell v2: ");
-    if command.is_empty() {
-        return;
-    }
-    match connection.shell_v2(&command) {
-        Ok(result) => {
-            clog!("stdout:");
-            clog!("{}", result.stdout_string());
-            let stderr = result.stderr_string();
-            if !stderr.is_empty() {
-                clog!("stderr:");
-                clog!("{stderr}");
-            }
-            match result.exit_code {
-                Some(code) => clog!("exit code: {code}"),
-                None => clog!("exit code: sin respuesta del equipo"),
-            }
-        }
-        Err(error) => clog!("shell v2 falló: {error}"),
-    }
-}
-
 /// Test ADB: prueba cada método de trabajar con ADB en
 /// este PC (USB propio, adb.exe embebido, adb.exe instalado,
 /// kill-server/start-server + reintento, cliente 5037,
@@ -613,73 +524,24 @@ fn adb_reboot() {
     }
 }
 
-/// 4. Lista un directorio del equipo por sync (por defecto
-/// /sdcard). USB propio SIEMPRE (el sync es protocolo propio):
-/// no pasa por la cadena completa.
-fn adb_list_sdcard(key: Option<&AdbKey>) {
+/// ADB: leer información del equipo por ADB (solo lectura,
+/// sin campos en blanco). Es la segunda acción del submódulo
+/// ADB, junto al reboot: la shell y el listado /sdcard se
+/// quitaron del submódulo (2026-11-19).
+fn adb_read_info(key: Option<&AdbKey>) {
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
         return;
     };
-    let mut connection = match connect_adb(&device, key) {
-        Ok(connection) => connection,
-        Err(error) => {
-            clog!("No se pudo conectar por ADB: {error}");
-            return;
-        }
-    };
-    let Some(path) = ask_or_cancel("Ruta a listar", "/sdcard") else {
-        return;
-    };
-    // sync v2 si el equipo lo anuncia (modo/tamaño/mtime de
-    // 64 bits y error por entrada); si falla, se cae a v1.
-    if connection.has_feature("ls_v2") {
-        match SyncClientV2::open(&mut connection) {
-            Ok(mut sync) => {
-                match sync.list_dir(&path) {
-                    Ok(entries) => {
-                        clog!("{path} ({} entradas, sync v2):", entries.len());
-                        for entry in &entries {
-                            let kind = if entry.is_dir() { "dir" } else { "archivo" };
-                            let mark = if entry.has_error() {
-                                " (error de stat)"
-                            } else {
-                                ""
-                            };
-                            clog!(
-                                "  {} ({} bytes, {}){mark}",
-                                entry.name, entry.size, kind
-                            );
-                        }
-                    }
-                    Err(error) => clog!("No se pudo listar {path} (sync v2): {error}"),
-                }
-                let _ = sync.quit();
-                return;
-            }
-            Err(error) => clog!("sync v2 falló ({error}); probando sync v1."),
-        }
+    match open_adb_shell_console(&device, key) {
+        Ok(mut opened) => match read_adb_info(&mut opened.shell) {
+            Ok(info) => clog!("{}", info.display()),
+            Err(error) => clog!("No se pudo leer la información: {error}"),
+        },
+        Err(error) => clog!("No se pudo conectar por ADB: {error}"),
     }
-    match SyncClient::open(&mut connection) {
-        Ok(mut sync) => {
-            match sync.list_dir(&path) {
-                Ok(entries) => {
-                    clog!("{path} ({} entradas):", entries.len());
-                    for entry in &entries {
-                        let kind = if entry.is_dir() { "dir" } else { "archivo" };
-                        clog!("  {} ({} bytes, {})", entry.name, entry.size, kind);
-                    }
-                }
-                Err(error) => clog!("No se pudo listar {path}: {error}"),
-            }
-            let _ = sync.quit();
-        }
-        Err(error) => clog!("No se pudo abrir sync: {error}"),
-    }; // El ; hace que el temporal del Result se suelte antes
-    // que `connection` (si el match es la última expresión,
-    // el temporal viviría hasta el final de la función).
 }
 
-/// 5. Fastboot getvar: una variable que escribas, o las
+/// Fastboot getvar: una variable que escribas, o las
 /// habituales si dejas la línea vacía.
 fn fastboot_getvar() {
     let Some(device) = pick_device_by_mode(DeviceMode::Fastboot) else {
@@ -719,7 +581,7 @@ fn fastboot_getvar() {
     }
 }
 
-/// 6. MTP: información del equipo, almacenamientos y la raíz de
+/// MTP: información del equipo, almacenamientos y la raíz de
 /// cada uno (hasta 50 objetos por almacenamiento).
 fn mtp_list_root() {
     let Some(device) = pick_device_with_mtp() else {

@@ -186,8 +186,9 @@ fn run_section_action(
         (Section::Samsung, 0) => mtp_list_root(),
         (Section::Samsung, 1) => odin_dump_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
-        (Section::Samsung, 3) => crate::probe_samsung_frp(key),
-        (Section::Samsung, 4) => frp14_guide(key, frp14_attempts),
+        (Section::Samsung, 3) => odin_erase_userdata(dry_run),
+        (Section::Samsung, 4) => crate::probe_samsung_frp(key),
+        (Section::Samsung, 5) => frp14_guide(key, frp14_attempts),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -752,6 +753,48 @@ fn odin_flash_lz4(dry_run: bool) {
             }
         }
         Err(error) => clog!("Flasheo falló: {error}"),
+    }
+    let _ = session.end_session();
+}
+
+/// 7c. Download/Odin: borra TODOS los datos de usuario
+/// (factory reset, 0x64/0x07). DESTRUCTIVO e irreversible:
+/// pide confirmación explícita (por defecto NO) antes de
+/// borrar de verdad; en dry-run solo valida y anota el plan,
+/// sin enviar nada. No reinicia el equipo: tras un borrado
+/// real hay que reiniciarlo a mano.
+fn odin_erase_userdata(dry_run: bool) {
+    let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
+        return;
+    };
+    let mut session = match OdinSession::begin_by_id(device.id) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir Download/Odin: {error}");
+            return;
+        }
+    };
+    clog!("Odin protocol v{}", session.protocol_version);
+    session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se borra nada en el equipo.");
+    }
+    clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");
+    if !crate::ask_yes_no("¿Borrar TODOS los datos de usuario?") {
+        clog!("Cancelado.");
+        let _ = session.end_session();
+        return;
+    }
+    match session.erase_userdata() {
+        Ok(sectors) => {
+            if dry_run {
+                clog!("Dry-run OK (nada borrado):");
+                clog!("{}", session.dry_run_plan());
+            } else {
+                clog!("Borrado OK (tamaño de sector de borrado del equipo: {sectors}). El equipo quedó restablecido de fábrica. Reinicia el teléfono a mano.");
+            }
+        }
+        Err(error) => clog!("Borrado falló: {error}"),
     }
     let _ = session.end_session();
 }

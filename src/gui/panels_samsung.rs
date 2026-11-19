@@ -30,6 +30,8 @@ pub struct SamsungState {
     pub pit_output: Vec<String>,
     /// Salida propia del último flasheo LZ4.
     pub lz4_output: Vec<String>,
+    /// Salida propia del último borrado de userdata.
+    pub erase_output: Vec<String>,
     /// Nombre de la partición a flashear (nombre del PIT).
     pub lz4_partition: String,
     /// Ruta del fichero .lz4.
@@ -43,6 +45,9 @@ pub struct SamsungState {
     /// True mientras la ventana de confirmación de flasheo está
     /// abierta.
     pub confirm_flash: bool,
+    /// True mientras la ventana de confirmación de borrado de
+    /// userdata está abierta.
+    pub confirm_erase: bool,
     /// Petición de flasheo ya validada, esperando confirmación
     /// (o lista para lanzar en dry-run).
     pub lz4_pending: Option<Lz4FlashRequest>,
@@ -251,6 +256,134 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
     match session.dump_pit() {
         Ok(pit) => send_block(tx, &pit.display()),
         Err(error) => send_line(tx, &format!("Could not dump PIT: {error}")),
+    }
+    let _ = session.end_session();
+}
+
+/// Download/Odin: borra TODOS los datos de usuario del equipo
+/// (factory reset, 0x64/0x07), como menu.rs::odin_erase_userdata.
+/// DESTRUCTIVO e irreversible: sin dry-run, pide confirmación
+/// en una ventana antes de borrar de verdad. Con dry-run solo
+/// valida y anota el plan (también pasa por la ventana, para
+/// que el aviso se vea siempre). No reinicia el equipo.
+pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Download / Odin: erase userdata");
+    ui.label(selected_device_line(app));
+    ui.colored_label(
+        egui::Color32::LIGHT_RED,
+        "WARNING: this erases ALL user data on the device (factory reset). There is no undo: back up anything important first.",
+    );
+    if app.dry_run {
+        ui.colored_label(
+            egui::Color32::LIGHT_GREEN,
+            "DRY-RUN enabled: the erase is only validated and planned, nothing is erased.",
+        );
+    } else {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Dry-run is OFF: this erases the device for real. Confirmation is required.",
+        );
+    }
+    let busy = app.is_busy();
+    if ui
+        .add_enabled(!busy, egui::Button::new("Erase userdata"))
+        .clicked()
+    {
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(_) => app.samsung_state.confirm_erase = true,
+            Err(message) => app.log_line(message),
+        }
+    }
+    show_erase_confirm_window(app, ui);
+    show_output(ui, &app.samsung_state.erase_output, app.is_busy());
+}
+
+/// Ventana de confirmación del borrado de userdata. La decisión
+/// se recoge en variables locales y el job se lanza fuera de la
+/// ventana, para no prestar `app` dentro de su propio cierre.
+fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.samsung_state.confirm_erase {
+        return;
+    }
+    let dry_run = app.dry_run;
+    let mut window_open = true;
+    let mut confirmed = false;
+    let mut cancelled = false;
+    egui::Window::new("Confirm erase userdata")
+        .open(&mut window_open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "This erases ALL user data on the device (factory reset). There is no undo.",
+            );
+            ui.label("Back up anything important before erasing.");
+            if dry_run {
+                ui.label("DRY-RUN is on: confirming only plans the erase, nothing is erased.");
+            }
+            ui.horizontal(|ui| {
+                let label = if dry_run {
+                    "Plan erase (dry-run)"
+                } else {
+                    "Erase for real"
+                };
+                if ui.button(label).clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if confirmed || cancelled || !window_open {
+        app.samsung_state.confirm_erase = false;
+    }
+    if confirmed {
+        // El equipo puede haber cambiado mientras la ventana
+        // estaba abierta: se vuelve a resolver la selección.
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => {
+                app.spawn_job("Odin erase userdata", JobOutput::OdinErase, move |tx| {
+                    odin_erase_userdata_job(&tx, device, dry_run);
+                });
+            }
+            Err(message) => app.log_line(message),
+        }
+    }
+}
+
+/// Trabajo del job de borrado de userdata (hilo de trabajo,
+/// nunca UI). Espejo de menu.rs::odin_erase_userdata: abre la
+/// sesión Odin, borra (o anota el plan en dry-run) y cierra.
+fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool) {
+    send_line(
+        tx,
+        &format!("Odin: erasing userdata of {}", device.display()),
+    );
+    let mut session = match OdinSession::begin_by_id(device.id) {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("Could not open Download/Odin: {error}"));
+            return;
+        }
+    };
+    send_line(tx, &format!("Odin protocol v{}", session.protocol_version));
+    session.set_dry_run(dry_run);
+    if dry_run {
+        send_line(tx, "DRY-RUN enabled: nothing is erased.");
+    }
+    match session.erase_userdata() {
+        Ok(sectors) => {
+            if dry_run {
+                send_line(tx, "Dry-run OK (nothing erased):");
+                send_block(tx, &session.dry_run_plan());
+            } else {
+                send_line(tx, &format!("Erase OK (device erase sector size: {sectors})."));
+                send_line(tx, "The device is factory reset. Reboot the phone by hand.");
+            }
+        }
+        Err(error) => send_line(tx, &format!("Erase failed: {error}")),
     }
     let _ = session.end_session();
 }

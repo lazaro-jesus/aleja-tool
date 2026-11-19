@@ -17,7 +17,8 @@
 //   General:        dispositivos, información, vigilar
 //   ADB:            reboot, leer información por ADB
 //   Fastboot:       getvar
-//   Samsung:        MTP, Odin PIT, Odin LZ4, FRP, FRP 14/15
+//   Samsung:        MTP, Odin PIT, Odin LZ4, Odin erase userdata,
+//                   FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar
 //   MTK:            BROM, BROM por serie, DA + flash info
@@ -120,6 +121,7 @@ impl Section {
                 "MTP: listar almacenamientos y raíz",
                 "Download/Odin: volcar el PIT",
                 "Download/Odin: flashear .lz4",
+                "Download/Odin: borrar datos de usuario",
                 "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
             ],
@@ -161,18 +163,19 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_22() {
+    fn console_action_count_is_23() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB + 1 Fastboot + 5 Samsung + 1 EDL +
-        // 3 Spreadtrum + 3 MTK + 3 Xiaomi + 1 Test ADB = 22.
+        // 3 general + 2 ADB + 1 Fastboot + 6 Samsung + 1 EDL +
+        // 3 Spreadtrum + 3 MTK + 3 Xiaomi + 1 Test ADB = 23.
         // La limpieza del submódulo ADB (2026-11-19) quitó
         // shell, shell v2 y /sdcard (-3), añadió leer info
         // por ADB (+1) y movió Test ADB a sección propia (0:
-        // sale de ADB y entra en Test ADB).
-        assert_eq!(total, 22);
+        // sale de ADB y entra en Test ADB). El borrado de
+        // userdata Odin (2026-11-19) añadió una acción (+1).
+        assert_eq!(total, 23);
     }
 
     #[test]
@@ -215,10 +218,13 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 6);
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
         assert!(items.iter().any(|item| item.contains("PIT")));
         assert!(items.iter().any(|item| item.contains(".lz4")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("borrar datos de usuario")));
         assert!(items.iter().any(|item| item.contains("FRP")));
         assert!(items.iter().any(|item| item.contains("FRP Samsung TalkBack")));
     }

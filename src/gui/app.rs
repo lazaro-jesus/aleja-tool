@@ -9,7 +9,7 @@
 //                   show_fastboot
 //   panels_test_adb: show_test_adb (sección propia Test ADB).
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
-//                   show_odin_lz4
+//                   show_odin_lz4, show_odin_erase_userdata
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
 //                   (open_firehose compartido).
 //   panels_edl_firehose: show_edl_read, show_edl_program,
@@ -66,6 +66,7 @@ pub enum Panel {
     Mtp,
     OdinPit,
     OdinLz4,
+    OdinErase,
     EdlSahara,
     EdlGpt,
     EdlRead,
@@ -92,7 +93,7 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 28] = [
+    pub const ALL: [Panel; 29] = [
         Panel::Devices,
         Panel::Info,
         Panel::AdbReboot,
@@ -100,6 +101,7 @@ impl Panel {
         Panel::Mtp,
         Panel::OdinPit,
         Panel::OdinLz4,
+        Panel::OdinErase,
         Panel::EdlSahara,
         Panel::EdlGpt,
         Panel::EdlRead,
@@ -137,6 +139,7 @@ impl Panel {
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
+            | Panel::OdinErase
             | Panel::FrpAt
             | Panel::Frp14 => Section::Samsung,
             Panel::EdlSahara
@@ -168,6 +171,7 @@ impl Panel {
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
+            Panel::OdinErase => "Download/Odin: borrar datos de usuario",
             Panel::EdlSahara => "EDL: handshake Sahara",
             Panel::EdlGpt => "EDL: leer GPT",
             Panel::EdlRead => "EDL: leer partición",
@@ -225,6 +229,7 @@ pub enum JobOutput {
     Mtp,
     OdinPit,
     OdinLz4,
+    OdinErase,
     EdlSahara,
     EdlGpt,
     EdlRead,
@@ -387,6 +392,7 @@ impl GuiApp {
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinLz4 => &mut self.samsung_state.lz4_output,
+            JobOutput::OdinErase => &mut self.samsung_state.erase_output,
             JobOutput::EdlSahara => &mut self.edl_state.hello_output,
             JobOutput::EdlGpt => &mut self.edl_state.gpt_output,
             JobOutput::EdlRead => &mut self.edl_state.read_output,
@@ -473,6 +479,7 @@ impl GuiApp {
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
+            Panel::OdinErase => panels_samsung::show_odin_erase_userdata(self, ui),
             Panel::EdlSahara => panels_edl::show_edl_sahara(self, ui),
             Panel::EdlGpt => panels_edl::show_edl_gpt(self, ui),
             Panel::EdlRead => panels_edl_firehose::show_edl_read(self, ui),
@@ -758,7 +765,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 28);
+        assert_eq!(Panel::ALL.len(), 29);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -772,12 +779,12 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 3, ADB 1, Fastboot 1, Samsung 5, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3, Test ADB 1 = 28.
+        // General 3, ADB 1, Fastboot 1, Samsung 6, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3, Test ADB 1 = 29.
         assert_eq!(panels_in(Section::General).len(), 3);
         assert_eq!(panels_in(Section::Adb).len(), 1);
         assert_eq!(panels_in(Section::Fastboot).len(), 1);
-        assert_eq!(panels_in(Section::Samsung).len(), 5);
+        assert_eq!(panels_in(Section::Samsung).len(), 6);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
         assert_eq!(panels_in(Section::Mtk).len(), 4);
@@ -843,6 +850,7 @@ mod tests {
         assert!(samsung.contains(&Panel::Mtp));
         assert!(samsung.contains(&Panel::OdinPit));
         assert!(samsung.contains(&Panel::OdinLz4));
+        assert!(samsung.contains(&Panel::OdinErase));
         assert!(samsung.contains(&Panel::FrpAt));
         assert!(samsung.contains(&Panel::Frp14));
     }

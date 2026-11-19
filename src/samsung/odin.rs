@@ -4,7 +4,8 @@
 // (Fuentes: odin4 docs/THOR_PROTOCOL.md; samloader-rs; Heimdall.)
 // Además: flasheo de .img.lz4 (frames LZ4, descompresión en el
 // host con lz4_flex) y modo dry-run (core::dry_run): en dry-run
-// flash()/flash_lz4()/send_pit() validan y anotan sin USB.
+// flash()/flash_lz4()/send_pit()/erase_userdata() validan y
+// anotan sin USB.
 
 use std::io::Read;
 use std::thread;
@@ -22,6 +23,17 @@ use super::transport::{BulkTransport, ODIN_EMPTY_PACKET_TIMEOUT, TransportKind};
 const ODIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Tiempo de espera de la mayoría de comandos Odin (3 s, como samloader).
 const ODIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// Tiempo de espera del borrado de userdata (60 s, como
+/// samloader-rs: session.rs nand_erase usa 60 s; borrar toda
+/// la partición de usuario tarda mucho más que un comando).
+const ODIN_ERASE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Subcomando de sesión para borrar userdata (0x64/0x07).
+/// Verificado en samloader-rs (odin/src/protocol.rs,
+/// SessionCommand::NandErase, magic = 7) y en libmjolnir
+/// (SessionRequest.EraseUserdata = 7). odin4 documenta la
+/// familia 0x64 pero no este subcomando; brokkr-flash no lo
+/// implementa.
+const ODIN_SESSION_ERASE_USERDATA: u32 = 0x07;
 /// Pausa tras iniciar la sesión Odin, antes de configurarla (samloader).
 const ODIN_SESSION_SETUP_DELAY: Duration = Duration::from_secs(3);
 /// Tamaño de paquete negociado con protocolo < 2 (128 KiB).
@@ -931,10 +943,10 @@ impl OdinSession {
     /// Activa o desactiva el dry-run. Desactivarlo es la
     /// confirmación explícita del que llama para escribir de
     /// verdad (§13.4, mismo patrón que DaSession/XFlashSession).
-    /// En dry-run, flash(), flash_lz4() y send_pit() validan
-    /// todo (límites, tamaños, partición destino) y anotan la
-    /// acción en el plan, sin tráfico USB. La sesión nace con
-    /// dry-run DESACTIVADO.
+    /// En dry-run, flash(), flash_lz4(), send_pit() y
+    /// erase_userdata() validan todo (límites, tamaños,
+    /// partición destino) y anotan la acción en el plan, sin
+    /// tráfico USB. La sesión nace con dry-run DESACTIVADO.
     ///
     /// Fuera del dry-run (no se guardan, por diseño): begin()
     /// (el handshake es necesario para crear la sesión, como en
@@ -976,6 +988,35 @@ impl OdinSession {
             0x02,
             &[total_bytes as u32, (total_bytes >> 32) as u32],
             ODIN_COMMAND_TIMEOUT,
+        )
+    }
+
+    /// Borra TODOS los datos de usuario (factory reset) con el
+    /// comando de sesión 0x64/0x07 (NandErase de samloader-rs:
+    /// borrado hardware de la partición userdata por UEFI
+    /// EraseBlock, incluidos los metadatos de particiones
+    /// dinámicas). DESTRUCTIVO e irreversible: no hay vuelta
+    /// atrás y hay que hacer copia de lo importante antes. El
+    /// que llama DEBE pedir confirmación explícita (ventana en
+    /// la GUI, ask_yes_no en consola) antes de llamar aquí.
+    /// Devuelve el tamaño de sector de borrado que contesta el
+    /// equipo (valor del ack; samloader-rs lo llama "erased
+    /// sectors"). En dry-run no manda nada: anota la acción en
+    /// el plan y devuelve 0 (sin tamaño conocido).
+    pub fn erase_userdata(&mut self) -> Result<u32, ChannelError> {
+        if self.dry_run.is_enabled() {
+            self.dry_run.record(
+                "odin erase userdata",
+                "userdata partition (all user data, factory reset)".to_string(),
+                0,
+            );
+            return Ok(0);
+        }
+        self.request_and_response(
+            ODIN_CMD_SESSION,
+            ODIN_SESSION_ERASE_USERDATA,
+            &[],
+            ODIN_ERASE_TIMEOUT,
         )
     }
 
@@ -1479,12 +1520,7 @@ impl OdinSession {
         int_data: &[u32],
         timeout: Duration,
     ) -> Result<(), ChannelError> {
-        let mut request = [0u8; ODIN_REQUEST_SIZE];
-        request[0..4].copy_from_slice(&id.to_le_bytes());
-        request[4..8].copy_from_slice(&sub.to_le_bytes());
-        for (i, value) in int_data.iter().take(9).enumerate() {
-            request[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
-        }
+        let request = build_request_box(id, sub, int_data);
         self.transport.write(&request, timeout)?;
         if self.transport.zlp_after_commands()
             && ODIN_REQUEST_SIZE % self.transport.max_packet_size == 0
@@ -1556,10 +1592,55 @@ impl OdinSession {
     }
 }
 
+/// Construye una caja de comando Odin de 1024 bytes (id @0,
+/// subcomando @4, intData @8, resto ceros). Función pura para
+/// poder probar la construcción del paquete sin USB; la usa
+/// send_command().
+fn build_request_box(id: u32, sub: u32, int_data: &[u32]) -> [u8; ODIN_REQUEST_SIZE] {
+    let mut request = [0u8; ODIN_REQUEST_SIZE];
+    request[0..4].copy_from_slice(&id.to_le_bytes());
+    request[4..8].copy_from_slice(&sub.to_le_bytes());
+    for (i, value) in int_data.iter().take(9).enumerate() {
+        request[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn erase_userdata_request_box() {
+        // El borrado es 0x64/0x07 sin intData: caja de 1024
+        // bytes con id y subcomando en little-endian y el resto
+        // a cero. Verificado en samloader-rs (NandErase, magic
+        // 7) y libmjolnir (EraseUserdata = 7, Session = 0x64).
+        let request = build_request_box(ODIN_CMD_SESSION, ODIN_SESSION_ERASE_USERDATA, &[]);
+        assert_eq!(request.len(), ODIN_REQUEST_SIZE);
+        assert_eq!(u32::from_le_bytes(request[0..4].try_into().unwrap()), 0x64);
+        assert_eq!(u32::from_le_bytes(request[4..8].try_into().unwrap()), 0x07);
+        assert!(request[8..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn erase_userdata_subcommand_is_seven() {
+        assert_eq!(ODIN_SESSION_ERASE_USERDATA, 0x07);
+        assert_eq!(ODIN_CMD_SESSION, 0x64);
+    }
+
+    #[test]
+    fn request_box_truncates_int_data_at_nine() {
+        // intData solo tiene 9 huecos: lo que sobre se ignora,
+        // nunca se desborda la caja.
+        let request = build_request_box(0x64, 0x00, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(u32::from_le_bytes(request[8..12].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(request[40..44].try_into().unwrap()),
+            9
+        );
+        assert_eq!(request.len(), ODIN_REQUEST_SIZE);
+    }
     /// Frame sintético para `lz4_compressed_slices`: cabecera de
     /// `header_len` ceros + un bloque por longitud dada (prefijo
     /// LE de 4 bytes + relleno) + EndMark. No descomprime nada:

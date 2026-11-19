@@ -3,7 +3,7 @@
 //
 // Selección con flechas y Enter (dialoguer 0.12.0), en DOS
 // NIVELES: el menú principal lista las secciones de
-// navigation.rs (General, ADB/Fastboot, Samsung, Qualcomm
+// navigation.rs (General, ADB, Fastboot, Samsung, Qualcomm
 // EDL, Spreadtrum, MTK, Xiaomi); elegir una abre un submenú
 // con sus acciones + "Volver". Esc en el principal sale; Esc
 // en un submenú vuelve al principal. Solo pregunta, elige y
@@ -20,6 +20,7 @@
 use dialoguer::{Input, Select};
 
 use crate::clog;
+use crate::adb::cli::{self, AdbRebootMode};
 use crate::adb::test::run_adb_tests;
 use crate::adb::{AdbAuthOptions, AdbConnection};
 use crate::adb::auth::AdbKey;
@@ -181,11 +182,12 @@ fn run_section_action(
         (Section::General, 1) => show_device_info(key),
         // El modo automático no vuelve: vigila hasta Ctrl+C.
         (Section::General, 2) => crate::watch_mode(key),
-        (Section::AdbFastboot, 0) => adb_shell(key),
-        (Section::AdbFastboot, 1) => adb_shell_v2(key),
-        (Section::AdbFastboot, 2) => adb_list_sdcard(key),
-        (Section::AdbFastboot, 3) => fastboot_getvar(),
-        (Section::AdbFastboot, 4) => adb_test(),
+        (Section::Adb, 0) => adb_shell(key),
+        (Section::Adb, 1) => adb_shell_v2(key),
+        (Section::Adb, 2) => adb_list_sdcard(key),
+        (Section::Adb, 3) => adb_test(),
+        (Section::Adb, 4) => adb_reboot(),
+        (Section::Fastboot, 0) => fastboot_getvar(),
         (Section::Samsung, 0) => mtp_list_root(),
         (Section::Samsung, 1) => odin_dump_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
@@ -533,7 +535,7 @@ fn adb_shell_v2(key: Option<&AdbKey>) {
         }
     };
     if !connection.has_feature("shell_v2") {
-        clog!("El equipo no anuncia shell_v2; usa la shell v1 (sección ADB/Fastboot).");
+        clog!("El equipo no anuncia shell_v2; usa la shell v1 (sección ADB).");
         return;
     }
     let command = ask("Comando shell v2: ");
@@ -568,6 +570,47 @@ fn adb_test() {
     let mut log = |line: &str| clog!("{line}");
     let report = run_adb_tests(&mut log);
     clog!("{}", report.display());
+}
+
+/// ADB reboot: reinicia el equipo en el modo elegido
+/// (system, bootloader, recovery, download, sideload,
+/// fastboot) con `adb reboot <modo>` por adb.exe (embebido
+/// primero, instalado después). NUNCA por USB propio: el
+/// comando es del CLI, no del protocolo. El reinicio corta la
+/// conexión ADB: es el efecto buscado, no un fallo.
+fn adb_reboot() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
+        return;
+    };
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let labels: Vec<&str> = AdbRebootMode::ALL
+        .iter()
+        .map(|mode| mode.label())
+        .collect();
+    let selection = Select::new()
+        .with_prompt("Reiniciar en modo")
+        .items(&labels)
+        .default(0)
+        .interact_opt();
+    let mode = match selection {
+        Ok(Some(index)) => AdbRebootMode::ALL[index],
+        // Esc o sin terminal: volver sin reiniciar nada.
+        _ => return,
+    };
+    let Some(location) = cli::find_adb() else {
+        clog!("No hay adb.exe (ni embebido ni instalado).");
+        return;
+    };
+    clog!(
+        "Reiniciando {} en modo {} (adb.exe {})...",
+        device.display(),
+        mode.label(),
+        location.source.label()
+    );
+    match cli::reboot(&location.adb, &serial, mode) {
+        Ok(()) => clog!("Reboot enviado: el equipo se reinicia en modo {}.", mode.label()),
+        Err(error) => clog!("Reboot falló: {error}"),
+    }
 }
 
 /// 4. Lista un directorio del equipo por sync (por defecto

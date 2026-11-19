@@ -759,13 +759,7 @@ fn reopen_frp_session(port_name: &str) -> Result<FrpAtSession, ChannelError> {
 /// antes de arrancar; Android 13 es lo probado por los autores
 /// originales. No escribe flash: solo comandos AT y de settings.
 ///
-/// La fase 2 es el modo rápido (ver `enable_adb_repeated`): la
-/// secuencia se manda en rondas hasta que aparece el ADB o se
-/// llega al tope (15), como el "rapid mode" del log de SamFw.
-/// Si el sondeo contestó ERROR, no se bloquea: se pregunta si
-/// continuar igualmente (por defecto NO) y, si el usuario dice
-/// que sí, se pasa a la fase 2 con aviso — el sondeo no es
-/// fiable en todos los Samsung y SamFw ni lo comprueba.
+/// El modo rápido (ver `enable_adb_repeated`): la secuencia se
 fn probe_samsung_frp(key: Option<&AdbKey>) {
     clog!("[*] Samsung FRP (AT): the device must already expose its modem/AT port (modem mode)");
     let mut session = match FrpAtSession::open() {
@@ -810,7 +804,7 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
         clog!("    stdin read failed");
         return;
     }
-    // Fase 2, modo rápido: rondas de la secuencia hasta que
+    // Modo rápido: rondas de la secuencia hasta que
     // aparece el ADB o se llega al tope (15). El `check_adb`
     // mira el bus por interfaz (ff:42:01), no por `mode`.
     let mut check_adb = || !find_devices_with_adb_interface().is_empty();

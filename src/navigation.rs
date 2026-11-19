@@ -15,8 +15,10 @@
 // panel que la consola no tiene, y viceversa — ver el informe
 // de la reorganización):
 //   General:        dispositivos, información, vigilar
-//   ADB/Fastboot:   shell, shell v2, listar /sdcard, getvar
-//   Samsung:        MTP, Odin PIT, Odin LZ4, FRP AT, FRP 14/15
+//   ADB:            shell, shell v2, listar /sdcard, reboot,
+//                   probar métodos (Test ADB)
+//   Fastboot:       getvar
+//   Samsung:        MTP, Odin PIT, Odin LZ4, FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar
 //   MTK:            BROM, BROM por serie, DA + flash info
@@ -32,8 +34,10 @@
 pub enum Section {
     /// Dispositivos, información del equipo y vigilar.
     General,
-    /// ADB y Fastboot (adb/, fastboot/).
-    AdbFastboot,
+    /// ADB (adb/).
+    Adb,
+    /// Fastboot (fastboot/).
+    Fastboot,
     /// Samsung: MTP, Download/Odin y FRP (samsung/).
     Samsung,
     /// Qualcomm EDL: Sahara + Firehose (qualcomm/).
@@ -48,9 +52,10 @@ pub enum Section {
 
 impl Section {
     /// Todas las secciones, en el orden del menú principal.
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::General,
-        Section::AdbFastboot,
+        Section::Adb,
+        Section::Fastboot,
         Section::Samsung,
         Section::QualcommEdl,
         Section::Spreadtrum,
@@ -63,7 +68,8 @@ impl Section {
     pub fn label(&self) -> &'static str {
         match self {
             Section::General => "General",
-            Section::AdbFastboot => "ADB / Fastboot",
+            Section::Adb => "ADB",
+            Section::Fastboot => "Fastboot",
             Section::Samsung => "Samsung",
             Section::QualcommEdl => "Qualcomm (EDL)",
             Section::Spreadtrum => "Spreadtrum",
@@ -78,12 +84,13 @@ impl Section {
     pub fn index(&self) -> usize {
         match self {
             Section::General => 0,
-            Section::AdbFastboot => 1,
-            Section::Samsung => 2,
-            Section::QualcommEdl => 3,
-            Section::Spreadtrum => 4,
-            Section::Mtk => 5,
-            Section::Xiaomi => 6,
+            Section::Adb => 1,
+            Section::Fastboot => 2,
+            Section::Samsung => 3,
+            Section::QualcommEdl => 4,
+            Section::Spreadtrum => 5,
+            Section::Mtk => 6,
+            Section::Xiaomi => 7,
         }
     }
 
@@ -98,18 +105,19 @@ impl Section {
                 "Información del equipo",
                 "Vigilar conexiones (modo automático)",
             ],
-            Section::AdbFastboot => &[
+            Section::Adb => &[
                 "ADB: ejecutar un comando shell",
                 "ADB: shell v2 (con exit code)",
                 "ADB: listar /sdcard (sync)",
-                "Fastboot: getvar",
                 "ADB: probar métodos (Test ADB)",
+                "ADB: reiniciar (reboot)",
             ],
+            Section::Fastboot => &["Fastboot: getvar"],
             Section::Samsung => &[
                 "MTP: listar almacenamientos y raíz",
                 "Download/Odin: volcar el PIT",
                 "Download/Odin: flashear .lz4",
-                "FRP Samsung por AT",
+                "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
@@ -149,15 +157,15 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_23() {
+    fn console_action_count_is_24() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 5 ADB/Fastboot + 5 Samsung + 1 EDL +
-        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 23. La 23ª es el
-        // Test ADB (probar métodos), que no estaba cableado.
-        assert_eq!(total, 23);
+        // 3 general + 5 ADB + 1 Fastboot + 5 Samsung + 1 EDL +
+        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 24. La 24ª es el
+        // reboot por ADB, añadido al dividir ADB/Fastboot.
+        assert_eq!(total, 24);
     }
 
     #[test]
@@ -204,8 +212,17 @@ mod tests {
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
         assert!(items.iter().any(|item| item.contains("PIT")));
         assert!(items.iter().any(|item| item.contains(".lz4")));
-        assert!(items.iter().any(|item| item.contains("FRP Samsung por AT")));
+        assert!(items.iter().any(|item| item.contains("FRP")));
         assert!(items.iter().any(|item| item.contains("FRP Samsung TalkBack")));
+    }
+
+    #[test]
+    fn frp_at_action_is_just_frp() {
+        // El submódulo FRP Samsung por AT se llama "FRP" a
+        // secas en el menú, la navegación y la GUI.
+        let items = Section::Samsung.console_items();
+        assert!(items.contains(&"FRP"));
+        assert!(!items.iter().any(|item| item.contains("FRP Samsung por AT")));
     }
 
     #[test]
@@ -218,11 +235,21 @@ mod tests {
     }
 
     #[test]
-    fn adb_fastboot_holds_both_shells_list_and_getvar() {
-        let items = Section::AdbFastboot.console_items();
+    fn adb_holds_shells_list_test_and_reboot() {
+        let items = Section::Adb.console_items();
         assert_eq!(items.len(), 5);
         assert!(items.iter().any(|item| item.contains("shell v2")));
         assert!(items.iter().any(|item| item.contains("/sdcard")));
-        assert!(items.iter().any(|item| item.contains("getvar")));
+        assert!(items.iter().any(|item| item.contains("Test ADB")));
+        assert!(items.iter().any(|item| item.contains("reboot")));
+        assert!(!items.iter().any(|item| item.contains("getvar")));
+    }
+
+    #[test]
+    fn fastboot_holds_only_getvar() {
+        // Fastboot queda como submódulo propio, solo con lo
+        // que ya tenía (sin funciones nuevas por el momento).
+        let items = Section::Fastboot.console_items();
+        assert_eq!(items, &["Fastboot: getvar"]);
     }
 }

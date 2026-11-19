@@ -258,6 +258,71 @@ pub fn devices(adb: &Path) -> Result<Vec<CliDevice>, ChannelError> {
     )))
 }
 
+/// `adb reboot` con el adb localizado.
+pub fn reboot(adb: &Path, serial: &str, mode: AdbRebootMode) -> Result<(), ChannelError> {
+    // `adb reboot` sin argumento reinicia al sistema; con
+    // argumento, al modo pedido (bootloader, recovery,
+    // download, sideload, fastboot). El reinicio corta la
+    // conexión ADB: es el efecto buscado, no un fallo.
+    let mut args: Vec<&str> = vec!["-s", serial, "reboot"];
+    if let Some(arg) = mode.arg() {
+        args.push(arg);
+    }
+    run(adb, &args, Duration::from_secs(60))?;
+    Ok(())
+}
+
+/// Destino de `adb reboot <modo>`: el argumento que se le
+/// pasa a adb (None = reinicio normal al sistema).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdbRebootMode {
+    System,
+    Bootloader,
+    Recovery,
+    Download,
+    Sideload,
+    Fastboot,
+}
+
+impl AdbRebootMode {
+    /// Todos los modos, en el orden de los botones del panel.
+    pub const ALL: [AdbRebootMode; 6] = [
+        AdbRebootMode::System,
+        AdbRebootMode::Bootloader,
+        AdbRebootMode::Recovery,
+        AdbRebootMode::Download,
+        AdbRebootMode::Sideload,
+        AdbRebootMode::Fastboot,
+    ];
+
+    /// Etiqueta del botón (y del menú de consola).
+    pub fn label(self) -> &'static str {
+        match self {
+            AdbRebootMode::System => "System",
+            AdbRebootMode::Bootloader => "Bootloader",
+            AdbRebootMode::Recovery => "Recovery",
+            AdbRebootMode::Download => "Download",
+            AdbRebootMode::Sideload => "Sideload",
+            AdbRebootMode::Fastboot => "Fastboot",
+        }
+    }
+
+    /// Argumento de `adb reboot` (None = sin argumento: al
+    /// sistema). Los nombres son los que acepta adb: en
+    /// Samsung, `download` entra en Download/Odin y
+    /// `fastboot` entra en fastbootd.
+    pub fn arg(self) -> Option<&'static str> {
+        match self {
+            AdbRebootMode::System => None,
+            AdbRebootMode::Bootloader => Some("bootloader"),
+            AdbRebootMode::Recovery => Some("recovery"),
+            AdbRebootMode::Download => Some("download"),
+            AdbRebootMode::Sideload => Some("sideload"),
+            AdbRebootMode::Fastboot => Some("fastboot"),
+        }
+    }
+}
+
 /// `adb -s <serial> shell <command>`: la salida estándar del
 /// comando. Un código de salida distinto de cero es Err con
 /// el stderr recortado (los comandos de settings no imprimen
@@ -567,6 +632,29 @@ mod tests {
             parse_fastboot_devices(text),
             vec!["R58MB4D497M".to_string()]
         );
+    }
+
+    #[test]
+    fn reboot_modes_have_unique_labels() {
+        use std::collections::HashSet;
+        let labels: HashSet<&str> = AdbRebootMode::ALL
+            .iter()
+            .map(|mode| mode.label())
+            .collect();
+        assert_eq!(labels.len(), AdbRebootMode::ALL.len());
+        assert_eq!(AdbRebootMode::ALL.len(), 6);
+    }
+
+    #[test]
+    fn reboot_mode_args_match_adb() {
+        // Solo System va sin argumento; los demás llevan el
+        // nombre que acepta `adb reboot <modo>`.
+        assert_eq!(AdbRebootMode::System.arg(), None);
+        assert_eq!(AdbRebootMode::Bootloader.arg(), Some("bootloader"));
+        assert_eq!(AdbRebootMode::Recovery.arg(), Some("recovery"));
+        assert_eq!(AdbRebootMode::Download.arg(), Some("download"));
+        assert_eq!(AdbRebootMode::Sideload.arg(), Some("sideload"));
+        assert_eq!(AdbRebootMode::Fastboot.arg(), Some("fastboot"));
     }
 
     #[test]

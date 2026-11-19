@@ -61,6 +61,7 @@ pub enum Panel {
     Info,
     AdbShell,
     AdbList,
+    AdbReboot,
     Fastboot,
     Mtp,
     OdinPit,
@@ -91,11 +92,12 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 29] = [
+    pub const ALL: [Panel; 30] = [
         Panel::Devices,
         Panel::Info,
         Panel::AdbShell,
         Panel::AdbList,
+        Panel::AdbReboot,
         Panel::Fastboot,
         Panel::Mtp,
         Panel::OdinPit,
@@ -131,9 +133,10 @@ impl Panel {
     pub fn section(&self) -> Section {
         match self {
             Panel::Devices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbShell | Panel::AdbList | Panel::Fastboot | Panel::TestAdb => {
-                Section::AdbFastboot
+            Panel::AdbShell | Panel::AdbList | Panel::AdbReboot | Panel::TestAdb => {
+                Section::Adb
             }
+            Panel::Fastboot => Section::Fastboot,
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -165,6 +168,7 @@ impl Panel {
             Panel::Info => "Información del equipo",
             Panel::AdbShell => "ADB: shell",
             Panel::AdbList => "ADB: listar /sdcard",
+            Panel::AdbReboot => "ADB: reboot e info",
             Panel::Fastboot => "Fastboot: getvar",
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
@@ -183,7 +187,7 @@ impl Panel {
             Panel::MtkSerial => "MTK: BROM por serie (COM)",
             Panel::MtkDa => "MTK: subir DA + flash info",
             Panel::MtkSeccfg => "MTK: seccfg",
-            Panel::FrpAt => "FRP Samsung por AT",
+            Panel::FrpAt => "FRP",
             Panel::Frp14 => "FRP Samsung 14/15",
             Panel::Watch => "Vigilar conexiones",
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
@@ -223,6 +227,7 @@ pub enum JobOutput {
     Info,
     AdbShell,
     AdbList,
+    AdbReboot,
     Fastboot,
     Mtp,
     OdinPit,
@@ -386,6 +391,7 @@ impl GuiApp {
             JobOutput::Info => &mut self.devices_state.info_output,
             JobOutput::AdbShell => &mut self.adb_state.shell_output,
             JobOutput::AdbList => &mut self.adb_state.list_output,
+            JobOutput::AdbReboot => &mut self.adb_state.reboot_output,
             JobOutput::Fastboot => &mut self.adb_state.fastboot_output,
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
@@ -473,6 +479,7 @@ impl GuiApp {
             Panel::Info => panels_devices::show_info(self, ui),
             Panel::AdbShell => panels_adb::show_adb_shell(self, ui),
             Panel::AdbList => panels_adb::show_adb_list(self, ui),
+            Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
             Panel::Fastboot => panels_adb::show_fastboot(self, ui),
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
@@ -740,7 +747,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 29);
+        assert_eq!(Panel::ALL.len(), 30);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -754,15 +761,42 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 3, ADB/Fastboot 4, Samsung 5, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3 = 29.
+        // General 3, ADB 4, Fastboot 1, Samsung 5, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3 = 30.
         assert_eq!(panels_in(Section::General).len(), 3);
-        assert_eq!(panels_in(Section::AdbFastboot).len(), 4);
+        assert_eq!(panels_in(Section::Adb).len(), 4);
+        assert_eq!(panels_in(Section::Fastboot).len(), 1);
         assert_eq!(panels_in(Section::Samsung).len(), 5);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
         assert_eq!(panels_in(Section::Mtk).len(), 4);
         assert_eq!(panels_in(Section::Xiaomi).len(), 3);
+    }
+
+    #[test]
+    fn adb_section_holds_shell_list_reboot_and_test() {
+        let adb = panels_in(Section::Adb);
+        assert_eq!(
+            adb,
+            vec![
+                Panel::AdbShell,
+                Panel::AdbList,
+                Panel::AdbReboot,
+                Panel::TestAdb,
+            ]
+        );
+    }
+
+    #[test]
+    fn fastboot_section_holds_only_getvar() {
+        assert_eq!(panels_in(Section::Fastboot), vec![Panel::Fastboot]);
+    }
+
+    #[test]
+    fn frp_panel_is_titled_frp() {
+        // El submódulo FRP Samsung por AT se llama "FRP" a
+        // secas en la barra lateral.
+        assert_eq!(Panel::FrpAt.title(), "FRP");
     }
 
     #[test]

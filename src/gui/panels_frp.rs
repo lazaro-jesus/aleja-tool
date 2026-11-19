@@ -12,28 +12,25 @@
 // Los jobs solo pueden mandar líneas de texto al log (Sender),
 // así que el estado que depende del resultado de un job se
 // deriva al recibir cada línea: cada job manda una línea
-// centinela legible ("[frp-at] phase 1 OK: ...") y GuiApp la
-// registra al vaciar el canal (note_frp_at_line), antes de
+// centinela legible ("[frp-at] waiting for ADB: ...") y GuiApp
+// la registra al vaciar el canal (note_frp_at_line), antes de
 // cualquier truncado, para que el centinela no se pueda perder.
 // Los resultados completos se muestran en la salida propia del
 // panel. JOB_DONE lo manda solo spawn_job al salir del hilo
 // (DoneGuard en app.rs): los jobs no lo mandan.
 //
-// La sesión AT vive SOLO ENTRE la fase 1 y la fase 2: no se
-// puede guardar en FrpState como FrpAtSession a secas, porque
-// cada fase corre en su propio hilo de trabajo (spawn_job) y la
-// sesión tiene que moverse entre hilos. Por eso FrpState guarda
-// un Arc<Mutex<Option<FrpAtSession>>>: el job de la fase 1 abre
-// el puerto, sondea y DEJA la sesión en ese hueco; el job de
-// la fase 2 la SACA de ahí y llama a enable_adb() sobre esa
-// misma sesión ya sondeada, sin reabrir el puerto ni volver
-// a sondear. Al TERMINAR la fase 2 — éxito o fallo — la sesión
-// se SUELTA y el puerto serie se cierra: el bypass va por ADB,
-// no por el módem, y un reintento vuelve a la fase 1 (no hay
-// "Retry phase 2" que reuse la sesión). El Mutex solo se
-// bloquea para sacar o guardar la sesión, nunca durante la E/S
-// serie: mientras un job usa la sesión, el hueco está vacío
-// y nadie más puede tocarla.
+// El flujo FRP por AT es UNO SOLO, sin fases: el botón
+// "Enable ADB (MTP) (Test Mode)" abre una ventana emergente
+// que indica activar el test mode marcando *#0*# en el
+// teléfono; al pulsar Continuar, un solo job abre el puerto
+// módem, sondea (el sondeo NO es puerta: en el A505G contesta
+// ERROR aunque el exploit funcione, y SamFw ni lo comprueba —
+// si dice ERROR se avisa y se sigue), lee la info por AT y
+// manda la secuencia que activa ADB en modo rápido (hasta 15
+// rondas, parando al aparecer el ADB). La sesión vive solo
+// dentro de ese job: al terminar — éxito o fallo — se suelta y
+// el puerto se cierra; el bypass va por ADB, no por el módem.
+// Un reintento vuelve a pulsar el botón, no reusa nada.
 //
 // Visibilidad ADB: la lista de la app (app.devices) solo se
 // refresca en el panel de dispositivos y en la vigilancia, así
@@ -47,7 +44,7 @@
 // niega por WrongMode o por driver, el job lo dice claro en
 // vez de fingir que no hay nada.
 
-use std::sync::{Arc, Mutex, mpsc::Sender};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -66,32 +63,6 @@ use crate::samsung::frp::frp14::{
 use super::panels_adb::open_adb_shell_for;
 use crate::gui::app::{GuiApp, JobOutput};
 
-/// Fase del flujo FRP por AT. El paso manual *#0*# es del
-/// usuario, en el teléfono: la fase 1 sondea el modo test y la
-/// fase 2 (tras el *#0*#) activa ADB y corre el bypass.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum FrpAtPhase {
-    /// Nada hecho aún (o la fase 1 falló).
-    #[default]
-    Idle,
-    /// La fase 1 contestó: el módem está en modo test.
-    Probed,
-    /// El sondeo de la fase 1 contestó ERROR (transporte bien,
-    /// modo de prueba no confirmado). La sesión queda guardada
-    /// en el hueco — enable_adb() solo exige que el sondeo se
-    /// haya mandado en la sesión, no que contestara OK — y el
-    /// panel ofrece "Continuar igualmente" como decisión
-    /// explícita del usuario, con el aviso de que el exploit
-    /// puede fallar sin modo de prueba. No se avanza solo.
-    ProbeFailed,
-    /// La fase 2 mandó la secuencia AT que activa ADB. La
-    /// sesión ya se soltó y el puerto se cerró: un reintento
-    /// vuelve a la fase 1, no reusa la sesión.
-    AdbEnabled,
-    /// El bypass manual por ADB se entregó.
-    BypassDone,
-}
-
 /// Estado propio de los paneles FRP. Vive en GuiApp::frp_state.
 #[derive(Default)]
 pub struct FrpState {
@@ -99,25 +70,23 @@ pub struct FrpState {
     pub guide: Frp14Guide,
     /// Intentos FRP 14/15 de hoy (máximo 3 por equipo y día).
     pub attempts: Frp14AttemptLog,
-    /// Fase actual del flujo FRP por AT.
-    pub at_phase: FrpAtPhase,
-    /// Puerto módem de la fase 1 (p. ej. COM3).
-    pub at_port: String,
-    /// Sesión AT viva solo entre la fase 1 y la fase 2 (ver la
-    /// cabecera del fichero): la fase 1 la deja aquí ya sondeada
-    /// y la fase 2 la saca de aquí. Vacía fuera del flujo, mientras
-    /// un job la está usando o después de la fase 2 (la fase 2
-    /// siempre la suelta al terminar). Soltar la sesión cierra el
-    /// puerto (RAII de serialport).
-    pub at_session: Arc<Mutex<Option<FrpAtSession>>>,
-    /// True mientras el job de la fase 2 espera a que aparezca
-    /// la interfaz ADB: el panel muestra entonces el aviso
-    /// visible (revisar la pantalla del teléfono, tocar Permitir
-    /// en el diálogo de depuración USB; si no aparece,
-    /// desconectar y volver a conectar el cable). Lo pone y lo
-    /// quita el job con los centinelas FRP_AT_WAITING_FOR_ADB /
-    /// FRP_AT_ADB_FOUND (y FRP_AT_SESSION_LOST / FRP_AT_BYPASS_OK
-    /// al terminar el flujo).
+    /// Ventana emergente del test mode abierta (el botón
+    /// "Enable ADB (MTP) (Test Mode)" la abre; Continuar
+    /// lanza el job y la cierra, Cancelar solo la cierra).
+    pub test_mode_popup: bool,
+    /// El bypass manual por ADB se entregó (centinela
+    /// FRP_AT_BYPASS_OK): el panel muestra la confirmación y
+    /// el paso manual siguiente (factory reset).
+    pub bypass_done: bool,
+    /// True mientras el job espera a que aparezca la interfaz
+    /// ADB: el panel muestra entonces el aviso visible
+    /// (revisar la pantalla del teléfono, tocar Permitir en
+    /// el diálogo de depuración USB; si no aparece,
+    /// desconectar y volver a conectar el cable). Lo pone y
+    /// lo quita el job con los centinelas
+    /// FRP_AT_WAITING_FOR_ADB / FRP_AT_ADB_FOUND (y
+    /// FRP_AT_SESSION_LOST / FRP_AT_BYPASS_OK al terminar el
+    /// flujo).
     pub at_waiting_for_adb: bool,
     /// Último escaneo en vivo de la interfaz ADB en este panel.
     pub adb_last_scan: Option<Instant>,
@@ -131,21 +100,18 @@ pub struct FrpState {
     pub frp14_output: Vec<String>,
 }
 
-/// Centinelas que los jobs de FRP por AT mandan al log para que
-/// el panel avance de fase (ver la cabecera del fichero).
-const FRP_AT_PHASE1_OK: &str = "[frp-at] phase 1 OK: probe answered on ";
-const FRP_AT_PHASE2_OK: &str = "[frp-at] phase 2 OK: ADB enable sequence sent";
+/// Centinelas que los jobs de FRP por AT mandan al log para
+/// que el panel actualice su estado (ver la cabecera del
+/// fichero).
+const FRP_AT_ADB_ENABLED: &str = "[frp-at] ADB enabled: enable-ADB sequence sent";
 const FRP_AT_BYPASS_OK: &str = "[frp-at] bypass OK: manual FRP bypass delivered";
-/// La fase 2 no encontró la sesión de la fase 1 (o el puerto
-/// murió): el panel vuelve a Idle y hay que empezar de nuevo
-/// desde la fase 1.
-const FRP_AT_SESSION_LOST: &str = "[frp-at] session lost: restart from phase 1";
-/// El sondeo de la fase 1 contestó ERROR (transporte bien): el
-/// panel pasa a ProbeFailed con la sesión guardada, para el
-/// camino "Continuar igualmente". Sufijo: el puerto módem.
-const FRP_AT_PHASE1_PROBE_FAILED: &str = "[frp-at] phase 1 probe failed: ";
-/// El job de la fase 2 entró en la espera del ADB (modo rápido):
-/// el panel muestra el aviso visible de revisar la pantalla del
+/// El flujo terminó sin bypass (sin ADB, parado por el usuario
+/// o sesión perdida): el panel quita el aviso de espera; el
+/// reintento es volver a pulsar "Enable ADB (MTP) (Test
+/// Mode)", no hay fase a la que volver.
+const FRP_AT_SESSION_LOST: &str = "[frp-at] flow ended: run Enable ADB again to retry";
+/// El job entró en la espera del ADB (modo rápido): el panel
+/// muestra el aviso visible de revisar la pantalla del
 /// teléfono. Sufijo: la instrucción legible.
 const FRP_AT_WAITING_FOR_ADB: &str = "[frp-at] waiting for ADB: ";
 /// La interfaz ADB apareció en el bus: se quita el aviso de
@@ -202,38 +168,13 @@ enum RapidRoundOutcome {
     AdbFound(UsbDevice),
 }
 
-/// Saca la sesión AT guardada del hueco compartido, si hay
-/// una. El bloqueo del Mutex es solo para el intercambio:
-/// nunca se mantiene durante la E/S serie. Si el Mutex quedó
-/// envenenado (un job anterior entró en pánico con el
-/// bloqueo tomado), se recupera el interior en vez de
-/// fallar: la sesión sigue ahí dentro.
-fn take_at_session(slot: &Arc<Mutex<Option<FrpAtSession>>>) -> Option<FrpAtSession> {
-    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.take()
-}
-
-/// Guarda la sesión AT en el hueco compartido para la
-/// siguiente fase. Si había una sesión vieja, se suelta aquí
-/// y su puerto se cierra.
-fn store_at_session(slot: &Arc<Mutex<Option<FrpAtSession>>>, session: FrpAtSession) {
-    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Some(session);
-}
-
-/// Cierra la sesión AT guardada, si hay una: sacarla del
-/// hueco y soltarla cierra el puerto serie.
-fn close_at_session(slot: &Arc<Mutex<Option<FrpAtSession>>>) {
-    let _ = take_at_session(slot);
-}
-
-/// Vuelve el flujo FRP por AT a su estado inicial y cierra
-/// la sesión guardada, si hay una (el usuario abandona el
-/// flujo o quiere empezar de nuevo).
+/// Vuelve el flujo FRP por AT a su estado inicial (el usuario
+/// abandona el flujo o quiere empezar de nuevo): sin sesión
+/// que cerrar — la sesión vive solo dentro del job —, solo se
+/// limpian los flags del panel.
 fn reset_frp_at(app: &mut GuiApp) {
-    close_at_session(&app.frp_state.at_session);
-    app.frp_state.at_phase = FrpAtPhase::Idle;
-    app.frp_state.at_port.clear();
+    app.frp_state.test_mode_popup = false;
+    app.frp_state.bypass_done = false;
     app.frp_state.at_waiting_for_adb = false;
 }
 
@@ -301,186 +242,129 @@ fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
         });
 }
 
-/// FRP Samsung por AT, en DOS fases porque el paso manual *#0*#
-/// es del usuario, en el teléfono.
-///
-/// El *#0*# es el PASO 1, en grande y antes del sondeo: el
-/// usuario lo marca en el marcador de emergencia y LUEGO pulsa
-/// "Probe test mode". El sondeo confirma el modo de prueba y
-/// solo entonces el panel avanza a Probed. Si el sondeo dice
-/// ERROR/FAIL, el panel NO avanza solo: pasa a ProbeFailed con
-/// la sesión guardada y ofrece "Continuar igualmente" como
-/// botón explícito, con el aviso de que el exploit puede fallar
-/// sin modo de prueba (en el log real el sondeo dio ERROR antes
-/// del *#0*# y el flujo funcionó después de entrarlo; SamFw ni
-/// siquiera comprueba el modo de prueba, manda la secuencia
-/// directamente). La recomendación sigue siendo entrar *#0*#
-/// primero y repetir la fase 1.
-///
-/// Fase 1: abre el puerto módem (el equipo debe estar ya en modo
-/// módem), sondea el modo de test (AT+KSTRINGB=0,3) y DEJA la
-/// sesión abierta y guardada en FrpState::at_session, ya sondeada,
-/// para que la fase 2 la reuse sin reabrir el puerto. La sesión
-/// se guarda también cuando el sondeo contesta ERROR (el
-/// transporte fue bien): enable_adb() solo exige que el sondeo
-/// se haya MANDADO en la sesión, no que contestara OK (ver
-/// frp/mod.rs probe_test_mode), así que la sesión sirve para el
-/// camino "Continuar igualmente".
-///
-/// Fase 2: SACA esa misma sesión del hueco y manda la secuencia
-/// AT que activa ADB con enable_adb(), sin reabrir el puerto ni
-/// volver a sondear (la guarda de enable_adb() ya está
-/// satisfecha: es la misma sesión que la fase 1 sondeó). En modo
+/// FRP Samsung por AT, en UN SOLO flujo (sin fases): el
+/// botón "Enable ADB (MTP) (Test Mode)" abre una ventana
+/// emergente que indica activar el test mode marcando *#0*#
+/// en el teléfono; al pulsar Continuar, un solo job abre el
+/// puerto módem, sondea (sin ser puerta: si contesta ERROR
+/// se avisa y se sigue, como SamFw que ni lo comprueba), lee
+/// la info por AT y manda la secuencia que activa ADB en modo
 /// rápido: repite la secuencia hasta RAPID_ROUNDS_MAX rondas
 /// (15) o hasta que aparece la interfaz ADB, informando
 /// "Ronda X/15" en el registro; cada ronda espera unos 2 s
 /// comprobando si aparece el ADB. Mientras espera, el panel
-/// muestra el aviso visible de revisar la pantalla del teléfono
-/// y tocar Permitir en el diálogo de depuración USB (si no
-/// aparece, desconectar y volver a conectar el cable). Si una
-/// ronda falla por transporte (el puerto desaparece durante la
-/// re-enumeración al activarse el ADB), se comprueba primero si
-/// ya hay interfaz ADB y, si no la hay, se reabre el puerto y se
-/// vuelve a sondear UNA vez por ronda, sin abortar el flujo. Al
-/// terminar — éxito o fallo — la sesión se SUELTA y el puerto se
-/// cierra; el bypass va por ADB, no por el módem. Después corre
-/// el bypass manual por settings. Cada fase muestra su
-/// informe en el panel y el log. No escribe flash: solo comandos
-/// AT y de settings.
+/// muestra el aviso visible de revisar la pantalla del
+/// teléfono y tocar Permitir en el diálogo de depuración USB
+/// (si no aparece, desconectar y volver a conectar el cable).
+/// Si una ronda falla por transporte (el puerto desaparece
+/// durante la re-enumeración al activarse el ADB), se
+/// comprueba primero si ya hay interfaz ADB y, si no la hay,
+/// se reabre el puerto y se vuelve a sondear UNA vez por
+/// ronda, sin abortar el flujo. Al terminar — éxito o fallo —
+/// la sesión se SUELTA y el puerto se cierra; el bypass va por
+/// ADB, no por el módem. Después corre el bypass manual por
+/// settings. Cada paso muestra su informe en el panel y el
+/// log. No escribe flash: solo comandos AT y de settings.
 ///
 /// Además, el panel tiene su propia sección de bypass por ADB
 /// (show_adb_bypass_section): un botón explícito que corre el
 /// bypass sobre el equipo ADB detectado en vivo, sin pasar por
-/// las fases AT. Sirve cuando el ADB ya está activo (por ejemplo
-/// tras una fase 2 anterior) y el usuario no quiere repetir el
+/// el flujo AT. Sirve cuando el ADB ya está activo (por ejemplo
+/// tras un flujo anterior) y el usuario no quiere repetir el
 /// flujo AT entero.
 pub fn show_frp_at(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("FRP Samsung (AT commands)");
+    ui.heading("FRP");
     ui.label("The device must already expose its modem/AT port (modem mode). Tested by the original authors on Android 13.");
     // Escaneo en vivo de la interfaz ADB (cada 2 s, con repintado
     // programado): estando en este panel, el panel de dispositivos
     // no corre y app.devices estaría obsoleta.
     refresh_adb_scan(app);
     ui.ctx().request_repaint_after(Duration::from_secs(2));
-    // Aviso VISIBLE mientras la fase 2 espera al ADB (no solo
+    // Aviso VISIBLE mientras el job espera al ADB (no solo
     // una línea del registro): lo pone y lo quita el job con los
     // centinelas FRP_AT_WAITING_FOR_ADB / FRP_AT_ADB_FOUND.
     // SamFw muestra este mismo aviso como popup ("Please click
     // to the allow USB Debugging on the screen. If not appear,
     // unplug and replug the cable"); aquí va como rótulo fijo
-    // en el panel, en cualquier fase, mientras dure la espera.
+    // en el panel mientras dure la espera.
     if app.frp_state.at_waiting_for_adb {
         ui.colored_label(
             egui::Color32::YELLOW,
             "Waiting for ADB: check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in.",
         );
     }
-    // El avance de fase lo hace GuiApp al recibir cada línea del
-    // job (note_frp_at_line): aquí solo se lee at_phase.
-    match app.frp_state.at_phase {
-        FrpAtPhase::Idle => {
-            ui.heading("STEP 1 — Enter *#0*# on the phone");
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "In the emergency dialer, type *#0*# to open the test mode, THEN press \"Probe test mode\" below. The probe confirms the test mode.",
-            );
-            ui.label("Test mode: not detected yet (the probe below will confirm it).");
-            ui.label("If the probe answers ERROR, the test mode was not active yet: enter *#0*# and repeat phase 1.");
-            let busy = app.is_busy();
-            if ui
-                .add_enabled(!busy, egui::Button::new("Probe test mode"))
-                .clicked()
-            {
-                let session_slot = app.frp_state.at_session.clone();
-                app.spawn_job("FRP AT probe test mode", JobOutput::FrpAt, move |tx| {
-                    frp_at_probe_job(&tx, session_slot);
-                });
-            }
-        }
-        FrpAtPhase::Probed => {
-            ui.heading("STEP 2 — Test mode detected");
-            ui.colored_label(
-                egui::Color32::LIGHT_GREEN,
-                format!(
-                    "Test mode confirmed: modem port {} answered the test-mode probe. Keep *#0*# active on the phone.",
-                    app.frp_state.at_port
-                ),
-            );
-            ui.label("Phase 2: enable ADB with the AT sequence, then run the manual bypass over ADB.");
-            let busy = app.is_busy();
-            if ui
-                .add_enabled(!busy, egui::Button::new("Enable ADB (phase 2)"))
-                .clicked()
-            {
-                let key_path = app.key_path.clone();
-                let session_slot = app.frp_state.at_session.clone();
-                app.spawn_job("FRP AT enable ADB + bypass", JobOutput::FrpAt, move |tx| {
-                    // Camino normal: el sondeo confirmó el modo de
-                    // prueba, así que una reapertura del puerto
-                    // exige que el nuevo sondeo también lo confirme.
-                    frp_at_enable_adb_job(&tx, key_path, session_slot, false);
-                });
-            }
-            if ui.button("Restart from phase 1").clicked() {
-                reset_frp_at(app);
-            }
-        }
-        FrpAtPhase::ProbeFailed => {
-            ui.heading("STEP 1 — Test mode NOT detected");
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                format!(
-                    "The probe on modem port {} answered ERROR: the test mode may not be active yet. Recommended first: enter *#0*# on the phone and repeat phase 1.",
-                    app.frp_state.at_port
-                ),
-            );
-            ui.colored_label(
-                egui::Color32::LIGHT_RED,
-                "Warning: continuing without confirmed test mode may fail — the enable-ADB sequence usually needs *#0*# active.",
-            );
-            ui.label("STEP 2 — Enable ADB (phase 2) is available below, but only as an explicit choice: \"Continue anyway\" runs it with the probed session (rapid mode, up to 15 rounds).");
-            let busy = app.is_busy();
-            if ui
-                .add_enabled(!busy, egui::Button::new("Continue anyway (phase 2)"))
-                .clicked()
-            {
-                let key_path = app.key_path.clone();
-                let session_slot = app.frp_state.at_session.clone();
-                app.spawn_job("FRP AT enable ADB + bypass", JobOutput::FrpAt, move |tx| {
-                    // El usuario eligió continuar sin modo de
-                    // prueba confirmado: una reapertura del
-                    // puerto tampoco exige que el nuevo sondeo
-                    // conteste OK, solo que el transporte vaya bien.
-                    frp_at_enable_adb_job(&tx, key_path, session_slot, true);
-                });
-            }
-            if ui.button("Repeat phase 1").clicked() {
-                reset_frp_at(app);
-            }
-        }
-        FrpAtPhase::AdbEnabled => {
-            ui.colored_label(
-                egui::Color32::LIGHT_GREEN,
-                "Phase 2 OK: the AT sequence was sent and ADB should be enabled.",
-            );
-            ui.label("The modem port was released when phase 2 finished; to retry, run phase 1 again.");
-            if ui.button("Start again from phase 1").clicked() {
-                reset_frp_at(app);
-            }
-        }
-        FrpAtPhase::BypassDone => {
-            ui.colored_label(
-                egui::Color32::LIGHT_GREEN,
-                "Manual FRP bypass delivered over ADB; the device rebooted.",
-            );
-            ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
-            if ui.button("Restart from phase 1").clicked() {
-                reset_frp_at(app);
-            }
+    if app.frp_state.bypass_done {
+        ui.colored_label(
+            egui::Color32::LIGHT_GREEN,
+            "Manual FRP bypass delivered over ADB; the device rebooted.",
+        );
+        ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
+        if ui.button("Start again").clicked() {
+            reset_frp_at(app);
         }
     }
+    let busy = app.is_busy();
+    if ui
+        .add_enabled(!busy, egui::Button::new("Enable ADB (MTP) (Test Mode)"))
+        .clicked()
+    {
+        // El botón no lanza el trabajo: abre la ventana
+        // emergente con la instrucción *#0*#, y es el botón
+        // Continuar de esa ventana el que lanza el job.
+        app.frp_state.test_mode_popup = true;
+    }
+    show_test_mode_popup(app, ui);
     show_adb_bypass_section(app, ui);
     show_output(ui, &app.frp_state.at_output, app.is_busy());
+}
+
+/// Ventana emergente del test mode: indica activar el test
+/// mode marcando *#0*# en el marcador de emergencia del
+/// teléfono y, al pulsar Continuar, lanza el job FRP (abrir
+/// el módem, sondear, leer info por AT, modo rápido hasta
+/// que aparezca el ADB y bypass por ADB). Cancelar solo la
+/// cierra, sin tocar nada.
+fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.frp_state.test_mode_popup {
+        return;
+    }
+    let mut open = true;
+    let mut start = false;
+    // `open` lo toma prestado `.open(&mut open)`: dentro del
+    // closure no se puede tocar, así que Cancelar usa su
+    // propio flag y se aplica fuera.
+    let mut cancelled = false;
+    egui::Window::new("Enable ADB (MTP) (Test Mode)")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(ui.ctx(), |ui| {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "On the phone, open the emergency dialer and type *#0*# to open the test mode.",
+            );
+            ui.label("Keep *#0*# active on the phone, then press Continue: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 15 rounds) and runs the FRP bypass over ADB when it appears.");
+            ui.label("The phone must already expose its modem/AT port (modem mode).");
+            ui.horizontal(|ui| {
+                if ui.button("Continue").clicked() {
+                    start = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if !open || cancelled {
+        app.frp_state.test_mode_popup = false;
+    }
+    if start {
+        app.frp_state.test_mode_popup = false;
+        app.frp_state.bypass_done = false;
+        let key_path = app.key_path.clone();
+        app.spawn_job("FRP: Enable ADB (MTP) (Test Mode)", JobOutput::FrpAt, move |tx| {
+            frp_at_enable_adb_job(&tx, key_path);
+        });
+    }
 }
 
 /// Escaneo en vivo (cada 2 s) de los equipos con interfaz ADB y
@@ -510,7 +394,7 @@ fn refresh_adb_scan(app: &mut GuiApp) {
     app.frp_state.adb_last_scan = Some(Instant::now());
 }
 
-/// Sección del bypass manual por ADB, independiente de las fases
+/// Sección del bypass manual por ADB, independiente del flujo
 /// AT: un botón explícito que corre el bypass sobre el equipo
 /// ADB detectado en vivo. La detección es por interfaz
 /// (frp/mod.rs), no por `mode`: un Samsung compuesto se
@@ -533,7 +417,7 @@ fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
             "No ADB device detected by this app (live scan, refreshed every 2 s).",
         );
         ui.label("If the phone already exposes ADB — check with `adb devices` from platform-tools — this app is not seeing it: either the ADB interface is not on the bus yet (check *#0*# and the AT replies above), or the device is misclassified / its driver cannot be opened (see the log after pressing the button).");
-        ui.add_enabled(false, egui::Button::new("Ejecutar bypass por ADB"));
+        ui.add_enabled(false, egui::Button::new("FRP (ADB)"));
         return;
     }
     for device in &adb_devices {
@@ -556,12 +440,12 @@ fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let busy = app.is_busy();
     if ui
-        .add_enabled(!busy, egui::Button::new("Ejecutar bypass por ADB"))
+        .add_enabled(!busy, egui::Button::new("FRP (ADB)"))
         .clicked()
     {
         if let Some(device) = adb_devices.into_iter().next() {
             let key_path = app.key_path.clone();
-            app.spawn_job("FRP AT ADB bypass", JobOutput::FrpAt, move |tx| {
+            app.spawn_job("FRP (ADB)", JobOutput::FrpAt, move |tx| {
                 frp_at_adb_bypass_job(&tx, device, key_path);
             });
         }
@@ -569,131 +453,46 @@ fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Registra una línea del trabajo FRP por AT: si es un
-/// centinela de fase, avanza `at_phase` (y `at_port`). La llama
-/// GuiApp al recibir la línea por el canal, antes de cualquier
-/// truncado: el centinela no se puede perder por recorte del
-/// registro ni de la salida del panel, y no hace falta
-/// reescanear el log en cada frame.
+/// centinela, actualiza el estado del panel (aviso de espera,
+/// bypass entregado). La llama GuiApp al recibir la línea por
+/// el canal, antes de cualquier truncado: el centinela no se
+/// puede perder por recorte del registro ni de la salida del
+/// panel, y no hace falta reescanear el log en cada frame.
 pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
-    if let Some(port) = line.strip_prefix(FRP_AT_PHASE1_OK) {
-        state.at_phase = FrpAtPhase::Probed;
-        state.at_port = port.trim().to_string();
-    } else if let Some(port) = line.strip_prefix(FRP_AT_PHASE1_PROBE_FAILED) {
-        // Sondeo con ERROR pero transporte bien: la sesión quedó
-        // guardada para "Continuar igualmente"; el panel no
-        // avanza solo a Probed, espera la decisión del usuario.
-        state.at_phase = FrpAtPhase::ProbeFailed;
-        state.at_port = port.trim().to_string();
-    } else if line.starts_with(FRP_AT_WAITING_FOR_ADB) {
-        // La fase 2 entró en la espera del ADB: el aviso visible
+    if line.starts_with(FRP_AT_WAITING_FOR_ADB) {
+        // El job entró en la espera del ADB: el aviso visible
         // del panel se enciende hasta que el ADB aparezca o el
         // flujo termine.
         state.at_waiting_for_adb = true;
     } else if line.starts_with(FRP_AT_ADB_FOUND) {
         state.at_waiting_for_adb = false;
-    } else if line.starts_with(FRP_AT_PHASE2_OK) {
-        state.at_phase = FrpAtPhase::AdbEnabled;
+    } else if line.starts_with(FRP_AT_ADB_ENABLED) {
         state.at_waiting_for_adb = false;
     } else if line.starts_with(FRP_AT_BYPASS_OK) {
-        state.at_phase = FrpAtPhase::BypassDone;
+        state.bypass_done = true;
         state.at_waiting_for_adb = false;
     } else if line.starts_with(FRP_AT_SESSION_LOST) {
-        // La sesión murió o no estaba: vuelta a Idle y
-        // cierre por si quedó algo en el hueco.
-        state.at_phase = FrpAtPhase::Idle;
-        state.at_port.clear();
+        // El flujo terminó sin bypass: se quita el aviso de
+        // espera; el reintento es volver a pulsar el botón.
         state.at_waiting_for_adb = false;
-        close_at_session(&state.at_session);
     }
 }
 
-/// Trabajo del job de la fase 1 (hilo de trabajo, nunca UI):
-/// abre el puerto módem, sondea el modo de test, lee la
-/// información del equipo por AT y DEJA la sesión abierta y
-/// guardada en `session_slot`, ya sondeada, para que la fase 2
-/// la reuse sin reabrir el puerto. Espejo de la primera mitad
-/// de main.rs::probe_samsung_frp (allí la sesión vive en la
-/// pila de main mientras el usuario entra *#0*#; aquí vive en
-/// el hueco compartido entre los dos jobs).
-fn frp_at_probe_job(tx: &Sender<String>, session_slot: Arc<Mutex<Option<FrpAtSession>>>) {
-    send_line(tx, "FRP AT: the device must already expose its modem/AT port (modem mode)");
-    // Defensa: si quedó una sesión vieja de un flujo anterior
-    // (abandonado sin pasar por "Restart from phase 1"), se
-    // cierra antes de abrir otra: nunca hay dos puertos
-    // abiertos para este flujo.
-    close_at_session(&session_slot);
-    let mut session = match FrpAtSession::open() {
-        Ok(session) => session,
-        Err(error) => {
-            send_line(tx, &format!("FRP AT failed: {error}"));
-            return;
-        }
-    };
-    send_line(tx, &format!("modem port: {}", session.port_name()));
-    // El sondeo CONFIRMA el modo de prueba: solo con success
-    // se avanza a Probed. Si dice ERROR/FAIL, el modo de prueba
-    // no estaba activo (en el log real dio ERROR antes del
-    // *#0*#): no se avanza solo, pero la sesión SÍ se guarda —
-    // enable_adb() solo exige que el sondeo se haya MANDADO en
-    // la sesión, no que contestara OK — para el camino
-    // "Continuar igualmente" del panel.
-    let probe_ok = match session.probe_test_mode() {
-        Ok(result) => {
-            send_line(tx, &result.display());
-            result.success
-        }
-        Err(error) => {
-            // Fallo de transporte: la sesión se suelta al
-            // salir y su puerto se cierra; no se guarda nada.
-            send_line(tx, &format!("test mode probe failed: {error}"));
-            return;
-        }
-    };
-    // Información del equipo por AT antes del bypass: fabricante,
-    // modelo, revisión e IMEI si el módem los da. No es fatal.
-    match read_at_info(&mut session) {
-        Ok(info) => {
-            send_line(tx, "device info:");
-            send_block(tx, &info.display());
-        }
-        Err(error) => send_line(tx, &format!("device info failed: {error}")),
-    }
-    if !probe_ok {
-        let port_name = session.port_name().to_string();
-        // La sesión se guarda ANTES del centinela, como en el
-        // camino OK: el centinela hace que el panel pase a
-        // ProbeFailed y el usuario puede pulsar "Continuar
-        // igualmente" enseguida; la sesión ya tiene que estar
-        // en el hueco cuando ese job la busque.
-        store_at_session(&session_slot, session);
-        send_line(
-            tx,
-            "test mode not detected: enter *#0*# on the phone and repeat phase 1, or continue anyway from the panel",
-        );
-        send_line(
-            tx,
-            &format!("{FRP_AT_PHASE1_PROBE_FAILED}{port_name}"),
-        );
-        return;
-    }
-    // La sesión se guarda ANTES del centinela: el centinela
-    // hace que el panel pase a Probed y el usuario puede pulsar
-    // la fase 2 enseguida; la sesión ya tiene que estar en el
-    // hueco cuando ese job la busque.
-    let port_name = session.port_name().to_string();
-    store_at_session(&session_slot, session);
-    send_line(tx, &format!("{FRP_AT_PHASE1_OK}{port_name}"));
-}
-
-/// Trabajo del job de la fase 2 (hilo de trabajo, nunca UI):
-/// SACA la sesión que la fase 1 dejó guardada y manda la
-/// secuencia que activa ADB con enable_adb() sobre ESA MISMA
-/// sesión: no reabre el puerto ni vuelve a sondear. La guarda
-/// de enable_adb() ya está satisfecha porque es la sesión que
-/// la fase 1 sondeó (frp/mod.rs no cambia: la guarda sigue
-/// exigiendo el sondeo previo por sesión, y aquí la sesión ES
-/// la sondeada). Espejo de la segunda mitad de
-/// main.rs::probe_samsung_frp.
+/// Trabajo del job FRP (hilo de trabajo, nunca UI): abre el
+/// puerto módem, sondea el modo de test, lee la información
+/// del equipo por AT y manda la secuencia que activa ADB en
+/// modo rápido, hasta que aparece el ADB o se agota el tope
+/// de rondas; después corre el bypass manual por settings.
+/// Espejo de main.rs::probe_samsung_frp (allí el usuario
+/// entra *#0*# y pulsa Enter en la consola; aquí la ventana
+/// emergente del panel hace ese papel antes de lanzar el
+/// job). La sesión vive solo dentro de este job: al salir se
+/// suelta y el puerto se cierra, en todos los caminos.
+///
+/// El sondeo NO es puerta: si contesta ERROR se avisa y se
+/// sigue — en el A505G el sondeo da ERROR aunque el exploit
+/// funcione, y SamFw ni lo comprueba. Solo un fallo de
+/// transporte (sin respuesta) aborta el flujo.
 ///
 /// Modo rápido: la secuencia se repite hasta RAPID_ROUNDS_MAX
 /// rondas (15) o hasta que aparece la interfaz ADB, como el
@@ -716,37 +515,46 @@ fn frp_at_probe_job(tx: &Sender<String>, session_slot: Arc<Mutex<Option<FrpAtSes
 /// visible de revisar la pantalla del teléfono (centinela
 /// FRP_AT_WAITING_FOR_ADB); se quita cuando el ADB aparece o el
 /// flujo termina.
-///
-/// Destino de la sesión al salir del job: SIEMPRE se suelta
-/// (puerto cerrado). La fase 2 terminó — rondas agotadas sin
-/// ADB, bypass entregado o fallido — y el bypass va por ADB, no
-/// por el módem. No hay ningún camino que la devuelva al hueco:
-/// un reintento vuelve a la fase 1 y el panel lo dice así.
-///
-/// `allow_failed_probe`: true solo cuando el usuario pulsó
-/// "Continuar igualmente" (el sondeo de la fase 1 contestó
-/// ERROR): una reapertura del puerto tampoco exige entonces que
-/// el nuevo sondeo conteste OK, solo que el transporte vaya
-/// bien. En el camino normal (sondeo OK) la reapertura sigue
-/// exigiendo el sondeo OK.
-fn frp_at_enable_adb_job(
-    tx: &Sender<String>,
-    key_path: Option<std::path::PathBuf>,
-    session_slot: Arc<Mutex<Option<FrpAtSession>>>,
-    allow_failed_probe: bool,
-) {
-    let Some(session) = take_at_session(&session_slot) else {
-        send_line(tx, "FRP AT failed: no probed session found (run phase 1 again)");
-        send_line(tx, FRP_AT_SESSION_LOST);
-        return;
+fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBuf>) {
+    send_line(tx, "FRP AT: the device must already expose its modem/AT port (modem mode)");
+    let mut session = match FrpAtSession::open() {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("FRP AT failed: {error}"));
+            return;
+        }
     };
     let port_name = session.port_name().to_string();
-    let mut session = Some(session);
     send_line(tx, &format!("modem port: {port_name}"));
-    // Sin FrpAtSession::open() y sin probe_test_mode() en la
-    // primera ronda: esta es la sesión de la fase 1, con el
-    // puerto ya abierto y el sondeo ya hecho; el *#0*# manual ya
-    // ocurrió en el teléfono entre las dos fases.
+    // El sondeo se registra pero NO es puerta: si contesta
+    // ERROR se avisa y se sigue (el sondeo no es fiable en
+    // todos los Samsung; SamFw ni lo comprueba). Solo un fallo
+    // de transporte aborta el flujo.
+    match session.probe_test_mode() {
+        Ok(result) => {
+            send_line(tx, &result.display());
+            if !result.success {
+                send_line(
+                    tx,
+                    "test mode not detected (probe answered ERROR): continuing anyway — the probe is not reliable on every Samsung; make sure *#0*# is active on the phone",
+                );
+            }
+        }
+        Err(error) => {
+            send_line(tx, &format!("test mode probe failed: {error}"));
+            return;
+        }
+    }
+    // Información del equipo por AT antes del bypass: fabricante,
+    // modelo, revisión e IMEI si el módem los da. No es fatal.
+    match read_at_info(&mut session) {
+        Ok(info) => {
+            send_line(tx, "device info:");
+            send_block(tx, &info.display());
+        }
+        Err(error) => send_line(tx, &format!("device info failed: {error}")),
+    }
+    let mut session = Some(session);
     send_line(
         tx,
         &format!(
@@ -765,7 +573,7 @@ fn frp_at_enable_adb_job(
             tx,
             &format!("rapid mode: round {round}/{RAPID_ROUNDS_MAX} — sending the enable-ADB sequence"),
         );
-        match rapid_round(tx, &mut session, &port_name, round, allow_failed_probe) {
+        match rapid_round(tx, &mut session, &port_name, round) {
             RapidRoundOutcome::AdbFound(device) => {
                 adb_device = Some(device);
                 break;
@@ -787,9 +595,9 @@ fn frp_at_enable_adb_job(
             break;
         }
     }
-    // A partir de aquí la sesión YA NO se devuelve al hueco en
-    // ningún camino: la fase 2 terminó y el puerto se cierra al
-    // soltarla; el bypass va por ADB, no por el módem.
+    // A partir de aquí la sesión YA NO se usa en ningún camino:
+    // el flujo terminó y el puerto se cierra al soltarla; el
+    // bypass va por ADB, no por el módem.
     drop(session.take());
     if stopped {
         send_line(tx, "stopped by user");
@@ -826,7 +634,7 @@ fn frp_at_enable_adb_job(
             device.mode.label()
         ),
     );
-    send_line(tx, FRP_AT_PHASE2_OK);
+    send_line(tx, FRP_AT_ADB_ENABLED);
     let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
         // Caso (b): hay interfaz ADB pero no se puede abrir o
         // conectar — open_adb_shell_for ya registró el error
@@ -838,8 +646,6 @@ fn frp_at_enable_adb_job(
         Ok(report) => {
             send_block(tx, &report.display());
             send_line(tx, FRP_AT_BYPASS_OK);
-            // Bypass entregado: la sesión ya se soltó arriba
-            // (el equipo reinicia); no se devuelve al hueco.
         }
         Err(error) => {
             send_line(tx, &format!("manual FRP bypass failed: {error}"));
@@ -863,11 +669,10 @@ fn rapid_round(
     session: &mut Option<FrpAtSession>,
     port_name: &str,
     round: u8,
-    allow_failed_probe: bool,
 ) -> RapidRoundOutcome {
     let Some(mut current) = session.take() else {
         // Sin sesión viva: reabrir UNA vez en esta ronda.
-        return reopen_round(tx, session, port_name, round, allow_failed_probe);
+        return reopen_round(tx, session, port_name, round);
     };
     match current.enable_adb() {
         Ok(report) => {
@@ -896,7 +701,7 @@ fn rapid_round(
             // Sin ADB a la vista: reabrir el puerto UNA vez en
             // esta ronda y mandar la secuencia en la sesión nueva.
             drop(current);
-            reopen_round(tx, session, port_name, round, allow_failed_probe)
+            reopen_round(tx, session, port_name, round)
         }
     }
 }
@@ -911,9 +716,8 @@ fn reopen_round(
     session: &mut Option<FrpAtSession>,
     port_name: &str,
     round: u8,
-    allow_failed_probe: bool,
 ) -> RapidRoundOutcome {
-    match reopen_probe_enable(tx, port_name, allow_failed_probe) {
+    match reopen_probe_enable(tx, port_name) {
         Some((report, new_session)) => {
             send_line(
                 tx,
@@ -964,24 +768,20 @@ fn wait_for_adb_interface(wait: Duration) -> Option<UsbDevice> {
 
 /// Reapertura del puerto en una ronda del modo rápido: reabre el
 /// puerto por nombre (con respaldo sin comprobar: el nombre ya
-/// se validó como módem Samsung en la fase 1), vuelve a sondear
+/// se validó como módem Samsung al abrirlo el job), vuelve a sondear
 /// y manda enable_adb() sobre la sesión nueva — la guarda de
 /// enable_adb() exige el sondeo previo por sesión, así que la
 /// sesión nueva necesita su propio sondeo. Devuelve None (tras
 /// registrar el motivo) si algo falla: la ronda siguiente lo
 /// vuelve a intentar, una reapertura por ronda.
 ///
-/// `allow_failed_probe`: true solo en el camino "Continuar
-/// igualmente" (el usuario aceptó correr sin modo de prueba
-/// confirmado): si el nuevo sondeo contesta ERROR pero el
-/// transporte va bien, se registra el aviso y se manda la
-/// secuencia igualmente. En false (camino normal), un sondeo
-/// con ERROR no manda la secuencia: se aborta la reapertura y
-/// la ronda siguiente lo reintenta.
+/// El sondeo tampoco es puerta aquí: si el nuevo sondeo contesta
+/// ERROR pero el transporte va bien, se avisa y se manda la
+/// secuencia igualmente (el sondeo no es fiable en todos los
+/// Samsung).
 fn reopen_probe_enable(
     tx: &Sender<String>,
     port_name: &str,
-    allow_failed_probe: bool,
 ) -> Option<(EnableAdbReport, FrpAtSession)> {
     let mut session = match FrpAtSession::open_named(port_name)
         .or_else(|_| FrpAtSession::open_named_unchecked(port_name))
@@ -999,18 +799,10 @@ fn reopen_probe_enable(
         Ok(result) => {
             send_line(tx, &result.display());
             if !result.success {
-                if allow_failed_probe {
-                    send_line(
-                        tx,
-                        "test mode not detected on the reopened port: continuing anyway, as the user chose",
-                    );
-                } else {
-                    send_line(
-                        tx,
-                        "test mode not detected on the reopened port: enter *#0*# on the phone and repeat phase 1",
-                    );
-                    return None;
-                }
+                send_line(
+                    tx,
+                    "test mode not detected on the reopened port: continuing anyway — the probe is not reliable on every Samsung",
+                );
             }
         }
         Err(error) => {
@@ -1027,7 +819,7 @@ fn reopen_probe_enable(
     }
 }
 
-/// Trabajo del job del botón "Ejecutar bypass por ADB" (hilo de
+/// Trabajo del job del botón "FRP (ADB)" (hilo de trabajo,
 /// trabajo, nunca UI): conecta por ADB al equipo detectado en
 /// vivo y corre el bypass manual por settings. Sin sesión AT:
 /// el ADB ya está activo y el módem no pinta nada aquí. Si la
@@ -1316,28 +1108,13 @@ mod tests {
     }
 
     #[test]
-    fn phase1_ok_still_reaches_probed() {
-        let mut state = FrpState::default();
-        note_frp_at_line(&mut state, "[frp-at] phase 1 OK: probe answered on COM3");
-        assert_eq!(state.at_phase, FrpAtPhase::Probed);
-        assert_eq!(state.at_port, "COM3");
-    }
-
-    #[test]
-    fn probe_failed_sentinel_keeps_phase_and_port() {
-        let mut state = FrpState::default();
-        note_frp_at_line(&mut state, "[frp-at] phase 1 probe failed: COM3");
-        assert_eq!(state.at_phase, FrpAtPhase::ProbeFailed);
-        assert_eq!(state.at_port, "COM3");
-    }
-
-    #[test]
-    fn probe_failed_does_not_clear_a_previous_port() {
-        // El centinela trae el puerto: si la fase 1 sondeó en
-        // COM150, el panel lo muestra en ProbeFailed.
-        let mut state = FrpState::default();
-        note_frp_at_line(&mut state, "[frp-at] phase 1 probe failed: COM150");
-        assert_eq!(state.at_port, "COM150");
+    fn frp_state_starts_with_popup_closed_and_no_bypass() {
+        // Sin fases: el estado inicial es popup cerrado, sin
+        // bypass entregado y sin aviso de espera.
+        let state = FrpState::default();
+        assert!(!state.test_mode_popup);
+        assert!(!state.bypass_done);
+        assert!(!state.at_waiting_for_adb);
     }
 
     #[test]
@@ -1354,45 +1131,40 @@ mod tests {
     }
 
     #[test]
-    fn phase2_ok_clears_the_waiting_banner() {
+    fn adb_enabled_clears_the_waiting_banner() {
         let mut state = FrpState::default();
         note_frp_at_line(&mut state, "[frp-at] waiting for ADB: check the phone screen");
         assert!(state.at_waiting_for_adb);
-        note_frp_at_line(&mut state, FRP_AT_PHASE2_OK);
+        note_frp_at_line(&mut state, FRP_AT_ADB_ENABLED);
         assert!(!state.at_waiting_for_adb);
-        assert_eq!(state.at_phase, FrpAtPhase::AdbEnabled);
+        assert!(!state.bypass_done);
     }
 
     #[test]
-    fn session_lost_clears_the_waiting_banner_and_resets() {
+    fn session_lost_clears_the_waiting_banner() {
         let mut state = FrpState::default();
-        state.at_phase = FrpAtPhase::Probed;
-        state.at_port = "COM3".to_string();
         state.at_waiting_for_adb = true;
         note_frp_at_line(&mut state, FRP_AT_SESSION_LOST);
         assert!(!state.at_waiting_for_adb);
-        assert_eq!(state.at_phase, FrpAtPhase::Idle);
-        assert!(state.at_port.is_empty());
+        assert!(!state.bypass_done);
     }
 
     #[test]
-    fn bypass_ok_clears_the_waiting_banner() {
+    fn bypass_ok_marks_bypass_done_and_clears_the_waiting_banner() {
         let mut state = FrpState::default();
         state.at_waiting_for_adb = true;
         note_frp_at_line(&mut state, FRP_AT_BYPASS_OK);
         assert!(!state.at_waiting_for_adb);
-        assert_eq!(state.at_phase, FrpAtPhase::BypassDone);
+        assert!(state.bypass_done);
     }
 
     #[test]
-    fn unrelated_lines_do_not_change_the_phase() {
+    fn unrelated_lines_do_not_change_the_state() {
         let mut state = FrpState::default();
-        state.at_phase = FrpAtPhase::ProbeFailed;
-        state.at_port = "COM3".to_string();
         note_frp_at_line(&mut state, "round 1: enable-ADB report:");
         note_frp_at_line(&mut state, "rapid mode finished: 3 of 15 rounds used");
-        assert_eq!(state.at_phase, FrpAtPhase::ProbeFailed);
-        assert_eq!(state.at_port, "COM3");
+        assert!(!state.at_waiting_for_adb);
+        assert!(!state.bypass_done);
     }
 
 }

@@ -866,7 +866,7 @@ pub fn combine_samsung_info(
 ///
 /// - Ambas: fusión con `merge_device_info` (AT manda, Odin
 ///   enriquece con sus detalles), modo DownloadMode.
-/// - Solo AT (el Odin no abre: driver incompatible, sin WinUSB):
+/// - Solo AT (el Odin no abre: ni el COM serie ni el USB bulk):
 ///   Ok con la info AT, modo DownloadMode y un aviso con el
 ///   motivo del Odin.
 /// - Solo Odin (sin módem o ocupado): Ok con la info Odin y un
@@ -972,8 +972,9 @@ pub fn read_samsung_device_info(
 /// Modem #4" en el A505G) y saca modelo, CSC, AP, Bit, FWVER,
 /// Unique number, storage y DID; la interfaz USB de Download no
 /// da esa información. El Odin por protocolo (dump PIT, flasheo,
-/// reboot) sigue yendo por USB bulk — eso no cambia aquí; solo
-/// la LECTURA de info va por el módem.
+/// reboot) prefiere ahora el COM serie de Download (sin WinUSB)
+/// y solo cae al USB bulk si no hay un único COM Samsung; la
+/// LECTURA de info sigue yendo por el módem, como antes.
 ///
 /// Orden y retrocesos:
 /// 1. Módem AT (`FrpAtSession::open` + `read_at_info`): la única
@@ -981,8 +982,8 @@ pub fn read_samsung_device_info(
 ///    versión de software con AT+SWVER, si el módem contesta).
 /// 2. Odin (`OdinSession::begin_by_id` + `read_odin_info`):
 ///    enriquece con la versión del protocolo, el código de
-///    modelo y el PIT, si abre. Si no abre (driver incompatible,
-///    sin WinUSB), se devuelve la info AT con un aviso, NO un
+///    modelo y el PIT, si abre. Si no abre (ni el COM serie
+///    ni el USB bulk), se devuelve la info AT con un aviso, NO un
 ///    error. Si no hay módem o está ocupado, se devuelve solo
 ///    Odin con un aviso. Si AMBOS fallan, Err con el motivo de
 ///    ambos. El modo del resultado es siempre DownloadMode.

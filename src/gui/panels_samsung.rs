@@ -252,7 +252,7 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{}", session.protocol_version));
+    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
     match session.dump_pit() {
         Ok(pit) => send_block(tx, &pit.display()),
         Err(error) => send_line(tx, &format!("Could not dump PIT: {error}")),
@@ -368,7 +368,7 @@ fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{}", session.protocol_version));
+    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
     session.set_dry_run(dry_run);
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is erased.");
@@ -572,7 +572,7 @@ fn odin_flash_lz4_job(
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{}", session.protocol_version));
+    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
     session.set_dry_run(dry_run);
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is written to the device.");

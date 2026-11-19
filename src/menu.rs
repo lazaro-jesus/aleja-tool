@@ -624,7 +624,7 @@ fn odin_dump_pit() {
             return;
         }
     };
-    clog!("Odin protocol v{}", session.protocol_version);
+    clog!("Odin protocol v{} ({})", session.protocol_version, session.transport_description());
     match session.dump_pit() {
         Ok(pit) => clog!("{}", pit.display()),
         Err(error) => clog!("No se pudo volcar el PIT: {error}"),
@@ -653,7 +653,7 @@ fn odin_flash_lz4(dry_run: bool) {
             return;
         }
     };
-    clog!("Odin protocol v{}", session.protocol_version);
+    clog!("Odin protocol v{} ({})", session.protocol_version, session.transport_description());
     session.set_dry_run(dry_run);
     if dry_run {
         clog!("DRY-RUN activado: no se escribe nada en el equipo.");
@@ -774,7 +774,7 @@ fn odin_erase_userdata(dry_run: bool) {
             return;
         }
     };
-    clog!("Odin protocol v{}", session.protocol_version);
+    clog!("Odin protocol v{} ({})", session.protocol_version, session.transport_description());
     session.set_dry_run(dry_run);
     if dry_run {
         clog!("DRY-RUN activado: no se borra nada en el equipo.");

@@ -339,9 +339,9 @@ fn read_device_info_job(
         DeviceMode::DownloadMode => {
             // Como menu.rs: Samsung en Download, módem AT primero
             // y Odin de enriquecimiento si abre; si el Odin no
-            // abre (driver incompatible), la info AT sale igual
-            // con aviso. El Dump PIT y el flasheo siguen aparte
-            // (por USB bulk).
+            // abre (ni por el COM serie ni por USB bulk), la info
+            // AT sale igual con aviso. El Dump PIT y el flasheo
+            // siguen aparte (Odin prefiere el COM serie).
             match read_samsung_download_info(device) {
                 Ok(info) => send_block(tx, &info.display()),
                 Err(error) => {

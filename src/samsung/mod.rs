@@ -10,9 +10,12 @@
 // BulkChannel::open(): ver su cabecera). El bypass FRP por comandos AT
 // vive en frp/mod.rs (y frp14.rs dentro de frp/).
 //
-// Notas de Windows: MTP y Download necesitan el driver WinUSB en la
-// interfaz (como ADB): si otro driver tiene el equipo (WPD para MTP,
-// el driver Samsung para Download), claim_interface falla con Busy.
+// Notas de Windows: MTP necesita el driver WinUSB en la
+// interfaz (como ADB): si otro driver tiene el equipo (WPD para
+// MTP), claim_interface falla con Busy. Download ya no lo
+// exige: Odin prefiere el COM serie de Download (driver
+// Samsung, sin WinUSB) y solo cae al bulk USB —que sí pide
+// WinUSB— si no hay un único COM Samsung.
 
 pub mod frp;
 pub mod mtp;

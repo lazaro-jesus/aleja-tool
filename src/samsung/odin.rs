@@ -17,7 +17,10 @@ use crate::core::bulk_channel::{ChannelError, find_first_device_info};
 use crate::core::dry_run::DryRun;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
 
-use super::transport::{BulkTransport, ODIN_EMPTY_PACKET_TIMEOUT, TransportKind};
+use super::transport::{
+    BulkTransport, ODIN_EMPTY_PACKET_TIMEOUT, OdinTransport, SerialTransport, TransportKind,
+    find_unique_samsung_serial_port,
+};
 
 /// Tiempo de espera del handshake ODIN/LOKE (1 s, como samloader).
 const ODIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -818,8 +821,10 @@ fn check_flash_bounds(entry: &PitEntry, size: u64) -> Result<(), ChannelError> {
 
 /// Sesión Odin con un equipo en Download Mode.
 /// Los métodos toman &mut self; una sola operación a la vez.
+/// El transporte puede ser bulk USB o serie (COM): el protocolo
+/// es el mismo en los dos; solo cambia por dónde viajan los bytes.
 pub struct OdinSession {
-    transport: BulkTransport,
+    transport: Box<dyn OdinTransport>,
     /// Versión del protocolo negociada (1, 2, 3...). 0 antes de begin().
     pub protocol_version: u32,
     /// True si el equipo acepta descarga comprimida LZ4.
@@ -837,14 +842,34 @@ impl OdinSession {
     /// Tamaño máximo de un slice de flasheo (30 MiB).
     pub const MAX_SLICE_SIZE: usize = ODIN_MAX_SLICE_SIZE;
 
-    /// Abre el transporte Odin, hace el handshake ODIN/LOKE e inicia
-    /// la sesión (0x64/0x00). Negocia la versión y, si es >= 2, el
-    /// tamaño de trozo de 1 MiB. El equipo debe estar en Download Mode.
-    /// NO hace reset USB del equipo: nusb no lo soporta en Windows
-    /// (samloader sí resetea el transporte antes del handshake).
+    /// Abre el transporte Odin por USB bulk, hace el handshake
+    /// ODIN/LOKE e inicia la sesión (0x64/0x00). Negocia la
+    /// versión y, si es >= 2, el tamaño de trozo de 1 MiB. El
+    /// equipo debe estar en Download Mode. NO hace reset USB del
+    /// equipo: nusb no lo soporta en Windows (samloader sí
+    /// resetea el transporte antes del handshake).
     pub fn begin(info: &DeviceInfo) -> Result<Self, ChannelError> {
-        let mut transport = BulkTransport::open(info, TransportKind::Odin)?;
+        let transport = BulkTransport::open(info, TransportKind::Odin)?;
+        Self::begin_with_transport(Box::new(transport))
+    }
 
+    /// Abre el transporte Odin por el puerto serie indicado
+    /// (COM de Download Mode) y hace el mismo inicio de sesión
+    /// que begin(). En Windows, el driver Samsung liga esa
+    /// interfaz CDC ACM y el bulk USB no puede reclamarla: este
+    /// es el camino que funciona ahí (brokkr-flash corre todo
+    /// Odin por ese COM).
+    pub fn begin_serial(port_name: &str) -> Result<Self, ChannelError> {
+        let transport = SerialTransport::open(port_name)?;
+        Self::begin_with_transport(Box::new(transport))
+    }
+
+    /// Inicio de sesión compartido por begin() y begin_serial():
+    /// handshake ODIN/LOKE, 0x64/0x00, pausa de 3 s y 0x64/0x05
+    /// si el protocolo es >= 2. Idéntico en los dos transportes.
+    fn begin_with_transport(
+        mut transport: Box<dyn OdinTransport>,
+    ) -> Result<Self, ChannelError> {
         // Handshake: "ODIN" -> "LOKE" (1 s).
         transport.write(b"ODIN", ODIN_HANDSHAKE_TIMEOUT)?;
         let reply = transport.read_packet(ODIN_HANDSHAKE_TIMEOUT)?;
@@ -911,18 +936,66 @@ impl OdinSession {
     }
 
     /// Inicia una sesión con el primer equipo en Download Mode.
+    /// Intenta PRIMERO el puerto serie (si hay exactamente un
+    /// candidato Samsung) y, si falla, cae al USB bulk. Si ambos
+    /// fallan, el error menciona los dos motivos.
     pub fn begin_first() -> Result<Self, ChannelError> {
+        if let Some(port) = find_unique_samsung_serial_port() {
+            match Self::begin_serial(&port) {
+                Ok(session) => return Ok(session),
+                Err(serial_error) => {
+                    return match Self::begin_first_usb() {
+                        Ok(session) => Ok(session),
+                        Err(usb_error) => Err(ChannelError::Protocol(format!(
+                            "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
+                        ))),
+                    };
+                }
+            }
+        }
+        Self::begin_first_usb()
+    }
+
+    /// El camino USB de begin_first(), sin intento serie previo.
+    fn begin_first_usb() -> Result<Self, ChannelError> {
         let info = find_first_device_info(DeviceMode::DownloadMode)
             .ok_or_else(|| ChannelError::NotFound("no Download Mode device found".to_string()))?;
         Self::begin(&info)
     }
 
     /// Inicia una sesión con el equipo en Download Mode de este
-    /// DeviceId (el del evento del watcher).
+    /// DeviceId (el del evento del watcher). Como begin_first():
+    /// primero el puerto serie si hay un único candidato, luego
+    /// el USB de este equipo; si ambos fallan, el error menciona
+    /// los dos motivos.
     pub fn begin_by_id(id: nusb::DeviceId) -> Result<Self, ChannelError> {
+        if let Some(port) = find_unique_samsung_serial_port() {
+            match Self::begin_serial(&port) {
+                Ok(session) => return Ok(session),
+                Err(serial_error) => {
+                    return match Self::begin_by_id_usb(id) {
+                        Ok(session) => Ok(session),
+                        Err(usb_error) => Err(ChannelError::Protocol(format!(
+                            "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
+                        ))),
+                    };
+                }
+            }
+        }
+        Self::begin_by_id_usb(id)
+    }
+
+    /// El camino USB de begin_by_id(), sin intento serie previo.
+    fn begin_by_id_usb(id: nusb::DeviceId) -> Result<Self, ChannelError> {
         let info = find_device_info(id)
             .ok_or_else(|| ChannelError::NotFound("device not found".to_string()))?;
         Self::begin(&info)
+    }
+
+    /// Descripción del transporte de esta sesión ("serial COM6"
+    /// o "USB bulk"), para que la UI lo registre.
+    pub fn transport_description(&self) -> String {
+        self.transport.description()
     }
 
     /// Equipos en Download Mode conectados ahora mismo.
@@ -1523,7 +1596,7 @@ impl OdinSession {
         let request = build_request_box(id, sub, int_data);
         self.transport.write(&request, timeout)?;
         if self.transport.zlp_after_commands()
-            && ODIN_REQUEST_SIZE % self.transport.max_packet_size == 0
+            && ODIN_REQUEST_SIZE % self.transport.max_packet_size() == 0
         {
             let _ = self
                 .transport
@@ -1730,5 +1803,187 @@ mod tests {
             Ok(_) => assert!(false, "expected an error for an extra block"),
             Err(_) => {}
         }
+    }
+
+    // --- Transporte serie / begin_with_transport (sin hardware) ---
+
+    /// Respuesta Odin de 8 bytes (id + valor, little-endian).
+    fn odin_response(id: u32, value: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+
+    /// Transporte falso con respuestas enlatadas: lo escrito se
+    /// guarda en un búfer compartido y las lecturas devuelven
+    /// las respuestas en orden.
+    struct FakeOdinTransport {
+        written: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        packet_replies: std::collections::VecDeque<Vec<u8>>,
+        exact_replies: std::collections::VecDeque<Vec<u8>>,
+        zlp_after_commands: bool,
+    }
+
+    impl FakeOdinTransport {
+        fn new(packet_replies: Vec<Vec<u8>>, exact_replies: Vec<Vec<u8>>) -> Self {
+            Self {
+                written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                packet_replies: packet_replies.into(),
+                exact_replies: exact_replies.into(),
+                zlp_after_commands: false,
+            }
+        }
+
+        fn written_handle(&self) -> std::rc::Rc<std::cell::RefCell<Vec<u8>>> {
+            std::rc::Rc::clone(&self.written)
+        }
+    }
+
+    impl OdinTransport for FakeOdinTransport {
+        fn write(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
+            self.written.borrow_mut().extend_from_slice(data);
+            Ok(())
+        }
+
+        fn write_empty(&mut self, _timeout: Duration) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        fn read_packet(&mut self, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+            Ok(self.packet_replies.pop_front().unwrap_or_default())
+        }
+
+        fn read_exact(&mut self, needed: usize, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+            match self.exact_replies.pop_front() {
+                Some(reply) if reply.len() == needed => Ok(reply),
+                Some(reply) => Err(ChannelError::Protocol(format!(
+                    "fake transport: canned reply has {} bytes, need {needed}",
+                    reply.len()
+                ))),
+                None => Err(ChannelError::Protocol(
+                    "fake transport: no canned reply left".to_string(),
+                )),
+            }
+        }
+
+        fn zlp_after_commands(&self) -> bool {
+            self.zlp_after_commands
+        }
+
+        fn set_zlp_after_commands(&mut self, enabled: bool) {
+            self.zlp_after_commands = enabled;
+        }
+
+        fn max_packet_size(&self) -> usize {
+            512
+        }
+
+        fn description(&self) -> String {
+            "fake".to_string()
+        }
+    }
+
+    /// Stream en memoria con lo escrito en un búfer compartido,
+    /// para el test de framing por serie.
+    struct SharedStream {
+        read_data: Vec<u8>,
+        read_pos: usize,
+        written: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    }
+
+    impl std::io::Read for SharedStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.read_pos >= self.read_data.len() {
+                return Ok(0);
+            }
+            let n = (self.read_data.len() - self.read_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.read_data[self.read_pos..self.read_pos + n]);
+            self.read_pos += n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Write for SharedStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn begin_with_transport_handshake_proto2() {
+        // Handshake con un equipo protocolo 2 + LZ4: LOKE, ack
+        // 0x64/0x00 con versión 2 en los bits altos y bit 0x8000,
+        // y ack 0 a 0x64/0x05. Tarda ~3 s por la pausa de
+        // ODIN_SESSION_SETUP_DELAY (aceptable: es el flujo real).
+        let fake = FakeOdinTransport::new(
+            vec![b"LOKE".to_vec()],
+            vec![
+                odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+                odin_response(ODIN_CMD_SESSION, 0),
+            ],
+        );
+        let written = fake.written_handle();
+        let session = OdinSession::begin_with_transport(Box::new(fake)).unwrap();
+        assert_eq!(session.protocol_version, 2);
+        assert!(session.lz4_supported);
+        assert_eq!(session.packet_size, ODIN_PACKET_SIZE_V2);
+        assert_eq!(session.transport_description(), "fake");
+        // Lo escrito: "ODIN" + caja 0x64/0x00 (intData[0] = 5)
+        // + caja 0x64/0x05 (intData[0] = 1 MiB).
+        let bytes = written.borrow();
+        assert_eq!(bytes.len(), 4 + ODIN_REQUEST_SIZE * 2);
+        assert_eq!(&bytes[..4], b"ODIN");
+        let first = &bytes[4..4 + ODIN_REQUEST_SIZE];
+        assert_eq!(u32::from_le_bytes(first[0..4].try_into().unwrap()), 0x64);
+        assert_eq!(u32::from_le_bytes(first[4..8].try_into().unwrap()), 0x00);
+        assert_eq!(u32::from_le_bytes(first[8..12].try_into().unwrap()), 0x05);
+        let second = &bytes[4 + ODIN_REQUEST_SIZE..];
+        assert_eq!(u32::from_le_bytes(second[0..4].try_into().unwrap()), 0x64);
+        assert_eq!(u32::from_le_bytes(second[4..8].try_into().unwrap()), 0x05);
+        assert_eq!(
+            u32::from_le_bytes(second[8..12].try_into().unwrap()),
+            0x100000
+        );
+    }
+
+    #[test]
+    fn begin_with_transport_handshake_mismatch() {
+        let fake = FakeOdinTransport::new(vec![b"NOPE".to_vec()], vec![]);
+        match OdinSession::begin_with_transport(Box::new(fake)) {
+            Ok(_) => assert!(false, "expected a handshake mismatch error"),
+            Err(error) => assert!(
+                error.to_string().contains("expected LOKE"),
+                "unexpected error: {error}"
+            ),
+        }
+    }
+
+    #[test]
+    fn framing_serial_matches_request_box() {
+        // Por serie salen los mismos 1024 bytes que por bulk:
+        // la caja de comando se escribe íntegra, con id,
+        // subcomando e intData en little-endian y el resto a cero.
+        let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let stream = SharedStream {
+            read_data: Vec::new(),
+            read_pos: 0,
+            written: std::rc::Rc::clone(&written),
+        };
+        let mut transport = SerialTransport::from_stream(Box::new(stream), "COM6");
+        let request = build_request_box(ODIN_CMD_SESSION, 0x00, &[0x05]);
+        transport.write(&request, ODIN_COMMAND_TIMEOUT).unwrap();
+        let bytes = written.borrow();
+        assert_eq!(bytes.len(), ODIN_REQUEST_SIZE);
+        assert_eq!(&bytes[..], &request[..]);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0x64);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0x00);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0x05);
+        assert!(bytes[12..].iter().all(|byte| *byte == 0));
     }
 }

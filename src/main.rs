@@ -426,7 +426,7 @@ fn probe_download(device: &UsbDevice) {
     clog!("[+] DOWNLOAD CONNECTED {}", device.display_detailed());
     match OdinSession::begin_by_id(device.id) {
         Ok(mut session) => {
-            clog!("    Odin protocol v{}", session.protocol_version);
+            clog!("    Odin protocol v{} ({})", session.protocol_version, session.transport_description());
             match read_odin_info(&mut session) {
                 Ok(info) => clog!("    device info:\n{}", info.display()),
                 Err(error) => clog!("    device info failed: {error}"),

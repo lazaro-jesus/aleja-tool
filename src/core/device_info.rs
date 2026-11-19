@@ -26,17 +26,21 @@
 //!   la lectura por AT del módem y, si no hay módem, Err con el
 //!   motivo. MassStorage e HID siguen sin lector: no hay fuente
 //!   de datos para ellos.
-//! - Download/Odin (`OdinSession::dump_pit` + `device_model_code`;
-//!   Download no tiene una consulta de info como getvar, así que
-//!   el PIT es lo más parecido a un inventario del equipo).
+//! - Download/Odin (`read_samsung_download_info`): el módem AT
+//!   primero (como SamFw: en Download la info sale del módem,
+//!   no de la interfaz USB) y el Odin como enriquecimiento si
+//!   abre (`OdinSession::dump_pit` + `device_model_code`: versión
+//!   del protocolo, código de modelo y PIT). Download no tiene
+//!   una consulta de info como getvar, así que el PIT es lo más
+//!   parecido a un inventario del equipo por protocolo.
 //! - EDL (`SaharaSession::hello_handshake`: versión, modo y
 //!   tamaño máximo de paquete del HELLO).
 //! - Spreadtrum (`SpdSession::version`, `stage` y `transcode`,
 //!   todo leído de la sesión, sin mandar nada nuevo).
 //! - MediaTek BROM/Preloader (`BromSession::chip_info` y `me_id`,
 //!   con llamadas individuales de reserva si `chip_info` falla).
-//! - AT por serie (`FrpAtSession::send`: AT+CGMI, AT+CGMM, AT+CGMR
-//!   y AT+CGSN; es el único modo que da el IMEI).
+//! - AT por serie (`FrpAtSession::send`: AT+CGMI, AT+CGMM, AT+CGMR,
+//!   AT+SWVER y AT+CGSN; es el único modo que da el IMEI).
 //!
 //! Regla de resultados parciales: cada campo que no se puede leer
 //! queda en None y suma un aviso; la lectura entera solo falla
@@ -49,7 +53,13 @@
 //! - Odin no tiene consulta de información del equipo: no hay
 //!   modelo, serie ni versión por protocolo; solo la versión del
 //!   protocolo negociada, el código de modelo (si el equipo lo da)
-//!   y el PIT.
+//!   y el PIT. Por eso en modo Download la fuente principal de
+//!   info es el módem AT (`read_samsung_download_info`): el
+//!   Odin solo enriquece si abre. Los campos que SamFw muestra
+//!   en Download y no tienen equivalente AT conocido (CSC, AP,
+//!   Bit, FWVER 0003, Unique number, DID, storage, disk) quedan
+//!   como investigación abierta: no se inventa ningún comando
+//!   para ellos.
 //! - La información del modo DA de MediaTek vive en
 //!   `mtk/da` (`DaSession.info: Option<DaInfo>`, con la
 //!   versión del DA y el BBID) y no se duplica aquí: el DA es una
@@ -849,6 +859,66 @@ pub fn combine_samsung_info(
     }
 }
 
+/// Combina las dos fuentes de información de un Samsung en modo
+/// Download, cada una opcional con su error si falló (espejo de
+/// `combine_samsung_info`, pero con el Odin como fuente
+/// secundaria en vez del MTP):
+///
+/// - Ambas: fusión con `merge_device_info` (AT manda, Odin
+///   enriquece con sus detalles), modo DownloadMode.
+/// - Solo AT (el Odin no abre: driver incompatible, sin WinUSB):
+///   Ok con la info AT, modo DownloadMode y un aviso con el
+///   motivo del Odin.
+/// - Solo Odin (sin módem o ocupado): Ok con la info Odin y un
+///   aviso con el motivo del módem.
+/// - Ninguna: Err con el motivo de ambos.
+///
+/// Función pura (sin hardware) para poder probarla sin equipo.
+pub fn combine_download_info(
+    at: Option<DeviceInfo>,
+    at_error: Option<ChannelError>,
+    odin: Option<DeviceInfo>,
+    odin_error: Option<ChannelError>,
+) -> Result<DeviceInfo, ChannelError> {
+    match (at, odin) {
+        (Some(at_info), Some(odin_info)) => {
+            let mut merged = merge_device_info(at_info, odin_info);
+            merged.mode = DeviceMode::DownloadMode;
+            Ok(merged)
+        }
+        (Some(mut at_info), None) => {
+            if let Some(error) = odin_error {
+                at_info.warnings.push(format!(
+                    "Odin info not available ({error}); AT info only"
+                ));
+            }
+            // El equipo está en modo Download: el AT solo da la
+            // lectura, no cambia el modo que se muestra.
+            at_info.mode = DeviceMode::DownloadMode;
+            Ok(at_info)
+        }
+        (None, Some(mut odin_info)) => {
+            if let Some(error) = at_error {
+                odin_info.warnings.push(format!(
+                    "Samsung modem port not available ({error}); Odin info only"
+                ));
+            }
+            Ok(odin_info)
+        }
+        (None, None) => Err(ChannelError::NotFound(format!(
+            "no device info: modem AT failed ({}) and Odin failed ({})",
+            at_error
+                .as_ref()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no modem info".to_string()),
+            odin_error
+                .as_ref()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no Odin info".to_string()),
+        ))),
+    }
+}
+
 /// Información de un Samsung en modo normal/MTP: intenta PRIMERO
 /// el puerto módem AT y luego el MTP como relleno, sin necesitar
 /// ninguna sesión abierta de antemano.
@@ -891,6 +961,58 @@ pub fn read_samsung_device_info(
         Err(error) => (None, Some(error)),
     };
     combine_samsung_info(at, at_error, mtp, mtp_error)
+}
+
+/// Información de un Samsung en modo Download: intenta PRIMERO
+/// el puerto módem AT y luego el Odin como enriquecimiento, sin
+/// necesitar ninguna sesión abierta de antemano.
+///
+/// Es la misma lección que con el MTP: SamFw lee la info en
+/// Download por el puerto módem (COM6, "SAMSUNG Mobile USB
+/// Modem #4" en el A505G) y saca modelo, CSC, AP, Bit, FWVER,
+/// Unique number, storage y DID; la interfaz USB de Download no
+/// da esa información. El Odin por protocolo (dump PIT, flasheo,
+/// reboot) sigue yendo por USB bulk — eso no cambia aquí; solo
+/// la LECTURA de info va por el módem.
+///
+/// Orden y retrocesos:
+/// 1. Módem AT (`FrpAtSession::open` + `read_at_info`): la única
+///    fuente del IMEI y de la revisión de firmware (y de la
+///    versión de software con AT+SWVER, si el módem contesta).
+/// 2. Odin (`OdinSession::begin_by_id` + `read_odin_info`):
+///    enriquece con la versión del protocolo, el código de
+///    modelo y el PIT, si abre. Si no abre (driver incompatible,
+///    sin WinUSB), se devuelve la info AT con un aviso, NO un
+///    error. Si no hay módem o está ocupado, se devuelve solo
+///    Odin con un aviso. Si AMBOS fallan, Err con el motivo de
+///    ambos. El modo del resultado es siempre DownloadMode.
+///
+/// Los campos de SamFw sin equivalente AT conocido (CSC, AP,
+/// Bit, FWVER 0003, Unique number, DID, storage, disk) no se
+/// intentan: no hay comando AT documentado para ellos y no se
+/// inventa ninguno.
+pub fn read_samsung_download_info(
+    device: &UsbDevice,
+) -> Result<DeviceInfo, ChannelError> {
+    let (at, at_error) = match FrpAtSession::open() {
+        Ok(mut session) => match read_at_info(&mut session) {
+            Ok(info) => (Some(info), None),
+            Err(error) => (None, Some(error)),
+        },
+        Err(error) => (None, Some(error)),
+    };
+    let (odin, odin_error) = match OdinSession::begin_by_id(device.id) {
+        Ok(mut session) => {
+            let info = read_odin_info(&mut session);
+            let _ = session.end_session();
+            match info {
+                Ok(info) => (Some(info), None),
+                Err(error) => (None, Some(error)),
+            }
+        }
+        Err(error) => (None, Some(error)),
+    };
+    combine_download_info(at, at_error, odin, odin_error)
 }
 
 /// Información solo por el módem AT, para equipos que no se
@@ -1208,11 +1330,14 @@ fn at_query(
 
 /// Información por AT (puerto módem serie): comandos estándar 3GPP
 /// AT+CGMI (fabricante), AT+CGMM (modelo), AT+CGMR (revisión del
-/// firmware) y AT+CGSN (IMEI). Cada comando es independiente: si
-/// uno falla queda en aviso y se sigue con el siguiente. Solo si
-/// los cuatro fallan por transporte devuelve Err. El AT+CGSN
-/// devuelve el IMEI en la mayoría de módems; algunos devuelven el
-/// IMEISV (16 dígitos) y se guarda tal cual.
+/// firmware), AT+SWVER (versión de software, documentado en el
+/// repo Mobile-Diagnostics-Research de fsinnes) y AT+CGSN (IMEI).
+/// Cada comando es independiente: si uno falla queda en aviso y
+/// se sigue con el siguiente. Solo si los cinco fallan por
+/// transporte devuelve Err. El AT+CGSN devuelve el IMEI en la
+/// mayoría de módems; algunos devuelven el IMEISV (16 dígitos)
+/// y se guarda tal cual. AT+SWVER es un intento de solo lectura:
+/// si el módem no lo implementa, queda el aviso y se sigue.
 pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(DeviceMode::Serial);
     let mut first_error: Option<ChannelError> = None;
@@ -1239,6 +1364,14 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
         "AT+CGMR",
     ) {
         info.extra.push(("firmware revision".to_string(), value));
+    }
+    if let Some(value) = at_query(
+        session,
+        &mut first_error,
+        &mut info.warnings,
+        "AT+SWVER",
+    ) {
+        info.extra.push(("software version".to_string(), value));
     }
     if let Some(value) = at_query(
         session,
@@ -1469,6 +1602,133 @@ mod tests {
                 "error: {error}"
             );
         }
+    }
+
+    /// Fixture Odin: lo que da read_odin_info (versión del
+    /// protocolo y PIT) sin campos de identidad.
+    fn odin_info() -> DeviceInfo {
+        let mut info = DeviceInfo::new(DeviceMode::DownloadMode);
+        info.extra
+            .push(("odin protocol version".to_string(), "2".to_string()));
+        info.extra
+            .push(("partitions".to_string(), "28".to_string()));
+        info
+    }
+
+    #[test]
+    fn combine_download_both_sources_merges_at_first() {
+        let result =
+            combine_download_info(Some(at_info()), None, Some(odin_info()), None);
+        assert!(result.is_ok(), "both sources present: {result:?}");
+        if let Ok(merged) = result {
+            assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
+            assert_eq!(merged.model.as_deref(), Some("SM-A505G"));
+            assert_eq!(merged.mode, DeviceMode::DownloadMode);
+            // Extras: primero los del AT, luego los del Odin.
+            let keys: Vec<&str> = merged
+                .extra
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect();
+            assert_eq!(
+                keys,
+                ["firmware revision", "odin protocol version", "partitions"]
+            );
+        }
+    }
+
+    #[test]
+    fn combine_download_at_only_when_odin_fails() {
+        // El caso del log real: el Odin no abre (driver
+        // incompatible, sin WinUSB) pero el módem estaba
+        // disponible (SamFw lo usaba por COM6).
+        let result = combine_download_info(
+            Some(at_info()),
+            None,
+            None,
+            Some(ChannelError::Usb(
+                "incompatible driver is installed for this device".to_string(),
+            )),
+        );
+        assert!(result.is_ok(), "AT alone must succeed: {result:?}");
+        if let Ok(merged) = result {
+            assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
+            assert_eq!(merged.model.as_deref(), Some("SM-A505G"));
+            assert_eq!(merged.mode, DeviceMode::DownloadMode);
+            assert!(
+                merged
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("Odin info not available")),
+                "warnings: {:?}",
+                merged.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn combine_download_odin_only_when_modem_fails() {
+        let result = combine_download_info(
+            None,
+            Some(ChannelError::NotFound(
+                "no Samsung modem/AT serial port found".to_string(),
+            )),
+            Some(odin_info()),
+            None,
+        );
+        assert!(result.is_ok(), "Odin alone must succeed: {result:?}");
+        if let Ok(merged) = result {
+            assert_eq!(merged.mode, DeviceMode::DownloadMode);
+            assert!(
+                merged
+                    .extra
+                    .iter()
+                    .any(|(key, value)| key == "odin protocol version" && value == "2"),
+                "extras: {:?}",
+                merged.extra
+            );
+            assert!(
+                merged
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("Odin info only")),
+                "warnings: {:?}",
+                merged.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn combine_download_neither_fails_with_both_reasons() {
+        let result = combine_download_info(
+            None,
+            Some(ChannelError::NotFound(
+                "no Samsung modem/AT serial port found".to_string(),
+            )),
+            None,
+            Some(ChannelError::Usb(
+                "incompatible driver is installed for this device".to_string(),
+            )),
+        );
+        assert!(result.is_err(), "both sources failed: {result:?}");
+        if let Err(error) = result {
+            let message = error.to_string();
+            assert!(message.contains("modem AT failed"), "error: {message}");
+            assert!(message.contains("Odin failed"), "error: {message}");
+            assert!(
+                message.contains("incompatible driver"),
+                "error: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn at_value_parses_swver_plain_line() {
+        // AT+SWVER contesta con la versión en una línea plana.
+        assert_eq!(
+            at_value("AT+SWVER\r\nA505GUBU1ASBD\r\nOK\r\n", "AT+SWVER").as_deref(),
+            Some("A505GUBU1ASBD")
+        );
     }
 
     #[test]

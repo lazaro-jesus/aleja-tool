@@ -27,7 +27,7 @@ use crate::adb::transport::{OpenedAdbShell, open_adb_shell};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
-    read_odin_info, read_samsung_device_info, read_spd_info,
+    read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
 use crate::fastboot::FastbootConnection;
 use crate::mtk::BromSerialSession;
@@ -402,15 +402,9 @@ fn show_device_info(key: Option<&AdbKey>) {
                 Err(error) => clog!("No se pudo leer la información: {error}"),
             }
         }
-        DeviceMode::DownloadMode => match OdinSession::begin_by_id(device.id) {
-            Ok(mut session) => {
-                match read_odin_info(&mut session) {
-                    Ok(info) => clog!("{}", info.display()),
-                    Err(error) => clog!("No se pudo leer la información: {error}"),
-                }
-                let _ = session.end_session();
-            }
-            Err(error) => clog!("No se pudo abrir Download/Odin: {error}"),
+        DeviceMode::DownloadMode => match read_samsung_download_info(&device) {
+            Ok(info) => clog!("{}", info.display()),
+            Err(error) => clog!("No se pudo leer la información: {error}"),
         },
         DeviceMode::Edl => match SaharaSession::open_by_id(device.id) {
             Ok(mut session) => match read_edl_info(&mut session) {

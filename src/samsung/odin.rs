@@ -1004,7 +1004,14 @@ impl OdinSession {
         let _ = self
             .transport
             .read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
-        self.request_ok(ODIN_CMD_PIT, 0x03, &[0], ODIN_COMMAND_TIMEOUT)?;
+        // Cierre best-effort: los datos del PIT ya están
+        // completos y parse_pit los valida; si el equipo no
+        // contesta el fin de transferencia, el volcado sigue
+        // siendo válido. libmjolnir hace lo mismo (r3pwn y el
+        // fork lineageos-infra: try/catch con "continuing
+        // anyways..."). Antes, un fallo aquí descartaba un PIT
+        // ya recibido y válido.
+        let _ = self.request_ok(ODIN_CMD_PIT, 0x03, &[0], ODIN_COMMAND_TIMEOUT);
         parse_pit(&buffer)
     }
 

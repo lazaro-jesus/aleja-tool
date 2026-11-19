@@ -19,13 +19,12 @@ use eframe::egui;
 
 use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
-    read_odin_info, read_samsung_device_info, read_spd_info,
+    read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
 use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
 use crate::fastboot::FastbootConnection;
 use crate::mtk::BromSession;
 use crate::qualcomm::SaharaSession;
-use crate::samsung::OdinSession;
 use crate::spreadtrum::SpdSession;
 
 use super::app::{GuiApp, JobOutput};
@@ -337,18 +336,19 @@ fn read_device_info_job(
                 }
             }
         }
-        DeviceMode::DownloadMode => match OdinSession::begin_by_id(device.id) {
-            Ok(mut session) => {
-                match read_odin_info(&mut session) {
-                    Ok(info) => send_block(tx, &info.display()),
-                    Err(error) => {
-                        send_line(tx, &format!("No se pudo leer la información: {error}"))
-                    }
+        DeviceMode::DownloadMode => {
+            // Como menu.rs: Samsung en Download, módem AT primero
+            // y Odin de enriquecimiento si abre; si el Odin no
+            // abre (driver incompatible), la info AT sale igual
+            // con aviso. El Dump PIT y el flasheo siguen aparte
+            // (por USB bulk).
+            match read_samsung_download_info(device) {
+                Ok(info) => send_block(tx, &info.display()),
+                Err(error) => {
+                    send_line(tx, &format!("No se pudo leer la información: {error}"))
                 }
-                let _ = session.end_session();
             }
-            Err(error) => send_line(tx, &format!("No se pudo abrir Download/Odin: {error}")),
-        },
+        }
         DeviceMode::Edl => match SaharaSession::open_by_id(device.id) {
             Ok(mut session) => match read_edl_info(&mut session) {
                 Ok(info) => send_block(tx, &info.display()),

@@ -359,11 +359,12 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
     if start {
         app.frp_state.test_mode_popup = false;
         app.frp_state.bypass_done = false;
+        let port = app.selected_samsung_port();
         app.spawn_job(
             "FRP: Enable ADB (MTP) (Test Mode)",
             JobOutput::FrpAt,
             move |tx| {
-                frp_at_enable_adb_job(&tx);
+                frp_at_enable_adb_job(&tx, port);
             },
         );
     }
@@ -508,12 +509,19 @@ pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
 /// visible de revisar la pantalla del teléfono (centinela
 /// FRP_AT_WAITING_FOR_ADB); se quita cuando el ADB aparece o el
 /// flujo termina.
-fn frp_at_enable_adb_job(tx: &Sender<String>) {
+fn frp_at_enable_adb_job(tx: &Sender<String>, port: Option<String>) {
     send_line(
         tx,
         "FRP AT: the device must already expose its modem/AT port (modem mode)",
     );
-    let mut session = match FrpAtSession::open() {
+    if let Some(name) = &port {
+        send_line(tx, &format!("modem port chosen in the top bar: {name}"));
+    }
+    let opened = match &port {
+        Some(name) => FrpAtSession::open_named(name),
+        None => FrpAtSession::open(),
+    };
+    let mut session = match opened {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("FRP AT failed: {error}"));

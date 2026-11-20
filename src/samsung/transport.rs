@@ -665,6 +665,7 @@ mod tests {
             pid: Some(0x685d),
             manufacturer: Some("SAMSUNG".to_string()),
             product: Some("SAMSUNG Mobile USB Modem".to_string()),
+            friendly_name: None,
             score: 4,
         }
     }

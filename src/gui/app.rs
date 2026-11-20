@@ -254,6 +254,46 @@ pub enum JobOutput {
     XiaomiEdl,
 }
 
+/// Selección del puerto serie Samsung en la barra superior.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PortSelection {
+    /// Autodetección (comportamiento de siempre): FRP abre el
+    /// único módem y Odin usa el único COM de Download.
+    #[default]
+    Auto,
+    /// Puerto concreto, por nombre ("COM6").
+    Named(String),
+}
+
+/// Resuelve la selección a un nombre de puerto concreto, o
+/// None con Automático (el llamador usa autodetección).
+fn resolve_port_selection(selection: &PortSelection) -> Option<String> {
+    match selection {
+        PortSelection::Auto => None,
+        PortSelection::Named(name) => Some(name.clone()),
+    }
+}
+
+/// Valida la selección contra la lista actual: un puerto
+/// elegido que ya no está vuelve a Automático; lo demás
+/// queda como estaba. Función pura para poder probarla sin
+/// hardware.
+fn validate_port_selection(
+    selection: PortSelection,
+    ports: &[crate::samsung::frp::SerialCandidate],
+) -> PortSelection {
+    match &selection {
+        PortSelection::Named(name)
+            if !ports
+                .iter()
+                .any(|port| port.port_name.eq_ignore_ascii_case(name)) =>
+        {
+            PortSelection::Auto
+        }
+        _ => selection,
+    }
+}
+
 /// Estado de la aplicación GUI.
 pub struct GuiApp {
     /// Registro visible en la parte inferior (también lo
@@ -305,6 +345,13 @@ pub struct GuiApp {
     pub xiaomi_state: XiaomiState,
     /// Catálogo persistente de dispositivos comprobados en laboratorio.
     pub tested_devices_state: TestedDevicesState,
+    /// Puerto serie Samsung elegido en la barra superior
+    /// (Automático por defecto); lo usan FRP por AT y el begin
+    /// Odin por serie en vez de la autodetección.
+    pub port_selection: PortSelection,
+    /// Puertos serie Samsung presentes, refrescados en el mismo
+    /// tick de 2 s que los dispositivos USB.
+    pub samsung_ports: Vec<crate::samsung::frp::SerialCandidate>,
     /// Extremo emisor del canal de trabajos (se clona uno
     /// por trabajo; el receptor se vacía en logic()).
     tx: Sender<String>,
@@ -340,10 +387,54 @@ impl GuiApp {
             frp_state: FrpState::default(),
             xiaomi_state: XiaomiState::default(),
             tested_devices_state: TestedDevicesState::default(),
+            port_selection: PortSelection::default(),
+            samsung_ports: Vec::new(),
             tx,
             rx,
             job_output: None,
         }
+    }
+
+    /// El puerto serie elegido, si no es Automático.
+    pub fn selected_samsung_port(&self) -> Option<String> {
+        resolve_port_selection(&self.port_selection)
+    }
+
+    /// Texto del desplegable de puertos: "Automático" o la
+    /// etiqueta del puerto elegido (nombre amistoso si se
+    /// conoce, si no el nombre del puerto).
+    pub fn port_selection_label(&self) -> String {
+        match &self.port_selection {
+            PortSelection::Auto => "Automático".to_string(),
+            PortSelection::Named(name) => self
+                .samsung_ports
+                .iter()
+                .find(|port| port.port_name.eq_ignore_ascii_case(name))
+                .map(|port| port.display())
+                .unwrap_or_else(|| name.clone()),
+        }
+    }
+
+    /// Refresca la lista de puertos Samsung y, si el puerto
+    /// elegido ya no está, vuelve a Automático con una línea
+    /// en el registro (nunca pánico ni bloqueo). Si enumerar
+    /// falla, la lista queda vacía y la selección se valida
+    /// contra ella igual.
+    pub fn refresh_samsung_ports(&mut self) {
+        let ports = match crate::samsung::frp::find_samsung_ports() {
+            Ok(ports) => ports,
+            Err(_) => Vec::new(),
+        };
+        let validated = validate_port_selection(self.port_selection.clone(), &ports);
+        if validated != self.port_selection {
+            if let PortSelection::Named(name) = &self.port_selection {
+                self.log_line(format!(
+                    "El puerto {name} ya no está disponible; la selección de puerto vuelve a Automático."
+                ));
+            }
+            self.port_selection = validated;
+        }
+        self.samsung_ports = ports;
     }
 
     /// Lanza un trabajo en un hilo aparte: las líneas que el
@@ -518,6 +609,43 @@ impl GuiApp {
     /// del trabajo en curso.
     fn show_top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top_bar").show(ui, |ui| {
+            // Fila 1: selector de puerto + equipo USB elegido.
+            // El desplegable se clona antes: dentro del closure
+            // no se puede pedir prestado `self.samsung_ports`
+            // mientras se escribe en `self.port_selection`.
+            // La fila es ancha (el nombre amistoso es largo),
+            // así que el dry-run y el Stop van en la fila 2.
+            let ports = self.samsung_ports.clone();
+            let selected_label = self.port_selection_label();
+            let device_label = match self.selected.and_then(|index| self.devices.get(index)) {
+                Some(device) => format!(
+                    "Equipo: {} mode={}",
+                    device.display_name(),
+                    device.mode
+                ),
+                None => "Equipo: —".to_string(),
+            };
+            ui.horizontal(|ui| {
+                ui.label("Puerto:");
+                egui::ComboBox::from_id_salt("port_selector")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.port_selection,
+                            PortSelection::Auto,
+                            "Automático",
+                        );
+                        for port in &ports {
+                            ui.selectable_value(
+                                &mut self.port_selection,
+                                PortSelection::Named(port.port_name.clone()),
+                                port.display(),
+                            );
+                        }
+                    });
+                ui.label(device_label);
+            });
+            // Fila 2: dry-run + Stop (como antes).
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.dry_run, "Dry-run");
                 ui.label("Las operaciones de escritura validan y anotan el plan sin tocar el equipo.");
@@ -671,6 +799,7 @@ impl eframe::App for GuiApp {
             };
             if due {
                 panels_devices::refresh_devices(self);
+                self.refresh_samsung_ports();
                 self.devices_state.last_refresh = Some(Instant::now());
             }
         }
@@ -861,5 +990,86 @@ mod tests {
         assert_eq!(app.sections_open.len(), Section::ALL.len());
         assert!(app.sections_open.iter().all(|open| *open));
         assert!(app.sections_open[app.panel.section().index()]);
+    }
+
+    /// Candidato sintético para probar la selección de puerto
+    /// sin hardware.
+    fn port_candidate(port_name: &str) -> crate::samsung::frp::SerialCandidate {
+        crate::samsung::frp::SerialCandidate {
+            port_name: port_name.to_string(),
+            vid: Some(0x04e8),
+            pid: Some(0x685d),
+            manufacturer: Some("SAMSUNG".to_string()),
+            product: Some("SAMSUNG Mobile USB Modem".to_string()),
+            friendly_name: Some(format!("SAMSUNG Mobile USB Modem #4 ({port_name})")),
+            score: 4,
+        }
+    }
+
+    /// Automático no resuelve a ningún puerto: el llamador usa
+    /// autodetección, como antes.
+    #[test]
+    fn auto_selection_resolves_to_none() {
+        assert_eq!(
+            super::resolve_port_selection(&super::PortSelection::Auto),
+            None
+        );
+    }
+
+    /// Un puerto concreto resuelve a su nombre.
+    #[test]
+    fn named_selection_resolves_to_its_port() {
+        assert_eq!(
+            super::resolve_port_selection(&super::PortSelection::Named("COM6".to_string())),
+            Some("COM6".to_string())
+        );
+    }
+
+    /// El puerto elegido que sigue presente se conserva.
+    #[test]
+    fn validation_keeps_a_present_port() {
+        let ports = vec![port_candidate("COM6")];
+        assert_eq!(
+            super::validate_port_selection(super::PortSelection::Named("COM6".to_string()), &ports),
+            super::PortSelection::Named("COM6".to_string())
+        );
+    }
+
+    /// El puerto elegido que desapareció vuelve a Automático
+    /// (nunca se queda una selección huérfana).
+    #[test]
+    fn validation_resets_a_missing_port_to_auto() {
+        let ports = vec![port_candidate("COM6")];
+        assert_eq!(
+            super::validate_port_selection(super::PortSelection::Named("COM9".to_string()), &ports),
+            super::PortSelection::Auto
+        );
+        assert_eq!(
+            super::validate_port_selection(super::PortSelection::Named("COM6".to_string()), &[]),
+            super::PortSelection::Auto
+        );
+    }
+
+    /// La barra arranca en Automático y sin puertos listados.
+    #[test]
+    fn port_bar_starts_in_auto() {
+        let app = super::GuiApp::new();
+        assert_eq!(app.port_selection, super::PortSelection::Auto);
+        assert!(app.samsung_ports.is_empty());
+        assert_eq!(app.selected_samsung_port(), None);
+        assert_eq!(app.port_selection_label(), "Automático");
+    }
+
+    /// La etiqueta del desplegable es el nombre amistoso del
+    /// puerto elegido, no el COM a secas.
+    #[test]
+    fn port_label_shows_friendly_name() {
+        let mut app = super::GuiApp::new();
+        app.samsung_ports = vec![port_candidate("COM6")];
+        app.port_selection = super::PortSelection::Named("COM6".to_string());
+        assert_eq!(
+            app.port_selection_label(),
+            "SAMSUNG Mobile USB Modem #4 (COM6)"
+        );
     }
 }

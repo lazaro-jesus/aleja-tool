@@ -1258,20 +1258,37 @@ impl OdinSession {
     /// candidato Samsung) y, si falla, cae al USB bulk. Si ambos
     /// fallan, el error menciona los dos motivos.
     pub fn begin_first() -> Result<Self, ChannelError> {
-        if let Some(port) = find_unique_samsung_serial_port() {
-            match Self::begin_serial(&port) {
-                Ok(session) => return Ok(session),
-                Err(serial_error) => {
-                    return match Self::begin_first_usb() {
-                        Ok(session) => Ok(session),
-                        Err(usb_error) => Err(ChannelError::Protocol(format!(
-                            "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
-                        ))),
-                    };
+        Self::begin_first_on_port(None)
+    }
+
+    /// Como begin_first(), pero con un puerto serie concreto
+    /// (p. ej. el elegido en la barra superior de la GUI):
+    /// primero ese COM y, si falla, el USB bulk. Con None es
+    /// begin_first() (candidato único, luego USB).
+    pub fn begin_first_on_port(port: Option<&str>) -> Result<Self, ChannelError> {
+        match port {
+            Some(port) => Self::begin_first_try_serial(port),
+            None => {
+                if let Some(port) = find_unique_samsung_serial_port() {
+                    return Self::begin_first_try_serial(&port);
                 }
+                Self::begin_first_usb()
             }
         }
-        Self::begin_first_usb()
+    }
+
+    /// Intento serie de begin_first(): el COM dado y, si falla,
+    /// el USB bulk, con el error combinado si ambos fallan.
+    fn begin_first_try_serial(port: &str) -> Result<Self, ChannelError> {
+        match Self::begin_serial(port) {
+            Ok(session) => Ok(session),
+            Err(serial_error) => match Self::begin_first_usb() {
+                Ok(session) => Ok(session),
+                Err(usb_error) => Err(ChannelError::Protocol(format!(
+                    "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
+                ))),
+            },
+        }
     }
 
     /// El camino USB de begin_first(), sin intento serie previo.
@@ -1287,20 +1304,41 @@ impl OdinSession {
     /// el USB de este equipo; si ambos fallan, el error menciona
     /// los dos motivos.
     pub fn begin_by_id(id: nusb::DeviceId) -> Result<Self, ChannelError> {
-        if let Some(port) = find_unique_samsung_serial_port() {
-            match Self::begin_serial(&port) {
-                Ok(session) => return Ok(session),
-                Err(serial_error) => {
-                    return match Self::begin_by_id_usb(id) {
-                        Ok(session) => Ok(session),
-                        Err(usb_error) => Err(ChannelError::Protocol(format!(
-                            "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
-                        ))),
-                    };
+        Self::begin_by_id_on_port(id, None)
+    }
+
+    /// Como begin_by_id(), pero con un puerto serie concreto
+    /// (p. ej. el elegido en la barra superior de la GUI):
+    /// primero ese COM y, si falla, el USB de este equipo. Con
+    /// None es begin_by_id() (candidato único, luego USB).
+    pub fn begin_by_id_on_port(
+        id: nusb::DeviceId,
+        port: Option<&str>,
+    ) -> Result<Self, ChannelError> {
+        match port {
+            Some(port) => Self::begin_by_id_try_serial(id, port),
+            None => {
+                if let Some(port) = find_unique_samsung_serial_port() {
+                    return Self::begin_by_id_try_serial(id, &port);
                 }
+                Self::begin_by_id_usb(id)
             }
         }
-        Self::begin_by_id_usb(id)
+    }
+
+    /// Intento serie de begin_by_id(): el COM dado y, si falla,
+    /// el USB de este equipo, con el error combinado si ambos
+    /// fallan.
+    fn begin_by_id_try_serial(id: nusb::DeviceId, port: &str) -> Result<Self, ChannelError> {
+        match Self::begin_serial(port) {
+            Ok(session) => Ok(session),
+            Err(serial_error) => match Self::begin_by_id_usb(id) {
+                Ok(session) => Ok(session),
+                Err(usb_error) => Err(ChannelError::Protocol(format!(
+                    "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
+                ))),
+            },
+        }
     }
 
     /// El camino USB de begin_by_id(), sin intento serie previo.
@@ -1354,7 +1392,18 @@ impl OdinSession {
         id: nusb::DeviceId,
         attempts: u32,
     ) -> Result<Self, ChannelError> {
-        Self::open_with_retries(|| Self::begin_by_id(id), attempts)
+        Self::begin_by_id_with_retries_on_port(id, attempts, None)
+    }
+
+    /// Como begin_by_id_with_retries(), pero con un puerto
+    /// serie concreto (p. ej. el elegido en la barra superior
+    /// de la GUI). Con None es begin_by_id_with_retries().
+    pub fn begin_by_id_with_retries_on_port(
+        id: nusb::DeviceId,
+        attempts: u32,
+        port: Option<&str>,
+    ) -> Result<Self, ChannelError> {
+        Self::open_with_retries(|| Self::begin_by_id_on_port(id, port), attempts)
     }
 
     /// El primer equipo en Download Mode de la lista dada, o

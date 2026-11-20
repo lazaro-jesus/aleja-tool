@@ -160,37 +160,45 @@ fn io_err(error: std::io::Error) -> ChannelError {
 pub struct SerialCandidate {
     /// Nombre del puerto (COM3, /dev/ttyUSB0, ...).
     pub port_name: String,
-    /// VID USB, si el sistema lo informa.
+    /// VID USB, si el sistema lo informa. Hoy solo lo usa
+    /// el constructor (score_port ya lo consumió de la
+    /// información del puerto); se guarda para diagnóstico
+    /// y para no perder identidad del candidato.
+    #[allow(dead_code)]
     pub vid: Option<u16>,
-    /// PID USB, si el sistema lo informa.
+    /// PID USB, si el sistema lo informa (igual que `vid`).
+    #[allow(dead_code)]
     pub pid: Option<u16>,
     /// Fabricante, si el sistema lo informa.
     pub manufacturer: Option<String>,
     /// Producto, si el sistema lo informa.
     pub product: Option<String>,
+    /// Nombre amistoso de Windows (Device Manager), si se
+    /// pudo leer, p. ej. "SAMSUNG Mobile USB Modem #4
+    /// (COM6)". Es el único sitio donde existe el número de
+    /// instancia del módem (#N): la información USB del
+    /// puerto no lo trae.
+    pub friendly_name: Option<String>,
     /// Puntuación de la identificación (ver `score_port`).
     pub score: u8,
 }
 
 impl SerialCandidate {
-    /// Una línea legible para elegir el puerto a mano.
+    /// Una línea legible para elegir el puerto a mano: el
+    /// nombre amistoso de Windows si se conoce ("SAMSUNG
+    /// Mobile USB Modem #4 (COM6)", con el #N y el COM#), y
+    /// si no "COM6 · SAMSUNG Mobile USB Modem" (puerto +
+    /// producto). El #N solo existe en el nombre amistoso:
+    /// sin él no se inventa ningún número.
     pub fn display(&self) -> String {
+        if let Some(friendly) = &self.friendly_name {
+            return friendly.clone();
+        }
         let mut out = self.port_name.clone();
-        if let (Some(vid), Some(pid)) = (self.vid, self.pid) {
-            out.push_str(&format!(" ({vid:04x}:{pid:02x})"));
-        }
-        let mut description = String::new();
-        if let Some(manufacturer) = &self.manufacturer {
-            description.push_str(manufacturer);
-        }
         if let Some(product) = &self.product {
-            if !description.is_empty() {
-                description.push(' ');
-            }
-            description.push_str(product);
-        }
-        if !description.is_empty() {
-            out.push_str(&format!(" {description}"));
+            out.push_str(&format!(" · {product}"));
+        } else if let Some(manufacturer) = &self.manufacturer {
+            out.push_str(&format!(" · {manufacturer}"));
         }
         out
     }
@@ -226,7 +234,11 @@ fn score_port(info: &serialport::SerialPortInfo) -> u8 {
     score
 }
 
-fn candidate_from(info: &serialport::SerialPortInfo, score: u8) -> SerialCandidate {
+fn candidate_from(
+    info: &serialport::SerialPortInfo,
+    score: u8,
+    friendly_name: Option<String>,
+) -> SerialCandidate {
     let (vid, pid, manufacturer, product) =
         if let serialport::SerialPortType::UsbPort(usb) = &info.port_type {
             (
@@ -244,8 +256,114 @@ fn candidate_from(info: &serialport::SerialPortInfo, score: u8) -> SerialCandida
         pid,
         manufacturer,
         product,
+        friendly_name,
         score,
     }
+}
+
+/// El COM de un nombre amistoso de puerto, p. ej.
+/// "SAMSUNG Mobile USB Modem #4 (COM6)" -> Some("COM6").
+/// El nombre de la clase Ports siempre lleva el puerto entre
+/// paréntesis al final; sin ese sufijo no hay COM que sacar.
+/// Función pura para poder probarla sin Windows. Fuera de
+/// Windows solo la usan los tests (el SetupAPI no existe),
+/// así que el aviso de código muerto no aplica ahí.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn com_from_friendly_name(name: &str) -> Option<String> {
+    let start = name.rfind("(COM")?;
+    let rest = &name[start + 1..];
+    let end = rest.find(')')?;
+    let port = &rest[..end];
+    if port.len() > 3
+        && port[..3].eq_ignore_ascii_case("COM")
+        && port[3..].chars().all(|c| c.is_ascii_digit())
+    {
+        Some(port.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Nombre amistoso de Windows (Device Manager) por puerto
+/// serie, p. ej. "COM6" -> "SAMSUNG Mobile USB Modem #4
+/// (COM6)". El #N es el número de instancia del módem en
+/// Windows: solo existe en el nombre amistoso, no en la
+/// información USB del puerto (serialport), así que se lee
+/// con SetupAPI (clase Ports). Si no se puede enumerar (o
+/// fuera de Windows), el mapa sale vacío y el llamador usa
+/// el fallback sin #N; nunca pánico ni error.
+fn friendly_names_by_port() -> std::collections::HashMap<String, String> {
+    #[cfg(windows)]
+    {
+        friendly_names_by_port_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        std::collections::HashMap::new()
+    }
+}
+
+#[cfg(windows)]
+fn friendly_names_by_port_windows() -> std::collections::HashMap<String, String> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+        SetupDiGetDeviceRegistryPropertyW, DIGCF_PRESENT, GUID_DEVCLASS_PORTS,
+        SPDRP_FRIENDLYNAME, SP_DEVINFO_DATA,
+    };
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    let mut out = std::collections::HashMap::new();
+    // GUID_DEVCLASS_PORTS: la clase "Ports (COM & LPT)" del
+    // Administrador de dispositivos, donde cada COM aparece
+    // con su nombre amistoso ("... #N (COMn)"). En
+    // windows-sys 0.61 PCWSTR es *const u16 y HDEVINFO es
+    // *mut c_void, así que los nulos van con ptr::null().
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_PORTS,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT,
+        )
+    };
+    if hdev == INVALID_HANDLE_VALUE as isize {
+        return out;
+    }
+    let mut index = 0u32;
+    loop {
+        let mut devinfo: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        devinfo.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+        if unsafe { SetupDiEnumDeviceInfo(hdev, index, &mut devinfo) } == 0 {
+            // Fin de la lista (ERROR_NO_MORE_ITEMS) u otro
+            // error de enumeración: se corta con el mapa
+            // parcial que haya.
+            break;
+        }
+        index += 1;
+        let mut buffer = [0u16; 512];
+        let mut reg_type = 0u32;
+        let ok = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                hdev,
+                &mut devinfo,
+                SPDRP_FRIENDLYNAME,
+                &mut reg_type,
+                buffer.as_mut_ptr() as *mut u8,
+                (buffer.len() * 2) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
+        let friendly = String::from_utf16_lossy(&buffer[..end]);
+        if let Some(port) = com_from_friendly_name(&friendly) {
+            out.insert(port, friendly);
+        }
+    }
+    unsafe { SetupDiDestroyDeviceInfoList(hdev) };
+    out
 }
 
 /// Lista los puertos serie que parecen el puerto módem de un
@@ -253,13 +371,20 @@ fn candidate_from(info: &serialport::SerialPortInfo, score: u8) -> SerialCandida
 /// el equipo tiene que estar ya en modo módem.
 pub fn find_samsung_ports() -> Result<Vec<SerialCandidate>, ChannelError> {
     let ports = serialport::available_ports().map_err(serial_err)?;
+    // El nombre amistoso se lee una vez por enumeración
+    // (SetupAPI, solo Windows): es el que trae el #N.
+    let friendly = friendly_names_by_port();
     let mut candidates: Vec<SerialCandidate> = ports
         .iter()
         .filter(|info| is_phone_serial_port(info))
         .filter_map(|info| {
             let score = score_port(info);
             if score >= 2 {
-                Some(candidate_from(info, score))
+                Some(candidate_from(
+                    info,
+                    score,
+                    friendly.get(&info.port_name).cloned(),
+                ))
             } else {
                 None
             }
@@ -1271,5 +1396,72 @@ mod tests {
         assert_eq!(report.rounds_done, 0);
         assert!(!report.transport_failed);
         assert!(report.error.is_some());
+    }
+
+    /// El nombre amistoso de Windows manda en la etiqueta:
+    /// es el que trae el #N y el COM#, como lo muestra el
+    /// Administrador de dispositivos.
+    #[test]
+    fn candidate_display_prefers_friendly_name() {
+        let candidate = SerialCandidate {
+            port_name: "COM6".to_string(),
+            vid: Some(0x04e8),
+            pid: Some(0x685d),
+            manufacturer: Some("SAMSUNG".to_string()),
+            product: Some("SAMSUNG Mobile USB Modem".to_string()),
+            friendly_name: Some("SAMSUNG Mobile USB Modem #4 (COM6)".to_string()),
+            score: 4,
+        };
+        assert_eq!(
+            candidate.display(),
+            "SAMSUNG Mobile USB Modem #4 (COM6)"
+        );
+    }
+
+    /// Sin nombre amistoso (fuera de Windows o SetupAPI sin
+    /// respuesta), la etiqueta es puerto + producto, sin
+    /// inventar ningún #N.
+    #[test]
+    fn candidate_display_falls_back_to_product() {
+        let candidate = SerialCandidate {
+            port_name: "COM6".to_string(),
+            vid: Some(0x04e8),
+            pid: Some(0x685d),
+            manufacturer: Some("SAMSUNG".to_string()),
+            product: Some("SAMSUNG Mobile USB Modem".to_string()),
+            friendly_name: None,
+            score: 4,
+        };
+        assert_eq!(candidate.display(), "COM6 · SAMSUNG Mobile USB Modem");
+    }
+
+    /// Sin producto ni nombre amistoso queda solo el puerto.
+    #[test]
+    fn candidate_display_without_product_is_port_only() {
+        let candidate = SerialCandidate {
+            port_name: "COM6".to_string(),
+            vid: None,
+            pid: None,
+            manufacturer: None,
+            product: None,
+            friendly_name: None,
+            score: 4,
+        };
+        assert_eq!(candidate.display(), "COM6");
+    }
+
+    /// El COM se saca del sufijo "(COMn)" del nombre amistoso.
+    #[test]
+    fn com_from_friendly_name_parses_com_number() {
+        assert_eq!(
+            com_from_friendly_name("SAMSUNG Mobile USB Modem #4 (COM6)"),
+            Some("COM6".to_string())
+        );
+        assert_eq!(
+            com_from_friendly_name("Some Device (COM10)"),
+            Some("COM10".to_string())
+        );
+        assert_eq!(com_from_friendly_name("No port here"), None);
+        assert_eq!(com_from_friendly_name("Weird (COM)"), None);
     }
 }

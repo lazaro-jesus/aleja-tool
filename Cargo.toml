@@ -74,7 +74,7 @@ eframe = { version = "0.37.0", default-features = false, features = ["glow", "de
 # activo), winapi está abandonado desde 2022; además las
 # features granulares compilan solo las APIs pedidas.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation"] }
 
 # La optimización también acelera el procesamiento de protocolos en debug.
 [profile.dev]

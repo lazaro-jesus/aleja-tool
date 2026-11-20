@@ -258,8 +258,9 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
+                let port = app.selected_samsung_port();
                 app.spawn_job("Odin PIT backup", JobOutput::OdinPit, move |tx| {
-                    odin_dump_pit_job(&tx, device);
+                    odin_dump_pit_job(&tx, device, port);
                 });
             }
             Err(message) => app.log_line(message),
@@ -269,12 +270,15 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Trabajo del job de respaldo exclusivo del archivo PIT.
-fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
+/// Trabajo del job de respaldo exclusivo del archivo PIT.
+/// `port` es el puerto serie elegido en la barra superior
+/// (None = Automático): se usa en vez de la autodetección.
+fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice, port: Option<String>) {
     send_line(
         tx,
         &format!("Odin: backing up PIT file of {}", device.display()),
     );
-    let mut session = match OdinSession::begin_by_id(device.id) {
+    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -398,8 +402,9 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         // estaba abierta: se vuelve a resolver la selección.
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
+                let port = app.selected_samsung_port();
                 app.spawn_job("Odin erase userdata", JobOutput::OdinErase, move |tx| {
-                    odin_erase_userdata_job(&tx, device, dry_run);
+                    odin_erase_userdata_job(&tx, device, dry_run, port);
                 });
             }
             Err(message) => app.log_line(message),
@@ -412,12 +417,17 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// sesión Odin, borra (o anota el plan en dry-run), cierra la
 /// sesión y reinicia el equipo al sistema si el borrado fue
 /// real. Si el borrado falla, no se reinicia.
-fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool) {
+fn odin_erase_userdata_job(
+    tx: &Sender<String>,
+    device: UsbDevice,
+    dry_run: bool,
+    port: Option<String>,
+) {
     send_line(
         tx,
         &format!("Odin: erasing userdata of {}", device.display()),
     );
-    let mut session = match OdinSession::begin_by_id(device.id) {
+    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -612,8 +622,9 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 fn launch_lz4_job(app: &mut GuiApp, device: UsbDevice, request: Lz4FlashRequest) {
     app.samsung_state.lz4_pending = None;
     let dry_run = app.dry_run;
+    let port = app.selected_samsung_port();
     app.spawn_job("Odin flash .lz4", JobOutput::OdinLz4, move |tx| {
-        odin_flash_lz4_job(&tx, device, request, dry_run);
+        odin_flash_lz4_job(&tx, device, request, dry_run, port);
     });
 }
 
@@ -626,6 +637,7 @@ fn odin_flash_lz4_job(
     device: UsbDevice,
     request: Lz4FlashRequest,
     dry_run: bool,
+    port: Option<String>,
 ) {
     send_line(
         tx,
@@ -638,7 +650,7 @@ fn odin_flash_lz4_job(
             return;
         }
     };
-    let mut session = match OdinSession::begin_by_id(device.id) {
+    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -838,11 +850,12 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 let slot = app.samsung_state.odin_zero_session.clone();
+                let port = app.selected_samsung_port();
                 app.spawn_job(
                     "Odin PIT partitions",
                     JobOutput::OdinZeroPartitions,
                     move |tx| {
-                        odin_zero_partitions_read_job(&tx, device, slot);
+                        odin_zero_partitions_read_job(&tx, device, slot, port);
                     },
                 );
             }
@@ -963,11 +976,12 @@ fn show_zero_partitions_confirm_window(
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 let slot = app.samsung_state.odin_zero_session.clone();
+                let port = app.selected_samsung_port();
                 app.spawn_job(
                     "Odin overwrite partitions with zeros",
                     JobOutput::OdinZeroPartitions,
                     move |tx| {
-                        odin_zero_partitions_job(&tx, device, selected, dry_run, slot);
+                        odin_zero_partitions_job(&tx, device, selected, dry_run, slot, port);
                     },
                 );
             }
@@ -990,6 +1004,7 @@ fn odin_zero_partitions_read_job(
     tx: &Sender<String>,
     device: UsbDevice,
     slot: Arc<OdinSessionSlot>,
+    port: Option<String>,
 ) {
     // Una lectura nueva invalida la sesión guardada de una
     // lectura anterior: se descarta (drop: el puerto se
@@ -1007,9 +1022,10 @@ fn odin_zero_partitions_read_job(
             device.display()
         ),
     );
-    let mut session = match OdinSession::begin_by_id_with_retries(
+    let mut session = match OdinSession::begin_by_id_with_retries_on_port(
         device.id,
         ODIN_OPEN_MAX_ATTEMPTS,
+        port.as_deref(),
     ) {
         Ok(session) => session,
         Err(error) => {
@@ -1081,7 +1097,11 @@ fn odin_zero_partitions_read_job(
         tx,
         &format!("Device is back in Download Mode: {}", device.display()),
     );
-    match OdinSession::begin_by_id_with_retries(device.id, ODIN_OPEN_MAX_ATTEMPTS) {
+    match OdinSession::begin_by_id_with_retries_on_port(
+        device.id,
+        ODIN_OPEN_MAX_ATTEMPTS,
+        port.as_deref(),
+    ) {
         Ok(reopened) => {
             send_line(
                 tx,
@@ -1114,6 +1134,7 @@ fn odin_zero_partitions_job(
     selected: Vec<PitEntry>,
     dry_run: bool,
     slot: Arc<OdinSessionSlot>,
+    port: Option<String>,
 ) {
     let names: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
     send_line(
@@ -1125,7 +1146,11 @@ fn odin_zero_partitions_job(
         ),
     );
     let (session, kept) = match slot.take_or_open(|| {
-        OdinSession::begin_by_id_with_retries(device.id, ODIN_OPEN_MAX_ATTEMPTS)
+        OdinSession::begin_by_id_with_retries_on_port(
+            device.id,
+            ODIN_OPEN_MAX_ATTEMPTS,
+            port.as_deref(),
+        )
     }) {
         Ok(pair) => pair,
         Err(error) => {

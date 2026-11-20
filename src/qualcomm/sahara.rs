@@ -12,8 +12,8 @@ use nusb::{DeviceId, DeviceInfo};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::usb_monitor::find_device_info;
 
-use super::transport::{EdlTransport, u16_le, u32_le, u64_le};
-use super::{FIREHOSE_GREETING_MAGIC, find_first_edl_device_info};
+use super::transport::{u16_le, u32_le, u64_le, EdlTransport};
+use super::{find_first_edl_device_info, FIREHOSE_GREETING_MAGIC};
 
 // Comandos Sahara (qdl sahara.c). Todos los valores little-endian.
 pub const SAHARA_HELLO_CMD: u32 = 0x01;
@@ -236,9 +236,9 @@ impl SaharaSession {
     /// ImageTxComplete no hay nada que subir (ya está); en modo
     /// Command o MemoryDebug, error.
     pub fn upload_loader(&mut self, loader: &[u8]) -> Result<(), ChannelError> {
-        let hello = self.hello.ok_or_else(|| {
-            ChannelError::Protocol("hello_handshake() first".to_string())
-        })?;
+        let hello = self
+            .hello
+            .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
         match hello.mode {
             SaharaMode::ImageTxComplete => return Ok(()),
             SaharaMode::ImageTxPending => {}
@@ -259,9 +259,7 @@ impl SaharaSession {
             match cmd {
                 SAHARA_READ_DATA_CMD => {
                     if packet.len() < SAHARA_READ_DATA_LENGTH {
-                        return Err(ChannelError::Protocol(
-                            "short READ_DATA packet".to_string(),
-                        ));
+                        return Err(ChannelError::Protocol("short READ_DATA packet".to_string()));
                     }
                     let offset = u32_le(&packet, 12) as usize;
                     let length = u32_le(&packet, 16) as usize;
@@ -398,9 +396,9 @@ impl SaharaSession {
     /// en 40, model_id en 42); en v2 usa MSM_HW_ID_READ (0x02, 8 B:
     /// msm_id es el u32 alto, oem/model el bajo).
     pub fn chip_id(&mut self) -> Result<ChipId, ChannelError> {
-        let hello = self.hello.ok_or_else(|| {
-            ChannelError::Protocol("hello_handshake() first".to_string())
-        })?;
+        let hello = self
+            .hello
+            .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
         if hello.mode != SaharaMode::Command {
             return Err(ChannelError::Protocol(
                 "chip_id needs Command mode (HELLO mode 3)".to_string(),

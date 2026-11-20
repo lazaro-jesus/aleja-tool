@@ -22,7 +22,7 @@ use crate::gui::app::{GuiApp, JobOutput};
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
-use super::panels_edl::{FirehoseProgramRequest, firehose_fields, open_firehose};
+use super::panels_edl::{firehose_fields, open_firehose, FirehoseProgramRequest};
 
 /// Tamaño máximo de una partición para leerla entera en RAM
 /// (read_partition la carga entera): por encima, el panel se
@@ -340,16 +340,10 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.erase_partition);
     if !app.edl_state.erase_error.is_empty() {
-        ui.colored_label(
-            egui::Color32::LIGHT_RED,
-            app.edl_state.erase_error.clone(),
-        );
+        ui.colored_label(egui::Color32::LIGHT_RED, app.edl_state.erase_error.clone());
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Erase"))
-        .clicked()
-    {
+    if ui.add_enabled(!busy, egui::Button::new("Erase")).clicked() {
         app.edl_state.erase_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => device,
@@ -469,10 +463,7 @@ fn edl_erase_job(
                 send_line(tx, "Dry-run OK (nothing written):");
                 send_block(tx, &session.dry_run_plan());
             } else {
-                send_line(
-                    tx,
-                    &format!("Partition \"{partition}\" erased OK."),
-                );
+                send_line(tx, &format!("Partition \"{partition}\" erased OK."));
             }
         }
         Err(error) => send_line(tx, &format!("Erase failed: {error}")),

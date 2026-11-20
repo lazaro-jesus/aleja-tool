@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use crate::core::bulk_channel::{BulkChannel, ChannelError};
 use crate::core::dry_run::DryRun;
-use crate::core::gpt::{GptTable, resolve_partition};
-use crate::core::pmt::{PmtTable, parse_pmt, resolve_pmt_partition};
+use crate::core::gpt::{resolve_partition, GptTable};
+use crate::core::pmt::{parse_pmt, resolve_pmt_partition, PmtTable};
 use crate::mtk::{RSP_ACK, RSP_CONT, RSP_NACK};
 
-use super::emi::{DramConfig, EmiBlob, format_dram_id};
+use super::emi::{format_dram_id, DramConfig, EmiBlob};
 use super::flash_info::{FlashInfo, FlashKind};
 use super::{
     DA_CMD_TIMEOUT, DA_FORMAT_TIMEOUT, DA_INFO_TIMEOUT, DA_PACKET_TIMEOUT, DA_SYNC_CHAR,
@@ -380,8 +380,19 @@ pub fn legacy_bmt_settings(hw_code: u16, flash_type: LegacyFlashType) -> (u8, u3
         (1, 0x1500000)
     } else if matches!(
         hw_code,
-        0x6570 | 0x8167 | 0x6580 | 0x6735 | 0x6753 | 0x6755 | 0x6752 | 0x6595 | 0x6795 | 0x6767
-            | 0x6797 | 0x8163 | 0x8127
+        0x6570
+            | 0x8167
+            | 0x6580
+            | 0x6735
+            | 0x6753
+            | 0x6755
+            | 0x6752
+            | 0x6595
+            | 0x6795
+            | 0x6767
+            | 0x6797
+            | 0x8163
+            | 0x8127
     ) {
         (1, 0)
     } else if hw_code == 0x6571 && nand {
@@ -487,9 +498,7 @@ impl DaSession {
         };
         // Paso 1: la DA manda 0xC0 al arrancar (verificado en
         // da-boot DA1Setup y en el log del MT6261).
-        let sync = session
-            .channel
-            .read_exact_timeout(1, DA_SYNC_TIMEOUT)?;
+        let sync = session.channel.read_exact_timeout(1, DA_SYNC_TIMEOUT)?;
         if sync[0] != DA_SYNC_CHAR {
             return Err(ChannelError::Protocol(format!(
                 "DA sync mismatch: expected 0x{:02x}, got 0x{:02x}",
@@ -562,9 +571,7 @@ impl DaSession {
         let count_bytes = self
             .channel
             .read_exact_timeout(2, DA_INFO_TIMEOUT)
-            .map_err(|e| {
-                ChannelError::Protocol(format!("DA1 NAND id count read failed: {e}"))
-            })?;
+            .map_err(|e| ChannelError::Protocol(format!("DA1 NAND id count read failed: {e}")))?;
         let nand_id_count = u16::from_be_bytes([count_bytes[0], count_bytes[1]]);
         if nand_id_count > LEGACY_FLASHINFO_MAX_NAND_IDS {
             return Err(ChannelError::Protocol(format!(
@@ -578,9 +585,7 @@ impl DaSession {
             let id_bytes = self
                 .channel
                 .read_exact_timeout(2 * usize::from(nand_id_count), DA_INFO_TIMEOUT)
-                .map_err(|e| {
-                    ChannelError::Protocol(format!("DA1 NAND ids read failed: {e}"))
-                })?;
+                .map_err(|e| ChannelError::Protocol(format!("DA1 NAND ids read failed: {e}")))?;
             let mut ids = Vec::with_capacity(usize::from(nand_id_count));
             for pair in id_bytes.chunks_exact(2) {
                 ids.push(u16::from_be_bytes([pair[0], pair[1]]));
@@ -678,9 +683,7 @@ impl DaSession {
         let byte = self.channel.read_exact_timeout(1, DA_CMD_TIMEOUT)?;
         match byte[0] {
             RSP_ACK => Ok(()),
-            RSP_NACK => Err(ChannelError::Protocol(
-                "device NACK (0xa5)".to_string(),
-            )),
+            RSP_NACK => Err(ChannelError::Protocol("device NACK (0xa5)".to_string())),
             other => Err(ChannelError::Protocol(format!(
                 "expected ACK (0x5a), got 0x{other:02x}"
             ))),
@@ -692,9 +695,7 @@ impl DaSession {
         let byte = self.channel.read_exact_timeout(1, DA_PACKET_TIMEOUT)?;
         match byte[0] {
             RSP_CONT => Ok(()),
-            RSP_NACK => Err(ChannelError::Protocol(
-                "device NACK (0xa5)".to_string(),
-            )),
+            RSP_NACK => Err(ChannelError::Protocol("device NACK (0xa5)".to_string())),
             other => Err(ChannelError::Protocol(format!(
                 "expected CONT (0x69), got 0x{other:02x}"
             ))),
@@ -836,9 +837,22 @@ impl DaSession {
         let _extra = self.channel.read_exact_timeout(4, DA_CMD_TIMEOUT)?;
         let dram_info = self.channel.read_exact_timeout(16, DA_CMD_TIMEOUT)?;
         let dram_info: [u8; 16] = [
-            dram_info[0], dram_info[1], dram_info[2], dram_info[3], dram_info[4], dram_info[5],
-            dram_info[6], dram_info[7], dram_info[8], dram_info[9], dram_info[10],
-            dram_info[11], dram_info[12], dram_info[13], dram_info[14], dram_info[15],
+            dram_info[0],
+            dram_info[1],
+            dram_info[2],
+            dram_info[3],
+            dram_info[4],
+            dram_info[5],
+            dram_info[6],
+            dram_info[7],
+            dram_info[8],
+            dram_info[9],
+            dram_info[10],
+            dram_info[11],
+            dram_info[12],
+            dram_info[13],
+            dram_info[14],
+            dram_info[15],
         ];
         let Some(emi) = emi else {
             return Err(ChannelError::Protocol(format!(
@@ -891,8 +905,7 @@ impl DaSession {
                             emi.data.len()
                         )));
                     }
-                    self.channel
-                        .write(&(emi.data.len() as u32).to_be_bytes())?;
+                    self.channel.write(&(emi.data.len() as u32).to_be_bytes())?;
                 }
                 &emi.data
             }
@@ -930,8 +943,7 @@ impl DaSession {
                         emi.data.len()
                     )));
                 }
-                self.channel
-                    .write(&(dramlength as u32).to_be_bytes())?;
+                self.channel.write(&(dramlength as u32).to_be_bytes())?;
                 &emi.data[..dramlength]
             }
             other => {
@@ -941,9 +953,7 @@ impl DaSession {
             }
         };
         if emi_bytes.is_empty() {
-            return Err(ChannelError::Protocol(
-                "EMI blob is empty".to_string(),
-            ));
+            return Err(ChannelError::Protocol("EMI blob is empty".to_string()));
         }
         self.channel.write(emi_bytes)?;
         let checksum_bytes = self.channel.read_exact_timeout(2, DA_CMD_TIMEOUT)?;
@@ -1042,9 +1052,7 @@ impl DaSession {
     pub fn read_reg32(&mut self, address: u32) -> Result<u32, ChannelError> {
         self.channel.write(&[LEGACY_READ_REG32_CMD])?;
         self.channel.write(&address.to_be_bytes())?;
-        let value = self
-            .channel
-            .read_exact_timeout(4, DA_CMD_TIMEOUT)?;
+        let value = self.channel.read_exact_timeout(4, DA_CMD_TIMEOUT)?;
         let value = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
         self.expect_ack()?;
         Ok(value)
@@ -1335,12 +1343,8 @@ impl DaSession {
         loop {
             self.expect_ack()?;
             self.expect_ack()?;
-            let _init = self
-                .channel
-                .read_exact_timeout(4, DA_FORMAT_TIMEOUT)?;
-            let pct_byte = self
-                .channel
-                .read_exact_timeout(1, DA_FORMAT_TIMEOUT)?;
+            let _init = self.channel.read_exact_timeout(4, DA_FORMAT_TIMEOUT)?;
+            let pct_byte = self.channel.read_exact_timeout(1, DA_FORMAT_TIMEOUT)?;
             let pct = pct_byte[0] as u32;
             self.channel.write(&[RSP_ACK])?;
             if pct == 100 {
@@ -1368,10 +1372,7 @@ impl DaSession {
         self.expect_ack()?;
         let speed = self.channel.read_exact_timeout(1, DA_CMD_TIMEOUT)?;
         LegacyUsbSpeed::from_byte(speed[0]).ok_or_else(|| {
-            ChannelError::Protocol(format!(
-                "unexpected USB speed byte: 0x{:02x}",
-                speed[0]
-            ))
+            ChannelError::Protocol(format!("unexpected USB speed byte: 0x{:02x}", speed[0]))
         })
     }
 
@@ -1457,9 +1458,7 @@ impl DaSession {
         let already = if nand_64bit { 0 } else { dev_bytes.min(4) };
         let to_read = dev_bytes - already;
         if to_read > 0 {
-            let _dev_codes = self
-                .channel
-                .read_exact_timeout(to_read, DA_CMD_TIMEOUT)?;
+            let _dev_codes = self.channel.read_exact_timeout(to_read, DA_CMD_TIMEOUT)?;
         }
         // NandInfo2 (9 B): pagesize u16 @0, sparesize u16 @2,
         // pages_per_block u16 @4, io_interface 1 B @6,
@@ -1615,11 +1614,9 @@ impl DaSession {
         if part != LEGACY_PART_USER {
             return Ok(());
         }
-        let end = (address as u64)
-            .checked_add(length as u64)
-            .ok_or_else(|| {
-                ChannelError::Protocol("write address + length overflows".to_string())
-            })?;
+        let end = (address as u64).checked_add(length as u64).ok_or_else(|| {
+            ChannelError::Protocol("write address + length overflows".to_string())
+        })?;
         if end > total {
             return Err(ChannelError::Protocol(format!(
                 "write of {length} bytes at 0x{address:08x} exceeds known flash size {total} bytes (ends at {end})"
@@ -1669,8 +1666,8 @@ impl DaSession {
         table: &GptTable,
         data: &[u8],
     ) -> Result<(), ChannelError> {
-        let (offset, size) = resolve_partition(name, table)
-            .map_err(|e| ChannelError::Protocol(e.to_string()))?;
+        let (offset, size) =
+            resolve_partition(name, table).map_err(|e| ChannelError::Protocol(e.to_string()))?;
         let address = Self::partition_address(name, offset, size, data.len() as u64)?;
         self.write_flash_in(address, data, self.storage, self.part)
     }
@@ -1742,8 +1739,8 @@ impl DaSession {
         table: &GptTable,
         length: u32,
     ) -> Result<Vec<u8>, ChannelError> {
-        let (offset, size) = resolve_partition(name, table)
-            .map_err(|e| ChannelError::Protocol(e.to_string()))?;
+        let (offset, size) =
+            resolve_partition(name, table).map_err(|e| ChannelError::Protocol(e.to_string()))?;
         let address = Self::partition_address(name, offset, size, length as u64)?;
         self.read_flash_in(address, length, self.storage, self.part)
     }

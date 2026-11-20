@@ -55,7 +55,7 @@
 //! 4. `enable_adb()` manda los seis comandos en orden y devuelve
 //!    el resultado de cada uno (comando, respuesta, éxito).
 //! 5. Con ADB activo, `run_manual_frp_bypass(conn)` ejecuta los
-//!    comandos de settings por `AdbConnection::shell()`.
+//!    comandos de settings mediante `adb.exe shell`.
 //!
 //! # Lo que se corrigió respecto al original
 //!
@@ -83,7 +83,7 @@ use std::time::{Duration, Instant};
 
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
-use crate::core::usb_monitor::{InterfaceSummary, UsbDevice, is_phone_serial_port, list_devices};
+use crate::core::usb_monitor::{is_phone_serial_port, list_devices, InterfaceSummary, UsbDevice};
 
 /// VID USB de Samsung (el mismo que usa el resto del proyecto).
 pub const SAMSUNG_VENDOR_ID: u16 = 0x04e8;
@@ -124,7 +124,7 @@ pub const MAX_ENABLE_ADB_ROUNDS: u8 = 10;
 
 /// Comandos de settings del bypass manual por ADB, en orden, como
 /// en `manualFRPBypass` del original. Se ejecutan con
-/// `AdbConnection::shell()` (shell v1: sin código de salida, la
+/// `adb.exe shell` (sin código de salida, la
 /// salida vacía es lo normal en estos comandos).
 pub const MANUAL_FRP_SHELL_COMMANDS: &[&str] = &[
     "settings put global setup_wizard_has_run 1",
@@ -452,10 +452,8 @@ fn run_enable_adb_rounds(
                 // puerto y sigue. Cualquier otro error también
                 // para (no tiene sentido seguir mandando), pero
                 // no se marca como transporte.
-                report.transport_failed = matches!(
-                    error,
-                    ChannelError::Usb(_) | ChannelError::Transfer(_)
-                );
+                report.transport_failed =
+                    matches!(error, ChannelError::Usb(_) | ChannelError::Transfer(_));
                 report.error = Some(error.to_string());
                 break;
             }
@@ -531,10 +529,7 @@ impl FrpAtSession {
                 Ok(Self::new(port, candidates[0].port_name.clone()))
             }
             _ => {
-                let names: Vec<String> = candidates
-                    .iter()
-                    .map(SerialCandidate::display)
-                    .collect();
+                let names: Vec<String> = candidates.iter().map(SerialCandidate::display).collect();
                 Err(ChannelError::Protocol(format!(
                     "several Samsung serial ports found, choose one by name: {}",
                     names.join("; ")
@@ -601,9 +596,7 @@ impl FrpAtSession {
     /// `AtResult` con `success = false`.
     pub fn send(&mut self, command: &str) -> Result<AtResult, ChannelError> {
         let full = format!("{command}\r\n");
-        self.port
-            .write_all(full.as_bytes())
-            .map_err(io_err)?;
+        self.port.write_all(full.as_bytes()).map_err(io_err)?;
         self.port.flush().map_err(io_err)?;
         std::thread::sleep(FRP_SETTLE_DELAY);
         let reply = self.read_reply()?;
@@ -730,12 +723,7 @@ impl FrpAtSession {
         pause: Duration,
     ) -> EnableAdbRoundsReport {
         let mut no_progress = |_round: u8| {};
-        self.enable_adb_repeated_up_to(
-            MAX_ENABLE_ADB_ROUNDS,
-            check_adb,
-            pause,
-            &mut no_progress,
-        )
+        self.enable_adb_repeated_up_to(MAX_ENABLE_ADB_ROUNDS, check_adb, pause, &mut no_progress)
     }
 
     /// Como `enable_adb_repeated`, pero con tope propio
@@ -760,7 +748,6 @@ impl FrpAtSession {
             on_round,
         )
     }
-
 }
 
 /// Resultado de un paso del bypass manual por ADB.
@@ -811,11 +798,7 @@ impl ManualFrpReport {
     /// Un resumen legible, una línea por paso, más el recordatorio
     /// del restablecimiento de fábrica manual.
     pub fn display(&self) -> String {
-        let mut lines: Vec<String> = self
-            .steps
-            .iter()
-            .map(ShellStepResult::display)
-            .collect();
+        let mut lines: Vec<String> = self.steps.iter().map(ShellStepResult::display).collect();
         lines.push(format!(
             "reboot -> {}",
             if self.reboot_requested {
@@ -831,47 +814,10 @@ impl ManualFrpReport {
     }
 }
 
-/// Visibilidad ADB: detección por interfaz, no por `mode`.
-///
-/// El bug real de la prueba del A505G (2026-11-18, log
-/// last-logs_7_fdbt.txt): el ADB sí se activó — Lachi lo
-/// comprobó con `adb devices` antes y después, y el equipo
-/// salió autorizado — pero la herramienta dijo "no ADB device
-/// appeared". El fallo está en la clasificación, no en el bus:
-///
-/// - Un Samsung compuesto en AT+MTP+ADB sigue con el PID
-///   0x6860, y `detect_mode` (usb_monitor.rs) lo clasifica como
-///   MTP antes de mirar el ADB: el paso 0 devuelve Mtp si hay
-///   alguna interfaz de clase 0x06, y el paso 2 se queda con la
-///   primera interfaz que casa (MTP o CDC antes que el ADB).
-/// - `find_adb_devices()` filtra por `mode == Adb`, así que no
-///   ve el equipo; la espera de la fase 2 nunca intenta conectar.
-/// - Y aunque lo encontrara, `AdbConnection::connect` y
-///   `handshake_once` (adb/mod.rs) vuelven a exigir
-///   `mode == Adb` y lo rechazarían con WrongMode.
-///
-/// El resumen de interfaces (`UsbDevice::interfaces`, que sale
-/// del descriptor de configuración y no necesita reclamar nada)
-/// sí trae la interfaz ADB aunque el driver sea el de Samsung:
-/// la detección MTP del 2026-11-17 ya demostró que
-/// `interfaces()` funciona en ese Windows. Por eso estas
-/// funciones buscan la interfaz ADB (0xff, subclase 0x42,
-/// protocolo 0x01) directamente en el resumen, sin fiarse del
-/// `mode` clasificado. No arreglan la conexión — eso exige
-/// que `detect_mode` prefiera la interfaz ADB en compuestos
-/// (usb_monitor.rs) y que el handshake acepte el equipo
-/// (adb/mod.rs) — pero sí dicen con precisión dónde se pierde
-/// el dispositivo: en el bus no hay interfaz ADB, o la hay y
-/// la app no puede abrirla (ver `adb_connect_hint`).
-///
-/// Lo que queda por comprobar en hardware, tras arreglar la
-/// clasificación: reclamar la interfaz ADB con el driver de
-/// Samsung ligado puede fallar con "incompatible driver is
-/// installed for this interface" (nusb 0.2.9, Windows: la
-/// interfaz hija de usbccgp exige servicio WinUSB). Si falla,
-/// el remedio es Zadig/WinUSB para la interfaz ADB — y cambiar
-/// el driver puede afectar al adb de platform-tools, así que
-/// es decisión del usuario, no automática.
+/// Detección de interfaz ADB para el flujo AT: la activación del
+/// servicio ADB se confirma por el descriptor USB antes de intentar
+/// `adb.exe`. Se consulta la interfaz directamente, porque un equipo
+/// compuesto puede clasificarse como MTP aunque también exponga ADB.
 
 /// Terna de la interfaz ADB (la misma que usan `detect_mode` y
 /// `BulkChannel::open`).
@@ -915,34 +861,14 @@ pub fn find_devices_with_adb_interface() -> Vec<UsbDevice> {
     filter_devices_with_adb_interface(list_devices())
 }
 
-/// Pista legible para un fallo al abrir/conectar por ADB, según
-/// el error. Distingue los dos casos que se pueden distinguir
-/// sin hardware:
-///
-/// - `WrongMode` ("expected ADB, got Mtp"): la app clasifica el
-///   equipo como no-ADB y se niega a abrirlo aunque la interfaz
-///   ADB esté en el bus. Problema de clasificación
-///   (`detect_mode`), no del driver todavía.
-/// - `Usb` con "incompatible driver": la interfaz ADB está ligada
-///   a un driver que nusb no puede usar; necesita WinUSB
-///   (Zadig para la interfaz ADB). Cambiar el driver puede
-///   afectar al adb de platform-tools.
-///
-/// Devuelve None para el resto de errores (autorización,
-/// transporte, protocolo): ahí no hay pista que dar.
+/// Pista legible cuando `adb.exe` no logra abrir una shell.
 pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
     match error {
-        ChannelError::WrongMode(_) => Some(
-            "the app classifies this device as non-ADB (see its mode in the device list) \
-             and refuses to open it, even though the ADB interface is on the bus: \
-             mode detection (detect_mode) must prefer the ADB interface on composite \
-             devices. This is a classification problem, not a driver problem yet.",
+        ChannelError::NotFound(_) => Some(
+            "Check that `adb devices` lists this serial as `device`; accept the USB debugging authorization prompt if needed.",
         ),
-        ChannelError::Usb(message) if message.contains("incompatible driver") => Some(
-            "the ADB interface is bound to a driver nusb cannot use: it needs WinUSB, \
-             installable with Zadig for the ADB interface. Note: changing the driver \
-             may affect platform-tools adb, which uses its own driver for the same \
-             interface — switching it is your call, not automatic.",
+        ChannelError::Usb(_) => Some(
+            "Check that the embedded platform-tools files can be extracted and that `adb.exe` can start its server.",
         ),
         _ => None,
     }
@@ -953,9 +879,9 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 /// `AdbShell::shell()`, espera 5 s, abre Ajustes, espera
 /// 5 s y pide el reinicio.
 ///
-/// Genérico sobre el transporte (USB propio o adb.exe): el
-/// llamador abre la shell con transport::open_adb_shell y aquí
-/// solo se corre el bypass. Las pausas son interrumpibles por
+/// Genérico sobre la shell CLI: el llamador abre la shell con
+/// transport::open_adb_shell y aquí solo se corre el bypass.
+/// Las pausas son interrumpibles por
 /// el Stop (ver core/cancel.rs).
 ///
 /// Precondición: ADB ya está activo y `shell` es una shell ADB
@@ -967,9 +893,7 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 /// fallar el informe. El restablecimiento de fábrica completo
 /// ("Backup and reset > Factory data reset") es un paso manual
 /// posterior, en el equipo, y no se hace aquí.
-pub fn run_manual_frp_bypass<S: AdbShell>(
-    shell: &mut S,
-) -> Result<ManualFrpReport, ChannelError> {
+pub fn run_manual_frp_bypass<S: AdbShell>(shell: &mut S) -> Result<ManualFrpReport, ChannelError> {
     let mut steps = Vec::with_capacity(MANUAL_FRP_SHELL_COMMANDS.len() + 1);
     for command in MANUAL_FRP_SHELL_COMMANDS {
         let output = shell.shell(command)?;
@@ -991,12 +915,11 @@ pub fn run_manual_frp_bypass<S: AdbShell>(
     if crate::core::cancel::sleep_or_cancel(MANUAL_FRP_WAIT_AFTER_SETTINGS) {
         return Err(ChannelError::Protocol("stopped by user".to_string()));
     }
-    let reboot_output = match shell
-        .shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10))
-    {
-        Ok(output) => Some(output),
-        Err(_) => None,
-    };
+    let reboot_output =
+        match shell.shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10)) {
+            Ok(output) => Some(output),
+            Err(_) => None,
+        };
     Ok(ManualFrpReport {
         steps,
         reboot_requested: true,
@@ -1051,32 +974,25 @@ mod tests {
     }
 
     #[test]
-    fn adb_hint_for_wrong_mode_points_at_classification() {
-        let error = ChannelError::WrongMode("expected ADB, got Mtp".to_string());
+    fn adb_hint_for_missing_cli_device_checks_authorization() {
+        let error = ChannelError::NotFound("adb devices did not list serial".to_string());
         let hint = adb_connect_hint(&error).unwrap_or("");
         assert!(
-            hint.contains("classifies"),
-            "hint should blame classification: {hint}"
+            hint.contains("adb devices"),
+            "hint should direct the user to adb devices: {hint}"
         );
     }
 
     #[test]
-    fn adb_hint_for_incompatible_driver_points_at_winusb() {
-        let error = ChannelError::Usb(
-            "incompatible driver is installed for this interface".to_string(),
-        );
+    fn adb_hint_for_cli_launch_failure_checks_embedded_files() {
+        let error = ChannelError::Usb("could not launch adb.exe".to_string());
         let hint = adb_connect_hint(&error).unwrap_or("");
-        assert!(hint.contains("WinUSB"), "hint should mention WinUSB: {hint}");
-        let error = ChannelError::Usb(
-            "incompatible driver is installed for this device".to_string(),
-        );
-        assert!(adb_connect_hint(&error).is_some());
+        assert!(hint.contains("platform-tools"));
     }
 
     #[test]
     fn adb_hint_none_for_other_errors() {
         assert!(adb_connect_hint(&ChannelError::Auth("denied".to_string())).is_none());
-        assert!(adb_connect_hint(&ChannelError::NotFound("gone".to_string())).is_none());
     }
 
     // El clasificador NO se toca: estos dos tests fijan el
@@ -1129,7 +1045,9 @@ mod tests {
     // ronda y el check_adb son falsos; la pausa es cero para
     // que los tests no duerman.
     fn ok_round() -> EnableAdbReport {
-        EnableAdbReport { results: Vec::new() }
+        EnableAdbReport {
+            results: Vec::new(),
+        }
     }
 
     #[test]
@@ -1232,5 +1150,4 @@ mod tests {
         assert!(!report.transport_failed);
         assert!(report.error.is_some());
     }
-
 }

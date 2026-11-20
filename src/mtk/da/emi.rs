@@ -97,9 +97,7 @@ fn parse_emi_version(data: &[u8], offset: usize) -> Option<u32> {
         if !byte.is_ascii_digit() {
             return None;
         }
-        value = value
-            .checked_mul(10)?
-            .checked_add(u32::from(byte - b'0'))?;
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
         digits += 1;
     }
     if digits == 0 {

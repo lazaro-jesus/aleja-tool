@@ -176,10 +176,8 @@ pub struct UsbDevice {
 
 impl UsbDevice {
     pub fn from_info(info: &DeviceInfo) -> Self {
-        let interfaces: Vec<InterfaceSummary> = info
-            .interfaces()
-            .map(InterfaceSummary::from_info)
-            .collect();
+        let interfaces: Vec<InterfaceSummary> =
+            info.interfaces().map(InterfaceSummary::from_info).collect();
         let vendor_id = info.vendor_id();
         let product_id = info.product_id();
         let mode = detect_mode(vendor_id, product_id, info.class(), &interfaces);
@@ -227,7 +225,12 @@ impl UsbDevice {
             let parts: Vec<String> = self
                 .interfaces
                 .iter()
-                .map(|i| format!("if{} {:02x}:{:02x}:{:02x}", i.number, i.class, i.subclass, i.protocol))
+                .map(|i| {
+                    format!(
+                        "if{} {:02x}:{:02x}:{:02x}",
+                        i.number, i.class, i.subclass, i.protocol
+                    )
+                })
                 .collect();
             format!("interfaces: {}", parts.join(" "))
         };
@@ -433,8 +436,8 @@ pub fn detect_mode(
     // en cuanto veía una clase 0x06, y el bucle de interfaces
     // devolvía la primera que casaba (MTP o CDC antes que el
     // ADB), así que el paso ADB nunca se alcanzaba en un
-    // compuesto y find_adb_devices() / connect() lo rechazaban
-    // con WrongMode. Si el resumen viene vacío (Windows con
+    // compuesto y las acciones basadas en modo lo ocultaban.
+    // Si el resumen viene vacío (Windows con
     // driver específico, sin usbccgp), este paso no dispara y
     // manda el PID como antes.
     if has_interface(interfaces, 0xff, 0x42, 0x01) {
@@ -534,8 +537,11 @@ pub fn list_devices() -> Vec<UsbDevice> {
                 .filter(|device| is_phone_device(device))
                 .collect();
             devices.sort_by(|a, b| {
-                (a.vendor_id, a.product_id, a.serial_number.clone())
-                    .cmp(&(b.vendor_id, b.product_id, b.serial_number.clone()))
+                (a.vendor_id, a.product_id, a.serial_number.clone()).cmp(&(
+                    b.vendor_id,
+                    b.product_id,
+                    b.serial_number.clone(),
+                ))
             });
             devices
         }
@@ -635,9 +641,7 @@ fn run_watcher(tx: Sender<UsbEvent>) {
                 // Solo se reenvía si ese id se anunció antes: un
                 // equipo que nunca se listó no tiene desconexión
                 // que anunciar.
-                if devices.remove(&id).is_some()
-                    && tx.send(UsbEvent::Disconnected(id)).is_err()
-                {
+                if devices.remove(&id).is_some() && tx.send(UsbEvent::Disconnected(id)).is_err() {
                     break;
                 }
             }
@@ -664,8 +668,7 @@ pub fn open_with_retry(info: &DeviceInfo) -> Result<nusb::Device, nusb::Error> {
 /// Versión sin hilo: para probar rápido en un main() sin canal.
 #[allow(dead_code)]
 pub fn watch_blocking() {
-    let (tx, rx): (Sender<UsbEvent>, Receiver<UsbEvent>) =
-        std::sync::mpsc::channel();
+    let (tx, rx): (Sender<UsbEvent>, Receiver<UsbEvent>) = std::sync::mpsc::channel();
     let _h = spawn_usb_watcher(tx);
     for event in rx {
         match event {
@@ -808,10 +811,7 @@ mod tests {
     // Fastboot por PID conocido y por interfaz en un compuesto.
     #[test]
     fn fastboot_is_fastboot() {
-        assert_eq!(
-            detect_mode(0x18d1, 0x4ee0, 0x00, &[]),
-            DeviceMode::Fastboot
-        );
+        assert_eq!(detect_mode(0x18d1, 0x4ee0, 0x00, &[]), DeviceMode::Fastboot);
         let interfaces = [iface(0, 0x06, 0x01, 0x01), iface(1, 0xff, 0x42, 0x03)];
         assert_eq!(
             detect_mode(0x18d1, 0x4ee1, 0x00, &interfaces),
@@ -822,10 +822,7 @@ mod tests {
     // EDL por PID, sin interfaces: el paso 0 no lo toca.
     #[test]
     fn edl_by_pid_is_edl() {
-        assert_eq!(
-            detect_mode(0x05c6, 0x9008, 0x00, &[]),
-            DeviceMode::Edl
-        );
+        assert_eq!(detect_mode(0x05c6, 0x9008, 0x00, &[]), DeviceMode::Edl);
     }
 
     // MTP genérico sin ADB: sigue siendo Mtp.

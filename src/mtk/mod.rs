@@ -80,7 +80,7 @@ use std::time::Duration;
 use nusb::{DeviceInfo, MaybeFuture};
 
 use crate::core::bulk_channel::{BulkChannel, ChannelError, DEFAULT_TIMEOUT};
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, list_devices};
+use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
 
 /// VID de MediaTek.
 pub const MTK_VENDOR_ID: u16 = 0x0e8d;
@@ -260,8 +260,7 @@ impl ChipInfo {
             .unwrap_or_default();
         format!(
             "hw code 0x{:04x}{} sub 0x{:04x} hw ver 0x{:04x} sw ver 0x{:04x}{}{}{}",
-            self.hw_code, name, self.hw_sub_code, self.hw_ver, self.sw_ver, config, brom,
-            preloader
+            self.hw_code, name, self.hw_sub_code, self.hw_ver, self.sw_ver, config, brom, preloader
         )
     }
 }
@@ -343,7 +342,7 @@ pub fn find_mediatek_devices() -> Vec<UsbDevice> {
 
 /// Sesión con un equipo MediaTek en BROM o Preloader.
 /// Guarda el canal bulk y el modo; el canal se presta solo a esta
-/// sesión, igual que AdbConnection presta el suyo.
+/// sesión.
 pub struct BromSession {
     channel: BulkChannel,
     device: UsbDevice,
@@ -429,11 +428,8 @@ impl<'a> BromProto<'a> {
             let byte = HANDSHAKE_BYTES[index];
             // Un solo byte por transferencia: si se mandan los 4
             // juntos, el BROM trata el 0x0A como un comando nuevo.
-            self.transport
-                .write_timeout(&[byte], config.byte_timeout)?;
-            let reply = self
-                .transport
-                .read_exact_timeout(1, config.byte_timeout)?;
+            self.transport.write_timeout(&[byte], config.byte_timeout)?;
+            let reply = self.transport.read_exact_timeout(1, config.byte_timeout)?;
             if reply[0] != HANDSHAKE_ECHO[index] {
                 if config.restart_on_mismatch {
                     // Como mtkclient (run_serial_handshake): el
@@ -666,7 +662,12 @@ impl<'a> BromProto<'a> {
     /// de 512 bytes; el resto del flujo es idéntico, porque
     /// mtkclient usa la misma abstracción (usbread/usbwrite) para
     /// los dos transportes.
-    pub(crate) fn send_da(&mut self, address: u32, da: &[u8], sig_len: u32) -> Result<(), ChannelError> {
+    pub(crate) fn send_da(
+        &mut self,
+        address: u32,
+        da: &[u8],
+        sig_len: u32,
+    ) -> Result<(), ChannelError> {
         if da.is_empty() {
             return Err(ChannelError::Protocol("empty DA".to_string()));
         }
@@ -776,10 +777,9 @@ impl BromSession {
     /// Abre el primer MediaTek en BROM/Preloader conectado.
     pub fn open_first() -> Result<Self, ChannelError> {
         let devices = find_mediatek_devices();
-        let device = devices
-            .into_iter()
-            .next()
-            .ok_or_else(|| ChannelError::NotFound("no MediaTek BROM/Preloader device found".to_string()))?;
+        let device = devices.into_iter().next().ok_or_else(|| {
+            ChannelError::NotFound("no MediaTek BROM/Preloader device found".to_string())
+        })?;
         let info = crate::core::usb_monitor::find_device_info(device.id)
             .ok_or_else(|| ChannelError::NotFound("device disappeared".to_string()))?;
         Self::open(&info)
@@ -947,7 +947,11 @@ pub trait BromTransport {
     fn write_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), ChannelError>;
     fn write_zlp(&mut self) -> Result<(), ChannelError>;
     fn read_exact(&mut self, needed: usize) -> Result<Vec<u8>, ChannelError>;
-    fn read_exact_timeout(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError>;
+    fn read_exact_timeout(
+        &mut self,
+        needed: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError>;
     fn max_packet_size(&self) -> usize;
 }
 
@@ -972,7 +976,11 @@ impl BromTransport for BulkChannel {
         BulkChannel::read_exact(self, needed)
     }
 
-    fn read_exact_timeout(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+    fn read_exact_timeout(
+        &mut self,
+        needed: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError> {
         BulkChannel::read_exact_timeout(self, needed, timeout)
     }
 
@@ -996,8 +1004,7 @@ impl BromTransport for BulkChannel {
 pub fn find_first_device_info(mode: BromMode) -> Option<DeviceInfo> {
     match nusb::list_devices().wait() {
         Ok(mut list) => list.find(|info| {
-            BromMode::from_pid(info.product_id()) == Some(mode)
-                && info.vendor_id() == MTK_VENDOR_ID
+            BromMode::from_pid(info.product_id()) == Some(mode) && info.vendor_id() == MTK_VENDOR_ID
         }),
         Err(_) => None,
     }

@@ -174,7 +174,6 @@
 // verificado 2026-11-17); la prueba con un equipo real sigue
 // pendiente en Windows.
 
-
 // mtk::da — Protocolo del Download Agent (DA) de MediaTek.
 
 pub mod emi;
@@ -190,48 +189,45 @@ pub mod xflash;
 pub mod xml;
 
 pub use self::emi::{
-    DramConfig, EmiBlob, dram_match_keys, extract_emi, format_dram_id, reverse_dram_info,
+    dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, EmiBlob,
 };
 pub use self::flash_info::{FlashInfo, FlashKind};
 pub use self::legacy::{
-    Da1FlashInfo, DaBootMode, DaInfo, DaSession, LegacyFlashType, LegacyUsbSpeed,
-    build_stage2_setup, legacy_bmt_settings,
+    build_stage2_setup, legacy_bmt_settings, Da1FlashInfo, DaBootMode, DaInfo, DaSession,
+    LegacyFlashType, LegacyUsbSpeed,
 };
 pub use self::parser::{
-    DA_ENTRY_MAGIC, DA_ENTRY_SIZE_LEGACY, DA_ENTRY_SIZE_XFLASH, DA_FILE_MAGIC, DA_MAX_REGIONS,
-    DA_MAX_SOC_ENTRIES, DA_REGION_SIZE, DaEntry, DaFile, DaFileHeader, DaRegion, parse_da_file,
+    parse_da_file, DaEntry, DaFile, DaFileHeader, DaRegion, DA_ENTRY_MAGIC, DA_ENTRY_SIZE_LEGACY,
+    DA_ENTRY_SIZE_XFLASH, DA_FILE_MAGIC, DA_MAX_REGIONS, DA_MAX_SOC_ENTRIES, DA_REGION_SIZE,
 };
 pub use self::seccfg::{
-    SECCFG_END_MAGIC, SECCFG_HASH_LEN, SECCFG_HEADER_LEN, SECCFG_LOCK_LOCKED,
-    SECCFG_LOCK_UNLOCKED, SECCFG_PARTITION_NAME, SECCFG_READ_LEN, SECCFG_SIZE,
-    SECCFG_START_MAGIC, SECCFG_VERSION, Seccfg, SeccfgAlgo, SeccfgError, SeccfgLock,
-    SeccfgLockState, SeccfgVerity, SeccfgWriteReport, build_seccfg_bytes,
-    build_seccfg_bytes_with_session, build_seccfg_bytes_with_transport, parse_seccfg,
-    parse_seccfg_with_session, parse_seccfg_with_transport, read_seccfg, seccfg_header_hash,
-    verify_hash_with_session, verify_hash_with_transport, write_seccfg,
+    build_seccfg_bytes, build_seccfg_bytes_with_session, build_seccfg_bytes_with_transport,
+    parse_seccfg, parse_seccfg_with_session, parse_seccfg_with_transport, read_seccfg,
+    seccfg_header_hash, verify_hash_with_session, verify_hash_with_transport, write_seccfg, Seccfg,
+    SeccfgAlgo, SeccfgError, SeccfgLock, SeccfgLockState, SeccfgVerity, SeccfgWriteReport,
+    SECCFG_END_MAGIC, SECCFG_HASH_LEN, SECCFG_HEADER_LEN, SECCFG_LOCK_LOCKED, SECCFG_LOCK_UNLOCKED,
+    SECCFG_PARTITION_NAME, SECCFG_READ_LEN, SECCFG_SIZE, SECCFG_START_MAGIC, SECCFG_VERSION,
 };
 pub use self::seccfg_v3::{
-    SECCFG_V3_ATTR_CUSTOM, SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ATTR_LOCK,
-    SECCFG_V3_ATTR_MP_DEFAULT, SECCFG_V3_ATTR_UNLOCK, SECCFG_V3_ATTR_VERIFIED,
-    SECCFG_V3_DATA_LEN, SECCFG_V3_ENC_LEN_LOCKED, SECCFG_V3_ENC_LEN_UNLOCKED,
-    SECCFG_V3_END_MAGIC, SECCFG_V3_INFO_HEADER, SECCFG_V3_INFO_PREFIX, SECCFG_V3_MAGIC,
-    SECCFG_V3_PADDED_LEN, SECCFG_V3_READ_LEN, SECCFG_V3_SIZE,
-    SECCFG_V3_STATUS_COMPLETE, SECCFG_V3_STATUS_INCOMPLETE, SECCFG_V3_VERSION, SecCfgFormat,
-    SeccfgV3, SeccfgV3Attr, SeccfgV3Error, SeccfgV3Status, SeccfgV3WriteReport,
     build_seccfg_v3_bytes, build_seccfg_v3_bytes_with_session,
     build_seccfg_v3_bytes_with_transport, detect_seccfg_format, parse_seccfg_v3,
-    parse_seccfg_v3_with_session, parse_seccfg_v3_with_transport, read_seccfg_v3,
-    write_seccfg_v3,
+    parse_seccfg_v3_with_session, parse_seccfg_v3_with_transport, read_seccfg_v3, write_seccfg_v3,
+    SecCfgFormat, SeccfgV3, SeccfgV3Attr, SeccfgV3Error, SeccfgV3Status, SeccfgV3WriteReport,
+    SECCFG_V3_ATTR_CUSTOM, SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ATTR_LOCK, SECCFG_V3_ATTR_MP_DEFAULT,
+    SECCFG_V3_ATTR_UNLOCK, SECCFG_V3_ATTR_VERIFIED, SECCFG_V3_DATA_LEN, SECCFG_V3_ENC_LEN_LOCKED,
+    SECCFG_V3_ENC_LEN_UNLOCKED, SECCFG_V3_END_MAGIC, SECCFG_V3_INFO_HEADER, SECCFG_V3_INFO_PREFIX,
+    SECCFG_V3_MAGIC, SECCFG_V3_PADDED_LEN, SECCFG_V3_READ_LEN, SECCFG_V3_SIZE,
+    SECCFG_V3_STATUS_COMPLETE, SECCFG_V3_STATUS_INCOMPLETE, SECCFG_V3_VERSION,
 };
-pub use self::sej::{Sej, SejError, SejVariant, sej_base_for_hw_code};
+pub use self::sej::{sej_base_for_hw_code, Sej, SejError, SejVariant};
 pub use self::sej_ext::{
-    SejAesTransport, SejExtError, SejKeyId, SejKeySize, SejParams, read_seccfg_v3_xflash,
-    read_seccfg_v3_xml, read_seccfg_xflash, read_seccfg_xml, write_seccfg_v3_xflash,
-    write_seccfg_v3_xml, write_seccfg_xflash, write_seccfg_xml,
+    read_seccfg_v3_xflash, read_seccfg_v3_xml, read_seccfg_xflash, read_seccfg_xml,
+    write_seccfg_v3_xflash, write_seccfg_v3_xml, write_seccfg_xflash, write_seccfg_xml,
+    SejAesTransport, SejExtError, SejKeyId, SejKeySize, SejParams,
 };
 pub use self::xflash::{
-    XFlashEmmcInfo, XFlashNandInfo, XFlashNorInfo, XFlashSession, XFlashUfsInfo,
-    pack_read_write_params, xflash_error_description,
+    pack_read_write_params, xflash_error_description, XFlashEmmcInfo, XFlashNandInfo,
+    XFlashNorInfo, XFlashSession, XFlashUfsInfo,
 };
 pub use self::xml::XmlSession;
 pub use crate::core::dry_run::{DryRun, PlannedAction};

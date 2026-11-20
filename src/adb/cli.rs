@@ -1,20 +1,10 @@
-// cli.rs — transporte ADB por adb.exe (platform-tools).
-//
-// Este es el camino PRINCIPAL de ADB desde este lote: el ADB
-// USB propio (adb/mod.rs, nusb) queda como respaldo detrás de
-// la misma interfaz (ver transport.rs). Motivo: en el PC de
-// Lachi la interfaz ADB está ligada al driver compuesto de
-// Samsung y nusb no puede reclamarla ("incompatible driver"),
-// mientras que adb.exe funciona porque va por AdbWinApi.dll →
-// AdbWinUsbApi.dll → WinUSB. MaKraMc y frp-freedom hacen lo
-// mismo: el exploit es AT por serie y todo lo de ADB lo
-// delegan a adb.exe.
+// cli.rs — operaciones ADB/Fastboot mediante platform-tools.
 //
 // Detección de adb.exe (en orden): copia embebida extraída
 // (embedded.rs) primero; si la extracción falla, platform-tools
 // instalado (PATH, ANDROID_HOME / ANDROID_SDK_ROOT,
 // %USERPROFILE%\platform-tools, junto al .exe). Si no hay
-// ninguno, error claro (el llamador pasa al respaldo USB).
+// ninguno, error claro.
 //
 // Cada llamada es un proceso adb.exe corto (sin servidor
 // persistente propio: `adb devices` levanta el servidor solo
@@ -49,14 +39,11 @@ impl AdbSource {
     }
 }
 
-/// Un adb.exe (y su fastboot, si está en la misma carpeta)
-/// localizado y listo para usar.
+/// Un `adb.exe` localizado y listo para usar.
 #[derive(Clone, Debug)]
 pub struct AdbLocation {
     /// Ruta al adb.exe (o "adb" si se resuelve por PATH).
     pub adb: PathBuf,
-    /// fastboot.exe en la misma carpeta, si existe.
-    pub fastboot: Option<PathBuf>,
     /// De dónde salió.
     pub source: AdbSource,
 }
@@ -86,10 +73,8 @@ pub fn find_adb() -> Option<AdbLocation> {
     if let Ok(dir) = crate::adb::embedded::ensure_extracted() {
         let adb = dir.join("adb.exe");
         if adb.is_file() {
-            let fastboot = dir.join("fastboot.exe");
             return Some(AdbLocation {
                 adb,
-                fastboot: fastboot.is_file().then_some(fastboot),
                 source: AdbSource::Embedded,
             });
         }
@@ -97,71 +82,68 @@ pub fn find_adb() -> Option<AdbLocation> {
     find_installed_adb()
 }
 
+/// Localiza `fastboot.exe` embebido o una instalación existente.
+pub fn find_fastboot() -> Option<PathBuf> {
+    if let Ok(dir) = crate::adb::embedded::ensure_extracted() {
+        let fastboot = dir.join("fastboot.exe");
+        if fastboot.is_file() {
+            return Some(fastboot);
+        }
+    }
+    find_installed_tool(fastboot_exe_name())
+}
+
 /// Busca platform-tools instalado: PATH, ANDROID_HOME /
-// ANDROID_SDK_ROOT, %USERPROFILE%\platform-tools y junto al
+/// ANDROID_SDK_ROOT, %USERPROFILE%\platform-tools y junto al
 /// .exe. No toca la copia embebida (eso lo hace find_adb).
-/// Público para el módulo de test, que compara el adb.exe
-/// embebido con el instalado por separado.
+/// Público para elegir explícitamente una instalación de adb.
 pub fn find_installed_adb() -> Option<AdbLocation> {
+    let adb = find_installed_tool(adb_exe_name())?;
+    Some(AdbLocation {
+        adb,
+        source: AdbSource::Installed,
+    })
+}
+
+fn find_installed_tool(executable: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(path) = std::env::var("PATH") {
         let sep = if cfg!(windows) { ';' } else { ':' };
         for dir in path.split(sep) {
             if !dir.is_empty() {
-                candidates.push(PathBuf::from(dir).join(adb_exe_name()));
+                candidates.push(PathBuf::from(dir).join(executable));
             }
         }
     }
     for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Ok(sdk) = std::env::var(var) {
-            candidates.push(
-                PathBuf::from(sdk)
-                    .join("platform-tools")
-                    .join(adb_exe_name()),
-            );
+            candidates.push(PathBuf::from(sdk).join("platform-tools").join(executable));
         }
     }
     if cfg!(windows) {
         if let Ok(home) = std::env::var("USERPROFILE") {
-            candidates.push(
-                PathBuf::from(home)
-                    .join("platform-tools")
-                    .join(adb_exe_name()),
-            );
+            candidates.push(PathBuf::from(home).join("platform-tools").join(executable));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            candidates.push(parent.join(adb_exe_name()));
+            candidates.push(parent.join(executable));
         }
     }
-    for adb in candidates {
-        if adb.is_file() {
-            let fastboot = adb
-                .parent()
-                .map(|dir| dir.join(fastboot_exe_name()))
-                .filter(|path| path.is_file());
-            return Some(AdbLocation {
-                adb,
-                fastboot,
-                source: AdbSource::Installed,
-            });
+    for path in candidates {
+        if path.is_file() {
+            return Some(path);
         }
     }
-    // Último recurso: "adb" por PATH sin ruta completa (el
-    // propio Command lo resuelve). Solo si `adb version`
-    // responde: así no se devuelve un nombre que no existe.
-    if Command::new(adb_exe_name())
+    // Último recurso: ejecutar por PATH solo si `version`
+    // responde, para no devolver un nombre que no existe.
+    if Command::new(executable)
         .arg("version")
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
     {
-        return Some(AdbLocation {
-            adb: PathBuf::from(adb_exe_name()),
-            fastboot: None,
-            source: AdbSource::Installed,
-        });
+        return Some(PathBuf::from(executable));
     }
     None
 }
@@ -248,6 +230,22 @@ pub fn parse_devices_output(text: &str) -> Vec<CliDevice> {
     devices
 }
 
+/// Elige la serie indicada si está autorizada; sin pista, usa la
+/// primera serie autorizada. Estados `unauthorized` y `offline` no
+/// se consideran utilizables.
+pub fn pick_device_serial(devices: &[CliDevice], serial_hint: &str) -> Option<String> {
+    if !serial_hint.is_empty() {
+        return devices
+            .iter()
+            .find(|device| device.serial == serial_hint && device.state == CliDeviceState::Device)
+            .map(|device| device.serial.clone());
+    }
+    devices
+        .iter()
+        .find(|device| device.state == CliDeviceState::Device)
+        .map(|device| device.serial.clone())
+}
+
 /// `adb devices` con el adb localizado. Devuelve la lista
 /// (vacía si no hay nada conectado). El servidor se levanta
 /// solo si hace falta.
@@ -328,11 +326,17 @@ impl AdbRebootMode {
 /// el stderr recortado (los comandos de settings no imprimen
 /// nada al ir bien: salida vacía es éxito).
 pub fn shell(adb: &Path, serial: &str, command: &str) -> Result<String, ChannelError> {
-    let output = run(
-        adb,
-        &["-s", serial, "shell", command],
-        Duration::from_secs(60),
-    )?;
+    shell_with_timeout(adb, serial, command, Duration::from_secs(60))
+}
+
+/// `adb -s <serial> shell <command>` con límite de tiempo explícito.
+pub fn shell_with_timeout(
+    adb: &Path,
+    serial: &str,
+    command: &str,
+    timeout: Duration,
+) -> Result<String, ChannelError> {
+    let output = run(adb, &["-s", serial, "shell", command], timeout)?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -345,18 +349,10 @@ pub fn shell_any(adb: &Path, command: &str) -> Result<String, ChannelError> {
 
 /// `adb -s <serial> shell getprop <key>`: el valor, None si
 /// viene vacío (la propiedad no existe o no se puede leer).
-pub fn getprop(
-    adb: &Path,
-    serial: &str,
-    key: &str,
-) -> Result<Option<String>, ChannelError> {
+pub fn getprop(adb: &Path, serial: &str, key: &str) -> Result<Option<String>, ChannelError> {
     let output = shell(adb, serial, &format!("getprop {key}"))?;
     let value = output.trim().to_string();
-    Ok(if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    })
+    Ok(if value.is_empty() { None } else { Some(value) })
 }
 
 /// `adb kill-server`: corta el servidor (libera la interfaz
@@ -374,42 +370,20 @@ pub fn start_server(adb: &Path) -> Result<(), ChannelError> {
 }
 
 /// `adb -s <serial> push <local> <remote>`.
-pub fn push(
-    adb: &Path,
-    serial: &str,
-    local: &Path,
-    remote: &str,
-) -> Result<(), ChannelError> {
+pub fn push(adb: &Path, serial: &str, local: &Path, remote: &str) -> Result<(), ChannelError> {
     run(
         adb,
-        &[
-            "-s",
-            serial,
-            "push",
-            &local.to_string_lossy(),
-            remote,
-        ],
+        &["-s", serial, "push", &local.to_string_lossy(), remote],
         Duration::from_secs(300),
     )?;
     Ok(())
 }
 
 /// `adb -s <serial> pull <remote> <local>`.
-pub fn pull(
-    adb: &Path,
-    serial: &str,
-    remote: &str,
-    local: &Path,
-) -> Result<(), ChannelError> {
+pub fn pull(adb: &Path, serial: &str, remote: &str, local: &Path) -> Result<(), ChannelError> {
     run(
         adb,
-        &[
-            "-s",
-            serial,
-            "pull",
-            remote,
-            &local.to_string_lossy(),
-        ],
+        &["-s", serial, "pull", remote, &local.to_string_lossy()],
         Duration::from_secs(300),
     )?;
     Ok(())
@@ -436,16 +410,96 @@ pub fn parse_fastboot_devices(text: &str) -> Vec<String> {
 
 /// `fastboot devices` con el fastboot localizado.
 pub fn fastboot_devices(fastboot: &Path) -> Result<Vec<String>, ChannelError> {
-    let output = run(fastboot, &["devices"], Duration::from_secs(30))?;
-    Ok(parse_fastboot_devices(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    let output = run_program(fastboot, &["devices"], Duration::from_secs(30), "fastboot")?;
+    Ok(parse_fastboot_devices(&program_output(&output)))
 }
 
-/// Shell por adb.exe para una serie concreta: el lado CLI del
-/// trait AdbShell (ver transport.rs). Sin autenticación RSA
-/// propia: la autorización es la del servidor adb (el Allow
-/// del teléfono lo gestiona él).
+/// Lee una variable mediante `fastboot getvar <name>`.
+pub fn fastboot_getvar(fastboot: &Path, serial: &str, name: &str) -> Result<String, ChannelError> {
+    if name.trim().is_empty() {
+        return Err(ChannelError::Protocol(
+            "fastboot getvar name must not be empty".to_string(),
+        ));
+    }
+    let output = run_program(
+        fastboot,
+        &["-s", serial, "getvar", name],
+        Duration::from_secs(30),
+        "fastboot",
+    )?;
+    let text = program_output(&output);
+    parse_fastboot_getvar_output(&text, name).ok_or_else(|| {
+        ChannelError::Protocol(format!(
+            "fastboot getvar {name} did not return a value: {}",
+            text.trim()
+        ))
+    })
+}
+
+/// Lee las líneas INFO de `fastboot oem device-info`.
+pub fn fastboot_oem_device_info(
+    fastboot: &Path,
+    serial: &str,
+) -> Result<Vec<String>, ChannelError> {
+    let output = run_program(
+        fastboot,
+        &["-s", serial, "oem", "device-info"],
+        Duration::from_secs(30),
+        "fastboot",
+    )?;
+    Ok(program_output(&output)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Ejecuta la orden ya expuesta `fastboot oem edl`.
+pub fn fastboot_oem_edl(fastboot: &Path, serial: &str) -> Result<(), ChannelError> {
+    run_program(
+        fastboot,
+        &["-s", serial, "oem", "edl"],
+        Duration::from_secs(60),
+        "fastboot",
+    )?;
+    Ok(())
+}
+
+/// Extrae el valor de una salida `fastboot getvar`, que puede llegar
+/// por stdout o stderr y suele incluir el prefijo `(bootloader)`.
+pub fn parse_fastboot_getvar_output(text: &str, name: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line
+            .strip_prefix("(bootloader)")
+            .or_else(|| line.strip_prefix("(BOOTLOADER)"))
+            .unwrap_or(line)
+            .trim();
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case(name) && !value.trim().is_empty() {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn program_output(output: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    text
+}
+
+/// Shell por adb.exe para una serie concreta: implementación CLI
+/// del trait AdbShell (ver transport.rs). La autorización la
+/// gestiona el servidor adb y el teléfono.
 #[derive(Clone, Debug)]
 pub struct CliShell {
     adb: PathBuf,
@@ -467,6 +521,14 @@ impl AdbShell for CliShell {
     fn shell(&mut self, command: &str) -> Result<String, ChannelError> {
         shell(&self.adb, &self.serial, command)
     }
+
+    fn shell_with_timeout(
+        &mut self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<String, ChannelError> {
+        shell_with_timeout(&self.adb, &self.serial, command, timeout)
+    }
 }
 
 /// Ejecuta un adb.exe corto con timeout y cancelación: si el
@@ -478,20 +540,31 @@ impl AdbShell for CliShell {
 /// sin eso, una salida mayor que el buffer del pipe (64 KiB)
 /// bloquearía al hijo y el timeout no llegaría nunca.
 fn run(adb: &Path, args: &[&str], timeout: Duration) -> Result<Output, ChannelError> {
-    let mut command = Command::new(adb);
+    run_program(adb, args, timeout, "adb")
+}
+
+fn run_program(
+    executable: &Path,
+    args: &[&str],
+    timeout: Duration,
+    tool: &str,
+) -> Result<Output, ChannelError> {
+    let mut command = Command::new(executable);
     command.args(args);
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: el adb.exe no parpadea una consola
-        // al lanzarse desde la GUI.
+        // CREATE_NO_WINDOW evita una consola fugaz desde la GUI.
         command.creation_flags(0x0800_0000);
     }
-    let mut child: Child = command
-        .spawn()
-        .map_err(|error| ChannelError::Usb(format!("no se pudo lanzar {}: {error}", adb.display())))?;
+    let mut child: Child = command.spawn().map_err(|error| {
+        ChannelError::Usb(format!(
+            "no se pudo lanzar {}: {error}",
+            executable.display()
+        ))
+    })?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
@@ -528,7 +601,7 @@ fn run(adb: &Path, args: &[&str], timeout: Duration) -> Result<Output, ChannelEr
                     let _ = out_thread.join();
                     let _ = err_thread.join();
                     return Err(ChannelError::Protocol(format!(
-                        "adb {} no respondió en {} s",
+                        "{tool} {} no respondió en {} s",
                         args.join(" "),
                         timeout.as_secs()
                     )));
@@ -542,7 +615,7 @@ fn run(adb: &Path, args: &[&str], timeout: Duration) -> Result<Output, ChannelEr
                 let _ = err_thread.join();
                 return Err(ChannelError::Usb(format!(
                     "esperar a {}: {error}",
-                    adb.display()
+                    executable.display()
                 )));
             }
         }
@@ -553,7 +626,7 @@ fn run(adb: &Path, args: &[&str], timeout: Duration) -> Result<Output, ChannelEr
         let _ = out_thread.join();
         let _ = err_thread.join();
         return Err(ChannelError::Protocol(format!(
-            "adb {} terminó sin código de salida",
+            "{tool} {} terminó sin código de salida",
             args.join(" ")
         )));
     };
@@ -567,14 +640,14 @@ fn run(adb: &Path, args: &[&str], timeout: Duration) -> Result<Output, ChannelEr
     if status.success() {
         return Ok(output);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let message = program_output(&output).trim().to_string();
     Err(ChannelError::Usb(format!(
-        "adb {} terminó con {status}{}",
+        "{tool} {} terminó con {status}{}",
         args.join(" "),
-        if stderr.is_empty() {
+        if message.is_empty() {
             String::new()
         } else {
-            format!(": {stderr}")
+            format!(": {message}")
         }
     )))
 }
@@ -626,6 +699,15 @@ mod tests {
     }
 
     #[test]
+    fn pick_device_serial_requires_authorized_state() {
+        let devices =
+            parse_devices_output("List of devices attached\nAAA unauthorized\nBBB device\n");
+        assert_eq!(pick_device_serial(&devices, "AAA"), None);
+        assert_eq!(pick_device_serial(&devices, "BBB").as_deref(), Some("BBB"));
+        assert_eq!(pick_device_serial(&devices, "").as_deref(), Some("BBB"));
+    }
+
+    #[test]
     fn parse_fastboot_devices_typical() {
         let text = "R58MB4D497M\tfastboot\nXYZ\tother\n";
         assert_eq!(
@@ -635,12 +717,21 @@ mod tests {
     }
 
     #[test]
+    fn parse_fastboot_getvar_reads_bootloader_output() {
+        let output = "FAILED (remote: unknown variable)\n\
+                      (bootloader) product:  merlin\n\
+                      Finished. Total time: 0.001s\n";
+        assert_eq!(
+            parse_fastboot_getvar_output(output, "product").as_deref(),
+            Some("merlin")
+        );
+        assert_eq!(parse_fastboot_getvar_output(output, "serialno"), None);
+    }
+
+    #[test]
     fn reboot_modes_have_unique_labels() {
         use std::collections::HashSet;
-        let labels: HashSet<&str> = AdbRebootMode::ALL
-            .iter()
-            .map(|mode| mode.label())
-            .collect();
+        let labels: HashSet<&str> = AdbRebootMode::ALL.iter().map(|mode| mode.label()).collect();
         assert_eq!(labels.len(), AdbRebootMode::ALL.len());
         assert_eq!(AdbRebootMode::ALL.len(), 6);
     }

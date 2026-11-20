@@ -27,15 +27,14 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info};
-use crate::qualcomm::{FirehoseConfig, FirehoseSession, SaharaMode, SaharaSession};
+use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use crate::qualcomm::{FirehoseConfig, FirehoseSession, SaharaMode, SaharaSession};
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
     parse_u32, selected_device_in_mode, selected_device_line, show_output,
 };
-
 
 /// Estado propio de los paneles EDL. Vive en
 /// GuiApp::edl_state.
@@ -140,7 +139,10 @@ pub(crate) fn open_firehose(
         ..Default::default()
     };
     if already_running {
-        send_line(tx, "Firehose: programmer already running, starting on device");
+        send_line(
+            tx,
+            "Firehose: programmer already running, starting on device",
+        );
         let Some(info) = find_device_info(device.id) else {
             send_line(tx, "The device disconnected.");
             return None;
@@ -195,10 +197,7 @@ pub(crate) fn open_firehose(
             return None;
         }
     };
-    send_line(
-        tx,
-        &format!("Uploading loader ({} bytes)...", loader.len()),
-    );
+    send_line(tx, &format!("Uploading loader ({} bytes)...", loader.len()));
     if let Err(error) = sahara.upload_loader(&loader) {
         send_line(tx, &format!("Loader upload failed: {error}"));
         return None;
@@ -253,7 +252,10 @@ pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job del handshake (hilo de trabajo, nunca UI).
 fn edl_sahara_job(tx: &Sender<String>, device: UsbDevice) {
-    send_line(tx, &format!("EDL: Sahara handshake on {}", device.display()));
+    send_line(
+        tx,
+        &format!("EDL: Sahara handshake on {}", device.display()),
+    );
     let mut session = match SaharaSession::open_by_id(device.id) {
         Ok(session) => session,
         Err(error) => {
@@ -280,9 +282,7 @@ fn edl_sahara_job(tx: &Sender<String>, device: UsbDevice) {
                             ),
                         );
                     }
-                    Err(error) => {
-                        send_line(tx, &format!("  chip id failed: {error}"))
-                    }
+                    Err(error) => send_line(tx, &format!("  chip id failed: {error}")),
                 }
             }
         }
@@ -385,4 +385,3 @@ fn edl_gpt_job(
         Err(error) => send_line(tx, &format!("Could not read GPT: {error}")),
     }
 }
-

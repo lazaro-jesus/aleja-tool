@@ -127,9 +127,7 @@ pub enum PmtError {
     DataTooLarge(usize),
     /// La longitud no es divisible por ningún tamaño de
     /// entrada (0x60, 0x58 ni 0x4C): tabla truncada o corrupta.
-    BadLength {
-        len: usize,
-    },
+    BadLength { len: usize },
     /// Ninguna variante dio entradas válidas (p. ej. datos
     /// todo-cero, o todas las entradas corruptas).
     NoValidEntries,
@@ -144,10 +142,7 @@ pub enum PmtError {
     },
     /// Una entrada está corrupta: `index` es su posición en
     /// la tabla y `reason` dice por qué.
-    InvalidEntry {
-        index: usize,
-        reason: &'static str,
-    },
+    InvalidEntry { index: usize, reason: &'static str },
     /// No hay ninguna partición con ese nombre.
     PartitionNotFound(String),
     /// La partición es más pequeña que los datos a escribir.
@@ -163,7 +158,10 @@ impl std::fmt::Display for PmtError {
         match self {
             PmtError::TooShort => write!(f, "PMT data too short for one entry"),
             PmtError::DataTooLarge(len) => {
-                write!(f, "PMT data too large: {len} bytes (max {PMT_MAX_DATA_LEN})")
+                write!(
+                    f,
+                    "PMT data too large: {len} bytes (max {PMT_MAX_DATA_LEN})"
+                )
             }
             PmtError::BadLength { len } => write!(
                 f,
@@ -270,10 +268,7 @@ impl PmtTable {
 /// bytes: la vía obligada para escribir por nombre (nunca por
 /// dirección cruda sin resolver antes). La comparación no
 /// distingue mayúsculas de minúsculas en ASCII.
-pub fn resolve_pmt_partition(
-    name: &str,
-    table: &PmtTable,
-) -> Result<(u64, u64), PmtError> {
+pub fn resolve_pmt_partition(name: &str, table: &PmtTable) -> Result<(u64, u64), PmtError> {
     match table.find(name) {
         Some(partition) => Ok((partition.offset_bytes, partition.size_bytes)),
         None => Err(PmtError::PartitionNotFound(name.to_string())),
@@ -347,9 +342,7 @@ pub fn parse_pmt(data: &[u8]) -> Result<PmtTable, PmtError> {
     // número de entradas por variante difiere por el tamaño
     // de entrada, así que el desempate por cantidad es sólido.
     tables.sort_by_key(|table| std::cmp::Reverse(table.partitions.len()));
-    if tables.len() > 1
-        && tables[0].partitions.len() == tables[1].partitions.len()
-    {
+    if tables.len() > 1 && tables[0].partitions.len() == tables[1].partitions.len() {
         return Err(PmtError::AmbiguousVariant {
             first: tables[0].variant,
             second: tables[1].variant,
@@ -378,8 +371,7 @@ fn parse_entries(data: &[u8], variant: PmtVariant) -> Result<PmtTable, PmtError>
         if entry.iter().all(|byte| *byte == 0) {
             continue;
         }
-        let (name, offset_bytes, size_bytes, flags, extra) =
-            parse_entry(entry, variant, index)?;
+        let (name, offset_bytes, size_bytes, flags, extra) = parse_entry(entry, variant, index)?;
         partitions.push(PmtPartition {
             name,
             offset_bytes,
@@ -409,8 +401,8 @@ fn parse_entry(
         .position(|byte| *byte == 0)
         .unwrap_or(PMT_NAME_SIZE);
     let name_bytes = &entry[..name_end];
-    let name = String::from_utf8(name_bytes.to_vec())
-        .map_err(|_| invalid("name is not valid UTF-8"))?;
+    let name =
+        String::from_utf8(name_bytes.to_vec()).map_err(|_| invalid("name is not valid UTF-8"))?;
     if name.is_empty() {
         return Err(invalid("empty name with nonzero fields"));
     }
@@ -526,7 +518,13 @@ mod tests {
         // flags con el byte bajo 0xFF: es el sondeo de la
         // variante 0x60 (mtkclient partdata[0x48] == 0xFF).
         let mut data = entry_60("preloader", 0x40000, 0xFFFF_FFFF_FFFF_FFFF, 0, 0);
-        data.extend_from_slice(&entry_60("boot", 0x2000000, 0xFFFF_FFFF_FFFF_FFFF, 0x800000, 0x1234));
+        data.extend_from_slice(&entry_60(
+            "boot",
+            0x2000000,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x800000,
+            0x1234,
+        ));
         let table = parse_ok(&data);
         assert_eq!(table.variant, PmtVariant::Entry60);
         assert_eq!(table.partitions.len(), 2);
@@ -571,7 +569,10 @@ mod tests {
     fn rejects_short_and_bad_length_data() {
         assert_eq!(parse_pmt(&[0u8; 10]), Err(PmtError::TooShort));
         // 100 bytes: no es múltiplo de 0x60, 0x58 ni 0x4C.
-        assert_eq!(parse_pmt(&[0u8; 100]), Err(PmtError::BadLength { len: 100 }));
+        assert_eq!(
+            parse_pmt(&[0u8; 100]),
+            Err(PmtError::BadLength { len: 100 })
+        );
     }
 
     #[test]

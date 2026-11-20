@@ -35,8 +35,8 @@
 mod bootloader;
 
 pub use self::bootloader::{
-    XiaomiBootloaderInfo, anti_rollback, device_info, enter_edl_via_adb,
-    enter_edl_via_fastboot, parse_anti_rollback_value, parse_oem_device_info,
+    anti_rollback, device_info, enter_edl_via_adb, enter_edl_via_fastboot,
+    parse_anti_rollback_value, parse_oem_device_info, XiaomiBootloaderInfo,
 };
 
 /// Vendor ID de Xiaomi (también Redmi y POCO).
@@ -61,7 +61,7 @@ pub fn is_xiaomi(vendor_id: u16, _product_id: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{XIAOMI_VENDOR_ID, is_xiaomi, is_xiaomi_device};
+    use super::{is_xiaomi, is_xiaomi_device, XIAOMI_VENDOR_ID};
 
     #[test]
     fn xiaomi_vid_is_detected() {

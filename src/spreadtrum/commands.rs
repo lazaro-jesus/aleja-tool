@@ -13,16 +13,13 @@ use crate::core::dry_run::DryRun;
 use crate::core::usb_monitor::UsbDevice;
 
 use super::protocol::{
-    BSL_CMD_CHANGE_BAUD, BSL_CMD_CONNECT, BSL_CMD_END_DATA, BSL_CMD_ERASE_FLASH,
-    BSL_CMD_EXEC_DATA, BSL_CMD_MIDST_DATA, BSL_CMD_NORMAL_RESET, BSL_CMD_READ_FLASH,
-    BSL_CMD_READ_PARTITION, BSL_CMD_START_DATA, BSL_FLASH_CFG_ERROR, BSL_REP_ACK,
-    BSL_REP_DOWN_SIZE_ERROR, BSL_REP_READ_FLASH, BSL_REP_READ_PARTITION, BSL_REP_VER,
-    ChecksumMode, SpdError, SpdReply, build_packet, decode_frame, encode_frame, parse_packet,
-    HDLC_FLAG,
+    build_packet, decode_frame, encode_frame, parse_packet, ChecksumMode, SpdError, SpdReply,
+    BSL_CMD_CHANGE_BAUD, BSL_CMD_CONNECT, BSL_CMD_END_DATA, BSL_CMD_ERASE_FLASH, BSL_CMD_EXEC_DATA,
+    BSL_CMD_MIDST_DATA, BSL_CMD_NORMAL_RESET, BSL_CMD_READ_FLASH, BSL_CMD_READ_PARTITION,
+    BSL_CMD_START_DATA, BSL_FLASH_CFG_ERROR, BSL_REP_ACK, BSL_REP_DOWN_SIZE_ERROR,
+    BSL_REP_READ_FLASH, BSL_REP_READ_PARTITION, BSL_REP_VER, HDLC_FLAG,
 };
-use super::transport::{
-    SPD_DEFAULT_TIMEOUT, SPD_DOWNLOAD_PRODUCT_ID, SPD_VENDOR_ID, SpdTransport,
-};
+use super::transport::{SpdTransport, SPD_DEFAULT_TIMEOUT, SPD_DOWNLOAD_PRODUCT_ID, SPD_VENDOR_ID};
 
 /// Baudrate que se usa para verificar FDL2 con CHANGE_BAUD.
 pub const FDL_DEFAULT_BAUD: u32 = 921600;
@@ -130,9 +127,7 @@ impl SpdSession {
     /// Conecta con el primer equipo en modo descarga (1782:4d00).
     pub fn connect_first() -> Result<Self, SpdError> {
         let info = find_spreadtrum_download_info().ok_or_else(|| {
-            SpdError::Protocol(
-                "no Spreadtrum download device (1782:4d00) found".to_string(),
-            )
+            SpdError::Protocol("no Spreadtrum download device (1782:4d00) found".to_string())
         })?;
         Self::connect(&info)
     }
@@ -257,7 +252,9 @@ impl SpdSession {
         let packet = build_packet(command, payload);
         let frame = encode_frame(&packet, self.checksum, self.transcode);
         self.transport.write_raw(&frame, timeout)?;
-        let raw = self.transport.read_frame_deadline(Instant::now() + timeout)?;
+        let raw = self
+            .transport
+            .read_frame_deadline(Instant::now() + timeout)?;
         let decoded = decode_frame(&raw, self.checksum, self.transcode)?;
         let (code, data) = parse_packet(&decoded)?;
         Ok(SpdReply { code, data })
@@ -341,9 +338,7 @@ impl SpdSession {
             std::thread::sleep(Duration::from_millis(250));
         }
         Err(last_error.unwrap_or_else(|| {
-            SpdError::Protocol(
-                "FDL1 did not re-enumerate (1782:4d00) after EXEC".to_string(),
-            )
+            SpdError::Protocol("FDL1 did not re-enumerate (1782:4d00) after EXEC".to_string())
         }))
     }
 
@@ -464,15 +459,11 @@ impl SpdSession {
         self.expect_ack(&reply)?;
         // Cada trozo puede tardar hasta 15 s en FDL2.
         for chunk in data.chunks(WRITE_CHUNK_SIZE) {
-            let reply = self.send_command_timeout(
-                BSL_CMD_MIDST_DATA,
-                chunk,
-                Duration::from_secs(15),
-            )?;
+            let reply =
+                self.send_command_timeout(BSL_CMD_MIDST_DATA, chunk, Duration::from_secs(15))?;
             self.expect_ack(&reply)?;
         }
-        let reply =
-            self.send_command_timeout(BSL_CMD_END_DATA, &[], Duration::from_secs(15))?;
+        let reply = self.send_command_timeout(BSL_CMD_END_DATA, &[], Duration::from_secs(15))?;
         match reply.code {
             BSL_REP_ACK => Ok(()),
             BSL_FLASH_CFG_ERROR => {
@@ -525,21 +516,15 @@ impl SpdSession {
         // validaron; se anota lo que se habría borrado y se vuelve
         // sin mandar ERASE_FLASH al equipo.
         if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "spd erase",
-                format!("0x{address:08x}"),
-                size as u64,
-            );
+            self.dry_run
+                .record("spd erase", format!("0x{address:08x}"), size as u64);
             return Ok(());
         }
         let mut params = Vec::with_capacity(8);
         params.extend_from_slice(&address.to_be_bytes());
         params.extend_from_slice(&size.to_be_bytes());
-        let reply = self.send_command_timeout(
-            BSL_CMD_ERASE_FLASH,
-            &params,
-            Duration::from_secs(30),
-        )?;
+        let reply =
+            self.send_command_timeout(BSL_CMD_ERASE_FLASH, &params, Duration::from_secs(30))?;
         self.expect_ack(&reply)
     }
 
@@ -567,11 +552,8 @@ impl SpdSession {
                 "partition_list needs FDL1 or FDL2 running".to_string(),
             ));
         }
-        let reply = self.send_command_timeout(
-            BSL_CMD_READ_PARTITION,
-            &[],
-            Duration::from_secs(15),
-        )?;
+        let reply =
+            self.send_command_timeout(BSL_CMD_READ_PARTITION, &[], Duration::from_secs(15))?;
         match reply.code {
             BSL_REP_READ_PARTITION => Ok(parse_partition_table(&reply.data)),
             BSL_REP_DOWN_SIZE_ERROR => Err(SpdError::Protocol(

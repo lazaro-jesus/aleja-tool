@@ -32,14 +32,14 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::device_info::read_mtk_info;
-use crate::core::gpt::{GptTable, parse_gpt};
+use crate::core::gpt::{parse_gpt, GptTable};
 use crate::core::pmt::PmtTable;
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info};
+use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::mtk::da::{
-    DaSession, FlashKind, LegacyFlashType, SeccfgLockState, XmlSession, extract_emi, parse_da_file,
+    extract_emi, parse_da_file, DaSession, FlashKind, LegacyFlashType, SeccfgLockState, XmlSession,
 };
-use crate::mtk::{BromSerialSession, BromSession, DaKind, da_file_kind};
+use crate::mtk::{da_file_kind, BromSerialSession, BromSession, DaKind};
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
@@ -135,7 +135,9 @@ pub(crate) struct DaChain {
 pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("MTK: BROM handshake + chip info");
     ui.label(selected_device_line(app));
-    ui.label("Handshake with the BROM/Preloader, then chip info, target config, ME ID and device info.");
+    ui.label(
+        "Handshake with the BROM/Preloader, then chip info, target config, ME ID and device info.",
+    );
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("BROM handshake + chip info"))
@@ -308,7 +310,10 @@ fn read_gpt_table(
                 }
             },
             Err(error) => {
-                send_line(tx, &format!("GPT read failed (sector {sector_size}): {error}"));
+                send_line(
+                    tx,
+                    &format!("GPT read failed (sector {sector_size}): {error}"),
+                );
                 return None;
             }
         }
@@ -494,15 +499,12 @@ pub(crate) fn run_da_chain(
                             None => send_line(tx, "No DRAM config needed."),
                         }
                         match da_session.expect_soc_ok() {
-                            Ok(()) => match da_session.boot_to_da2(da2, da2_region.load_address)
-                            {
+                            Ok(()) => match da_session.boot_to_da2(da2, da2_region.load_address) {
                                 Ok(()) => {
                                     da2_running = true;
                                     send_line(tx, "DA2 running");
                                 }
-                                Err(error) => {
-                                    send_line(tx, &format!("DA2 boot failed: {error}"))
-                                }
+                                Err(error) => send_line(tx, &format!("DA2 boot failed: {error}")),
                             },
                             Err(error) => {
                                 send_line(tx, &format!("DA setup not accepted (SOC_OK): {error}"))
@@ -540,9 +542,7 @@ pub(crate) fn run_da_chain(
                                     }
                                     pmt = Some(table);
                                 }
-                                Err(error) => {
-                                    send_line(tx, &format!("PMT read failed: {error}"))
-                                }
+                                Err(error) => send_line(tx, &format!("PMT read failed: {error}")),
                             }
                         }
                     }
@@ -589,7 +589,10 @@ pub(crate) fn run_da_chain(
             None
         }
         DaKind::Unknown => {
-            send_line(tx, "unknown DA kind (XFlash V5 has no reliable marker and is not auto-selected)");
+            send_line(
+                tx,
+                "unknown DA kind (XFlash V5 has no reliable marker and is not auto-selected)",
+            );
             None
         }
     }
@@ -636,4 +639,3 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     show_output(ui, &app.mtk_state.da_output, app.is_busy());
 }
-

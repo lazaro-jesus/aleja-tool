@@ -33,8 +33,7 @@ pub const ADB_EXE: &[u8] = include_bytes!("../../assets/platform-tools/adb.exe")
 /// fastboot.exe embebido (platform-tools, PE32).
 pub const FASTBOOT_EXE: &[u8] = include_bytes!("../../assets/platform-tools/fastboot.exe");
 /// AdbWinApi.dll embebida: sin ella adb.exe ni arranca.
-pub const ADB_WIN_API_DLL: &[u8] =
-    include_bytes!("../../assets/platform-tools/AdbWinApi.dll");
+pub const ADB_WIN_API_DLL: &[u8] = include_bytes!("../../assets/platform-tools/AdbWinApi.dll");
 /// AdbWinUsbApi.dll embebida: puente WinUSB de AdbWinApi.dll.
 pub const ADB_WIN_USB_API_DLL: &[u8] =
     include_bytes!("../../assets/platform-tools/AdbWinUsbApi.dll");
@@ -117,7 +116,9 @@ pub fn ensure_extracted() -> Result<PathBuf, String> {
     // Serializa extracciones concurrentes (dos tests, dos jobs):
     // la extracción es idempotente, pero un lector a mitad de
     // escritura vería un fichero a medias.
-    let _lock = EXTRACT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = EXTRACT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut failures = Vec::new();
     for dir in cache_dirs() {
         match extract_to(&dir) {

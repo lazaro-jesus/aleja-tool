@@ -280,7 +280,11 @@ impl FirehoseSession {
     }
 
     /// Como send_xml(), con un timeout propio.
-    pub fn send_xml_timeout(&mut self, xml: &str, timeout: Duration) -> Result<String, ChannelError> {
+    pub fn send_xml_timeout(
+        &mut self,
+        xml: &str,
+        timeout: Duration,
+    ) -> Result<String, ChannelError> {
         self.transport.write(wrap_xml(xml).as_bytes())?;
         self.read_xml_response(timeout)
     }
@@ -321,9 +325,7 @@ impl FirehoseSession {
                     return Ok(());
                 }
                 Err(error) => {
-                    if !memory_swapped
-                        && error.to_string().to_lowercase().contains("not support")
-                    {
+                    if !memory_swapped && error.to_string().to_lowercase().contains("not support") {
                         let other = if memory == "emmc" {
                             "ufs"
                         } else if memory == "ufs" {
@@ -402,9 +404,7 @@ impl FirehoseSession {
         while remaining > 0 {
             let take = remaining.min(chunk_sectors);
             let want = take * sector_size;
-            let chunk = self
-                .transport
-                .read_exact(want, FIREHOSE_DATA_TIMEOUT)?;
+            let chunk = self.transport.read_exact(want, FIREHOSE_DATA_TIMEOUT)?;
             out.extend_from_slice(&chunk);
             remaining -= take;
             self.transport.drain_zlp()?;
@@ -419,7 +419,10 @@ impl FirehoseSession {
     /// este archivo: solo la PGPT, sin validar CRCs, hasta 512
     /// entradas de al menos 56 bytes. Las entradas sin nombre se
     /// saltan, como antes.
-    pub fn read_gpt(&mut self, physical_partition_number: u32) -> Result<Vec<Partition>, ChannelError> {
+    pub fn read_gpt(
+        &mut self,
+        physical_partition_number: u32,
+    ) -> Result<Vec<Partition>, ChannelError> {
         let data = self.read_raw_sectors(physical_partition_number, 0, 34, self.sector_size)?;
         let table = parse_gpt_lenient(&data, self.sector_size)
             .map_err(|error| ChannelError::Protocol(error.to_string()))?;
@@ -629,7 +632,10 @@ impl FirehoseSession {
     /// Pide la información del almacenamiento (el JSON de storage_info
     /// llega en una línea <log> de la respuesta, que se devuelve tal
     /// cual para que quien llama lo parse).
-    pub fn get_storage_info(&mut self, physical_partition_number: u32) -> Result<String, ChannelError> {
+    pub fn get_storage_info(
+        &mut self,
+        physical_partition_number: u32,
+    ) -> Result<String, ChannelError> {
         let xml = format!(
             "<getstorageinfo physical_partition_number=\"{}\" />",
             physical_partition_number

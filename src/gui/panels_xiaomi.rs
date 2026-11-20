@@ -22,16 +22,15 @@
 use eframe::egui;
 
 use crate::core::usb_monitor::DeviceMode;
+use crate::fastboot::FastbootCli;
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::xiaomi::{
-    anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb,
-    enter_edl_via_fastboot, is_xiaomi_device,
+    anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb, enter_edl_via_fastboot,
+    is_xiaomi_device,
 };
 
 use super::panels_adb::{open_adb_shell_for, send_line};
-use super::panels_devices::{
-    selected_device_in_mode, selected_device_line, show_output,
-};
+use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 
 /// Estado propio de los paneles Xiaomi. Vive en
 /// GuiApp::xiaomi_state.
@@ -59,10 +58,7 @@ impl Default for XiaomiState {
 /// un Xiaomi, pero se deja intentar (el bootloader dirá si
 /// no conoce el comando).
 fn xiaomi_warning(app: &GuiApp, ui: &mut egui::Ui) {
-    if let Some(device) = app
-        .selected
-        .and_then(|index| app.devices.get(index))
-    {
+    if let Some(device) = app.selected.and_then(|index| app.devices.get(index)) {
         if !is_xiaomi_device(device.vendor_id) {
             ui.label(format!(
                 "Aviso: el equipo seleccionado ({}) no es un Xiaomi (VID 0x2717).",
@@ -91,24 +87,19 @@ pub fn show_xiaomi_device_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("Leer estado del bootloader"))
         .clicked()
     {
-        let device_id = device.id;
+        let serial = device.serial_number.clone().unwrap_or_default();
         app.spawn_job(
             "Xiaomi device-info",
             JobOutput::XiaomiDeviceInfo,
-            move |tx| {
-                match crate::fastboot::FastbootConnection::open_by_id(device_id) {
-                    Ok(mut connection) => match xiaomi_device_info(&mut connection) {
-                        Ok(info) => send_line(&tx, &info.display()),
-                        Err(error) => send_line(
-                            &tx,
-                            &format!("No se pudo leer el estado del bootloader: {error}"),
-                        ),
-                    },
+            move |tx| match FastbootCli::connect(&serial) {
+                Ok(mut connection) => match xiaomi_device_info(&mut connection) {
+                    Ok(info) => send_line(&tx, &info.display()),
                     Err(error) => send_line(
                         &tx,
-                        &format!("No se pudo conectar por Fastboot: {error}"),
+                        &format!("No se pudo leer el estado del bootloader: {error}"),
                     ),
-                }
+                },
+                Err(error) => send_line(&tx, &format!("No se pudo conectar por Fastboot: {error}")),
             },
         );
     }
@@ -137,26 +128,20 @@ pub fn show_xiaomi_anti(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("Leer anti-rollback"))
         .clicked()
     {
-        let device_id = device.id;
+        let serial = device.serial_number.clone().unwrap_or_default();
         app.spawn_job("Xiaomi anti-rollback", JobOutput::XiaomiAnti, move |tx| {
-            match crate::fastboot::FastbootConnection::open_by_id(device_id) {
+            match FastbootCli::connect(&serial) {
                 Ok(mut connection) => match anti_rollback(&mut connection) {
-                    Ok(Some(level)) => {
-                        send_line(&tx, &format!("Xiaomi anti-rollback: {level}"))
-                    }
+                    Ok(Some(level)) => send_line(&tx, &format!("Xiaomi anti-rollback: {level}")),
                     Ok(None) => send_line(
                         &tx,
                         "Xiaomi anti-rollback: sin dato (el bootloader no devolvió un número)",
                     ),
-                    Err(error) => send_line(
-                        &tx,
-                        &format!("No se pudo leer el anti-rollback: {error}"),
-                    ),
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo leer el anti-rollback: {error}"))
+                    }
                 },
-                Err(error) => send_line(
-                    &tx,
-                    &format!("No se pudo conectar por Fastboot: {error}"),
-                ),
+                Err(error) => send_line(&tx, &format!("No se pudo conectar por Fastboot: {error}")),
             }
         });
     }
@@ -174,7 +159,9 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Xiaomi: entrar a EDL");
     ui.label(selected_device_line(app));
     xiaomi_warning(app, ui);
-    ui.label("El equipo se reinicia a Qualcomm 9008 (EDL). Después, usa la sección Qualcomm (EDL).");
+    ui.label(
+        "El equipo se reinicia a Qualcomm 9008 (EDL). Después, usa la sección Qualcomm (EDL).",
+    );
     let busy = app.is_busy();
     ui.horizontal(|ui| {
         // Vía ADB: el equipo tiene que estar arrancado, en
@@ -190,9 +177,8 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
             let Ok(device) = adb_device else {
                 return;
             };
-            let key_path = app.key_path.clone();
             app.spawn_job("Xiaomi EDL por ADB", JobOutput::XiaomiEdl, move |tx| {
-                match open_adb_shell_for(&device, key_path, &tx) {
+                match open_adb_shell_for(&device, &tx) {
                     Ok(mut opened) => match enter_edl_via_adb(&mut opened.shell) {
                         Ok(()) => send_line(
                             &tx,
@@ -225,12 +211,12 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
             let Ok(device) = fastboot_device else {
                 return;
             };
-            let device_id = device.id;
+            let serial = device.serial_number.clone().unwrap_or_default();
             app.spawn_job(
                 "Xiaomi EDL por Fastboot",
                 JobOutput::XiaomiEdl,
                 move |tx| {
-                    match crate::fastboot::FastbootConnection::open_by_id(device_id) {
+                    match FastbootCli::connect(&serial) {
                         Ok(mut connection) => match enter_edl_via_fastboot(&mut connection) {
                             Ok(()) => send_line(
                                 &tx,
@@ -250,13 +236,9 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
             );
         }
     });
-    if !matches!(
-        selected_device_in_mode(app, DeviceMode::Adb),
-        Ok(_)
-    ) && !matches!(
-        selected_device_in_mode(app, DeviceMode::Fastboot),
-        Ok(_)
-    ) {
+    if !matches!(selected_device_in_mode(app, DeviceMode::Adb), Ok(_))
+        && !matches!(selected_device_in_mode(app, DeviceMode::Fastboot), Ok(_))
+    {
         ui.label("Selecciona un equipo en modo ADB o Fastboot en el panel de dispositivos.");
     }
     if app.is_busy() {

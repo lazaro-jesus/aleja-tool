@@ -118,10 +118,7 @@ impl EdlTransport {
 
     /// Como read_packet(), pero Ok(None) si se agota el timeout sin
     /// datos (para los bucles de sondeo de Firehose).
-    pub fn try_read_packet(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Option<Vec<u8>>, ChannelError> {
+    pub fn try_read_packet(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, ChannelError> {
         match self.read_packet(timeout) {
             Ok(data) => Ok(Some(data)),
             Err(error) if error.is_timeout() => Ok(None),
@@ -133,7 +130,11 @@ impl EdlTransport {
     /// falta. Los bytes sobrantes quedan en pending. Un timeout a mitad
     /// es error (short read); qdl acepta datos parciales en timeout,
     /// aquí no: quien llama pasa un timeout generoso por chunk.
-    pub fn read_exact(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+    pub fn read_exact(
+        &mut self,
+        needed: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError> {
         self.channel.read_exact_timeout(needed, timeout)
     }
 

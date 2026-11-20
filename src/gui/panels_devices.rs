@@ -11,7 +11,6 @@
 // y a la salida propia del panel (ver show_output): el
 // truncado del registro global no puede desplazarla.
 
-use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -21,8 +20,8 @@ use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
-use crate::fastboot::FastbootConnection;
+use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
+use crate::fastboot::FastbootCli;
 use crate::mtk::BromSession;
 use crate::qualcomm::SaharaSession;
 use crate::spreadtrum::SpdSession;
@@ -80,10 +79,7 @@ pub(crate) fn selected_device(app: &GuiApp) -> Option<UsbDevice> {
 
 /// El equipo seleccionado, exigiendo que esté en el modo dado.
 /// Devuelve un mensaje de error legible si no lo está.
-pub(crate) fn selected_device_in_mode(
-    app: &GuiApp,
-    mode: DeviceMode,
-) -> Result<UsbDevice, String> {
+pub(crate) fn selected_device_in_mode(app: &GuiApp, mode: DeviceMode) -> Result<UsbDevice, String> {
     let Some(device) = selected_device(app) else {
         return Err("No device selected: pick one in the device list first.".to_string());
     };
@@ -124,10 +120,7 @@ pub(crate) fn selected_device_in_modes(
 /// menu.rs::parse_u32.
 pub(crate) fn parse_u32(text: &str) -> Option<u32> {
     let text = text.trim();
-    if let Some(hex) = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-    {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u32::from_str_radix(hex, 16).ok()
     } else {
         text.parse::<u32>().ok()
@@ -137,10 +130,7 @@ pub(crate) fn parse_u32(text: &str) -> Option<u32> {
 /// Parsea un u64 en hexadecimal (0x...) o decimal.
 pub(crate) fn parse_u64(text: &str) -> Option<u64> {
     let text = text.trim();
-    if let Some(hex) = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-    {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()
     } else {
         text.parse::<u64>().ok()
@@ -234,10 +224,7 @@ pub fn show_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
             refresh_devices(app);
             app.devices_state.last_refresh = Some(Instant::now());
         }
-        ui.checkbox(
-            &mut app.devices_state.auto_refresh,
-            "Auto-refresco (2 s)",
-        );
+        ui.checkbox(&mut app.devices_state.auto_refresh, "Auto-refresco (2 s)");
         ui.label(format!("{} dispositivos", app.devices.len()));
     });
     ui.separator();
@@ -281,14 +268,10 @@ pub fn show_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// UI): abre el equipo con el lector de su modo, como
 /// menu.rs::show_device_info, y manda el resultado al log.
 /// Solo lectura: no escribe nada en el equipo.
-fn read_device_info_job(
-    device: &UsbDevice,
-    key_path: Option<PathBuf>,
-    tx: &Sender<String>,
-) {
+fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
     match device.mode {
         DeviceMode::Adb => {
-            match open_adb_shell_for(device, key_path, tx) {
+            match open_adb_shell_for(device, tx) {
                 Ok(mut opened) => match read_adb_info(&mut opened.shell) {
                     Ok(info) => send_block(tx, &info.display()),
                     Err(error) => {
@@ -314,7 +297,9 @@ fn read_device_info_job(
                 }
             }
         }
-        DeviceMode::Fastboot => match FastbootConnection::open_by_id(device.id) {
+        DeviceMode::Fastboot => match FastbootCli::connect(
+            device.serial_number.as_deref().unwrap_or_default(),
+        ) {
             Ok(mut connection) => match read_fastboot_info(&mut connection) {
                 Ok(info) => send_block(tx, &info.display()),
                 Err(error) => {
@@ -436,9 +421,8 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("Leer información"))
         .clicked()
     {
-        let key_path = app.key_path.clone();
         app.spawn_job("Device info", JobOutput::Info, move |tx| {
-            read_device_info_job(&device, key_path, &tx);
+            read_device_info_job(&device, &tx);
             // JOB_DONE lo manda el guarda de spawn_job al salir
             // del hilo (también si el trabajo entra en pánico).
         });

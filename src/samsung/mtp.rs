@@ -8,10 +8,10 @@ use std::fmt;
 
 use nusb::DeviceInfo;
 
-use crate::core::bulk_channel::{ChannelError, DEFAULT_TIMEOUT, find_first_device_info};
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
+use crate::core::bulk_channel::{find_first_device_info, ChannelError, DEFAULT_TIMEOUT};
+use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 
-use super::transport::{BulkTransport, ODIN_EMPTY_PACKET_TIMEOUT, TransportKind};
+use super::transport::{BulkTransport, TransportKind, ODIN_EMPTY_PACKET_TIMEOUT};
 
 // =====================================================================
 // MTP (Media Transfer Protocol, PTP ISO 15740 + extensiones MTP)
@@ -464,18 +464,14 @@ impl MtpSession {
     }
 
     fn get_device_info(transport: &mut BulkTransport) -> Result<MtpDeviceInfo, ChannelError> {
-        let tx = Self::transact_with_tid(
-            transport,
-            MTP_OP_GET_DEVICE_INFO,
-            &[],
-            None,
-            true,
-            0,
-        )?;
+        let tx = Self::transact_with_tid(transport, MTP_OP_GET_DEVICE_INFO, &[], None, true, 0)?;
         MtpDeviceInfo::parse(&tx.data)
     }
 
-    fn open_session_raw(transport: &mut BulkTransport, session_id: u32) -> Result<(), ChannelError> {
+    fn open_session_raw(
+        transport: &mut BulkTransport,
+        session_id: u32,
+    ) -> Result<(), ChannelError> {
         Self::transact_with_tid(
             transport,
             MTP_OP_OPEN_SESSION,
@@ -600,9 +596,7 @@ impl MtpSession {
             false,
         )?;
         let new_handle = *tx.params.get(2).ok_or_else(|| {
-            ChannelError::Protocol(
-                "SendObjectInfo response without new object handle".to_string(),
-            )
+            ChannelError::Protocol("SendObjectInfo response without new object handle".to_string())
         })?;
         self.transact(MTP_OP_SEND_OBJECT, &[], Some(data), false)?;
         Ok(new_handle)
@@ -670,10 +664,7 @@ impl MtpSession {
             transport.write(payload, DEFAULT_TIMEOUT)?;
             let total = 12 + payload.len();
             if transport.zlp_enabled && total % transport.max_packet_size == 0 {
-                if transport
-                    .write_empty(ODIN_EMPTY_PACKET_TIMEOUT)
-                    .is_err()
-                {
+                if transport.write_empty(ODIN_EMPTY_PACKET_TIMEOUT).is_err() {
                     transport.zlp_enabled = false;
                 }
             }

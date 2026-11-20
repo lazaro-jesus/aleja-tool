@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::samsung::{MTP_PARENT_ROOT, MtpSession, OdinSession};
+use crate::samsung::{MtpSession, OdinSession, MTP_PARENT_ROOT};
 
 use crate::gui::app::{GuiApp, JobOutput};
 
@@ -252,7 +252,14 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
     match session.dump_pit() {
         Ok(pit) => send_block(tx, &pit.display()),
         Err(error) => send_line(tx, &format!("Could not dump PIT: {error}")),
@@ -373,7 +380,14 @@ fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
     session.set_dry_run(dry_run);
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is erased.");
@@ -389,7 +403,10 @@ fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool
                 send_block(tx, &session.dry_run_plan());
             } else {
                 session_closed = true;
-                send_line(tx, &format!("Erase OK (device erase sector size: {}).", outcome.sectors));
+                send_line(
+                    tx,
+                    &format!("Erase OK (device erase sector size: {}).", outcome.sectors),
+                );
                 if outcome.reboot_sent {
                     send_line(tx, "Reboot sent: the phone restarts to the system.");
                 } else {
@@ -429,7 +446,9 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.text_edit_singleline(&mut app.samsung_state.lz4_partition);
     ui.label("File (.lz4):");
     ui.text_edit_singleline(&mut app.samsung_state.lz4_path);
-    ui.label("Expected decompressed size in bytes (empty if unknown; only needed without passthrough):");
+    ui.label(
+        "Expected decompressed size in bytes (empty if unknown; only needed without passthrough):",
+    );
     ui.text_edit_singleline(&mut app.samsung_state.lz4_expected_size);
     if !app.samsung_state.lz4_error.is_empty() {
         ui.colored_label(
@@ -438,10 +457,7 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Flash"))
-        .clicked()
-    {
+    if ui.add_enabled(!busy, egui::Button::new("Flash")).clicked() {
         // Validación en el hilo de UI: sin USB, sin bloqueo.
         app.samsung_state.lz4_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::DownloadMode) {
@@ -569,10 +585,7 @@ fn odin_flash_lz4_job(
 ) {
     send_line(
         tx,
-        &format!(
-            "Odin: flashing {} from {}",
-            request.partition, request.path
-        ),
+        &format!("Odin: flashing {} from {}", request.partition, request.path),
     );
     let compressed = match std::fs::read(&request.path) {
         Ok(bytes) => bytes,
@@ -588,7 +601,14 @@ fn odin_flash_lz4_job(
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
     session.set_dry_run(dry_run);
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
@@ -626,7 +646,11 @@ fn odin_flash_lz4_job(
     send_line(tx, &format!("  {}", entry.display()));
     send_line(
         tx,
-        &format!("  file: {} ({} compressed bytes)", request.path, compressed.len()),
+        &format!(
+            "  file: {} ({} compressed bytes)",
+            request.path,
+            compressed.len()
+        ),
     );
     if let Some(size) = request.expected_size {
         send_line(tx, &format!("  expected decompressed size: {size} bytes"));
@@ -642,7 +666,10 @@ fn odin_flash_lz4_job(
                 send_line(tx, "Dry-run OK (nothing written):");
                 send_block(tx, &session.dry_run_plan());
             } else {
-                send_line(tx, "Flash OK. Reboot the phone by hand to apply the change.");
+                send_line(
+                    tx,
+                    "Flash OK. Reboot the phone by hand to apply the change.",
+                );
             }
         }
         Err(error) => send_line(tx, &format!("Flash failed: {error}")),

@@ -11,7 +11,7 @@ use nusb::{DeviceInfo, Endpoint, MaybeFuture};
 
 use crate::core::bulk_channel::BulkChannel;
 
-use super::protocol::{HDLC_FLAG, SpdError};
+use super::protocol::{SpdError, HDLC_FLAG};
 
 /// Tiempo máximo de espera por defecto de una transferencia bulk.
 pub const SPD_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);

@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use nusb::DeviceInfo;
 
-use crate::core::bulk_channel::{ChannelError, find_first_device_info};
+use crate::core::bulk_channel::{find_first_device_info, ChannelError};
 use crate::core::dry_run::DryRun;
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
+use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 
 use super::transport::{
-    BulkTransport, ODIN_EMPTY_PACKET_TIMEOUT, OdinTransport, SerialTransport, TransportKind,
-    find_unique_samsung_serial_port,
+    find_unique_samsung_serial_port, BulkTransport, OdinTransport, SerialTransport, TransportKind,
+    ODIN_EMPTY_PACKET_TIMEOUT,
 };
 
 /// Tiempo de espera del handshake ODIN/LOKE (1 s, como samloader).
@@ -613,9 +613,9 @@ pub fn decompress_lz4_frame(data: &[u8], max_bytes: u64) -> Result<Vec<u8>, Chan
     let mut out: Vec<u8> = Vec::new();
     let mut buf = [0u8; LZ4_DECODE_BUFFER_SIZE];
     loop {
-        let n = decoder.read(&mut buf).map_err(|e| {
-            ChannelError::Protocol(format!("LZ4 frame decode failed: {e}"))
-        })?;
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| ChannelError::Protocol(format!("LZ4 frame decode failed: {e}")))?;
         if n == 0 {
             break;
         }
@@ -879,9 +879,7 @@ impl OdinSession {
     /// Inicio de sesión compartido por begin() y begin_serial():
     /// handshake ODIN/LOKE, 0x64/0x00, pausa de 3 s y 0x64/0x05
     /// si el protocolo es >= 2. Idéntico en los dos transportes.
-    fn begin_with_transport(
-        mut transport: Box<dyn OdinTransport>,
-    ) -> Result<Self, ChannelError> {
+    fn begin_with_transport(mut transport: Box<dyn OdinTransport>) -> Result<Self, ChannelError> {
         // Handshake: "ODIN" -> "LOKE" (1 s).
         transport.write(b"ODIN", ODIN_HANDSHAKE_TIMEOUT)?;
         let reply = transport.read_packet(ODIN_HANDSHAKE_TIMEOUT)?;
@@ -917,12 +915,8 @@ impl OdinSession {
         // Iniciar sesión: 0x64/0x00, intData[0] = versión pedida.
         // samloader pide 0x05 (verificado en un log real con un
         // Galaxy S9); el documento de odin4 dice 0x7FFFFFFF.
-        let value = session.request_and_response(
-            ODIN_CMD_SESSION,
-            0x00,
-            &[0x05],
-            ODIN_COMMAND_TIMEOUT,
-        )?;
+        let value =
+            session.request_and_response(ODIN_CMD_SESSION, 0x00, &[0x05], ODIN_COMMAND_TIMEOUT)?;
         // ack 0 = versión 1 (bootloaders viejos); si no, la versión va
         // en los 16 bits altos. El bit 0x8000 marca soporte LZ4.
         session.protocol_version = if value == 0 { 1 } else { value >> 16 };
@@ -1106,37 +1100,37 @@ impl OdinSession {
         )
     }
 
-/// Borra TODOS los datos de usuario (0x64/0x07) y, si el
-/// borrado fue real, cierra la sesión y reinicia el equipo
-/// al sistema (0x67/0x01). Si el borrado falla, NO se
-/// reinicia. En dry-run no se borra ni se reinicia: solo
-/// anota el plan (lo hace erase_userdata()). El fallo del
-/// reinicio no invalida el borrado ya hecho: se refleja en
-/// reboot_sent y se devuelve el tamaño igual.
-pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, ChannelError> {
-    let sectors = self.erase_userdata()?;
-    if self.dry_run.is_enabled() {
-        return Ok(EraseUserdataOutcome {
+    /// Borra TODOS los datos de usuario (0x64/0x07) y, si el
+    /// borrado fue real, cierra la sesión y reinicia el equipo
+    /// al sistema (0x67/0x01). Si el borrado falla, NO se
+    /// reinicia. En dry-run no se borra ni se reinicia: solo
+    /// anota el plan (lo hace erase_userdata()). El fallo del
+    /// reinicio no invalida el borrado ya hecho: se refleja en
+    /// reboot_sent y se devuelve el tamaño igual.
+    pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, ChannelError> {
+        let sectors = self.erase_userdata()?;
+        if self.dry_run.is_enabled() {
+            return Ok(EraseUserdataOutcome {
+                sectors,
+                reboot_sent: false,
+            });
+        }
+        // Como Heimdall: la sesión se termina siempre antes de
+        // reiniciar. Ambos pasos son best-effort: el borrado ya
+        // se hizo, y el que llama registra el resultado.
+        let _ = self.end_session();
+        let reboot_sent = self.reboot_device().is_ok();
+        Ok(EraseUserdataOutcome {
             sectors,
-            reboot_sent: false,
-        });
+            reboot_sent,
+        })
     }
-    // Como Heimdall: la sesión se termina siempre antes de
-    // reiniciar. Ambos pasos son best-effort: el borrado ya
-    // se hizo, y el que llama registra el resultado.
-    let _ = self.end_session();
-    let reboot_sent = self.reboot_device().is_ok();
-    Ok(EraseUserdataOutcome {
-        sectors,
-        reboot_sent,
-    })
-}
 
     /// Descarga el PIT del equipo (0x65/0x01 tamaño, bloques de 500
     /// bytes con 0x65/0x02, fin con 0x65/0x03) y lo parsea y valida.
     pub fn dump_pit(&mut self) -> Result<PitData, ChannelError> {
-        let total = self.request_and_response(ODIN_CMD_PIT, 0x01, &[], ODIN_COMMAND_TIMEOUT)?
-            as usize;
+        let total =
+            self.request_and_response(ODIN_CMD_PIT, 0x01, &[], ODIN_COMMAND_TIMEOUT)? as usize;
         if total == 0 || total > 1 << 20 {
             return Err(ChannelError::Protocol(format!(
                 "bad PIT size from device: {total}"
@@ -1154,9 +1148,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         }
         // Drenaje best-effort de un posible paquete vacío final
         // (algunos equipos viejos, p. ej. Tab S2 VE, lo mandan).
-        let _ = self
-            .transport
-            .read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
+        let _ = self.transport.read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
         // Cierre best-effort: los datos del PIT ya están
         // completos y parse_pit los valida; si el equipo no
         // contesta el fin de transferencia, el volcado sigue
@@ -1193,8 +1185,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         self.request_ok(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)?;
 
         // Datos en bruto, tal cual (sin rellenar a packet_size).
-        self.transport
-            .write(&pit.raw, ODIN_COMMAND_TIMEOUT)?;
+        self.transport.write(&pit.raw, ODIN_COMMAND_TIMEOUT)?;
         // Tras los datos, el equipo responde con un ACK de trozo
         // (tipo 0x00) o con una respuesta 0x65 (samloader acepta las dos).
         let response = self.read_response(ODIN_COMMAND_TIMEOUT)?;
@@ -1411,8 +1402,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         }
         if info.has_dict_id {
             return Err(ChannelError::Protocol(
-                "LZ4 frame with dict id cannot be streamed compressed; use flash_lz4()"
-                    .to_string(),
+                "LZ4 frame with dict id cannot be streamed compressed; use flash_lz4()".to_string(),
             ));
         }
         check_flash_bounds(entry, content_size)?;
@@ -1464,12 +1454,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         self.request_ok(ODIN_CMD_TRANSMIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
         // Anunciar el slice: tamaño redondeado a 128 KiB (0x66/0x02).
         let announced = (slice.len() as u32).div_ceil(0x20000) * 0x20000;
-        self.request_ok(
-            ODIN_CMD_TRANSMIT,
-            0x02,
-            &[announced],
-            ODIN_COMMAND_TIMEOUT,
-        )?;
+        self.request_ok(ODIN_CMD_TRANSMIT, 0x02, &[announced], ODIN_COMMAND_TIMEOUT)?;
         self.send_slice_chunks(slice)?;
 
         // Confirmar el slice (0x66/0x03) con el tamaño REAL del slice
@@ -1557,12 +1542,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
     /// protocolo < 3 y la partición es CP. El documento de odin4
     /// describe además flags EFS/bootloader que samloader no tiene:
     /// no se mandan.
-    fn slice_commit_data(
-        &self,
-        entry: &PitEntry,
-        slice_size: u32,
-        is_last: bool,
-    ) -> Vec<u32> {
+    fn slice_commit_data(&self, entry: &PitEntry, slice_size: u32, is_last: bool) -> Vec<u32> {
         let last = u32::from(is_last);
         if self.protocol_version >= 3 || entry.is_ap() {
             vec![
@@ -1637,9 +1617,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         if self.transport.zlp_after_commands()
             && ODIN_REQUEST_SIZE % self.transport.max_packet_size() == 0
         {
-            let _ = self
-                .transport
-                .write_empty(ODIN_EMPTY_PACKET_TIMEOUT);
+            let _ = self.transport.write_empty(ODIN_EMPTY_PACKET_TIMEOUT);
         }
         Ok(())
     }
@@ -1809,9 +1787,7 @@ mod tests {
     fn erase_failure_sends_no_reboot() {
         // Si el borrado falla, no se manda ni el cierre ni
         // el reinicio: el equipo se queda en Download.
-        let (mut session, written) = fake_session_with_replies(vec![
-            odin_response(0xffff_ffff, 0),
-        ]);
+        let (mut session, written) = fake_session_with_replies(vec![odin_response(0xffff_ffff, 0)]);
         let result = session.erase_userdata_and_reboot();
         assert!(result.is_err());
         let bytes = written.borrow();
@@ -1825,10 +1801,7 @@ mod tests {
         // nunca se desborda la caja.
         let request = build_request_box(0x64, 0x00, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(u32::from_le_bytes(request[8..12].try_into().unwrap()), 1);
-        assert_eq!(
-            u32::from_le_bytes(request[40..44].try_into().unwrap()),
-            9
-        );
+        assert_eq!(u32::from_le_bytes(request[40..44].try_into().unwrap()), 9);
         assert_eq!(request.len(), ODIN_REQUEST_SIZE);
     }
     /// Frame sintético para `lz4_compressed_slices`: cabecera de
@@ -1876,7 +1849,8 @@ mod tests {
         // corte por cobertura, el divisor seguía leyendo hasta
         // 30 bloques y chocaba con el EndMark.
         let mib = 1024 * 1024;
-        let (data, info) = synthetic_frame(11, &[mib, mib, mib / 2], 2 * mib as u64 + mib as u64 / 2);
+        let (data, info) =
+            synthetic_frame(11, &[mib, mib, mib / 2], 2 * mib as u64 + mib as u64 / 2);
         let slices = split(&data, &info);
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0].decompressed_size, 2 * mib + mib / 2);
@@ -1971,7 +1945,11 @@ mod tests {
             Ok(self.packet_replies.pop_front().unwrap_or_default())
         }
 
-        fn read_exact(&mut self, needed: usize, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+        fn read_exact(
+            &mut self,
+            needed: usize,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, ChannelError> {
             match self.exact_replies.pop_front() {
                 Some(reply) if reply.len() == needed => Ok(reply),
                 Some(reply) => Err(ChannelError::Protocol(format!(

@@ -182,12 +182,7 @@ pub(crate) fn xflash_header(data_type: u32, length: u32) -> [u8; XF_HEADER_SIZE]
 /// defecto) y Penumbra (FlashOpParams: los 24 bytes más
 /// nand_param: [u8; 32]). La versión anterior de esta función
 /// devolvía solo 24 bytes: incompleta, la DA esperaba 56.
-pub fn pack_read_write_params(
-    storage: u32,
-    parttype: u32,
-    address: u64,
-    size: u64,
-) -> [u8; 56] {
+pub fn pack_read_write_params(storage: u32, parttype: u32, address: u64, size: u64) -> [u8; 56] {
     let mut params = [0u8; 56];
     params[0..4].copy_from_slice(&storage.to_le_bytes());
     params[4..8].copy_from_slice(&parttype.to_le_bytes());
@@ -218,7 +213,12 @@ pub fn xflash_error_description(status: u32) -> String {
         6 => "brom",
         7 => "da",
         8 => "preloader",
-        other => return format!("{severity} (domain 0x{other:02x}, code 0x{:04x})", status & 0xffff),
+        other => {
+            return format!(
+                "{severity} (domain 0x{other:02x}, code 0x{:04x})",
+                status & 0xffff
+            )
+        }
     };
     let code = status & 0xffff;
     if status == 0xc0070004 {
@@ -438,9 +438,7 @@ impl XFlashSession {
         timeout: Duration,
     ) -> Result<(u32, Vec<u8>), ChannelError> {
         for _ in 0..100 {
-            let header = self
-                .channel
-                .read_exact_timeout(XF_HEADER_SIZE, timeout)?;
+            let header = self.channel.read_exact_timeout(XF_HEADER_SIZE, timeout)?;
             let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
             if magic != XF_MAGIC {
                 return Err(ChannelError::Protocol(format!(
@@ -537,7 +535,9 @@ impl XFlashSession {
             }
             if code == XF_PROGRESS_DONE {
                 if payload.len() >= 8 {
-                    return Ok(u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]));
+                    return Ok(u32::from_le_bytes([
+                        payload[4], payload[5], payload[6], payload[7],
+                    ]));
                 }
                 return Ok(0);
             }
@@ -935,10 +935,7 @@ impl XFlashSession {
         self.read_ext_status()?;
         self.send_packet(XF_TYPE_PROTOCOL_FLOW, &XF_DOWNLOAD.to_le_bytes())?;
         self.send_packet(XF_TYPE_PROTOCOL_FLOW, name.as_bytes())?;
-        self.send_packet(
-            XF_TYPE_PROTOCOL_FLOW,
-            &(data.len() as u64).to_le_bytes(),
-        )?;
+        self.send_packet(XF_TYPE_PROTOCOL_FLOW, &(data.len() as u64).to_le_bytes())?;
         self.ext_download(data)?;
         self.send_packet(XF_TYPE_PROTOCOL_FLOW, &XF_DEVICE_CTRL.to_le_bytes())?;
         self.send_packet(XF_TYPE_PROTOCOL_FLOW, &XF_END_DL_INFO.to_le_bytes())?;
@@ -1258,8 +1255,7 @@ impl XFlashSession {
             let (_, chunk) = self.read_packet_timeout(DA_PACKET_TIMEOUT)?;
             if chunk.len() == 4 {
                 // Paquete de status entre los datos.
-                let flag =
-                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let flag = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 if flag != 0 {
                     return Err(ChannelError::Protocol(format!(
                         "XFlash read failed mid-stream: 0x{flag:08x} ({})",
@@ -1482,9 +1478,7 @@ impl XFlashSession {
     /// (TODO).
     pub fn setup_da1(&mut self, emi: Option<&[u8]>) -> Result<(), ChannelError> {
         // Paso 1: sync 0xC0 de la DA1 y respuesta SyncSignal.
-        let sync = self
-            .channel
-            .read_exact_timeout(1, DA_SYNC_TIMEOUT)?;
+        let sync = self.channel.read_exact_timeout(1, DA_SYNC_TIMEOUT)?;
         if sync[0] != DA_SYNC_CHAR {
             return Err(ChannelError::Protocol(format!(
                 "XFlash DA1 sync mismatch: expected 0x{:02x}, got 0x{:02x}",

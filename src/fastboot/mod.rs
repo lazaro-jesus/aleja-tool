@@ -1,81 +1,62 @@
-// fastboot/ — Módulo Fastboot en Windows, con Rust y nusb 0.2.9.
-//
-// Repartido en tres ficheros (reorganización 2026-11-18, sin cambios
-// de comportamiento): protocol.rs (conexión y bucle de comandos),
-// commands.rs (getvar, flash, erase) y mod.rs (descubrimiento,
-// watcher y re-exports). Las rutas `crate::fastboot::...` siguen
-// funcionando sin cambios.
+//! Fastboot mediante `fastboot.exe` de platform-tools.
 
-mod commands;
-mod protocol;
+use std::path::PathBuf;
 
-pub use self::protocol::{FastbootConnection, FastbootInfo};
-
-use std::collections::HashMap;
-use std::sync::mpsc::Sender;
-use std::thread::{self, JoinHandle};
-
-use nusb::DeviceId;
-
+use crate::adb::cli;
 use crate::core::bulk_channel::ChannelError;
-use crate::core::usb_monitor::{
-    DeviceMode, UsbDevice, UsbEvent, list_devices, spawn_usb_watcher,
-};
 
-/// Dispositivos Fastboot conectados ahora mismo.
-pub fn find_fastboot_devices() -> Vec<UsbDevice> {
-    list_devices()
-        .into_iter()
-        .filter(|device| device.mode == DeviceMode::Fastboot)
-        .collect()
+/// Cliente Fastboot ligado a una serie, ejecutado por subprocess.
+pub struct FastbootCli {
+    executable: PathBuf,
+    serial: String,
 }
 
-/// Evento del watcher Fastboot: solo dispositivos Fastboot.
-#[derive(Debug, Clone)]
-pub enum FastbootEvent {
-    Connected(UsbDevice),
-    Disconnected(DeviceId),
-}
-
-/// Lanza el watcher Fastboot en su propio hilo.
-/// Reutiliza spawn_usb_watcher y solo reenvía Fastboot; para las
-/// desconexiones recuerda qué ids eran Fastboot.
-pub fn spawn_fastboot_watcher(tx: Sender<FastbootEvent>) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let (internal_tx, internal_rx) = std::sync::mpsc::channel();
-        let _watcher = spawn_usb_watcher(internal_tx);
-        let mut fastboot_ids: HashMap<DeviceId, ()> = HashMap::new();
-        for event in internal_rx {
-            match event {
-                UsbEvent::Connected(device) => {
-                    if device.is_fastboot() {
-                        fastboot_ids.insert(device.id, ());
-                        if tx.send(FastbootEvent::Connected(device)).is_err() {
-                            break;
-                        }
-                    }
+impl FastbootCli {
+    /// Localiza el binario externo y valida que el serial esté conectado.
+    pub fn connect(serial: &str) -> Result<Self, ChannelError> {
+        let executable = cli::find_fastboot().ok_or_else(|| {
+            ChannelError::NotFound("no hay fastboot.exe embebido ni instalado".to_string())
+        })?;
+        let devices = cli::fastboot_devices(&executable)?;
+        let serial = if serial.is_empty() {
+            match devices.as_slice() {
+                [only] => only.as_str(),
+                [] => {
+                    return Err(ChannelError::NotFound(
+                        "fastboot devices no lista equipos".to_string(),
+                    ));
                 }
-                UsbEvent::Disconnected(id) => {
-                    if fastboot_ids.remove(&id).is_some() {
-                        if tx.send(FastbootEvent::Disconnected(id)).is_err() {
-                            break;
-                        }
-                    }
+                _ => {
+                    return Err(ChannelError::Protocol(
+                        "Fastboot serial is missing and multiple devices are connected".to_string(),
+                    ));
                 }
             }
-        }
-    })
-}
-
-/// Prueba un dispositivo Fastboot del evento: getvar de identificación.
-/// Devuelve una línea lista para imprimir.
-pub fn probe_fastboot_device(device: &UsbDevice) -> Result<String, ChannelError> {
-    if !device.is_fastboot() {
-        return Err(ChannelError::WrongMode(format!(
-            "expected Fastboot, got {}",
-            device.mode
-        )));
+        } else if devices.iter().any(|connected| connected == serial) {
+            serial
+        } else {
+            return Err(ChannelError::NotFound(format!(
+                "fastboot devices no lista el equipo {serial}"
+            )));
+        };
+        Ok(Self {
+            executable,
+            serial: serial.to_string(),
+        })
     }
-    let mut connection = FastbootConnection::open_by_id(device.id)?;
-    Ok(connection.probe().display())
+
+    /// Lee una variable Fastboot.
+    pub fn get_var(&mut self, name: &str) -> Result<String, ChannelError> {
+        cli::fastboot_getvar(&self.executable, &self.serial, name)
+    }
+
+    /// Ejecuta la consulta Xiaomi ya expuesta `oem device-info`.
+    pub fn oem_device_info(&mut self) -> Result<Vec<String>, ChannelError> {
+        cli::fastboot_oem_device_info(&self.executable, &self.serial)
+    }
+
+    /// Ejecuta la orden Xiaomi ya expuesta `oem edl`.
+    pub fn enter_edl(&mut self) -> Result<(), ChannelError> {
+        cli::fastboot_oem_edl(&self.executable, &self.serial)
+    }
 }

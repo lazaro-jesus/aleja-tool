@@ -11,17 +11,8 @@ path = "src/main.rs"
 [dependencies]
 nusb = "0.2.9"
 futures-lite = "2.6.1"
-# RSA para la autenticación ADB. rsa 0.10.0 es la última estable
-# (2026-11-08) y exige Rust 1.87+. pkcs1v15 es opt-in porque es un
-# esquema legacy, pero ADB lo exige para firmar el token AUTH.
-rsa = { version = "0.10.0", features = ["pkcs1v15", "sha1"] }
-# SHA-1 solo para la firma del token AUTH de ADB (el protocolo lo
-# exige); no se usa para nada más.
-sha1 = "0.11.0"
-# SHA-256 para el hash de seccfg (mtk/da/seccfg.rs): el hash
-# guardado es SHA-256 de la cabecera V4 (algoritmo Sha) o ese mismo
-# hash cifrado (algoritmo SW). 0.11.1 ya estaba en Cargo.lock como
-# dependencia transitiva de rsa, así que el lock no cambia.
+# SHA-256 para el hash de seccfg y para verificar la copia caché
+# de platform-tools embebida.
 sha2 = "0.11"
 # AES para el algoritmo SW de seccfg (mtk/da/seccfg.rs): el
 # hash SHA-256 cifrado con AES-256-CBC y clave fija de software
@@ -32,12 +23,6 @@ sha2 = "0.11"
 # NO está en Cargo.lock todavía; la primera compilación lo resuelve
 # y actualiza el lock automáticamente (cargo lo hace solo).
 aes = "0.9"
-base64 = "0.23.1"
-num-bigint = "0.5.1"
-# El RNG del sistema ya no se llama OsRng: rand_core 0.10 lo quitó
-# de la raíz y rand 0.10 lo reexporta como SysRng (desde getrandom).
-# 0.10 acompaña a rand_core 0.10, que ya usa rsa.
-rand = "0.10"
 # Puerto serie (COM) para el exploit FRP de Samsung por comandos AT
 # (samsung/frp/mod.rs). 4.10.1 es la última estable (2026-09-08, crates.io);
 # 4.10.0 está yanked. Sin default-features: libudev es solo de Linux
@@ -87,9 +72,8 @@ eframe = { version = "0.37.0", default-features = false, features = ["glow", "de
 # activo), winapi está abandonado desde 2022; además las
 # features granulares compilan solo las APIs pedidas.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
 
-# La generación de la clave RSA de 2048 bits es mucho más rápida en
-# release; en debug puede tardar varios segundos la primera vez.
+# La optimización también acelera el procesamiento de protocolos en debug.
 [profile.dev]
 opt-level = 3

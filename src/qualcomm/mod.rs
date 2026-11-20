@@ -70,8 +70,7 @@ pub const FIREHOSE_GREETING_MAGIC: [u8; 4] = [b'<', b'?', b'x', b'm'];
 /// conocido, o por el modo Edl que ya detecta core/usb_monitor.rs).
 pub fn is_edl_device(device: &UsbDevice) -> bool {
     device.vendor_id == EDL_VENDOR_ID
-        && (device.mode == DeviceMode::Edl
-            || KNOWN_EDL_PRODUCT_IDS.contains(&device.product_id))
+        && (device.mode == DeviceMode::Edl || KNOWN_EDL_PRODUCT_IDS.contains(&device.product_id))
 }
 
 /// Busca el DeviceInfo del primer equipo EDL conectado.

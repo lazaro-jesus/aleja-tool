@@ -89,7 +89,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
 use crate::samsung::frp::{
-    MANUAL_FRP_OPEN_SETTINGS_COMMAND, ManualFrpReport, run_manual_frp_bypass,
+    run_manual_frp_bypass, ManualFrpReport, MANUAL_FRP_OPEN_SETTINGS_COMMAND,
 };
 
 /// Nivel de API de Android 14.
@@ -107,8 +107,7 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 /// Sintaxis `am start -n <componente> -a VIEW -d <url>`
 /// verificada en varias fuentes públicas (repeato.app,
 /// copyprogramming.com y guías de deep links de Android).
-pub const CHROME_MAIN_ACTIVITY: &str =
-    "com.android.chrome/com.google.android.apps.chrome.Main";
+pub const CHROME_MAIN_ACTIVITY: &str = "com.android.chrome/com.google.android.apps.chrome.Main";
 /// Acción VIEW de Android, para abrir una URL en el navegador.
 pub const INTENT_ACTION_VIEW: &str = "android.intent.action.VIEW";
 
@@ -221,7 +220,12 @@ impl Frp14Step {
     /// Texto completo del paso: título, instrucciones y, si la
     /// hay, la incertidumbre marcada como tal.
     pub fn display(&self) -> String {
-        let mut out = format!("{} ({})\n{}", self.title, self.kind.label(), self.instructions);
+        let mut out = format!(
+            "{} ({})\n{}",
+            self.title,
+            self.kind.label(),
+            self.instructions
+        );
         if let Some(uncertainty) = self.uncertainty {
             out.push_str(&format!("\nSin verificar: {uncertainty}"));
         }
@@ -546,9 +550,7 @@ impl Frp14Version {
 /// con `getprop` (mismo patrón que `read_adb_info` en
 /// device_info.rs). Solo lectura. Una propiedad vacía no es un
 /// error: queda vacía/None y el llamador decide.
-pub fn probe_android_version<S: AdbShell>(
-    shell: &mut S,
-) -> Result<Frp14Version, ChannelError> {
+pub fn probe_android_version<S: AdbShell>(shell: &mut S) -> Result<Frp14Version, ChannelError> {
     let release = shell.shell("getprop ro.build.version.release")?;
     let sdk_text = shell.shell("getprop ro.build.version.sdk")?;
     let security_patch = shell.shell("getprop ro.build.version.security_patch")?;
@@ -604,19 +606,13 @@ pub const SETUP_FLAG_COMMANDS: &[(&str, &str)] = &[
 /// no puede ir en el mismo informe. Un "0" o "null" significa
 /// que el ajuste no quedó aplicado aunque el comando se
 /// entregara (la shell v1 no da código de salida).
-pub fn verify_setup_flags<S: AdbShell>(
-    shell: &mut S,
-) -> Result<Vec<Frp14FlagCheck>, ChannelError> {
+pub fn verify_setup_flags<S: AdbShell>(shell: &mut S) -> Result<Vec<Frp14FlagCheck>, ChannelError> {
     let mut checks = Vec::with_capacity(SETUP_FLAG_COMMANDS.len());
     for (name, command) in SETUP_FLAG_COMMANDS {
         let value = shell.shell(command)?;
         let value = value.trim().to_string();
         let ok = value == "1";
-        checks.push(Frp14FlagCheck {
-            name,
-            value,
-            ok,
-        });
+        checks.push(Frp14FlagCheck { name, value, ok });
     }
     Ok(checks)
 }
@@ -658,8 +654,7 @@ impl Frp14AdbReport {
     /// Resumen legible: versión, pasos de settings y el
     /// recordatorio de verificar tras reconectar.
     pub fn display(&self) -> String {
-        let mut lines: Vec<String> =
-            vec![format!("device: {}", self.version.display())];
+        let mut lines: Vec<String> = vec![format!("device: {}", self.version.display())];
         if let Some(warning) = self.version_warning() {
             lines.push(format!("warning: {warning}"));
         }
@@ -688,9 +683,7 @@ impl Frp14AdbReport {
 ///    reconectar, no este informe.
 ///
 /// No escribe en flash: solo comandos `settings` y `am start`.
-pub fn run_frp14_adb_bypass<S: AdbShell>(
-    shell: &mut S,
-) -> Result<Frp14AdbReport, ChannelError> {
+pub fn run_frp14_adb_bypass<S: AdbShell>(shell: &mut S) -> Result<Frp14AdbReport, ChannelError> {
     let version = probe_android_version(shell)?;
     let manual = run_manual_frp_bypass(shell)?;
     Ok(Frp14AdbReport { version, manual })
@@ -715,10 +708,7 @@ pub fn open_settings<S: AdbShell>(shell: &mut S) -> Result<String, ChannelError>
 /// no hay canal por el que mandar el comando. El camino
 /// habitual a Chrome durante el bloqueo es el manual (paso 4
 /// de la guía).
-pub fn open_chrome_url<S: AdbShell>(
-    shell: &mut S,
-    url: &str,
-) -> Result<String, ChannelError> {
+pub fn open_chrome_url<S: AdbShell>(shell: &mut S, url: &str) -> Result<String, ChannelError> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(ChannelError::Protocol(format!(
             "refusing to open non-http(s) URL in Chrome: {url}"
@@ -735,9 +725,7 @@ pub fn open_chrome_url<S: AdbShell>(
             "refusing URL with spaces or shell metacharacters".to_string(),
         ));
     }
-    let command = format!(
-        "am start -n {CHROME_MAIN_ACTIVITY} -a {INTENT_ACTION_VIEW} -d {url}"
-    );
+    let command = format!("am start -n {CHROME_MAIN_ACTIVITY} -a {INTENT_ACTION_VIEW} -d {url}");
     shell.shell(&command)
 }
 

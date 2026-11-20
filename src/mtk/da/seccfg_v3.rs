@@ -146,15 +146,15 @@
 
 use std::fmt;
 
-use crate::core::bulk_channel::ChannelError;
-use crate::core::gpt::{GptTable, resolve_partition};
 use super::legacy::DaSession;
 use super::seccfg::{
-    SeccfgAlgo, SeccfgError, SeccfgLockState, SECCFG_PARTITION_NAME, aes256_cbc_decrypt_sw,
-    aes256_cbc_encrypt_sw,
+    aes256_cbc_decrypt_sw, aes256_cbc_encrypt_sw, SeccfgAlgo, SeccfgError, SeccfgLockState,
+    SECCFG_PARTITION_NAME,
 };
 use super::sej::{Sej, SejError, SejVariant};
 use super::sej_ext::{SejAesTransport, SejExtError};
+use crate::core::bulk_channel::ChannelError;
+use crate::core::gpt::{resolve_partition, GptTable};
 
 /// Tamaño de la estructura SecCfg V3 (0x1860 bytes).
 pub const SECCFG_V3_SIZE: usize = 0x1860;
@@ -691,16 +691,16 @@ fn parse_v3_header(data: &[u8]) -> Result<u32, SeccfgV3Error> {
     if !data.starts_with(SECCFG_V3_INFO_HEADER) {
         return Err(SeccfgV3Error::BadHeader);
     }
-    let magic = read_u32_le(data, SECCFG_V3_MAGIC_OFFSET)
-        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
-    let version = read_u32_le(data, SECCFG_V3_VERSION_OFFSET)
-        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
-    let size = read_u32_le(data, SECCFG_V3_SIZE_OFFSET)
-        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
-    let enc_len = read_u32_le(data, SECCFG_V3_ENC_LEN_OFFSET)
-        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
-    let endflag = read_u32_le(data, SECCFG_V3_END_FLAG_OFFSET)
-        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
+    let magic =
+        read_u32_le(data, SECCFG_V3_MAGIC_OFFSET).ok_or(SeccfgV3Error::TooShort(data.len()))?;
+    let version =
+        read_u32_le(data, SECCFG_V3_VERSION_OFFSET).ok_or(SeccfgV3Error::TooShort(data.len()))?;
+    let size =
+        read_u32_le(data, SECCFG_V3_SIZE_OFFSET).ok_or(SeccfgV3Error::TooShort(data.len()))?;
+    let enc_len =
+        read_u32_le(data, SECCFG_V3_ENC_LEN_OFFSET).ok_or(SeccfgV3Error::TooShort(data.len()))?;
+    let endflag =
+        read_u32_le(data, SECCFG_V3_END_FLAG_OFFSET).ok_or(SeccfgV3Error::TooShort(data.len()))?;
     if magic != SECCFG_V3_MAGIC || endflag != SECCFG_V3_END_MAGIC {
         return Err(SeccfgV3Error::BadMagic {
             start: magic,
@@ -1266,7 +1266,9 @@ fn write_seccfg_v3_bytes(
     }
     let address = u32::try_from(location.address)
         .map_err(|_| SeccfgV3Error::AddressOutOfRange(location.address))?;
-    session.write_flash(address, data).map_err(SeccfgV3Error::from)
+    session
+        .write_flash(address, data)
+        .map_err(SeccfgV3Error::from)
 }
 
 /// Resultado de `write_seccfg_v3`.
@@ -1383,8 +1385,7 @@ pub fn write_seccfg_v3(
     let back = match read_seccfg_v3(session, table, explicit_address) {
         Ok(back) => back,
         Err(error) => {
-            let restore =
-                write_seccfg_v3_bytes(session, table, &location, &current.raw);
+            let restore = write_seccfg_v3_bytes(session, table, &location, &current.raw);
             return Err(match restore {
                 Ok(()) => SeccfgV3Error::ReadbackMismatch(format!(
                     "readback after write could not be verified ({error}); original bytes restored",
@@ -1400,8 +1401,7 @@ pub fn write_seccfg_v3(
     if back.raw.as_slice() != new_bytes.as_slice() {
         // Restaurar los bytes originales antes de dar el error:
         // dejar un seccfg a medias es peor que fallar.
-        let restore =
-            write_seccfg_v3_bytes(session, table, &location, &current.raw);
+        let restore = write_seccfg_v3_bytes(session, table, &location, &current.raw);
         return Err(match restore {
             Ok(()) => SeccfgV3Error::ReadbackMismatch(format!(
                 "readback of {} bytes at 0x{:x} differs from written data; original bytes restored",
@@ -1447,8 +1447,7 @@ mod tests {
             .copy_from_slice(&status.to_le_bytes());
         inner[SECCFG_V3_INNER_ATTR_OFFSET..SECCFG_V3_INNER_ATTR_OFFSET + 4]
             .copy_from_slice(&attr.to_le_bytes());
-        inner[SECCFG_V3_VERIFY_ALT_OFFSET..SECCFG_V3_VERIFY_ALT_OFFSET + 4]
-            .copy_from_slice(at850);
+        inner[SECCFG_V3_VERIFY_ALT_OFFSET..SECCFG_V3_VERIFY_ALT_OFFSET + 4].copy_from_slice(at850);
         aes256_cbc_encrypt_sw(&mut inner).ok()?;
         Some(inner)
     }
@@ -1456,12 +1455,8 @@ mod tests {
     /// Seccfg V3 sintético válido con el algoritmo SW, attr y
     /// enc_len dados (0x1A00 bytes: estructura + relleno).
     fn synthetic_sw_seccfg_v3(attr: u32, enc_len: u32) -> Option<Vec<u8>> {
-        let inner = synthetic_sw_seccfg_v3_inner(
-            b"IIII",
-            b"XXXX",
-            SECCFG_V3_STATUS_COMPLETE,
-            attr,
-        )?;
+        let inner =
+            synthetic_sw_seccfg_v3_inner(b"IIII", b"XXXX", SECCFG_V3_STATUS_COMPLETE, attr)?;
         let mut data = vec![0u8; SECCFG_V3_PADDED_LEN];
         data[..16].copy_from_slice(SECCFG_V3_INFO_HEADER);
         data[SECCFG_V3_MAGIC_OFFSET..SECCFG_V3_MAGIC_OFFSET + 4]
@@ -1490,18 +1485,12 @@ mod tests {
 
     #[test]
     fn parse_accepts_sw_locked_and_unlocked() {
-        let locked = synthetic_sw_seccfg_v3(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let locked = synthetic_sw_seccfg_v3(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         assert!(locked.is_some(), "synthetic SW V3 seccfg must build");
         let parsed = locked.as_ref().and_then(|data| parse_seccfg_v3(data).ok());
         assert!(parsed.is_some(), "synthetic SW V3 seccfg must parse");
         assert_eq!(parsed.as_ref().map(|s| s.algo), Some(SeccfgAlgo::Sw));
-        assert_eq!(
-            parsed.as_ref().map(|s| s.attr),
-            Some(SeccfgV3Attr::Default)
-        );
+        assert_eq!(parsed.as_ref().map(|s| s.attr), Some(SeccfgV3Attr::Default));
         assert_eq!(
             parsed.as_ref().map(|s| s.status),
             Some(SeccfgV3Status::Complete)
@@ -1510,74 +1499,61 @@ mod tests {
             parsed.as_ref().map(|s| s.enc_len),
             Some(SECCFG_V3_ENC_LEN_LOCKED)
         );
-        assert_eq!(
-            parsed.as_ref().map(|s| s.attr.is_locked()),
-            Some(true)
-        );
+        assert_eq!(parsed.as_ref().map(|s| s.attr.is_locked()), Some(true));
         assert_eq!(
             parsed.as_ref().map(|s| s.matches(SeccfgLockState::Locked)),
             Some(true)
         );
         assert_eq!(
-            parsed.as_ref().map(|s| s.matches(SeccfgLockState::Unlocked)),
+            parsed
+                .as_ref()
+                .map(|s| s.matches(SeccfgLockState::Unlocked)),
             Some(false)
         );
-        let unlocked = synthetic_sw_seccfg_v3(
-            SECCFG_V3_ATTR_UNLOCK,
-            SECCFG_V3_ENC_LEN_UNLOCKED,
-        );
+        let unlocked = synthetic_sw_seccfg_v3(SECCFG_V3_ATTR_UNLOCK, SECCFG_V3_ENC_LEN_UNLOCKED);
         assert!(unlocked.is_some(), "synthetic SW V3 seccfg must build");
         let parsed = unlocked
             .as_ref()
             .and_then(|data| parse_seccfg_v3(data).ok());
-        assert_eq!(
-            parsed.as_ref().map(|s| s.attr),
-            Some(SeccfgV3Attr::Unlock)
-        );
+        assert_eq!(parsed.as_ref().map(|s| s.attr), Some(SeccfgV3Attr::Unlock));
         assert_eq!(
             parsed.as_ref().map(|s| s.enc_len),
             Some(SECCFG_V3_ENC_LEN_UNLOCKED)
         );
         assert_eq!(
-            parsed.as_ref().map(|s| s.matches(SeccfgLockState::Unlocked)),
+            parsed
+                .as_ref()
+                .map(|s| s.matches(SeccfgLockState::Unlocked)),
             Some(true)
         );
     }
 
     #[test]
     fn parse_rejects_bad_header_version_size() {
-        let mut bad_header = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut bad_header =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         bad_header[0] = b'X';
         assert!(matches!(
             parse_seccfg_v3(&bad_header),
             Err(SeccfgV3Error::BadHeader)
         ));
-        let mut bad_version = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut bad_version =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         bad_version[SECCFG_V3_VERSION_OFFSET] = 4;
         assert!(matches!(
             parse_seccfg_v3(&bad_version),
             Err(SeccfgV3Error::UnsupportedVersion(4))
         ));
-        let mut bad_size = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut bad_size =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         bad_size[SECCFG_V3_SIZE_OFFSET] = 0x61;
         bad_size[SECCFG_V3_SIZE_OFFSET + 1] = 0x18;
         assert!(matches!(
             parse_seccfg_v3(&bad_size),
             Err(SeccfgV3Error::BadSize(0x1861))
         ));
-        let mut bad_magic = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut bad_magic =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         bad_magic[SECCFG_V3_END_FLAG_OFFSET] ^= 0xFF;
         assert!(matches!(
             parse_seccfg_v3(&bad_magic),
@@ -1594,27 +1570,19 @@ mod tests {
         // Un byte cambiado en el primer bloque cifrado: el
         // interior descifrado no verifica con SW (y no hay
         // sesión para probar HW).
-        let mut corrupted = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut corrupted =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         corrupted[SECCFG_V3_DATA_OFFSET] ^= 0xFF;
         assert!(matches!(
             parse_seccfg_v3(&corrupted),
             Err(SeccfgV3Error::InnerUnverified)
         ));
         // Status fuera de {CCCC, IIII}.
-        let inner = synthetic_sw_seccfg_v3_inner(
-            b"IIII",
-            b"XXXX",
-            0x12345678,
-            SECCFG_V3_ATTR_DEFAULT,
-        );
+        let inner =
+            synthetic_sw_seccfg_v3_inner(b"IIII", b"XXXX", 0x12345678, SECCFG_V3_ATTR_DEFAULT);
         assert!(inner.is_some(), "synthetic inner must build");
-        let mut data = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut data =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         if let Some(inner) = inner {
             data[SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN]
                 .copy_from_slice(&inner);
@@ -1624,17 +1592,11 @@ mod tests {
             Err(SeccfgV3Error::BadStatus(0x12345678))
         ));
         // Attr desconocido.
-        let inner = synthetic_sw_seccfg_v3_inner(
-            b"IIII",
-            b"XXXX",
-            SECCFG_V3_STATUS_COMPLETE,
-            0x9999,
-        );
+        let inner =
+            synthetic_sw_seccfg_v3_inner(b"IIII", b"XXXX", SECCFG_V3_STATUS_COMPLETE, 0x9999);
         assert!(inner.is_some(), "synthetic inner must build");
-        let mut data = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut data =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         if let Some(inner) = inner {
             data[SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN]
                 .copy_from_slice(&inner);
@@ -1657,10 +1619,8 @@ mod tests {
             SECCFG_V3_ATTR_DEFAULT,
         );
         assert!(inner.is_some(), "synthetic inner must build");
-        let mut data = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let mut data =
+            synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         if let Some(inner) = inner {
             data[SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN]
                 .copy_from_slice(&inner);
@@ -1691,11 +1651,8 @@ mod tests {
 
     #[test]
     fn build_lock_unlock_roundtrips() {
-        let current = synthetic_sw_seccfg_v3(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        )
-        .and_then(|data| parse_seccfg_v3(&data).ok());
+        let current = synthetic_sw_seccfg_v3(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED)
+            .and_then(|data| parse_seccfg_v3(&data).ok());
         assert!(current.is_some(), "synthetic SW V3 seccfg must parse");
         // Desbloquear: cambia attr y enc_len, el resto se
         // conserva (status, siu_status, cabecera salvo enc_len).
@@ -1703,7 +1660,10 @@ mod tests {
             .as_ref()
             .and_then(|c| build_seccfg_v3_bytes(c, SeccfgLockState::Unlocked).ok());
         assert!(unlocked.is_some(), "unlock must build");
-        assert_eq!(unlocked.as_ref().map(|b| b.len()), Some(SECCFG_V3_PADDED_LEN));
+        assert_eq!(
+            unlocked.as_ref().map(|b| b.len()),
+            Some(SECCFG_V3_PADDED_LEN)
+        );
         assert_ne!(unlocked, current.as_ref().map(|c| c.raw.clone()));
         // Relleno con ceros tras la estructura.
         assert_eq!(
@@ -1746,22 +1706,16 @@ mod tests {
 
     #[test]
     fn build_same_state_is_noop() {
-        let current = synthetic_sw_seccfg_v3(
-            SECCFG_V3_ATTR_UNLOCK,
-            SECCFG_V3_ENC_LEN_UNLOCKED,
-        )
-        .and_then(|data| parse_seccfg_v3(&data).ok());
+        let current = synthetic_sw_seccfg_v3(SECCFG_V3_ATTR_UNLOCK, SECCFG_V3_ENC_LEN_UNLOCKED)
+            .and_then(|data| parse_seccfg_v3(&data).ok());
         assert!(current.is_some(), "synthetic SW V3 seccfg must parse");
         // Desbloquear un equipo ya desbloqueado: bytes idénticos.
         let same = current
             .as_ref()
             .and_then(|c| build_seccfg_v3_bytes(c, SeccfgLockState::Unlocked).ok());
         assert_eq!(same, current.as_ref().map(|c| c.raw.clone()));
-        let current = synthetic_sw_seccfg_v3(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        )
-        .and_then(|data| parse_seccfg_v3(&data).ok());
+        let current = synthetic_sw_seccfg_v3(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED)
+            .and_then(|data| parse_seccfg_v3(&data).ok());
         assert!(current.is_some(), "synthetic SW V3 seccfg must parse");
         // Bloquear un equipo ya bloqueado (attr DEFAULT): igual.
         let same = current
@@ -1769,11 +1723,8 @@ mod tests {
             .and_then(|c| build_seccfg_v3_bytes(c, SeccfgLockState::Locked).ok());
         assert_eq!(same, current.as_ref().map(|c| c.raw.clone()));
         // Attr LOCK también cuenta como ya bloqueado.
-        let current = synthetic_sw_seccfg_v3(
-            SECCFG_V3_ATTR_LOCK,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        )
-        .and_then(|data| parse_seccfg_v3(&data).ok());
+        let current = synthetic_sw_seccfg_v3(SECCFG_V3_ATTR_LOCK, SECCFG_V3_ENC_LEN_LOCKED)
+            .and_then(|data| parse_seccfg_v3(&data).ok());
         assert!(current.is_some(), "synthetic SW V3 seccfg must parse");
         let same = current
             .as_ref()
@@ -1783,7 +1734,11 @@ mod tests {
 
     #[test]
     fn build_lock_from_verified_or_custom_is_invalid_transition() {
-        for attr in [SECCFG_V3_ATTR_VERIFIED, SECCFG_V3_ATTR_CUSTOM, SECCFG_V3_ATTR_MP_DEFAULT] {
+        for attr in [
+            SECCFG_V3_ATTR_VERIFIED,
+            SECCFG_V3_ATTR_CUSTOM,
+            SECCFG_V3_ATTR_MP_DEFAULT,
+        ] {
             let current = synthetic_sw_seccfg_v3(attr, SECCFG_V3_ENC_LEN_LOCKED)
                 .and_then(|data| parse_seccfg_v3(&data).ok());
             assert!(current.is_some(), "synthetic SW V3 seccfg must parse");
@@ -1816,11 +1771,8 @@ mod tests {
         // la sesión: el interior HW solo lo re-cifra el motor
         // del equipo. El camino puro devuelve SessionRequired,
         // no un interior inventado.
-        let mut current = synthetic_sw_seccfg_v3(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        )
-        .and_then(|data| parse_seccfg_v3(&data).ok());
+        let mut current = synthetic_sw_seccfg_v3(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED)
+            .and_then(|data| parse_seccfg_v3(&data).ok());
         assert!(current.is_some(), "synthetic SW V3 seccfg must parse");
         if let Some(seccfg) = current.as_mut() {
             seccfg.algo = SeccfgAlgo::HwV4;
@@ -1836,10 +1788,7 @@ mod tests {
 
     #[test]
     fn detect_seccfg_format_works() {
-        let v3 = synthetic_sw_seccfg_v3_or_fail(
-            SECCFG_V3_ATTR_DEFAULT,
-            SECCFG_V3_ENC_LEN_LOCKED,
-        );
+        let v3 = synthetic_sw_seccfg_v3_or_fail(SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED);
         assert_eq!(detect_seccfg_format(&v3), SecCfgFormat::V3);
         assert_eq!(detect_seccfg_format(b"AND_SECCFG_v"), SecCfgFormat::V3);
         let mut v4 = [0u8; 0x200];

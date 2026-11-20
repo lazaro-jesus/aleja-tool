@@ -26,7 +26,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info};
+use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::spreadtrum::{SpdSession, SpdStage};
 
@@ -265,13 +265,7 @@ fn upload_fdl_clicked(app: &mut GuiApp, first: bool) {
 /// Trabajo del job de subida de FDL (hilo de trabajo, nunca
 /// UI). Tras FDL1 el equipo se re-enumera y la sesión vuelve
 /// en FDL1; tras FDL2 no hay que reconectar.
-fn upload_fdl_job(
-    tx: &Sender<String>,
-    device: UsbDevice,
-    path: String,
-    address: u32,
-    first: bool,
-) {
+fn upload_fdl_job(tx: &Sender<String>, device: UsbDevice, path: String, address: u32, first: bool) {
     let data = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -326,31 +320,35 @@ pub fn show_spd_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
     {
         match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => {
-                app.spawn_job("Spreadtrum partitions", JobOutput::SpdPartitions, move |tx| {
-                    let Some(mut session) = connect_spd(&tx, &device) else {
-                        return;
-                    };
-                    if !require_fdl(&tx, &session) {
-                        return;
-                    }
-                    match session.partition_list() {
-                        Ok(partitions) => {
-                            send_line(
-                                &tx,
-                                &format!("Spreadtrum partitions ({}):", partitions.len()),
-                            );
-                            for part in &partitions {
+                app.spawn_job(
+                    "Spreadtrum partitions",
+                    JobOutput::SpdPartitions,
+                    move |tx| {
+                        let Some(mut session) = connect_spd(&tx, &device) else {
+                            return;
+                        };
+                        if !require_fdl(&tx, &session) {
+                            return;
+                        }
+                        match session.partition_list() {
+                            Ok(partitions) => {
                                 send_line(
                                     &tx,
-                                    &format!("  {} ({} bytes)", part.name, part.size),
+                                    &format!("Spreadtrum partitions ({}):", partitions.len()),
                                 );
+                                for part in &partitions {
+                                    send_line(
+                                        &tx,
+                                        &format!("  {} ({} bytes)", part.name, part.size),
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                send_line(&tx, &format!("Could not list partitions: {error}"))
                             }
                         }
-                        Err(error) => {
-                            send_line(&tx, &format!("Could not list partitions: {error}"))
-                        }
-                    }
-                });
+                    },
+                );
             }
             Err(message) => app.log_line(message),
         }
@@ -376,10 +374,7 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Save to file:");
     ui.text_edit_singleline(&mut app.spd_state.read_out_path);
     if !app.spd_state.read_error.is_empty() {
-        ui.colored_label(
-            egui::Color32::LIGHT_RED,
-            app.spd_state.read_error.clone(),
-        );
+        ui.colored_label(egui::Color32::LIGHT_RED, app.spd_state.read_error.clone());
     }
     let busy = app.is_busy();
     if ui
@@ -425,9 +420,8 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         };
         if length == 0 || u64::from(length) > MAX_SPD_READ_BYTES {
-            app.spd_state.read_error = format!(
-                "Length must be between 1 and {MAX_SPD_READ_BYTES} bytes."
-            );
+            app.spd_state.read_error =
+                format!("Length must be between 1 and {MAX_SPD_READ_BYTES} bytes.");
             return;
         }
         let out_path = app.spd_state.read_out_path.trim().to_string();
@@ -494,16 +488,10 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Size in bytes (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.erase_size);
     if !app.spd_state.erase_error.is_empty() {
-        ui.colored_label(
-            egui::Color32::LIGHT_RED,
-            app.spd_state.erase_error.clone(),
-        );
+        ui.colored_label(egui::Color32::LIGHT_RED, app.spd_state.erase_error.clone());
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Erase"))
-        .clicked()
-    {
+    if ui.add_enabled(!busy, egui::Button::new("Erase")).clicked() {
         app.spd_state.erase_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => device,
@@ -525,10 +513,8 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         let size = match parse_u32(app.spd_state.erase_size.trim()) {
             Some(size) => size,
             None => {
-                app.spd_state.erase_error = format!(
-                    "Size is not a number: {}",
-                    app.spd_state.erase_size.trim()
-                );
+                app.spd_state.erase_error =
+                    format!("Size is not a number: {}", app.spd_state.erase_size.trim());
                 return;
             }
         };

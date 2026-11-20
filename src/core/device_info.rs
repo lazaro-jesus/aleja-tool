@@ -53,7 +53,8 @@
 //! - Odin no tiene consulta de información del equipo: no hay
 //!   modelo, serie ni versión por protocolo; solo la versión del
 //!   protocolo negociada, el código de modelo (si el equipo lo da)
-//!   y el PIT. Por eso en modo Download la fuente principal de
+//!   y el PIT. La familia 0x66 se usa para escribir y este módulo
+//!   no implementa una lectura de contenido de particiones. Por eso en modo Download la fuente principal de
 //!   info es el módem AT (`read_samsung_download_info`): el
 //!   Odin solo enriquece si abre. Los campos que SamFw muestra
 //!   en Download y no tienen equivalente AT conocido (CSC, AP,
@@ -982,10 +983,27 @@ pub fn read_samsung_download_info(device: &UsbDevice) -> Result<DeviceInfo, Chan
     let (odin, odin_error) = match OdinSession::begin_by_id(device.id) {
         Ok(mut session) => {
             let info = read_odin_info(&mut session);
-            let _ = session.end_session();
-            match info {
-                Ok(info) => (Some(info), None),
-                Err(error) => (None, Some(error)),
+            let return_to_download = session.finish_to_download();
+            match (info, return_to_download) {
+                (Ok(mut info), Ok(())) => {
+                    info.extra.push((
+                        "return to Download Mode".to_string(),
+                        "reboot requested".to_string(),
+                    ));
+                    (Some(info), None)
+                }
+                (Ok(mut info), Err(error)) => {
+                    info.warnings
+                        .push(format!("return to Download Mode failed: {error}"));
+                    (Some(info), None)
+                }
+                (Err(error), Ok(())) => (None, Some(error)),
+                (Err(info_error), Err(reboot_error)) => (
+                    None,
+                    Some(ChannelError::Protocol(format!(
+                        "Odin info failed ({info_error}); return to Download Mode failed ({reboot_error})"
+                    ))),
+                ),
             }
         }
         Err(error) => (None, Some(error)),

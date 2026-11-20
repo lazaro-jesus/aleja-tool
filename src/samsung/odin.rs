@@ -6,6 +6,14 @@
 // host con lz4_flex) y modo dry-run (core::dry_run): en dry-run
 // flash()/flash_lz4()/send_pit()/erase_userdata() validan y
 // anotan sin USB.
+//
+// Alcance de lectura: hoy Odin implementa la descarga de tabla PIT
+// (0x65/0x01-0x03) y el respaldo local de ese archivo. No se debe
+// confundir el PIT con el contenido de las particiones: 0x66 es la
+// familia de transferencia que este modulo usa para escribir/flash;
+// no hay implementado aqui un comando 0x66 de lectura ni un backup
+// de contenido de particion. No agregar esa operacion sin un protocolo
+// verificado, limites de tamaño y pruebas solo de lectura.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -1662,6 +1670,13 @@ impl OdinSession {
         ended
     }
 
+    /// Termina la sesión y devuelve el equipo a Download Mode.
+    pub fn finish_to_download(&mut self) -> Result<(), ChannelError> {
+        let ended = self.end_session();
+        self.reboot_to_download()?;
+        ended
+    }
+
     /// Manda una caja de comando de 1024 bytes (id, subcomando,
     /// intData). Si zlp_after_commands está activo y 1024 es múltiplo
     /// del paquete, manda un paquete vacío detrás (best-effort).
@@ -1857,6 +1872,17 @@ mod tests {
     fn erase_userdata_subcommand_is_seven() {
         assert_eq!(ODIN_SESSION_ERASE_USERDATA, 0x07);
         assert_eq!(ODIN_CMD_SESSION, 0x64);
+    }
+
+    #[test]
+    fn finish_to_download_ends_session_and_requests_download_reboot() {
+        let (mut session, written) =
+            fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
+        session.finish_to_download().unwrap();
+
+        let bytes = written.borrow();
+        assert_eq!(written_box(&bytes, 2), (ODIN_CMD_CLOSE, 0x00));
+        assert_eq!(written_box(&bytes, 3), (ODIN_CMD_CLOSE, 0x02));
     }
 
     /// Caja de comando en `written` en el índice `n` (tras el

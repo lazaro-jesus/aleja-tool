@@ -18,7 +18,7 @@
 //   General:        dispositivos, información, vigilar
 //                   (la GUI añade Tested Devices)
 //   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info
-//   Samsung:        MTP, Odin PIT, Odin LZ4, Odin erase userdata,
+//   Samsung:        MTP, respaldo Odin PIT, Odin LZ4, Odin erase userdata,
 //                   FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar
@@ -104,7 +104,7 @@ impl Section {
             Section::AdbFastboot => &["ADB: reiniciar (reboot)", "ADB: leer información"],
             Section::Samsung => &[
                 "MTP: listar almacenamientos y raíz",
-                "Download/Odin: volcar el PIT",
+                "Download/Odin: respaldar archivo PIT",
                 "Download/Odin: flashear .lz4",
                 "Download/Odin: borrar datos de usuario",
                 "FRP",

@@ -173,7 +173,7 @@ fn run_section_action(
         (Section::AdbFastboot, 0) => adb_reboot(),
         (Section::AdbFastboot, 1) => adb_read_info(),
         (Section::Samsung, 0) => mtp_list_root(),
-        (Section::Samsung, 1) => odin_dump_pit(),
+        (Section::Samsung, 1) => odin_backup_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
         (Section::Samsung, 3) => odin_erase_userdata(dry_run),
         (Section::Samsung, 4) => crate::probe_samsung_frp(),
@@ -543,8 +543,8 @@ fn mtp_list_root() {
     let _ = session.close();
 }
 
-/// 7. Download/Odin: vuelca el PIT del equipo.
-fn odin_dump_pit() {
+/// 7. Download/Odin: descarga y respalda exclusivamente el archivo PIT.
+fn odin_backup_pit() {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -567,10 +567,18 @@ fn odin_dump_pit() {
                 Ok(path) => clog!("PIT backup saved: {}", path.display()),
                 Err(error) => clog!("PIT read, but backup failed: {error}"),
             }
+            match session.finish_to_download() {
+                Ok(()) => clog!("El equipo volvió a Download Mode."),
+                Err(error) => {
+                    clog!("No se pudo devolver el equipo a Download Mode: {error}")
+                }
+            }
         }
-        Err(error) => clog!("No se pudo volcar el PIT: {error}"),
+        Err(error) => {
+            clog!("No se pudo respaldar el archivo PIT: {error}");
+            let _ = session.end_session();
+        }
     }
-    let _ = session.end_session();
 }
 
 /// 7b. Download/Odin: flashea una partición desde un fichero
@@ -606,7 +614,7 @@ fn odin_flash_lz4(dry_run: bool) {
     let pit = match session.dump_pit() {
         Ok(pit) => pit,
         Err(error) => {
-            clog!("No se pudo volcar el PIT: {error}");
+            clog!("No se pudo respaldar el archivo PIT: {error}");
             let _ = session.end_session();
             return;
         }

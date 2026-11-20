@@ -1,7 +1,7 @@
 // Paneles Samsung de la GUI (egui): MTP y Download/Odin.
 //
 // Espejo de las funciones de consola de menu.rs (mtp_list_root,
-// odin_dump_pit, odin_flash_lz4): llaman a las MISMAS APIs de
+// odin_backup_pit, odin_flash_lz4): llaman a las MISMAS APIs de
 // samsung/ (MtpSession, OdinSession), pero todo el trabajo USB
 // que bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 // Los resultados del job llegan al log de GuiApp por el canal y
@@ -219,12 +219,13 @@ fn mtp_list_root_job(tx: &Sender<String>, device: UsbDevice) {
     let _ = session.close();
 }
 
-/// Download/Odin: vuelca el PIT del dispositivo seleccionado,
-/// como menu.rs::odin_dump_pit.
+/// Download/Odin: descarga y respalda exclusivamente el archivo PIT
+/// del dispositivo seleccionado, como menu.rs::odin_backup_pit.
 pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: dump PIT");
+    ui.heading("Download / Odin: backup PIT file");
     ui.label(selected_device_line(app));
-    ui.label("Reads the PIT and saves the original binary to a local backup file.");
+    ui.label("Reads only the PIT table and saves its original binary to a local backup file.");
+    ui.label("This does not read or back up the content of any partition.");
     ui.label("%LOCALAPPDATA%\\ALEJA Tool\\pit-backups");
     let busy = app.is_busy();
     if ui
@@ -233,7 +234,7 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
-                app.spawn_job("Odin dump PIT", JobOutput::OdinPit, move |tx| {
+                app.spawn_job("Odin PIT backup", JobOutput::OdinPit, move |tx| {
                     odin_dump_pit_job(&tx, device);
                 });
             }
@@ -243,9 +244,12 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_output(ui, &app.samsung_state.pit_output, app.is_busy());
 }
 
-/// Trabajo del job del PIT (hilo de trabajo, nunca UI).
+/// Trabajo del job de respaldo exclusivo del archivo PIT.
 fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
-    send_line(tx, &format!("Odin: dumping PIT of {}", device.display()));
+    send_line(
+        tx,
+        &format!("Odin: backing up PIT file of {}", device.display()),
+    );
     let mut session = match OdinSession::begin_by_id(device.id) {
         Ok(session) => session,
         Err(error) => {
@@ -268,10 +272,19 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
                 Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
                 Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
             }
+            match session.finish_to_download() {
+                Ok(()) => send_line(tx, "Device returned to Download Mode."),
+                Err(error) => send_line(
+                    tx,
+                    &format!("PIT read, but failed to return to Download Mode: {error}"),
+                ),
+            }
         }
-        Err(error) => send_line(tx, &format!("Could not dump PIT: {error}")),
+        Err(error) => {
+            send_line(tx, &format!("Could not back up PIT file: {error}"));
+            let _ = session.end_session();
+        }
     }
-    let _ = session.end_session();
 }
 
 /// Download/Odin: borra TODOS los datos de usuario del equipo
@@ -623,7 +636,7 @@ fn odin_flash_lz4_job(
     let pit = match session.dump_pit() {
         Ok(pit) => pit,
         Err(error) => {
-            send_line(tx, &format!("Could not dump PIT: {error}"));
+            send_line(tx, &format!("Could not back up PIT file: {error}"));
             let _ = session.end_session();
             return;
         }

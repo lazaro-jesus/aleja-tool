@@ -9,7 +9,7 @@
 //
 // Al arrancar lista lo conectado (VID/PID y modo) y abre el menú
 // interactivo de consola (menu.rs, con flechas y Enter): listar
-// equipos, información por modo, shell/reboot ADB, Fastboot getvar,
+// equipos, información por modo, shell/reboot ADB y Fastboot,
 // MTP, PIT, Sahara, Spreadtrum,
 // BROM y DA, FRP Samsung por AT, y el modo automático de
 // vigilancia. En Windows el binario es de subsistema GUI: doble

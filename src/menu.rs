@@ -172,7 +172,6 @@ fn run_section_action(
         (Section::General, 2) => crate::watch_mode(),
         (Section::AdbFastboot, 0) => adb_reboot(),
         (Section::AdbFastboot, 1) => adb_read_info(),
-        (Section::AdbFastboot, 2) => fastboot_getvar(),
         (Section::Samsung, 0) => mtp_list_root(),
         (Section::Samsung, 1) => odin_dump_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
@@ -508,47 +507,6 @@ fn adb_read_info() {
     }
 }
 
-/// Fastboot getvar: una variable que escribas, o las
-/// habituales si dejas la línea vacía.
-fn fastboot_getvar() {
-    let Some(device) = pick_device_by_mode(DeviceMode::Fastboot) else {
-        return;
-    };
-    let mut connection =
-        match FastbootCli::connect(device.serial_number.as_deref().unwrap_or_default()) {
-            Ok(connection) => connection,
-            Err(error) => {
-                clog!("No se pudo conectar por Fastboot: {error}");
-                return;
-            }
-        };
-    let name = ask("Variable (vacío para las habituales): ");
-    if name.is_empty() {
-        const COMMON_VARS: &[&str] = &[
-            "product",
-            "version",
-            "version-bootloader",
-            "version-baseband",
-            "serialno",
-            "secure",
-            "unlocked",
-            "battery-voltage",
-            "current-slot",
-        ];
-        for var in COMMON_VARS {
-            match connection.get_var(var) {
-                Ok(value) => clog!("  {var} = {value}"),
-                Err(error) => clog!("  {var}: {error}"),
-            }
-        }
-    } else {
-        match connection.get_var(&name) {
-            Ok(value) => clog!("  {name} = {value}"),
-            Err(error) => clog!("  {name}: {error}"),
-        }
-    }
-}
-
 /// MTP: información del equipo, almacenamientos y la raíz de
 /// cada uno (hasta 50 objetos por almacenamiento).
 fn mtp_list_root() {
@@ -603,7 +561,13 @@ fn odin_dump_pit() {
         session.transport_description()
     );
     match session.dump_pit() {
-        Ok(pit) => clog!("{}", pit.display()),
+        Ok(pit) => {
+            clog!("{}", pit.display());
+            match crate::samsung::odin::save_pit_backup(&pit) {
+                Ok(path) => clog!("PIT backup saved: {}", path.display()),
+                Err(error) => clog!("PIT read, but backup failed: {error}"),
+            }
+        }
         Err(error) => clog!("No se pudo volcar el PIT: {error}"),
     }
     let _ = session.end_session();

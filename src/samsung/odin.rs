@@ -7,9 +7,11 @@
 // flash()/flash_lz4()/send_pit()/erase_userdata() validan y
 // anotan sin USB.
 
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nusb::DeviceInfo;
 
@@ -143,6 +145,53 @@ impl PitData {
         }
         out
     }
+}
+
+/// Guarda los bytes originales de un PIT en la carpeta local de backups.
+pub fn save_pit_backup(pit: &PitData) -> Result<PathBuf, String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "LOCALAPPDATA is not available; cannot save PIT backup".to_string())?;
+    let directory = PathBuf::from(local_app_data)
+        .join("ALEJA Tool")
+        .join("pit-backups");
+    save_pit_backup_to(&directory, pit)
+}
+
+fn save_pit_backup_to(directory: &Path, pit: &PitData) -> Result<PathBuf, String> {
+    fs::create_dir_all(directory).map_err(|error| {
+        format!(
+            "cannot create PIT backup directory {}: {error}",
+            directory.display()
+        )
+    })?;
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("system clock is before UNIX epoch: {error}"))?;
+    let path = directory.join(format!(
+        "pit-{}-{}-{}.pit",
+        elapsed.as_secs(),
+        elapsed.subsec_nanos(),
+        std::process::id()
+    ));
+    let mut created = false;
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("cannot create PIT backup {}: {error}", path.display()))?;
+        created = true;
+        file.write_all(&pit.raw)
+            .map_err(|error| format!("cannot write PIT backup {}: {error}", path.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot flush PIT backup {}: {error}", path.display()))?;
+        Ok(path.clone())
+    })();
+    if result.is_err() && created {
+        let _ = fs::remove_file(&path);
+    }
+    result
 }
 
 /// Lee una cadena ASCII de longitud fija, hasta el primer NUL.
@@ -1723,6 +1772,22 @@ mod tests {
         entry[24..28].copy_from_slice(&block_count.to_le_bytes());
         entry[36..41].copy_from_slice(b"cache");
         pit
+    }
+
+    #[test]
+    fn pit_backup_preserves_the_original_bytes() {
+        let bytes = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 0, 8);
+        let pit = parse_pit(&bytes).unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("aleja-pit-backup-{}-{nonce}", std::process::id()));
+
+        let backup_path = save_pit_backup_to(&directory, &pit).unwrap();
+        assert_eq!(fs::read(&backup_path).unwrap(), bytes);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -6,7 +6,6 @@
 // que recibe (&mut GuiApp, &mut egui::Ui):
 //   panels_devices: DevicesState, show_devices, show_info
 //   panels_adb:     AdbState, show_adb_reboot, show_fastboot_reboot,
-//                   show_fastboot
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
 //                   show_odin_lz4, show_odin_erase_userdata
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
@@ -65,7 +64,6 @@ pub enum Panel {
     Info,
     AdbReboot,
     FastbootReboot,
-    Fastboot,
     Mtp,
     OdinPit,
     OdinLz4,
@@ -95,13 +93,12 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 30] = [
+    pub const ALL: [Panel; 29] = [
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
         Panel::AdbReboot,
         Panel::FastbootReboot,
-        Panel::Fastboot,
         Panel::Mtp,
         Panel::OdinPit,
         Panel::OdinLz4,
@@ -136,7 +133,7 @@ impl Panel {
     pub fn section(&self) -> Section {
         match self {
             Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbReboot | Panel::FastbootReboot | Panel::Fastboot => Section::AdbFastboot,
+            Panel::AdbReboot | Panel::FastbootReboot => Section::AdbFastboot,
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -166,7 +163,6 @@ impl Panel {
             Panel::Info => "Información del equipo",
             Panel::AdbReboot => "ADB: reboot e info",
             Panel::FastbootReboot => "Fastboot: reboot e info",
-            Panel::Fastboot => "Fastboot: getvar",
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
@@ -224,7 +220,6 @@ pub enum JobOutput {
     Info,
     AdbReboot,
     FastbootReboot,
-    Fastboot,
     Mtp,
     OdinPit,
     OdinLz4,
@@ -383,7 +378,6 @@ impl GuiApp {
             JobOutput::Info => &mut self.devices_state.info_output,
             JobOutput::AdbReboot => &mut self.adb_state.reboot_output,
             JobOutput::FastbootReboot => &mut self.adb_state.fastboot_reboot_output,
-            JobOutput::Fastboot => &mut self.adb_state.fastboot_output,
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinLz4 => &mut self.samsung_state.lz4_output,
@@ -471,7 +465,6 @@ impl GuiApp {
             Panel::Info => panels_devices::show_info(self, ui),
             Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
             Panel::FastbootReboot => panels_adb::show_fastboot_reboot(self, ui),
-            Panel::Fastboot => panels_adb::show_fastboot(self, ui),
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
@@ -759,7 +752,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 30);
+        assert_eq!(Panel::ALL.len(), 29);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -772,10 +765,10 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 4, ADB/Fastboot 3, Samsung 6, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3 = 30.
+        // General 4, ADB/Fastboot 2, Samsung 6, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3 = 29.
         assert_eq!(panels_in(Section::General).len(), 4);
-        assert_eq!(panels_in(Section::AdbFastboot).len(), 3);
+        assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
         assert_eq!(panels_in(Section::Samsung).len(), 6);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
@@ -784,10 +777,10 @@ mod tests {
     }
 
     #[test]
-    fn adb_fastboot_section_holds_all_three_panels() {
+    fn adb_fastboot_section_holds_both_panels() {
         assert_eq!(
             panels_in(Section::AdbFastboot),
-            vec![Panel::AdbReboot, Panel::FastbootReboot, Panel::Fastboot]
+            vec![Panel::AdbReboot, Panel::FastbootReboot]
         );
     }
 

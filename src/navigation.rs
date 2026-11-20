@@ -17,7 +17,7 @@
 // de la reorganización):
 //   General:        dispositivos, información, vigilar
 //                   (la GUI añade Tested Devices)
-//   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info/getvar
+//   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info
 //   Samsung:        MTP, Odin PIT, Odin LZ4, Odin erase userdata,
 //                   FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
@@ -101,11 +101,7 @@ impl Section {
                 "Información del equipo",
                 "Vigilar conexiones (modo automático)",
             ],
-            Section::AdbFastboot => &[
-                "ADB: reiniciar (reboot)",
-                "ADB: leer información",
-                "Fastboot: getvar",
-            ],
+            Section::AdbFastboot => &["ADB: reiniciar (reboot)", "ADB: leer información"],
             Section::Samsung => &[
                 "MTP: listar almacenamientos y raíz",
                 "Download/Odin: volcar el PIT",
@@ -151,14 +147,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_22() {
+    fn console_action_count_is_21() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 3 ADB/Fastboot + 6 Samsung + 1 EDL +
-        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 22.
-        assert_eq!(total, 22);
+        // 3 general + 2 ADB/Fastboot + 6 Samsung + 1 EDL +
+        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 21.
+        assert_eq!(total, 21);
     }
 
     #[test]
@@ -234,10 +230,9 @@ mod tests {
     #[test]
     fn adb_fastboot_section_combines_both_protocols() {
         let items = Section::AdbFastboot.console_items();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 2);
         assert!(items.iter().any(|item| item.contains("reboot")));
         assert!(items.iter().any(|item| item.contains("leer información")));
-        assert!(items.iter().any(|item| item.contains("Fastboot: getvar")));
         assert!(!items.iter().any(|item| item.contains("shell")));
         assert!(!items.iter().any(|item| item.contains("/sdcard")));
     }

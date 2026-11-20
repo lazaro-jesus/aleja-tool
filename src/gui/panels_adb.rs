@@ -1,7 +1,7 @@
 // panels_adb.rs — Paneles ADB / Fastboot para la GUI egui.
 //
 // Espejo de menu.rs (adb_reboot, adb_read_info,
-// fastboot_reboot, fastboot_getvar): llaman a las MISMAS APIs, pero todo el
+// fastboot_reboot): llaman a las MISMAS APIs, pero todo el
 // trabajo USB que bloquea va por GuiApp::spawn_job, nunca en
 // el hilo de UI. Los resultados del job llegan al log de
 // GuiApp por el canal y a la salida propia del panel (ver
@@ -27,27 +27,13 @@ use super::panels_devices::{selected_device_in_mode, selected_device_line, show_
 
 /// Estado propio de los paneles ADB/Fastboot (lo guarda GuiApp
 /// en `adb_state`).
+#[derive(Default)]
 pub struct AdbState {
-    /// Variable Fastboot a leer (vacío = las habituales).
-    pub fastboot_var: String,
-    /// Salida propia del último getvar.
-    pub fastboot_output: Vec<String>,
     /// Salida propia del último reboot o lectura de info por Fastboot.
     pub fastboot_reboot_output: Vec<String>,
     /// Salida propia del último reboot o lectura de info por
     /// ADB (panel ADB: reboot e info).
     pub reboot_output: Vec<String>,
-}
-
-impl Default for AdbState {
-    fn default() -> Self {
-        Self {
-            fastboot_var: String::new(),
-            fastboot_output: Vec::new(),
-            fastboot_reboot_output: Vec::new(),
-            reboot_output: Vec::new(),
-        }
-    }
 }
 
 /// Manda una línea al log (por el canal del job). Si el receptor
@@ -248,73 +234,4 @@ fn fastboot_reboot_job(tx: &Sender<String>, display: &str, serial: &str, mode: F
         ),
         Err(error) => send_line(tx, &format!("Fastboot reboot falló: {error}")),
     }
-}
-
-/// Variables habituales de Fastboot, las mismas que pide
-/// menu.rs::fastboot_getvar cuando se deja la línea vacía.
-const COMMON_VARS: &[&str] = &[
-    "product",
-    "version",
-    "version-bootloader",
-    "version-baseband",
-    "serialno",
-    "secure",
-    "unlocked",
-    "battery-voltage",
-    "current-slot",
-];
-
-/// Panel de Fastboot getvar: entrada de nombre de variable +
-/// botón Getvar. Ejecuta `fastboot.exe getvar` en un job; con el
-/// nombre vacío lee las habituales.
-pub fn show_fastboot(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Fastboot getvar");
-    ui.label(selected_device_line(app));
-    let device = match selected_device_in_mode(app, DeviceMode::Fastboot) {
-        Ok(device) => device,
-        Err(message) => {
-            ui.label(message);
-            show_output(ui, &app.adb_state.fastboot_output, app.is_busy());
-            return;
-        }
-    };
-    ui.horizontal(|ui| {
-        ui.label("Variable:");
-        ui.add(
-            egui::TextEdit::singleline(&mut app.adb_state.fastboot_var)
-                .hint_text("vacío = variables habituales")
-                .desired_width(f32::INFINITY),
-        );
-    });
-    let name = app.adb_state.fastboot_var.trim().to_string();
-    let busy = app.is_busy();
-    if ui.add_enabled(!busy, egui::Button::new("Getvar")).clicked() {
-        let serial = device.serial_number.clone().unwrap_or_default();
-        app.spawn_job("Fastboot getvar", JobOutput::Fastboot, move |tx| {
-            match FastbootCli::connect(&serial) {
-                Ok(mut connection) => {
-                    if name.is_empty() {
-                        for var in COMMON_VARS {
-                            match connection.get_var(var) {
-                                Ok(value) => send_line(&tx, &format!("  {var} = {value}")),
-                                Err(error) => send_line(&tx, &format!("  {var}: {error}")),
-                            }
-                        }
-                    } else {
-                        match connection.get_var(&name) {
-                            Ok(value) => send_line(&tx, &format!("  {name} = {value}")),
-                            Err(error) => send_line(&tx, &format!("  {name}: {error}")),
-                        }
-                    }
-                }
-                Err(error) => send_line(&tx, &format!("No se pudo conectar por Fastboot: {error}")),
-            }
-            // JOB_DONE lo manda el guarda de spawn_job al salir
-            // del hilo (también si el trabajo entra en pánico).
-        });
-    }
-    if app.is_busy() {
-        ui.label("Leyendo…");
-    }
-    show_output(ui, &app.adb_state.fastboot_output, app.is_busy());
 }

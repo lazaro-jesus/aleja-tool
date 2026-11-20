@@ -11,7 +11,7 @@
 //                      (barra superior, lateral, central,
 //                      registro).
 //   panels_devices.rs  (workers B/C) lista de equipos e info.
-//   panels_adb.rs      reboot e info por ADB y Fastboot; getvar.
+//   panels_adb.rs      reboot e info por ADB y Fastboot.
 //   panels_samsung.rs  (workers B/C) MTP y Download/Odin.
 //   panels_edl.rs      (este lote) EDL: Sahara y GPT
 //                      (open_firehose compartido).

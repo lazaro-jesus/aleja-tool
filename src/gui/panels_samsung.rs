@@ -224,7 +224,8 @@ fn mtp_list_root_job(tx: &Sender<String>, device: UsbDevice) {
 pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Download / Odin: dump PIT");
     ui.label(selected_device_line(app));
-    ui.label("Reads the partition table (PIT) of the device in Download Mode.");
+    ui.label("Reads the PIT and saves the original binary to a local backup file.");
+    ui.label("%LOCALAPPDATA%\\ALEJA Tool\\pit-backups");
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Dump PIT"))
@@ -261,7 +262,13 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
         ),
     );
     match session.dump_pit() {
-        Ok(pit) => send_block(tx, &pit.display()),
+        Ok(pit) => {
+            send_block(tx, &pit.display());
+            match crate::samsung::odin::save_pit_backup(&pit) {
+                Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
+                Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
+            }
+        }
         Err(error) => send_line(tx, &format!("Could not dump PIT: {error}")),
     }
     let _ = session.end_session();

@@ -222,7 +222,14 @@ impl BulkTransport {
 // métodos inherentes de BulkTransport directamente.
 
 /// Transporte por el que viajan los bytes del protocolo Odin.
-pub(crate) trait OdinTransport {
+/// Send a propósito: la sesión Odin guardada viaja entre el
+/// hilo del job de lectura del PIT y el del job de escritura
+/// (OdinSessionSlot, en odin.rs), así que el transporte tiene
+/// que poder cruzar hilos. Los dos transportes reales lo son
+/// (BulkTransport: nusb; SerialTransport: serialport, cuyo
+/// trait SerialPort ya exige Send); los falsos de los tests
+/// usan Arc<Mutex<...>> por lo mismo.
+pub(crate) trait OdinTransport: Send {
     /// Envía bytes. En serie el timeout no se puede imponer por
     /// operación con serialport: se documenta en cada
     /// implementación en vez de fingir que se aplica.
@@ -325,11 +332,13 @@ impl OdinTransport for BulkTransport {
 //   lo aplica el bucle con Instant (ver SERIAL_READ_TIMEOUT).
 
 /// Un stream serie: cualquier cosa que se pueda leer y escribir.
+/// Send a propósito, por lo mismo que OdinTransport: el
+/// transporte serie cruza hilos dentro de la sesión guardada.
 /// El blanket impl hace que los streams en memoria de los tests
 /// encajen; el puerto real va envuelto en PortStream (abajo).
-pub trait SerialStream: Read + Write {}
+pub trait SerialStream: Read + Write + Send {}
 
-impl<T: Read + Write> SerialStream for T {}
+impl<T: Read + Write + Send> SerialStream for T {}
 
 /// Envoltorio del puerto serie real: serialport::SerialPort ya
 /// es Read + Write, pero Box<dyn SerialPort> no se deja convertir
@@ -555,7 +564,7 @@ mod tests {
         read_data: Vec<u8>,
         read_pos: usize,
         chunk: usize,
-        written: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         timeout_reads: bool,
     }
 
@@ -565,7 +574,7 @@ mod tests {
                 read_data: data.to_vec(),
                 read_pos: 0,
                 chunk,
-                written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 timeout_reads: false,
             }
         }
@@ -575,13 +584,13 @@ mod tests {
                 read_data: Vec::new(),
                 read_pos: 0,
                 chunk: 64,
-                written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 timeout_reads: true,
             }
         }
 
-        fn written_handle(&self) -> std::rc::Rc<std::cell::RefCell<Vec<u8>>> {
-            std::rc::Rc::clone(&self.written)
+        fn written_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+            std::sync::Arc::clone(&self.written)
         }
     }
 
@@ -604,7 +613,10 @@ mod tests {
 
     impl Write for MemStream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.written.borrow_mut().extend_from_slice(buf);
+            self.written
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buf);
             Ok(buf.len())
         }
 
@@ -638,7 +650,13 @@ mod tests {
         let mut transport = SerialTransport::from_stream(Box::new(stream), "COM6");
         let data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
         transport.write(&data, Duration::from_secs(3)).unwrap();
-        assert_eq!(*written.borrow(), data);
+        assert_eq!(
+            written
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            data
+        );
         assert_eq!(transport.description(), "serial COM6");
         assert_eq!(transport.max_packet_size(), 512);
     }

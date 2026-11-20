@@ -674,7 +674,13 @@ impl eframe::App for GuiApp {
     /// escribirse, así que esto es solo el cierre ordenado).
     /// eframe 0.37 con backend glow: la firma lleva el
     /// contexto glow (Option<&eframe::glow::Context>).
+    /// Si quedó una sesión Odin guardada para la limpieza
+    /// con ceros, se suelta (drop: el COM se cierra) para no
+    /// dejar el puerto abierto al cerrar la GUI. Sin
+    /// end_session(): el equipo puede ya no estar y no se
+    /// debe bloquear el cierre.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.samsung_state.odin_zero_session.discard();
         crate::core::file_log::flush_global_file_log();
     }
 

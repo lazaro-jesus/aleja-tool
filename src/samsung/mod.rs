@@ -34,7 +34,7 @@ pub use self::mtp::{
 };
 pub use self::odin::{
     is_userdata_partition, parse_partition_selection, parse_pit,
-    validate_partition_zero_selection, zeroable_partitions, OdinSession, PitData, PitEntry,
-    ZeroOverwriteOutcome, MAX_ZERO_OVERWRITE_BYTES, ODIN_OPEN_MAX_ATTEMPTS,
+    validate_partition_zero_selection, zeroable_partitions, OdinSession, OdinSessionSlot,
+    PitData, PitEntry, ZeroOverwriteOutcome, MAX_ZERO_OVERWRITE_BYTES, ODIN_OPEN_MAX_ATTEMPTS,
     ODIN_REAPPEAR_TIMEOUT, USERDATA_NOT_ZEROABLE_HERE, ZERO_OVERWRITE_NOT_AN_ERASE,
 };

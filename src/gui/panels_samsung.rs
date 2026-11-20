@@ -11,12 +11,13 @@
 // no lo mandan.
 
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::samsung::{
-    is_userdata_partition, MtpSession, OdinSession, PitEntry, MTP_PARENT_ROOT,
+    is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry, MTP_PARENT_ROOT,
     ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 
@@ -49,6 +50,12 @@ pub struct SamsungState {
     /// True mientras la ventana de confirmación de la
     /// limpieza con ceros está abierta.
     pub confirm_zero_partitions: bool,
+    /// Sesión Odin guardada entre el job de lectura del PIT
+    /// y el de escritura con ceros (ver OdinSessionSlot): la
+    /// reabierta tras el reinicio a Download. Arc porque
+    /// viaja entre el hilo de UI y los hilos de los dos jobs.
+    /// Vacía hasta que el job de lectura guarde una.
+    pub odin_zero_session: Arc<OdinSessionSlot>,
     /// Nombre de la partición a flashear (nombre del PIT).
     pub lz4_partition: String,
     /// Ruta del fichero .lz4.
@@ -766,19 +773,29 @@ pub(crate) fn note_pit_partition_line(state: &mut SamsungState, line: &str) {
 }
 
 /// Download/Odin: leer el PIT y limpiar particiones con ceros, como
-/// menu.rs::odin_zero_partitions. Flujo en DOS jobs (la
-/// sesión Odin vive solo dentro de cada job):
+/// menu.rs::odin_zero_partitions. Flujo en DOS jobs con UNA
+/// sesión Odin compartida (OdinSessionSlot en el estado del
+/// panel): el job de escritura NO abre una sesión nueva.
 ///   1. "Read PIT, reboot to Download and list partitions":
 ///      lee el PIT (con reintentos del handshake), lo
 ///      respalda, reinicia al MISMO modo Download, espera a
 ///      que el equipo reaparezca (30 s, con soporte del
-///      botón Stop) y reabre la sesión para comprobarlo. La
-///      lista de particiones llega al panel por centinelas.
-///   2. "Overwrite selected partitions with zeros": reabre
-///      la sesión y llama a
+///      botón Stop), suelta la sesión vieja y reabre la
+///      sesión para comprobarlo. Esa sesión reabierta se
+///      GUARDA en el hueco y el job termina: el puerto queda
+///      en manos de la sesión guardada, no abierto dos veces.
+///      La lista de particiones llega al panel por centinelas.
+///   2. "Overwrite selected partitions with zeros": TOMA la
+///      sesión guardada y llama a
 ///      overwrite_partitions_with_zeros_and_reboot(), que
 ///      flashea una imagen de ceros del tamaño del PIT en
 ///      cada partición elegida (0x66) y reinicia al sistema.
+///      Misma sesión, mismo arranque de Download, sin
+///      segundo handshake: el segundo handshake en el mismo
+///      arranque no contestaba (log 2026-11-20 11:44 UTC,
+///      "expected LOKE, got ''") y la escritura no llegaba
+///      a ocurrir. Solo si no hay sesión guardada se abre
+///      una nueva con reintentos, y se dice claro en el log.
 ///      ESTO NO ES UN BORRADO: no existe ningún comando Odin
 ///      verificado para borrar una partición arbitraria (ver
 ///      ZERO_OVERWRITE_NOT_AN_ERASE), y no hay backup del
@@ -820,11 +837,12 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
+                let slot = app.samsung_state.odin_zero_session.clone();
                 app.spawn_job(
                     "Odin PIT partitions",
                     JobOutput::OdinZeroPartitions,
                     move |tx| {
-                        odin_zero_partitions_read_job(&tx, device);
+                        odin_zero_partitions_read_job(&tx, device, slot);
                     },
                 );
             }
@@ -944,11 +962,12 @@ fn show_zero_partitions_confirm_window(
         // estaba abierta: se vuelve a resolver la selección.
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
+                let slot = app.samsung_state.odin_zero_session.clone();
                 app.spawn_job(
                     "Odin overwrite partitions with zeros",
                     JobOutput::OdinZeroPartitions,
                     move |tx| {
-                        odin_zero_partitions_job(&tx, device, selected, dry_run);
+                        odin_zero_partitions_job(&tx, device, selected, dry_run, slot);
                     },
                 );
             }
@@ -960,11 +979,27 @@ fn show_zero_partitions_confirm_window(
 /// Trabajo del job de lectura (hilo de trabajo, nunca UI):
 /// abre la sesión con reintentos, lee el PIT y lo respalda,
 /// manda la lista por centinelas, reinicia a Download,
-/// espera la reaparición (30 s, Stop-aware) y reabre la
-/// sesión para comprobarla. Si el equipo no reaparece o no
-/// contesta LOKE, error claro y SIN escribir nada (la lista
-/// queda visible, pero la limpieza reabrirá y fallará igual).
-fn odin_zero_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
+/// espera la reaparición (30 s, Stop-aware), suelta la
+/// sesión vieja y reabre la sesión. La sesión reabierta se
+/// GUARDA en el hueco para el job de escritura: no se cierra
+/// aquí, es la misma que escribirá. Si el equipo no
+/// reaparece o no contesta LOKE, error claro y SIN escribir
+/// nada (la lista queda visible, pero la limpieza tendrá que
+/// abrir una sesión nueva y lo dirá en el log).
+fn odin_zero_partitions_read_job(
+    tx: &Sender<String>,
+    device: UsbDevice,
+    slot: Arc<OdinSessionSlot>,
+) {
+    // Una lectura nueva invalida la sesión guardada de una
+    // lectura anterior: se descarta (drop: el puerto se
+    // cierra) antes de abrir otra.
+    if slot.discard() {
+        send_line(
+            tx,
+            "Discarding the Odin session kept from a previous PIT read (port closed).",
+        );
+    }
     send_line(
         tx,
         &format!(
@@ -1029,6 +1064,12 @@ fn odin_zero_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
             &format!("Could not return the device to Download Mode ({error}); waiting for it to come back anyway..."),
         ),
     }
+    // La sesión vieja ya terminó (0x67/0x00) y el equipo se
+    // reinicia: se suelta AHORA (drop: el COM se cierra)
+    // antes de esperar y reabrir, para no tener dos sesiones
+    // sobre el mismo puerto a la vez. Si la espera se cancela
+    // con Stop, tampoco queda nada abierto.
+    drop(session);
     let Some(device) = OdinSession::wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
         send_line(
             tx,
@@ -1041,16 +1082,16 @@ fn odin_zero_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
         &format!("Device is back in Download Mode: {}", device.display()),
     );
     match OdinSession::begin_by_id_with_retries(device.id, ODIN_OPEN_MAX_ATTEMPTS) {
-        Ok(mut reopened) => {
+        Ok(reopened) => {
             send_line(
                 tx,
                 &format!(
-                    "Odin protocol v{} ({}) — session reopened after reboot. Select partitions above to overwrite with zeros.",
+                    "Odin protocol v{} ({}) — session reopened after reboot and kept for the overwrite job: the same session will be reused, no new handshake.",
                     reopened.protocol_version,
                     reopened.transport_description()
                 ),
             );
-            let _ = reopened.end_session();
+            slot.store(reopened);
         }
         Err(error) => {
             send_line(
@@ -1062,15 +1103,17 @@ fn odin_zero_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
 }
 
 /// Trabajo del job de limpieza con ceros (hilo de trabajo,
-/// nunca UI): reabre la sesión con reintentos y llama a
-/// overwrite_partitions_with_zeros_and_reboot(), que flashea
-/// ceros en cada partición elegida y reinicia al sistema.
+/// nunca UI): TOMA la sesión guardada por el job de lectura
+/// y llama al núcleo con ella. Solo si no hay ninguna
+/// guardada se abre una nueva con reintentos, y se dice
+/// claro en el log: escribir sin sesión no es una opción.
 /// En dry-run se muestra además el plan validado.
 fn odin_zero_partitions_job(
     tx: &Sender<String>,
     device: UsbDevice,
     selected: Vec<PitEntry>,
     dry_run: bool,
+    slot: Arc<OdinSessionSlot>,
 ) {
     let names: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
     send_line(
@@ -1081,16 +1124,56 @@ fn odin_zero_partitions_job(
             device.display()
         ),
     );
-    let mut session = match OdinSession::begin_by_id_with_retries(
-        device.id,
-        ODIN_OPEN_MAX_ATTEMPTS,
-    ) {
-        Ok(session) => session,
+    let (session, kept) = match slot.take_or_open(|| {
+        OdinSession::begin_by_id_with_retries(device.id, ODIN_OPEN_MAX_ATTEMPTS)
+    }) {
+        Ok(pair) => pair,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
             return;
         }
     };
+    if kept {
+        send_line(
+            tx,
+            "Reusing the Odin session kept by the PIT read (same Download boot, no new handshake).",
+        );
+    } else {
+        send_line(
+            tx,
+            "No kept Odin session (lost or already used): opened a new one with retries.",
+        );
+    }
+    run_zero_overwrite_with_session(tx, selected, dry_run, session);
+}
+
+/// Núcleo del job de limpieza con ceros con una sesión ya
+/// adquirida (la guardada o una recién abierta): llama a
+/// overwrite_partitions_with_zeros_and_reboot(), que flashea
+/// ceros en cada partición elegida y reinicia al sistema. La
+/// sesión se cierra SIEMPRE al salir (escritura real,
+/// dry-run, error o selección vacía): quien la toma es quien
+/// la cierra, y el hueco ya quedó vacío al tomarla.
+/// Separado del job para poder probarlo sin USB: el job
+/// necesita un UsbDevice (no fabricable en un test) y este
+/// núcleo solo la sesión y la selección.
+fn run_zero_overwrite_with_session(
+    tx: &Sender<String>,
+    selected: Vec<PitEntry>,
+    dry_run: bool,
+    mut session: OdinSession,
+) {
+    if selected.is_empty() {
+        // Sin selección no hay nada que escribir, pero la
+        // sesión tomada hay que cerrarla igual: si no, el
+        // puerto quedaría abierto hasta la próxima lectura.
+        send_line(
+            tx,
+            "No partition selected: nothing to overwrite; closing the kept session.",
+        );
+        let _ = session.end_session();
+        return;
+    }
     send_line(
         tx,
         &format!(
@@ -1141,5 +1224,144 @@ fn odin_zero_partitions_job(
     }
     if !session_closed {
         let _ = session.end_session();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Respuesta Odin de 8 bytes (tipo + valor), como
+    /// odin_response() en samsung::odin::tests.
+    fn odin_response(id: u32, value: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+
+    /// Sesión falsa con handshake de protocolo 2 + LZ4 y el
+    /// ack de cierre (0x67/0x00) que consume end_session().
+    /// Tarda ~3 s por la pausa de inicio. Devuelve la sesión
+    /// y el búfer de lo escrito.
+    fn fake_session() -> (OdinSession, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let (session, written, _) =
+            crate::samsung::odin::fake_transport::session_with_replies(
+                vec![b"LOKE".to_vec()],
+                vec![
+                    odin_response(0x64, (2 << 16) | 0x8000),
+                    odin_response(0x64, 0),
+                    odin_response(0x67, 0),
+                ],
+            );
+        (session, written)
+    }
+
+    /// Entrada PIT sintética: MMC (device_type 2), capacidad
+    /// block_count * 512 bytes (frp del A505G: 2048 bloques
+    /// = 1 MiB, dentro del límite de 256 MiB).
+    fn pit_entry(name: &str, partition_id: u32, block_count: u32) -> PitEntry {
+        PitEntry {
+            binary_type: 0,
+            device_type: 2,
+            partition_id,
+            attributes: 0,
+            update_attributes: 0,
+            block_size: 0,
+            block_count,
+            name: name.to_string(),
+            flash_filename: String::new(),
+            fota_filename: String::new(),
+        }
+    }
+
+    /// Lee lo escrito por el transporte falso (copia).
+    fn written_bytes(written: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
+        written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Nº de handshakes "ODIN" en lo escrito: 1 es el inicio
+    /// de la sesión falsa; más de 1 sería una segunda apertura.
+    fn odin_handshakes(bytes: &[u8]) -> usize {
+        bytes.windows(4).filter(|window| window == b"ODIN").count()
+    }
+
+    /// ¿Se mandó el cierre de sesión (caja 0x67/0x00)?
+    fn has_close_box(bytes: &[u8]) -> bool {
+        bytes.windows(8).any(|window| {
+            u32::from_le_bytes(window[0..4].try_into().unwrap()) == 0x67
+                && u32::from_le_bytes(window[4..8].try_into().unwrap()) == 0x00
+        })
+    }
+
+    /// Vacía el receptor del canal del job en líneas.
+    fn drain_lines(rx: &mpsc::Receiver<String>) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            lines.push(line);
+        }
+        lines
+    }
+
+    #[test]
+    fn zero_overwrite_dry_run_reuses_session_and_closes_it() {
+        // El núcleo con la sesión guardada: dry-run OK, UN
+        // solo handshake (no se abre otra sesión) y la sesión
+        // se cierra al salir (caja 0x67/0x00 en lo escrito).
+        let (session, written) = fake_session();
+        let (tx, rx) = mpsc::channel();
+        run_zero_overwrite_with_session(&tx, vec![pit_entry("frp", 24, 2048)], true, session);
+        let lines = drain_lines(&rx);
+        assert!(
+            lines.iter().any(|line| line.contains("Dry-run OK")),
+            "expected Dry-run OK, got: {lines:?}"
+        );
+        let bytes = written_bytes(&written);
+        assert_eq!(odin_handshakes(&bytes), 1);
+        assert!(has_close_box(&bytes));
+    }
+
+    #[test]
+    fn zero_overwrite_empty_selection_closes_kept_session() {
+        // Sin selección no hay nada que escribir, pero la
+        // sesión tomada se cierra igual: el puerto no queda
+        // abierto hasta la próxima lectura.
+        let (session, written) = fake_session();
+        let (tx, rx) = mpsc::channel();
+        run_zero_overwrite_with_session(&tx, vec![], true, session);
+        let lines = drain_lines(&rx);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("No partition selected")),
+            "expected empty-selection note, got: {lines:?}"
+        );
+        assert!(has_close_box(&written_bytes(&written)));
+    }
+
+    #[test]
+    fn zero_overwrite_userdata_error_closes_kept_session() {
+        // La validación rechaza userdata antes de escribir
+        // nada y la sesión tomada se cierra igual.
+        let (session, written) = fake_session();
+        let (tx, rx) = mpsc::channel();
+        run_zero_overwrite_with_session(
+            &tx,
+            vec![pit_entry("userdata", 50, 0)],
+            true,
+            session,
+        );
+        let lines = drain_lines(&rx);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Zero-overwrite failed")),
+            "expected failure note, got: {lines:?}"
+        );
+        assert!(has_close_box(&written_bytes(&written)));
     }
 }

@@ -1042,6 +1042,97 @@ pub struct OdinSession {
     dry_run: DryRun,
 }
 
+/// Hueco compartido para UNA sesión Odin entre el job de
+/// lectura del PIT y el de escritura con ceros (GUI).
+///
+/// Por qué existe (log 2026-11-20 11:44 UTC, A505G en
+/// Download): el job de escritura abría OTRA sesión nueva y
+/// el segundo handshake en el mismo arranque de Download no
+/// contestaba ("expected LOKE, got ''"), así que no se
+/// escribió nada. La sesión reabierta tras el reinicio a
+/// Download se guarda aquí y el job de escritura la TOMA:
+/// misma sesión, mismo arranque, sin segundo handshake.
+///
+/// La sesión solo vive en el hueco entre los dos jobs: el de
+/// lectura la guarda y el de escritura la toma. El puerto se
+/// cierra al soltar la sesión (el transporte serie cierra el
+/// COM al destruirse; el bulk suelta la interfaz), así que
+/// nunca queda abierto:
+/// - al tomarla para escribir, el flujo termina con ella (el
+///   job de escritura la cierra en todos sus caminos);
+/// - al guardar otra, la anterior se descarta (drop);
+/// - al descartarla a propósito (nueva lectura, cierre de
+///   la GUI), se suelta con drop, sin mandar nada: un
+///   end_session() a un equipo que puede ya no estar
+///   bloquearía el hilo que cierra.
+///
+/// El hueco solo guarda sesiones, no abre ninguna: si al tomar
+/// no hay ninguna, el que llama abre una nueva con reintentos
+/// y lo dice en el log. Send a propósito: viaja en un Arc
+/// entre el hilo de UI y los hilos de los dos jobs.
+pub struct OdinSessionSlot {
+    inner: std::sync::Mutex<Option<OdinSession>>,
+}
+
+impl OdinSessionSlot {
+    /// Hueco vacío.
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Candado con recuperación: si un hilo murió con el
+    /// candado puesto, se sigue con el contenido (nunca se
+    /// bloquea el flujo por un envenenado).
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<OdinSession>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Guarda la sesión; si ya había una guardada, se
+    /// descarta (drop: el puerto se cierra) antes de guardar
+    /// la nueva. Es lo que hace el job de lectura al empezar
+    /// (una lectura nueva invalida la sesión anterior).
+    pub fn store(&self, session: OdinSession) {
+        *self.lock() = Some(session);
+    }
+
+    /// Toma la sesión guardada, si la hay; el hueco queda
+    /// vacío. Quien la toma es responsable de cerrarla.
+    pub fn take(&self) -> Option<OdinSession> {
+        self.lock().take()
+    }
+
+    /// Descarta la sesión guardada, si la hay (drop: el
+    /// puerto se cierra). Devuelve true si había una.
+    pub fn discard(&self) -> bool {
+        self.lock().take().is_some()
+    }
+
+    /// Toma la sesión guardada; si no hay ninguna, abre una
+    /// nueva con `open` (el que llama pasa sus reintentos).
+    /// Devuelve la sesión y true si era la guardada
+    /// (reutilizada sin handshake nuevo) o false si se acaba
+    /// de abrir.
+    pub fn take_or_open<F>(&self, open: F) -> Result<(OdinSession, bool), ChannelError>
+    where
+        F: FnOnce() -> Result<OdinSession, ChannelError>,
+    {
+        if let Some(session) = self.take() {
+            return Ok((session, true));
+        }
+        open().map(|session| (session, false))
+    }
+}
+
+impl Default for OdinSessionSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Resultado de overwrite_partitions_with_zeros_and_reboot():
 /// qué particiones se sobrescribieron con ceros (nombre y
 /// bytes de ceros escritos) y si el reinicio se mandó al sistema.
@@ -2115,9 +2206,264 @@ fn build_request_box(id: u32, sub: u32, int_data: &[u32]) -> [u8; ODIN_REQUEST_S
     request
 }
 
+/// Transporte falso y constructor de sesiones falsas, SOLO
+/// para tests (este módulo y los paneles de la GUI, que no
+/// pueden fabricar un UsbDevice para probar el job entero).
+/// No se compila en release.
+#[cfg(test)]
+pub(crate) mod fake_transport {
+    use std::time::Duration;
+
+    use super::{ChannelError, OdinSession, OdinTransport};
+
+/// Transporte falso con respuestas enlatadas: lo escrito se
+/// guarda en un búfer compartido y las lecturas devuelven
+/// las respuestas en orden.
+pub(crate) struct FakeOdinTransport {
+    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    packet_replies: std::collections::VecDeque<Vec<u8>>,
+    exact_replies: std::collections::VecDeque<Vec<u8>>,
+    zlp_after_commands: bool,
+    /// Se pone a true al soltar el transporte: los tests
+    /// del slot comprueban que la sesión vieja se cierra
+    /// (se suelta el puerto) al reemplazarla o descartarla.
+    dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for FakeOdinTransport {
+    fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl FakeOdinTransport {
+    pub(crate) fn new(packet_replies: Vec<Vec<u8>>, exact_replies: Vec<Vec<u8>>) -> Self {
+        Self {
+            written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            packet_replies: packet_replies.into(),
+            exact_replies: exact_replies.into(),
+            zlp_after_commands: false,
+            dropped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn written_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+        std::sync::Arc::clone(&self.written)
+    }
+
+    pub(crate) fn dropped_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.dropped)
+    }
+}
+
+impl OdinTransport for FakeOdinTransport {
+    fn write(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
+        self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(data);
+        Ok(())
+    }
+
+    fn write_empty(&mut self, _timeout: Duration) -> Result<(), ChannelError> {
+        Ok(())
+    }
+
+    fn read_packet(&mut self, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+        Ok(self.packet_replies.pop_front().unwrap_or_default())
+    }
+
+    fn read_exact(
+        &mut self,
+        needed: usize,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError> {
+        match self.exact_replies.pop_front() {
+            Some(reply) if reply.len() == needed => Ok(reply),
+            Some(reply) => Err(ChannelError::Protocol(format!(
+                "fake transport: canned reply has {} bytes, need {needed}",
+                reply.len()
+            ))),
+            None => Err(ChannelError::Protocol(
+                "fake transport: no canned reply left".to_string(),
+            )),
+        }
+    }
+
+    fn zlp_after_commands(&self) -> bool {
+        self.zlp_after_commands
+    }
+
+    fn set_zlp_after_commands(&mut self, enabled: bool) {
+        self.zlp_after_commands = enabled;
+    }
+
+    fn max_packet_size(&self) -> usize {
+        512
+    }
+
+    fn description(&self) -> String {
+        "fake".to_string()
+    }
+}
+
+    /// Sesión Odin sobre un transporte falso con respuestas
+    /// enlatadas (handshake real: LOKE + inicio de sesión).
+    /// Devuelve la sesión, el búfer de lo escrito y el flag
+    /// que se pone a true al soltar el transporte.
+    pub(crate) fn session_with_replies(
+        packet_replies: Vec<Vec<u8>>,
+        exact_replies: Vec<Vec<u8>>,
+    ) -> (
+        OdinSession,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let fake = FakeOdinTransport::new(packet_replies, exact_replies);
+        let written = fake.written_handle();
+        let dropped = fake.dropped_flag();
+        let session = OdinSession::begin_with_transport(Box::new(fake))
+            .expect("fake session handshake must succeed");
+        (session, written, dropped)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::fake_transport::FakeOdinTransport;
+
+    #[test]
+    fn odin_session_is_send() {
+        // La sesión guardada viaja entre el hilo del job de
+        // lectura y el del job de escritura (compartida en un
+        // Arc<Mutex<...>>): OdinSession debe ser Send.
+        fn assert_send<T: Send>() {}
+        assert_send::<OdinSession>();
+    }
+
+    #[test]
+    fn odin_session_slot_is_send() {
+        // El hueco viaja en un Arc entre el hilo de UI y los
+        // hilos de los dos jobs: debe ser Send.
+        fn assert_send<T: Send>() {}
+        assert_send::<OdinSessionSlot>();
+        assert_send::<std::sync::Arc<OdinSessionSlot>>();
+    }
+
+    /// Sesión falsa con handshake de protocolo 2 + LZ4 y las
+    /// respuestas exactas dadas (tras las dos del inicio).
+    /// Cada sesión tarda ~3 s por la pausa de inicio (como
+    /// los demás tests con begin_with_transport). Devuelve
+    /// la sesión, el búfer de lo escrito y el flag que se
+    /// pone a true al soltar el transporte.
+    fn fake_session_for_slot(
+        exact_replies: Vec<Vec<u8>>,
+    ) -> (
+        OdinSession,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut replies = vec![
+            odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+            odin_response(ODIN_CMD_SESSION, 0),
+        ];
+        replies.extend(exact_replies);
+        super::fake_transport::session_with_replies(vec![b"LOKE".to_vec()], replies)
+    }
+
+    #[test]
+    fn slot_take_returns_stored_session_and_empties() {
+        let slot = OdinSessionSlot::new();
+        assert!(slot.take().is_none());
+        let (session, _written, dropped) = fake_session_for_slot(vec![]);
+        slot.store(session);
+        let taken = slot.take().expect("stored session must come back");
+        assert_eq!(taken.protocol_version, 2);
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(slot.take().is_none());
+        drop(taken);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn slot_store_replaces_and_drops_previous() {
+        // Guardar otra sesión descarta la anterior (drop: el
+        // puerto se cierra), nunca quedan dos guardadas.
+        let slot = OdinSessionSlot::new();
+        let (first, _written_first, dropped_first) = fake_session_for_slot(vec![]);
+        let (second, _written_second, dropped_second) = fake_session_for_slot(vec![]);
+        slot.store(first);
+        slot.store(second);
+        assert!(dropped_first.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!dropped_second.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(slot.take().is_some());
+    }
+
+    #[test]
+    fn slot_discard_drops_stored_session() {
+        let slot = OdinSessionSlot::new();
+        assert!(!slot.discard());
+        let (session, _written, dropped) = fake_session_for_slot(vec![]);
+        slot.store(session);
+        assert!(slot.discard());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!slot.discard());
+    }
+
+    #[test]
+    fn slot_take_or_open_uses_kept_session_without_opening() {
+        // El contador de aperturas NO crece si hay sesión
+        // guardada: el job de escritura no abre una nueva.
+        let slot = OdinSessionSlot::new();
+        let (session, _written, _dropped) = fake_session_for_slot(vec![]);
+        slot.store(session);
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opens_probe = std::sync::Arc::clone(&opens);
+        let (taken, kept) = slot
+            .take_or_open(|| {
+                opens_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err::<OdinSession, ChannelError>(ChannelError::Protocol(
+                    "must not open when a session is kept".to_string(),
+                ))
+            })
+            .expect("kept session must be returned");
+        assert!(kept);
+        assert_eq!(taken.protocol_version, 2);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn slot_take_or_open_opens_only_when_empty() {
+        // Sin sesión guardada, el fallback SÍ abre (aquí, el
+        // abridor de prueba que devuelve una sesión falsa).
+        let slot = OdinSessionSlot::new();
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opens_probe = std::sync::Arc::clone(&opens);
+        let (opened, kept) = slot
+            .take_or_open(|| {
+                opens_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (session, _written, _dropped) = fake_session_for_slot(vec![]);
+                Ok(session)
+            })
+            .expect("opener session must be returned");
+        assert!(!kept);
+        assert_eq!(opened.protocol_version, 2);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Y si el abridor falla, el error sube tal cual.
+        let failed: Result<(OdinSession, bool), ChannelError> =
+            slot.take_or_open(|| Err(ChannelError::Protocol("no device".to_string())));
+        assert!(failed.is_err());
+    }
+
+    /// Lee el búfer compartido de un transporte falso (copia):
+    /// con Mutex no se puede mantener el guarda mientras se
+    /// vuelve a bloquear, así que los tests trabajan con la copia.
+    fn written_bytes(written: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
+        written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 
     fn pit_with_partition_fields(device_type: u32, block_size: u32, block_count: u32) -> Vec<u8> {
         let mut pit = vec![0; PIT_HEADER_SIZE + PIT_ENTRY_SIZE];
@@ -2224,7 +2570,7 @@ mod tests {
             fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
         session.finish_to_download().unwrap();
 
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         assert_eq!(written_box(&bytes, 2), (ODIN_CMD_CLOSE, 0x00));
         assert_eq!(written_box(&bytes, 3), (ODIN_CMD_CLOSE, 0x02));
     }
@@ -2244,15 +2590,14 @@ mod tests {
     /// resto. Devuelve la sesión y el búfer de lo escrito.
     fn fake_session_with_replies(
         exact_replies: Vec<Vec<u8>>,
-    ) -> (OdinSession, std::rc::Rc<std::cell::RefCell<Vec<u8>>>) {
+    ) -> (OdinSession, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
         let mut replies = vec![
             odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
             odin_response(ODIN_CMD_SESSION, 0),
         ];
         replies.extend(exact_replies);
-        let fake = FakeOdinTransport::new(vec![b"LOKE".to_vec()], replies);
-        let written = fake.written_handle();
-        let session = OdinSession::begin_with_transport(Box::new(fake)).unwrap();
+        let (session, written, _) =
+            super::fake_transport::session_with_replies(vec![b"LOKE".to_vec()], replies);
         (session, written)
     }
 
@@ -2263,11 +2608,11 @@ mod tests {
         // el cierre ni el reinicio.
         let (mut session, written) = fake_session_with_replies(vec![]);
         session.set_dry_run(true);
-        let before = written.borrow().len();
+        let before = written_bytes(&written).len();
         let outcome = session.erase_userdata_and_reboot().unwrap();
         assert_eq!(outcome.sectors, 0);
         assert!(!outcome.reboot_sent);
-        assert_eq!(written.borrow().len(), before);
+        assert_eq!(written_bytes(&written).len(), before);
         assert!(session.dry_run_plan().contains("odin erase userdata"));
     }
 
@@ -2283,7 +2628,7 @@ mod tests {
         let outcome = session.erase_userdata_and_reboot().unwrap();
         assert_eq!(outcome.sectors, 512);
         assert!(outcome.reboot_sent);
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         // "ODIN" + inicio (0x64/0x00, 0x64/0x05) + borrado
         // (0x64/0x07) + cierre (0x67/0x00) + reinicio
         // (0x67/0x01): 5 cajas.
@@ -2300,7 +2645,7 @@ mod tests {
         let (mut session, written) = fake_session_with_replies(vec![odin_response(0xffff_ffff, 0)]);
         let result = session.erase_userdata_and_reboot();
         assert!(result.is_err());
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
         assert_eq!(written_box(&bytes, 2), (0x64, 0x07));
     }
@@ -2541,7 +2886,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.overwritten, vec![("frp".to_string(), 1_048_576)]);
         assert!(outcome.reboot_sent);
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         // "ODIN" + inicio (2 cajas) + flasheo (set_total,
         // 0x66/0x00, 0x66/0x02, trozo de 1 MiB, 0x66/0x03)
         // + cierre + reinicio: 8 cajas + 1 MiB de datos.
@@ -2587,7 +2932,7 @@ mod tests {
             vec![("persistent".to_string(), 524_288)]
         );
         assert!(outcome.reboot_sent);
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
         assert_eq!(written_int_data(&bytes, 4, 0), 524_288);
         let commit = 4 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
@@ -2621,7 +2966,7 @@ mod tests {
             ]
         );
         assert!(outcome.reboot_sent);
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         // "ODIN" + inicio (2) + 2 flasheos (4 cajas + trozo
         // de 1 MiB cada uno) + cierre + reinicio.
         assert_eq!(bytes.len(), 4 + 12 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
@@ -2663,7 +3008,7 @@ mod tests {
         };
         assert_eq!(partition_capacity(&fat).unwrap(), None);
         let (mut session, written) = fake_session_with_replies(vec![]);
-        let before = written.borrow().len();
+        let before = written_bytes(&written).len();
         match session.overwrite_partitions_with_zeros_and_reboot(&[userdata]) {
             Ok(_) => assert!(false, "userdata must not be overwritten with zeros here"),
             Err(error) => assert!(
@@ -2688,7 +3033,7 @@ mod tests {
         assert!(session
             .overwrite_partitions_with_zeros_and_reboot(&[])
             .is_err());
-        assert_eq!(written.borrow().len(), before);
+        assert_eq!(written_bytes(&written).len(), before);
     }
 
     #[test]
@@ -2700,7 +3045,7 @@ mod tests {
         let persistent = parsed.find_entry("persistent").unwrap().clone();
         let (mut session, written) = fake_session_with_replies(vec![]);
         session.set_dry_run(true);
-        let before = written.borrow().len();
+        let before = written_bytes(&written).len();
         let outcome = session
             .overwrite_partitions_with_zeros_and_reboot(&[frp, persistent])
             .unwrap();
@@ -2712,7 +3057,7 @@ mod tests {
             ]
         );
         assert!(!outcome.reboot_sent);
-        assert_eq!(written.borrow().len(), before);
+        assert_eq!(written_bytes(&written).len(), before);
         let plan = session.dry_run_plan();
         assert!(plan.contains("overwrite partition with zeros"));
         assert!(plan.contains("frp"));
@@ -2732,7 +3077,7 @@ mod tests {
             fake_session_with_replies(vec![odin_response(0xffff_ffff, 0)]);
         let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
         assert!(result.is_err());
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
         assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
     }
@@ -2898,85 +3243,12 @@ mod tests {
         out
     }
 
-    /// Transporte falso con respuestas enlatadas: lo escrito se
-    /// guarda en un búfer compartido y las lecturas devuelven
-    /// las respuestas en orden.
-    struct FakeOdinTransport {
-        written: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
-        packet_replies: std::collections::VecDeque<Vec<u8>>,
-        exact_replies: std::collections::VecDeque<Vec<u8>>,
-        zlp_after_commands: bool,
-    }
-
-    impl FakeOdinTransport {
-        fn new(packet_replies: Vec<Vec<u8>>, exact_replies: Vec<Vec<u8>>) -> Self {
-            Self {
-                written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                packet_replies: packet_replies.into(),
-                exact_replies: exact_replies.into(),
-                zlp_after_commands: false,
-            }
-        }
-
-        fn written_handle(&self) -> std::rc::Rc<std::cell::RefCell<Vec<u8>>> {
-            std::rc::Rc::clone(&self.written)
-        }
-    }
-
-    impl OdinTransport for FakeOdinTransport {
-        fn write(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
-            self.written.borrow_mut().extend_from_slice(data);
-            Ok(())
-        }
-
-        fn write_empty(&mut self, _timeout: Duration) -> Result<(), ChannelError> {
-            Ok(())
-        }
-
-        fn read_packet(&mut self, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
-            Ok(self.packet_replies.pop_front().unwrap_or_default())
-        }
-
-        fn read_exact(
-            &mut self,
-            needed: usize,
-            _timeout: Duration,
-        ) -> Result<Vec<u8>, ChannelError> {
-            match self.exact_replies.pop_front() {
-                Some(reply) if reply.len() == needed => Ok(reply),
-                Some(reply) => Err(ChannelError::Protocol(format!(
-                    "fake transport: canned reply has {} bytes, need {needed}",
-                    reply.len()
-                ))),
-                None => Err(ChannelError::Protocol(
-                    "fake transport: no canned reply left".to_string(),
-                )),
-            }
-        }
-
-        fn zlp_after_commands(&self) -> bool {
-            self.zlp_after_commands
-        }
-
-        fn set_zlp_after_commands(&mut self, enabled: bool) {
-            self.zlp_after_commands = enabled;
-        }
-
-        fn max_packet_size(&self) -> usize {
-            512
-        }
-
-        fn description(&self) -> String {
-            "fake".to_string()
-        }
-    }
-
     /// Stream en memoria con lo escrito en un búfer compartido,
     /// para el test de framing por serie.
     struct SharedStream {
         read_data: Vec<u8>,
         read_pos: usize,
-        written: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     }
 
     impl std::io::Read for SharedStream {
@@ -2993,7 +3265,7 @@ mod tests {
 
     impl std::io::Write for SharedStream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.written.borrow_mut().extend_from_slice(buf);
+            self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(buf);
             Ok(buf.len())
         }
 
@@ -3023,7 +3295,7 @@ mod tests {
         assert_eq!(session.transport_description(), "fake");
         // Lo escrito: "ODIN" + caja 0x64/0x00 (intData[0] = 5)
         // + caja 0x64/0x05 (intData[0] = 1 MiB).
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         assert_eq!(bytes.len(), 4 + ODIN_REQUEST_SIZE * 2);
         assert_eq!(&bytes[..4], b"ODIN");
         let first = &bytes[4..4 + ODIN_REQUEST_SIZE];
@@ -3056,16 +3328,16 @@ mod tests {
         // Por serie salen los mismos 1024 bytes que por bulk:
         // la caja de comando se escribe íntegra, con id,
         // subcomando e intData en little-endian y el resto a cero.
-        let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let stream = SharedStream {
             read_data: Vec::new(),
             read_pos: 0,
-            written: std::rc::Rc::clone(&written),
+            written: std::sync::Arc::clone(&written),
         };
         let mut transport = SerialTransport::from_stream(Box::new(stream), "COM6");
         let request = build_request_box(ODIN_CMD_SESSION, 0x00, &[0x05]);
         transport.write(&request, ODIN_COMMAND_TIMEOUT).unwrap();
-        let bytes = written.borrow();
+        let bytes = written_bytes(&written);
         assert_eq!(bytes.len(), ODIN_REQUEST_SIZE);
         assert_eq!(&bytes[..], &request[..]);
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0x64);

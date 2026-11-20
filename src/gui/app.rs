@@ -5,7 +5,7 @@
 // define su estado (Default) y una función show_* por panel
 // que recibe (&mut GuiApp, &mut egui::Ui):
 //   panels_devices: DevicesState, show_devices, show_info
-//   panels_adb:     AdbState, show_adb_reboot (reboot e info),
+//   panels_adb:     AdbState, show_adb_reboot, show_fastboot_reboot,
 //                   show_fastboot
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
 //                   show_odin_lz4, show_odin_erase_userdata
@@ -23,6 +23,7 @@
 //                   show_watch
 //   panels_xiaomi:  XiaomiState, show_xiaomi_device_info,
 //                   show_xiaomi_anti, show_xiaomi_edl
+//   panels_tested_devices: persistent lab device catalog
 //
 // Los trabajos largos (conectar, flashear, ...) nunca corren
 // en el hilo de la UI: el panel llama a GuiApp::spawn_job,
@@ -47,10 +48,11 @@ use crate::gui::panels_frp::FrpState;
 use crate::gui::panels_mtk::MtkState;
 use crate::gui::panels_samsung::SamsungState;
 use crate::gui::panels_spd::SpdState;
+use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
 use crate::gui::{
     panels_adb, panels_devices, panels_edl, panels_edl_firehose, panels_frp, panels_mtk,
-    panels_mtk_seccfg, panels_samsung, panels_spd, panels_xiaomi,
+    panels_mtk_seccfg, panels_samsung, panels_spd, panels_tested_devices, panels_xiaomi,
 };
 use crate::navigation::Section;
 
@@ -59,8 +61,10 @@ use crate::navigation::Section;
 pub enum Panel {
     #[default]
     Devices,
+    TestedDevices,
     Info,
     AdbReboot,
+    FastbootReboot,
     Fastboot,
     Mtp,
     OdinPit,
@@ -91,10 +95,12 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 28] = [
+    pub const ALL: [Panel; 30] = [
         Panel::Devices,
+        Panel::TestedDevices,
         Panel::Info,
         Panel::AdbReboot,
+        Panel::FastbootReboot,
         Panel::Fastboot,
         Panel::Mtp,
         Panel::OdinPit,
@@ -129,9 +135,8 @@ impl Panel {
     /// dentro lea por módem AT en Samsung MTP.
     pub fn section(&self) -> Section {
         match self {
-            Panel::Devices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbReboot => Section::Adb,
-            Panel::Fastboot => Section::Fastboot,
+            Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
+            Panel::AdbReboot | Panel::FastbootReboot | Panel::Fastboot => Section::AdbFastboot,
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -157,8 +162,10 @@ impl Panel {
     pub fn title(&self) -> &'static str {
         match self {
             Panel::Devices => "Dispositivos USB",
+            Panel::TestedDevices => "Tested Devices",
             Panel::Info => "Información del equipo",
             Panel::AdbReboot => "ADB: reboot e info",
+            Panel::FastbootReboot => "Fastboot: reboot e info",
             Panel::Fastboot => "Fastboot: getvar",
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
@@ -216,6 +223,7 @@ const MAX_PANEL_OUTPUT_LINES: usize = 2000;
 pub enum JobOutput {
     Info,
     AdbReboot,
+    FastbootReboot,
     Fastboot,
     Mtp,
     OdinPit,
@@ -286,6 +294,8 @@ pub struct GuiApp {
     pub frp_state: FrpState,
     /// Estado de los paneles Xiaomi.
     pub xiaomi_state: XiaomiState,
+    /// Catálogo persistente de dispositivos comprobados en laboratorio.
+    pub tested_devices_state: TestedDevicesState,
     /// Extremo emisor del canal de trabajos (se clona uno
     /// por trabajo; el receptor se vacía en logic()).
     tx: Sender<String>,
@@ -319,6 +329,7 @@ impl GuiApp {
             mtk_state: MtkState::default(),
             frp_state: FrpState::default(),
             xiaomi_state: XiaomiState::default(),
+            tested_devices_state: TestedDevicesState::default(),
             tx,
             rx,
             job_output: None,
@@ -371,6 +382,7 @@ impl GuiApp {
         match target {
             JobOutput::Info => &mut self.devices_state.info_output,
             JobOutput::AdbReboot => &mut self.adb_state.reboot_output,
+            JobOutput::FastbootReboot => &mut self.adb_state.fastboot_reboot_output,
             JobOutput::Fastboot => &mut self.adb_state.fastboot_output,
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
@@ -455,8 +467,10 @@ impl GuiApp {
     fn show_current_panel(&mut self, ui: &mut egui::Ui) {
         match self.panel {
             Panel::Devices => panels_devices::show_devices(self, ui),
+            Panel::TestedDevices => panels_tested_devices::show_tested_devices(self, ui),
             Panel::Info => panels_devices::show_info(self, ui),
             Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
+            Panel::FastbootReboot => panels_adb::show_fastboot_reboot(self, ui),
             Panel::Fastboot => panels_adb::show_fastboot(self, ui),
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
@@ -745,7 +759,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 28);
+        assert_eq!(Panel::ALL.len(), 30);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -758,11 +772,10 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 3, ADB 1, Fastboot 1, Samsung 6, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3 = 28.
-        assert_eq!(panels_in(Section::General).len(), 3);
-        assert_eq!(panels_in(Section::Adb).len(), 1);
-        assert_eq!(panels_in(Section::Fastboot).len(), 1);
+        // General 4, ADB/Fastboot 3, Samsung 6, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3 = 30.
+        assert_eq!(panels_in(Section::General).len(), 4);
+        assert_eq!(panels_in(Section::AdbFastboot).len(), 3);
         assert_eq!(panels_in(Section::Samsung).len(), 6);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
@@ -771,13 +784,11 @@ mod tests {
     }
 
     #[test]
-    fn adb_section_holds_only_reboot_and_info() {
-        assert_eq!(panels_in(Section::Adb), vec![Panel::AdbReboot]);
-    }
-
-    #[test]
-    fn fastboot_section_holds_only_getvar() {
-        assert_eq!(panels_in(Section::Fastboot), vec![Panel::Fastboot]);
+    fn adb_fastboot_section_holds_all_three_panels() {
+        assert_eq!(
+            panels_in(Section::AdbFastboot),
+            vec![Panel::AdbReboot, Panel::FastbootReboot, Panel::Fastboot]
+        );
     }
 
     #[test]
@@ -792,8 +803,9 @@ mod tests {
         // El panel Info queda en las secciones generales,
         // aunque por dentro lea por módem AT en Samsung MTP.
         assert_eq!(Panel::Info.section(), Section::General);
-        assert_eq!(panels_in(Section::General).len(), 3);
+        assert_eq!(panels_in(Section::General).len(), 4);
         assert!(panels_in(Section::General).contains(&Panel::Devices));
+        assert!(panels_in(Section::General).contains(&Panel::TestedDevices));
         assert!(panels_in(Section::General).contains(&Panel::Info));
         assert!(panels_in(Section::General).contains(&Panel::Watch));
     }

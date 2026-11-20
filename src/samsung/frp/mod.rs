@@ -309,12 +309,39 @@ impl AtResult {
     pub fn display(&self) -> String {
         let reply: String = self.reply.chars().take(200).collect();
         let reply = reply.replace("\r\n", " | ");
+        let diagnostic = response_diagnostic(self);
+        let diagnostic = diagnostic
+            .map(|message| format!(" [{message}]"))
+            .unwrap_or_default();
         format!(
-            "{} -> {} ({})",
+            "{} -> {}{} ({})",
             self.command,
             self.status.label(),
+            diagnostic,
             reply.trim()
         )
+    }
+}
+
+fn response_diagnostic(result: &AtResult) -> Option<&'static str> {
+    let has_exact_echo = result
+        .reply
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(&result.command));
+    match (
+        result.status,
+        result.reply.trim().is_empty(),
+        has_exact_echo,
+    ) {
+        (AtStatus::Indeterminate, true, _) => Some("no reply bytes or AT terminal"),
+        (AtStatus::Indeterminate, false, true) => {
+            Some("command echo received without final OK/ERROR")
+        }
+        (AtStatus::Indeterminate, false, false) => {
+            Some("no exact command echo or final OK/ERROR; response may be delayed or interleaved")
+        }
+        (_, _, false) => Some("terminal seen without exact command echo; attribution is uncertain"),
+        _ => None,
     }
 }
 
@@ -1089,6 +1116,18 @@ mod tests {
             classify_reply("AT+SWATD=0", "AT+SWATD=0\r\n"),
             AtStatus::Indeterminate
         );
+    }
+
+    #[test]
+    fn at_result_display_explains_uncorrelated_responses() {
+        let result = AtResult {
+            command: "AT+SWATD=0".to_string(),
+            reply: "[DR]: CHANGE TO DDEXEAT+SWATD=0\r\n[ATD]: CHANGE TO DDEXE".to_string(),
+            status: AtStatus::Indeterminate,
+        };
+        assert!(result
+            .display()
+            .contains("response may be delayed or interleaved"));
     }
 
     #[test]

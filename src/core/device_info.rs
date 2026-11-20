@@ -1219,13 +1219,18 @@ pub fn read_mtk_info(session: &mut BromSession) -> Result<DeviceInfo, ChannelErr
     finish(info, first_error)
 }
 
-/// Valor de una respuesta AT: quita el eco del comando, las líneas
-/// OK/ERROR y las vacías; si la línea trae prefijo "+CMD: ", quita
-/// el prefijo. Devuelve la primera línea que queda.
+/// Valor de una respuesta AT: quita el eco, los terminadores,
+/// errores y avisos asíncronos. Si la línea trae prefijo "+CMD: ",
+/// quita el prefijo. Devuelve la primera línea de datos.
 fn at_value(reply: &str, command: &str) -> Option<String> {
     for line in reply.lines() {
         let line = line.trim();
-        if line.is_empty() || line == "OK" || line == "ERROR" || line == command {
+        if line.is_empty()
+            || line.eq_ignore_ascii_case("OK")
+            || line.eq_ignore_ascii_case("ERROR")
+            || line.eq_ignore_ascii_case(command)
+            || is_at_error_or_notification(line)
+        {
             continue;
         }
         if line.starts_with('+') {
@@ -1240,6 +1245,31 @@ fn at_value(reply: &str, command: &str) -> Option<String> {
         return Some(line.to_string());
     }
     None
+}
+
+fn is_at_error_or_notification(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    [
+        "+CME ERROR",
+        "CME ERROR",
+        "+CMS ERROR",
+        "CMS ERROR",
+        "NO CARRIER",
+        "NO ANSWER",
+        "BUSY",
+        "[DR]:",
+        "[ATD]:",
+        "BOOTING COMPLETED",
+        "SETTING TYPE",
+        "RIL_SW_VER PROP",
+        "+USB READY",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix))
+}
+
+fn is_valid_imei(value: &str) -> bool {
+    (value.len() == 15 || value.len() == 16) && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Manda un comando AT de información: el valor si el módem
@@ -1269,6 +1299,12 @@ fn at_query(
                 return None;
             }
             match at_value(&result.reply, command) {
+                Some(value) if command == "AT+CGSN" && !is_valid_imei(&value) => {
+                    warnings.push(format!(
+                        "{command} returned an invalid IMEI/IMEISV value; discarded"
+                    ));
+                    None
+                }
                 Some(value) => Some(value),
                 None => {
                     warnings.push(format!("{command} returned no value"));
@@ -1665,6 +1701,33 @@ mod tests {
         assert_eq!(at_value("", "AT+CGSN"), None);
         // ERROR: tampoco.
         assert_eq!(at_value("AT+CGSN\r\nERROR\r\n", "AT+CGSN"), None);
+    }
+
+    #[test]
+    fn at_value_discards_modem_errors_and_async_status_lines() {
+        assert_eq!(
+            at_value(
+                "AT+CGMM\r\n+CME Error:PACM(AP),NOT_ALLOWED_CRO\r\nOK\r\n",
+                "AT+CGMM"
+            ),
+            None
+        );
+        assert_eq!(
+            at_value(
+                "AT+CGMM\r\nBOOTING COMPLETED\r\nSETTING TYPE : NONE\r\nSM-A505G\r\nOK\r\n",
+                "AT+CGMM"
+            )
+            .as_deref(),
+            Some("SM-A505G")
+        );
+    }
+
+    #[test]
+    fn imei_values_must_be_15_or_16_ascii_digits() {
+        assert!(is_valid_imei("354462102486010"));
+        assert!(is_valid_imei("3544621024860101"));
+        assert!(!is_valid_imei("+CME Error:PACM(AP),NOT_ALLOWED_CRO"));
+        assert!(!is_valid_imei("35446210248601"));
     }
 
     /// Fixture getprop: lo que contestaría un SM-A205U (Android

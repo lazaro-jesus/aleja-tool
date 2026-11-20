@@ -81,7 +81,10 @@ pub(crate) fn selected_device(app: &GuiApp) -> Option<UsbDevice> {
 /// Devuelve un mensaje de error legible si no lo está.
 pub(crate) fn selected_device_in_mode(app: &GuiApp, mode: DeviceMode) -> Result<UsbDevice, String> {
     let Some(device) = selected_device(app) else {
-        return Err("No device selected: pick one in the device list first.".to_string());
+        return Err(
+            "No device selected: select the connected device in the Devices panel. Mode changes may re-enumerate it."
+                .to_string(),
+        );
     };
     if device.mode != mode {
         return Err(format!(
@@ -102,7 +105,10 @@ pub(crate) fn selected_device_in_modes(
     modes: &[DeviceMode],
 ) -> Result<UsbDevice, String> {
     let Some(device) = selected_device(app) else {
-        return Err("No device selected: pick one in the device list first.".to_string());
+        return Err(
+            "No device selected: select the connected device in the Devices panel. Mode changes may re-enumerate it."
+                .to_string(),
+        );
     };
     if !modes.contains(&device.mode) {
         let wanted: Vec<&str> = modes.iter().map(|mode| mode.label()).collect();

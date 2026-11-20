@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use crate::adb::cli;
 use crate::core::bulk_channel::ChannelError;
 
+pub use crate::adb::cli::FastbootRebootMode;
+
 /// Cliente Fastboot ligado a una serie, ejecutado por subprocess.
 pub struct FastbootCli {
     executable: PathBuf,
@@ -48,6 +50,11 @@ impl FastbootCli {
     /// Lee una variable Fastboot.
     pub fn get_var(&mut self, name: &str) -> Result<String, ChannelError> {
         cli::fastboot_getvar(&self.executable, &self.serial, name)
+    }
+
+    /// Reinicia el dispositivo al sistema mediante `fastboot reboot`.
+    pub fn reboot(&mut self, mode: FastbootRebootMode) -> Result<(), ChannelError> {
+        cli::fastboot_reboot(&self.executable, &self.serial, mode)
     }
 
     /// Ejecuta la consulta Xiaomi ya expuesta `oem device-info`.

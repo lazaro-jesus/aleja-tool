@@ -70,6 +70,10 @@ const PIT_MAGIC: u32 = 0x1234_9876;
 const PIT_HEADER_SIZE: usize = 28;
 /// Tamaño de cada entrada PIT.
 const PIT_ENTRY_SIZE: usize = 132;
+const PIT_DEVICE_TYPE_MMC: u32 = 2;
+const PIT_DEVICE_TYPE_UFS: u32 = 8;
+const PIT_MMC_BLOCK_SIZE_BYTES: u64 = 512;
+const PIT_UFS_BLOCK_SIZE_BYTES: u64 = 4096;
 /// Tamaño de un bloque de lectura/escritura PIT (500 bytes).
 const PIT_BLOCK_SIZE: usize = 500;
 /// Nº máximo de entradas PIT que se aceptan.
@@ -85,7 +89,10 @@ pub struct PitEntry {
     pub partition_id: u32,
     pub attributes: u32,
     pub update_attributes: u32,
+    /// Campo PIT heredado: en los PIT adjuntos representa el bloque inicial,
+    /// no el tamaño de cada bloque. Algunas versiones de LOKE lo interpretan distinto.
     pub block_size: u32,
+    /// Número de bloques de almacenamiento de la partición; su tamaño depende del dispositivo.
     pub block_count: u32,
     pub name: String,
     pub flash_filename: String,
@@ -105,7 +112,7 @@ impl PitEntry {
 
     pub fn display(&self) -> String {
         format!(
-            "{} (id={}, type={}, device={}, blocks={}x{})",
+            "{} (id={}, type={}, device={}, blocks={}, block_size/offset={})",
             self.name,
             self.partition_id,
             if self.is_ap() { "AP" } else { "CP" },
@@ -146,8 +153,7 @@ fn pit_ascii(data: &[u8]) -> String {
 
 /// Parsea y valida un archivo PIT. Valida: magic, nº de entradas
 /// entre 1 y 512, tamaño suficiente, partition id no cero y único,
-/// nombres ASCII imprimibles sin '/' ni '\\', y que
-/// block_size * block_count quepa en u32.
+/// y nombres ASCII imprimibles sin '/' ni '\\'.
 pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
     if bytes.len() < PIT_HEADER_SIZE {
         return Err(ChannelError::Protocol(format!(
@@ -212,13 +218,6 @@ pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
         {
             return Err(ChannelError::Protocol(format!(
                 "PIT entry {i} has invalid name {:?}",
-                entry.name
-            )));
-        }
-        let total = entry.block_size as u64 * entry.block_count as u64;
-        if total > u32::MAX as u64 {
-            return Err(ChannelError::Protocol(format!(
-                "PIT entry {} size overflows u32",
                 entry.name
             )));
         }
@@ -786,15 +785,27 @@ fn lz4_compressed_slices<'a>(
     Ok(slices)
 }
 
-/// Capacidad en bytes de una partición PIT, o None si el PIT no
-/// la determina (block_size o block_count a cero: hay PITs que
-/// dejan el tamaño en 0 y el bootloader lo resuelve; en ese caso
-/// no se puede validar el encaje y se documenta, no se inventa).
-fn partition_capacity(entry: &PitEntry) -> Option<u64> {
-    if entry.block_size == 0 || entry.block_count == 0 {
-        None
+/// Capacidad en bytes cuando se conoce el tamaño de bloque del dispositivo.
+/// En MMC cada bloque es de 512 bytes; en UFS, 4096. El campo block_size/offset
+/// no es una unidad de capacidad. Otros tipos quedan sin capacidad inferida.
+fn partition_capacity(entry: &PitEntry) -> Result<Option<u64>, ChannelError> {
+    let block_size_bytes = match entry.device_type {
+        PIT_DEVICE_TYPE_MMC => PIT_MMC_BLOCK_SIZE_BYTES,
+        PIT_DEVICE_TYPE_UFS => PIT_UFS_BLOCK_SIZE_BYTES,
+        _ => return Ok(None),
+    };
+    if entry.block_count == 0 {
+        Ok(None)
     } else {
-        Some(entry.block_size as u64 * entry.block_count as u64)
+        (entry.block_count as u64)
+            .checked_mul(block_size_bytes)
+            .map(Some)
+            .ok_or_else(|| {
+                ChannelError::Protocol(format!(
+                    "PIT entry {} capacity overflows u64 (block_count {}, block size {})",
+                    entry.name, entry.block_count, block_size_bytes
+                ))
+            })
     }
 }
 
@@ -808,7 +819,7 @@ fn check_flash_bounds(entry: &PitEntry, size: u64) -> Result<(), ChannelError> {
             entry.name
         )));
     }
-    if let Some(capacity) = partition_capacity(entry) {
+    if let Some(capacity) = partition_capacity(entry)? {
         if size > capacity {
             return Err(ChannelError::Protocol(format!(
                 "image ({} bytes) does not fit partition {} (id {}, capacity {} bytes): refusing, never truncating",
@@ -1271,7 +1282,7 @@ impl OdinSession {
             }
         }
         let known_size = expected_size.or(header_size);
-        let capacity = partition_capacity(entry);
+        let capacity = partition_capacity(entry)?;
         // Límite duro de la descompresión: la capacidad de la
         // partición si el PIT la determina; si no, el tamaño
         // conocido (esperado o de cabecera). Sin ningún límite
@@ -1699,6 +1710,70 @@ fn build_request_box(id: u32, sub: u32, int_data: &[u32]) -> [u8; ODIN_REQUEST_S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pit_with_partition_fields(device_type: u32, block_size: u32, block_count: u32) -> Vec<u8> {
+        let mut pit = vec![0; PIT_HEADER_SIZE + PIT_ENTRY_SIZE];
+        pit[0..4].copy_from_slice(&PIT_MAGIC.to_le_bytes());
+        pit[4..8].copy_from_slice(&1u32.to_le_bytes());
+
+        let entry = &mut pit[PIT_HEADER_SIZE..];
+        entry[4..8].copy_from_slice(&device_type.to_le_bytes());
+        entry[8..12].copy_from_slice(&1u32.to_le_bytes());
+        entry[20..24].copy_from_slice(&block_size.to_le_bytes());
+        entry[24..28].copy_from_slice(&block_count.to_le_bytes());
+        entry[36..41].copy_from_slice(b"cache");
+        pit
+    }
+
+    #[test]
+    fn parse_pit_capacity_uses_block_count_not_offset() {
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 49_152, 131_072);
+        let parsed = parse_pit(&pit).unwrap();
+        let capacity = 67_108_864u64;
+
+        assert_eq!(
+            partition_capacity(&parsed.entries[0]).unwrap(),
+            Some(capacity)
+        );
+        assert!(check_flash_bounds(&parsed.entries[0], capacity).is_ok());
+    }
+
+    #[test]
+    fn partition_capacity_accepts_zero_start_offset() {
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 0, 8);
+        let parsed = parse_pit(&pit).unwrap();
+
+        assert_eq!(partition_capacity(&parsed.entries[0]).unwrap(), Some(4_096));
+    }
+
+    #[test]
+    fn parse_pit_accepts_large_mmc_partition_capacity() {
+        // Valores de la partición super del PIT SM-A137F compartido:
+        // block_size es el offset, block_count son sectores de 512 bytes.
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 1_343_488, 12_533_760);
+        let parsed = parse_pit(&pit).unwrap();
+        let capacity = 6_417_285_120u64;
+
+        assert!(capacity > u32::MAX as u64);
+        assert_eq!(
+            partition_capacity(&parsed.entries[0]).unwrap(),
+            Some(capacity)
+        );
+        assert!(check_flash_bounds(&parsed.entries[0], capacity).is_ok());
+    }
+
+    #[test]
+    fn parse_pit_uses_ufs_block_size_for_capacity() {
+        // Los PIT A156U/A165M usan device_type 8 y 1/8 de los bloques
+        // que los PIT MMC muestran para particiones del mismo tamaño.
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_UFS, 6_144, 16_384);
+        let parsed = parse_pit(&pit).unwrap();
+
+        assert_eq!(
+            partition_capacity(&parsed.entries[0]).unwrap(),
+            Some(67_108_864)
+        );
+    }
 
     #[test]
     fn erase_userdata_request_box() {

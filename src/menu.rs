@@ -3,7 +3,7 @@
 //
 // Selección con flechas y Enter (dialoguer 0.12.0), en DOS
 // NIVELES: el menú principal lista las secciones de
-// navigation.rs (General, ADB, Fastboot, Samsung, Qualcomm
+// navigation.rs (General, ADB / Fastboot, Samsung, Qualcomm
 // EDL, Spreadtrum, MTK, Xiaomi); elegir una abre un submenú
 // con sus acciones + "Volver". Esc en el principal sale; Esc
 // en un submenú vuelve al principal. Solo pregunta, elige y
@@ -170,9 +170,9 @@ fn run_section_action(
         (Section::General, 1) => show_device_info(),
         // El modo automático no vuelve: vigila hasta Ctrl+C.
         (Section::General, 2) => crate::watch_mode(),
-        (Section::Adb, 0) => adb_reboot(),
-        (Section::Adb, 1) => adb_read_info(),
-        (Section::Fastboot, 0) => fastboot_getvar(),
+        (Section::AdbFastboot, 0) => adb_reboot(),
+        (Section::AdbFastboot, 1) => adb_read_info(),
+        (Section::AdbFastboot, 2) => fastboot_getvar(),
         (Section::Samsung, 0) => mtp_list_root(),
         (Section::Samsung, 1) => odin_dump_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),

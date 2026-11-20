@@ -144,7 +144,24 @@ impl BulkTransport {
             &format!("no {} interface found", kind.label()),
             |class, subclass, protocol| kind.matches(class, subclass, protocol),
             |class, subclass, protocol| kind.matches_fallback(class, subclass, protocol),
-        )?;
+        );
+        let channel = match channel {
+            Ok(channel) => channel,
+            Err(error) => {
+                #[cfg(windows)]
+                if kind == TransportKind::Mtp
+                    && error
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("incompatible driver")
+                {
+                    return Err(ChannelError::Usb(format!(
+                        "{error}; Windows has a non-WinUSB driver bound to this interface (commonly WPD/MTP). Raw MTP access needs WinUSB, but replacing the driver can disable normal Windows MTP file access; the error does not identify the exact installed driver"
+                    )));
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             in_address: channel.in_address,
             out_address: channel.out_address,

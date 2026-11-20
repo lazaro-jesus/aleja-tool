@@ -1,8 +1,7 @@
-// panels_adb.rs — Panel ADB (reboot e info) y Fastboot
-// (getvar) para la GUI egui.
+// panels_adb.rs — Paneles ADB / Fastboot para la GUI egui.
 //
 // Espejo de menu.rs (adb_reboot, adb_read_info,
-// fastboot_getvar): llaman a las MISMAS APIs, pero todo el
+// fastboot_reboot, fastboot_getvar): llaman a las MISMAS APIs, pero todo el
 // trabajo USB que bloquea va por GuiApp::spawn_job, nunca en
 // el hilo de UI. Los resultados del job llegan al log de
 // GuiApp por el canal y a la salida propia del panel (ver
@@ -19,9 +18,9 @@ use eframe::egui;
 use crate::adb::cli::{self, AdbRebootMode};
 use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::core::bulk_channel::ChannelError;
-use crate::core::device_info::read_adb_info;
+use crate::core::device_info::{read_adb_info, read_fastboot_info};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::fastboot::FastbootCli;
+use crate::fastboot::{FastbootCli, FastbootRebootMode};
 
 use super::app::{GuiApp, JobOutput};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
@@ -33,6 +32,8 @@ pub struct AdbState {
     pub fastboot_var: String,
     /// Salida propia del último getvar.
     pub fastboot_output: Vec<String>,
+    /// Salida propia del último reboot o lectura de info por Fastboot.
+    pub fastboot_reboot_output: Vec<String>,
     /// Salida propia del último reboot o lectura de info por
     /// ADB (panel ADB: reboot e info).
     pub reboot_output: Vec<String>,
@@ -43,6 +44,7 @@ impl Default for AdbState {
         Self {
             fastboot_var: String::new(),
             fastboot_output: Vec::new(),
+            fastboot_reboot_output: Vec::new(),
             reboot_output: Vec::new(),
         }
     }
@@ -77,9 +79,8 @@ pub(crate) fn open_adb_shell_for(
 }
 
 /// Panel de reboot por ADB + lectura de info: un botón por
-/// modo de reinicio (system, bootloader, recovery, download,
-/// sideload, fastboot) y un botón para leer la información del
-/// equipo por ADB.
+/// destino (system, download, recovery, bootloader, power off)
+/// y un botón para leer la información del equipo por ADB.
 ///
 /// Los reboot van por `adb reboot <modo>` con adb.exe
 /// (embebido primero, instalado después: cli::find_adb),
@@ -100,7 +101,9 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
             return;
         }
     };
-    ui.label("Reboot (por adb.exe, embebido o instalado): el reinicio corta la conexión ADB; el equipo vuelve en el modo elegido.");
+    ui.label(
+        "Reboot (por adb.exe, embebido o instalado): el equipo entra al modo elegido o se apaga.",
+    );
     let busy = app.is_busy();
     ui.horizontal(|ui| {
         for mode in AdbRebootMode::ALL {
@@ -170,6 +173,80 @@ fn adb_reboot_job(tx: &Sender<String>, display: &str, serial: &str, mode: AdbReb
             ),
         ),
         Err(error) => send_line(tx, &format!("Reboot falló: {error}")),
+    }
+}
+
+/// Panel de Fastboot: botones de reinicio por destino y lectura de información.
+pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Fastboot: reboot e info");
+    ui.label(selected_device_line(app));
+    let device = match selected_device_in_mode(app, DeviceMode::Fastboot) {
+        Ok(device) => device,
+        Err(message) => {
+            ui.label(message);
+            show_output(ui, &app.adb_state.fastboot_reboot_output, app.is_busy());
+            return;
+        }
+    };
+    ui.label("Los destinos OEM dependen del dispositivo. EDL requiere el bootloader desbloqueado.");
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let display = device.display();
+    let busy = app.is_busy();
+    ui.horizontal_wrapped(|ui| {
+        for mode in FastbootRebootMode::ALL {
+            let label = format!("Reboot: {}", mode.label());
+            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                let serial = serial.clone();
+                let display = display.clone();
+                app.spawn_job(
+                    &format!("Fastboot reboot {}", mode.label()),
+                    JobOutput::FastbootReboot,
+                    move |tx| fastboot_reboot_job(&tx, &display, &serial, mode),
+                );
+            }
+        }
+    });
+    ui.separator();
+    if ui
+        .add_enabled(!busy, egui::Button::new("Leer información"))
+        .clicked()
+    {
+        let serial = serial.clone();
+        app.spawn_job("Fastboot info", JobOutput::FastbootReboot, move |tx| {
+            match FastbootCli::connect(&serial) {
+                Ok(mut connection) => match read_fastboot_info(&mut connection) {
+                    Ok(info) => send_block(&tx, &info.display()),
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo leer la información: {error}"))
+                    }
+                },
+                Err(error) => send_line(&tx, &format!("No se pudo conectar por Fastboot: {error}")),
+            }
+        });
+    }
+    if app.is_busy() {
+        ui.label("Trabajando…");
+    }
+    show_output(ui, &app.adb_state.fastboot_reboot_output, app.is_busy());
+}
+
+fn fastboot_reboot_job(tx: &Sender<String>, display: &str, serial: &str, mode: FastbootRebootMode) {
+    send_line(
+        tx,
+        &format!(
+            "Reiniciando {display} en modo {} por Fastboot...",
+            mode.label()
+        ),
+    );
+    match FastbootCli::connect(serial).and_then(|mut connection| connection.reboot(mode)) {
+        Ok(()) => send_line(
+            tx,
+            &format!(
+                "Reboot {} enviado; el equipo puede desconectarse temporalmente.",
+                mode.label()
+            ),
+        ),
+        Err(error) => send_line(tx, &format!("Fastboot reboot falló: {error}")),
     }
 }
 

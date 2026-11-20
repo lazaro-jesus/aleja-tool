@@ -11,7 +11,7 @@
 //                      (barra superior, lateral, central,
 //                      registro).
 //   panels_devices.rs  (workers B/C) lista de equipos e info.
-//   panels_adb.rs      reboot e info por ADB y Fastboot getvar.
+//   panels_adb.rs      reboot e info por ADB y Fastboot; getvar.
 //   panels_samsung.rs  (workers B/C) MTP y Download/Odin.
 //   panels_edl.rs      (este lote) EDL: Sahara y GPT
 //                      (open_firehose compartido).
@@ -28,6 +28,7 @@
 //                      vigilancia.
 //   panels_xiaomi.rs   Xiaomi: estado del bootloader,
 //                      anti-rollback y entrada a EDL.
+//   panels_tested_devices.rs catálogo local persistente de equipos probados.
 //
 // Dependencia (Cargo.toml): eframe 0.37.0 con
 // default-features = false y features ["glow",
@@ -48,6 +49,7 @@ pub mod panels_mtk;
 pub mod panels_mtk_seccfg;
 pub mod panels_samsung;
 pub mod panels_spd;
+pub mod panels_tested_devices;
 pub mod panels_xiaomi;
 
 pub use app::run_gui;

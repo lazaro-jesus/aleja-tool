@@ -180,11 +180,12 @@ impl FileLog {
     /// Append one line (as shown on screen) and flush at once,
     /// so a crash right after still leaves it in the file.
     /// A line may itself contain newlines (e.g. a multi-line
-    /// device-info dump): it is written as-is, so the file
-    /// keeps exactly the same lines as the screen.
+    /// device-info dump): sensitive device identifiers are
+    /// redacted before the content is written.
     pub fn write_line(&mut self, line: &str) {
         if let Some(file) = self.file.as_mut() {
-            let _ = writeln!(file, "{line}");
+            let sanitized = redact_sensitive_log(line);
+            let _ = writeln!(file, "{sanitized}");
             let _ = file.flush();
         }
     }
@@ -204,6 +205,51 @@ impl FileLog {
     /// True when a file is open and lines are being recorded.
     pub fn is_enabled(&self) -> bool {
         self.file.is_some()
+    }
+}
+
+/// Redact common device-identity fields from persistent logs.
+/// The on-screen log is unchanged; this applies to files that
+/// users may later share.
+pub fn redact_sensitive_log(log: &str) -> String {
+    log.lines()
+        .map(|line| {
+            let mut line = line.to_string();
+            for label in ["imei:", "serial:", "serial=", "serie "] {
+                redact_value_after(&mut line, label);
+            }
+            if line.to_ascii_lowercase().contains("adb ") {
+                redact_value_after(&mut line, "-s ");
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redact_value_after(line: &mut String, label: &str) {
+    let mut search_from = 0;
+    loop {
+        let lower = line.to_ascii_lowercase();
+        if search_from >= lower.len() {
+            return;
+        }
+        let Some(label_offset) = lower[search_from..].find(label) else {
+            return;
+        };
+        let after_label = search_from + label_offset + label.len();
+        let Some(value_offset) = line[after_label..].find(|ch: char| !ch.is_whitespace()) else {
+            return;
+        };
+        let value_start = after_label + value_offset;
+        let value_len = line[value_start..]
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | ']' | ',' | ';' | '\'' | '"'))
+            .unwrap_or(line.len() - value_start);
+        if value_len == 0 {
+            return;
+        }
+        line.replace_range(value_start..value_start + value_len, "[REDACTED]");
+        search_from = value_start + "[REDACTED]".len();
     }
 }
 
@@ -310,6 +356,8 @@ mod tests {
         assert!(path.is_some());
         log.write_line("first line");
         log.write_line("second line");
+        log.write_line("imei: 123456789012345");
+        log.write_line("serial: TEST_SERIAL");
         log.flush();
         if let Some(path) = path {
             match std::fs::read_to_string(&path) {
@@ -317,11 +365,35 @@ mod tests {
                     assert!(contents.contains("ALEJA Tool session log, started"));
                     assert!(contents.contains("first line\n"));
                     assert!(contents.contains("second line\n"));
+                    assert!(contents.contains("imei: [REDACTED]"));
+                    assert!(contents.contains("serial: [REDACTED]"));
+                    assert!(!contents.contains("123456789012345"));
+                    assert!(!contents.contains("TEST_SERIAL"));
                 }
                 Err(error) => assert!(false, "log file readable: {error}"),
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_log_redacts_common_device_identifiers() {
+        let redacted = redact_sensitive_log(
+            "imei: 354462102486010\nserial: R28M326Z4AB\nADB serial=R28M326Z4AB\nadb -s R28M326Z4AB shell reboot",
+        );
+        assert!(!redacted.contains("354462102486010"));
+        assert!(!redacted.contains("R28M326Z4AB"));
+        assert_eq!(redacted.matches("[REDACTED]").count(), 4);
+    }
+
+    #[test]
+    fn redaction_handles_multiple_identifiers_and_unicode_prefixes() {
+        let redacted =
+            redact_sensitive_log("Información serial: FIRST serial: SECOND\nIMEI: 354462102486010");
+        assert!(!redacted.contains("FIRST"));
+        assert!(!redacted.contains("SECOND"));
+        assert!(!redacted.contains("354462102486010"));
+        assert!(redacted.contains("Información serial: [REDACTED]"));
     }
 
     #[test]

@@ -16,8 +16,8 @@
 // panel que la consola no tiene, y viceversa — ver el informe
 // de la reorganización):
 //   General:        dispositivos, información, vigilar
-//   ADB:            reboot, leer información por ADB
-//   Fastboot:       getvar
+//                   (la GUI añade Tested Devices)
+//   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info/getvar
 //   Samsung:        MTP, Odin PIT, Odin LZ4, Odin erase userdata,
 //                   FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
@@ -35,10 +35,8 @@
 pub enum Section {
     /// Dispositivos, información del equipo y vigilar.
     General,
-    /// ADB (adb/).
-    Adb,
-    /// Fastboot (fastboot/).
-    Fastboot,
+    /// ADB y Fastboot (platform-tools).
+    AdbFastboot,
     /// Samsung: MTP, Download/Odin y FRP (samsung/).
     Samsung,
     /// Qualcomm EDL: Sahara + Firehose (qualcomm/).
@@ -53,10 +51,9 @@ pub enum Section {
 
 impl Section {
     /// Todas las secciones, en el orden del menú principal.
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 7] = [
         Section::General,
-        Section::Adb,
-        Section::Fastboot,
+        Section::AdbFastboot,
         Section::Samsung,
         Section::QualcommEdl,
         Section::Spreadtrum,
@@ -69,8 +66,7 @@ impl Section {
     pub fn label(&self) -> &'static str {
         match self {
             Section::General => "General",
-            Section::Adb => "ADB",
-            Section::Fastboot => "Fastboot",
+            Section::AdbFastboot => "ADB / Fastboot",
             Section::Samsung => "Samsung",
             Section::QualcommEdl => "Qualcomm (EDL)",
             Section::Spreadtrum => "Spreadtrum",
@@ -85,13 +81,12 @@ impl Section {
     pub fn index(&self) -> usize {
         match self {
             Section::General => 0,
-            Section::Adb => 1,
-            Section::Fastboot => 2,
-            Section::Samsung => 3,
-            Section::QualcommEdl => 4,
-            Section::Spreadtrum => 5,
-            Section::Mtk => 6,
-            Section::Xiaomi => 7,
+            Section::AdbFastboot => 1,
+            Section::Samsung => 2,
+            Section::QualcommEdl => 3,
+            Section::Spreadtrum => 4,
+            Section::Mtk => 5,
+            Section::Xiaomi => 6,
         }
     }
 
@@ -106,8 +101,11 @@ impl Section {
                 "Información del equipo",
                 "Vigilar conexiones (modo automático)",
             ],
-            Section::Adb => &["ADB: reiniciar (reboot)", "ADB: leer información"],
-            Section::Fastboot => &["Fastboot: getvar"],
+            Section::AdbFastboot => &[
+                "ADB: reiniciar (reboot)",
+                "ADB: leer información",
+                "Fastboot: getvar",
+            ],
             Section::Samsung => &[
                 "MTP: listar almacenamientos y raíz",
                 "Download/Odin: volcar el PIT",
@@ -158,7 +156,7 @@ mod tests {
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB + 1 Fastboot + 6 Samsung + 1 EDL +
+        // 3 general + 3 ADB/Fastboot + 6 Samsung + 1 EDL +
         // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 22.
         assert_eq!(total, 22);
     }
@@ -234,22 +232,13 @@ mod tests {
     }
 
     #[test]
-    fn adb_holds_only_reboot_and_info() {
-        // El submódulo ADB expone reboot e información.
-        let items = Section::Adb.console_items();
-        assert_eq!(items.len(), 2);
+    fn adb_fastboot_section_combines_both_protocols() {
+        let items = Section::AdbFastboot.console_items();
+        assert_eq!(items.len(), 3);
         assert!(items.iter().any(|item| item.contains("reboot")));
         assert!(items.iter().any(|item| item.contains("leer información")));
+        assert!(items.iter().any(|item| item.contains("Fastboot: getvar")));
         assert!(!items.iter().any(|item| item.contains("shell")));
         assert!(!items.iter().any(|item| item.contains("/sdcard")));
-        assert!(!items.iter().any(|item| item.contains("getvar")));
-    }
-
-    #[test]
-    fn fastboot_holds_only_getvar() {
-        // Fastboot queda como submódulo propio, solo con lo
-        // que ya tenía (sin funciones nuevas por el momento).
-        let items = Section::Fastboot.console_items();
-        assert_eq!(items, &["Fastboot: getvar"]);
     }
 }

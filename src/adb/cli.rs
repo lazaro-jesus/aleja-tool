@@ -278,45 +278,39 @@ pub enum AdbRebootMode {
     Bootloader,
     Recovery,
     Download,
-    Sideload,
-    Fastboot,
+    PowerOff,
 }
 
 impl AdbRebootMode {
     /// Todos los modos, en el orden de los botones del panel.
-    pub const ALL: [AdbRebootMode; 6] = [
+    pub const ALL: [AdbRebootMode; 5] = [
         AdbRebootMode::System,
-        AdbRebootMode::Bootloader,
-        AdbRebootMode::Recovery,
         AdbRebootMode::Download,
-        AdbRebootMode::Sideload,
-        AdbRebootMode::Fastboot,
+        AdbRebootMode::Recovery,
+        AdbRebootMode::Bootloader,
+        AdbRebootMode::PowerOff,
     ];
 
     /// Etiqueta del botón (y del menú de consola).
     pub fn label(self) -> &'static str {
         match self {
             AdbRebootMode::System => "System",
+            AdbRebootMode::Download => "Download Mode",
             AdbRebootMode::Bootloader => "Bootloader",
             AdbRebootMode::Recovery => "Recovery",
-            AdbRebootMode::Download => "Download",
-            AdbRebootMode::Sideload => "Sideload",
-            AdbRebootMode::Fastboot => "Fastboot",
+            AdbRebootMode::PowerOff => "Power off",
         }
     }
 
     /// Argumento de `adb reboot` (None = sin argumento: al
-    /// sistema). Los nombres son los que acepta adb: en
-    /// Samsung, `download` entra en Download/Odin y
-    /// `fastboot` entra en fastbootd.
+    /// sistema). `-p` apaga el dispositivo.
     pub fn arg(self) -> Option<&'static str> {
         match self {
             AdbRebootMode::System => None,
             AdbRebootMode::Bootloader => Some("bootloader"),
             AdbRebootMode::Recovery => Some("recovery"),
             AdbRebootMode::Download => Some("download"),
-            AdbRebootMode::Sideload => Some("sideload"),
-            AdbRebootMode::Fastboot => Some("fastboot"),
+            AdbRebootMode::PowerOff => Some("-p"),
         }
     }
 }
@@ -434,6 +428,62 @@ pub fn fastboot_getvar(fastboot: &Path, serial: &str, name: &str) -> Result<Stri
             text.trim()
         ))
     })
+}
+
+/// Destino de `fastboot reboot` o un comando OEM equivalente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastbootRebootMode {
+    System,
+    Bootloader,
+    Recovery,
+    Edl,
+    PowerOff,
+}
+
+impl FastbootRebootMode {
+    /// Todos los destinos que expone el panel Fastboot.
+    pub const ALL: [FastbootRebootMode; 5] = [
+        FastbootRebootMode::System,
+        FastbootRebootMode::Bootloader,
+        FastbootRebootMode::Recovery,
+        FastbootRebootMode::Edl,
+        FastbootRebootMode::PowerOff,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FastbootRebootMode::System => "System",
+            FastbootRebootMode::Bootloader => "Bootloader",
+            FastbootRebootMode::Recovery => "Recovery",
+            FastbootRebootMode::Edl => "EDL (unlocked)",
+            FastbootRebootMode::PowerOff => "Power off",
+        }
+    }
+
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            FastbootRebootMode::System => &["reboot"],
+            FastbootRebootMode::Bootloader => &["reboot-bootloader"],
+            FastbootRebootMode::Recovery => &["reboot", "recovery"],
+            FastbootRebootMode::Edl => &["oem", "edl"],
+            FastbootRebootMode::PowerOff => &["oem", "poweroff"],
+        }
+    }
+}
+
+/// Ejecuta el destino de reinicio Fastboot seleccionado.
+pub fn fastboot_reboot(
+    fastboot: &Path,
+    serial: &str,
+    mode: FastbootRebootMode,
+) -> Result<(), ChannelError> {
+    if mode == FastbootRebootMode::Edl {
+        return fastboot_oem_edl(fastboot, serial);
+    }
+    let mut args = vec!["-s", serial];
+    args.extend_from_slice(mode.args());
+    run_program(fastboot, &args, Duration::from_secs(60), "fastboot")?;
+    Ok(())
 }
 
 /// Lee las líneas INFO de `fastboot oem device-info`.
@@ -733,19 +783,58 @@ mod tests {
         use std::collections::HashSet;
         let labels: HashSet<&str> = AdbRebootMode::ALL.iter().map(|mode| mode.label()).collect();
         assert_eq!(labels.len(), AdbRebootMode::ALL.len());
-        assert_eq!(AdbRebootMode::ALL.len(), 6);
+        assert_eq!(AdbRebootMode::ALL.len(), 5);
+    }
+
+    #[test]
+    fn reboot_mode_labels_match_the_ui_targets() {
+        assert_eq!(
+            AdbRebootMode::ALL.map(AdbRebootMode::label),
+            [
+                "System",
+                "Download Mode",
+                "Recovery",
+                "Bootloader",
+                "Power off"
+            ]
+        );
+        assert_eq!(
+            FastbootRebootMode::ALL.map(FastbootRebootMode::label),
+            [
+                "System",
+                "Bootloader",
+                "Recovery",
+                "EDL (unlocked)",
+                "Power off"
+            ]
+        );
     }
 
     #[test]
     fn reboot_mode_args_match_adb() {
-        // Solo System va sin argumento; los demás llevan el
-        // nombre que acepta `adb reboot <modo>`.
+        // System va sin argumento; PowerOff usa -p.
         assert_eq!(AdbRebootMode::System.arg(), None);
         assert_eq!(AdbRebootMode::Bootloader.arg(), Some("bootloader"));
         assert_eq!(AdbRebootMode::Recovery.arg(), Some("recovery"));
         assert_eq!(AdbRebootMode::Download.arg(), Some("download"));
-        assert_eq!(AdbRebootMode::Sideload.arg(), Some("sideload"));
-        assert_eq!(AdbRebootMode::Fastboot.arg(), Some("fastboot"));
+        assert_eq!(AdbRebootMode::PowerOff.arg(), Some("-p"));
+    }
+
+    #[test]
+    fn fastboot_reboot_modes_have_expected_commands() {
+        assert_eq!(
+            FastbootRebootMode::ALL
+                .iter()
+                .map(|mode| mode.args())
+                .collect::<Vec<_>>(),
+            vec![
+                &["reboot"][..],
+                &["reboot-bootloader"][..],
+                &["reboot", "recovery"][..],
+                &["oem", "edl"][..],
+                &["oem", "poweroff"][..],
+            ]
+        );
     }
 
     #[test]

@@ -258,6 +258,17 @@ pub(crate) trait OdinTransport: Send {
     /// si el transporte se reabrió de verdad. El default es
     /// no-op (false): el transporte bulk USB no tiene un handle
     /// que muera en espera y su sesión no se guarda entre jobs.
+    /// CONTRATO DE ORDEN (log 2026-11-20 13:06 UTC, A505G):
+    /// la implementación DEBE soltar el handle viejo ANTES de
+    /// abrir el nuevo. En Windows el COM es exclusivo
+    /// (CreateFile con share mode 0): abrir el mismo puerto
+    /// mientras nuestro propio proceso lo tiene abierto falla
+    /// SIEMPRE con ERROR_ACCESS_DENIED, y la reapertura anterior
+    /// hacía justo eso (abrir antes de soltar), así que fallaba
+    /// el 100% de las veces por nuestro propio handle. Si la
+    /// apertura nueva falla después de soltar el viejo, el
+    /// transporte queda SIN puerto vivo (sesión muerta: hay que
+    /// abrir una nueva con handshake) y el error debe decirlo.
     fn reopen(&mut self) -> Result<bool, ChannelError> {
         Ok(false)
     }
@@ -373,6 +384,39 @@ impl Write for PortStream {
     }
 }
 
+/// Stream cerrado: lo que queda en el transporte serie si la
+/// reapertura falla después de soltar el handle viejo (ver
+/// reopen()). Cualquier lectura o escritura falla con
+/// NotConnected ("serial port is closed") en vez de tocar un
+/// handle muerto: la sesión quedó sin puerto y hay que abrir
+/// una nueva con handshake.
+struct ClosedSerialStream;
+
+impl Read for ClosedSerialStream {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "serial port is closed",
+        ))
+    }
+}
+
+impl Write for ClosedSerialStream {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "serial port is closed",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "serial port is closed",
+        ))
+    }
+}
+
 /// Transporte Odin por puerto serie (COM), sobre un stream
 /// serie. El protocolo es el mismo que por USB: la lectura es
 /// un flujo de bytes, no paquetes.
@@ -423,6 +467,49 @@ impl SerialTransport {
     /// Nombre del puerto abierto.
     pub fn port_name(&self) -> &str {
         &self.port_name
+    }
+
+    /// Reapertura con la apertura inyectada (costura de test):
+    /// la lógica del orden vive aquí y es la misma para el
+    /// puerto real y para los tests, que pasan un abridor falso
+    /// con un registro de puertos abiertos.
+    fn reopen_with_open(
+        &mut self,
+        open: impl FnOnce(&str) -> Result<Self, ChannelError>,
+    ) -> Result<bool, ChannelError> {
+        // Reapertura del puerto serie (log 2026-11-20 13:06
+        // UTC, A505G): la sesión guardada mantuvo el COM
+        // abierto mientras esperaba entre la lectura del PIT
+        // y la escritura, y el handle se murió en ese rato.
+        // La sesión Odin vive en el bootloader; el puerto es
+        // solo el tubo, así que reabrirlo NO requiere un nuevo
+        // handshake ODIN→LOKE ni manda nada al equipo. Mismo
+        // nombre, misma línea (115200 8N1, sin flujo), mismo
+        // timeout por lectura y misma limpieza del búfer de
+        // entrada que open().
+        //
+        // ORDEN (la causa raíz del log 13:06): SOLTAR el
+        // handle viejo ANTES de abrir el nuevo. En Windows el
+        // COM es exclusivo: la reapertura anterior abría el
+        // handle nuevo con el viejo todavía vivo (Self::open
+        // y solo después self.stream = fresh.stream), así que
+        // fallaba SIEMPRE con ERROR_ACCESS_DENIED por nuestro
+        // propio handle, y el mensaje culpaba a SamFw/Odin.
+        // Al asignar el stream cerrado, el viejo se suelta
+        // (Drop cierra el handle) antes de llamar a open().
+        //
+        // Si la apertura nueva falla después de soltar el
+        // viejo, el transporte queda con el stream cerrado: la
+        // sesión quedó SIN puerto (cualquier lectura o
+        // escritura posterior falla con "serial port is
+        // closed") y hay que abrir una sesión nueva con
+        // handshake. No se intenta reabrir el viejo: ya no
+        // existe.
+        let name = self.port_name.clone();
+        self.stream = Box::new(ClosedSerialStream);
+        let fresh = open(&name)?;
+        self.stream = fresh.stream;
+        Ok(true)
     }
 }
 
@@ -511,22 +598,7 @@ impl OdinTransport for SerialTransport {
     }
 
     fn reopen(&mut self) -> Result<bool, ChannelError> {
-        // Reapertura del puerto serie (log 2026-11-20 12:19
-        // UTC, A505G): el handle del COM que la sesión
-        // guardada mantiene se murió mientras esperaba entre
-        // la lectura del PIT y la escritura ("Access is denied.
-        // (os error 5)" en el primer write_all). La sesión
-        // Odin vive en el bootloader; el puerto es solo el
-        // tubo, así que reabrirlo NO requiere un nuevo
-        // handshake ODIN→LOKE ni manda nada al equipo. Mismo
-        // nombre, misma línea (115200 8N1, sin flujo), mismo
-        // timeout por lectura y misma limpieza del búfer de
-        // entrada que open(). Si la reapertura falla, el stream
-        // viejo se queda (la sesión se descarta en el error).
-        let name = self.port_name.clone();
-        let fresh = Self::open(&name)?;
-        self.stream = fresh.stream;
-        Ok(true)
+        self.reopen_with_open(|name| Self::open(name))
     }
 
     fn max_packet_size(&self) -> usize {
@@ -827,5 +899,119 @@ mod tests {
     fn reopen_default_is_noop() {
         let mut transport = StubTransport;
         assert_eq!(transport.reopen().unwrap(), false);
+    }
+
+    /// Stream que marca al soltarse: comprueba que reopen()
+    /// suelta el handle viejo antes de abrir el nuevo.
+    struct DropFlagStream {
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for DropFlagStream {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Read for DropFlagStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for DropFlagStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn serial_reopen_drops_old_handle_before_opening() {
+        // Log 2026-11-20 13:06 UTC: la reapertura anterior
+        // abría el handle nuevo con el viejo todavía vivo y en
+        // Windows (COM exclusivo) fallaba SIEMPRE con acceso
+        // denegado por nuestro propio handle. El orden
+        // correcto es soltar primero: el abridor falso lo
+        // comprueba (el flag ya está puesto cuando corre) y la
+        // escritura posterior va al stream nuevo.
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut transport = SerialTransport::from_stream(
+            Box::new(DropFlagStream {
+                dropped: std::sync::Arc::clone(&dropped),
+            }),
+            "COM6",
+        );
+        let fresh = MemStream::with_data(&[], 64);
+        let written = fresh.written_handle();
+        let reopened = transport
+            .reopen_with_open(|name| {
+                assert_eq!(name, "COM6");
+                assert!(
+                    dropped.load(std::sync::atomic::Ordering::SeqCst),
+                    "reopen must release the old handle before opening the new one: on Windows the COM port is exclusive"
+                );
+                Ok(SerialTransport::from_stream(Box::new(fresh), name))
+            })
+            .unwrap();
+        assert!(reopened);
+        transport
+            .write(b"ODIN", Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            written
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            b"ODIN".to_vec()
+        );
+    }
+
+    #[test]
+    fn serial_reopen_failure_after_release_leaves_dead_transport() {
+        // Si la apertura nueva falla DESPUÉS de soltar el
+        // viejo, el transporte queda sin puerto: el viejo ya
+        // no existe (el flag lo confirma) y cualquier
+        // lectura o escritura posterior falla claro con
+        // "serial port is closed" en vez de tocar un handle
+        // muerto. La sesión se perdió y hay que abrir una
+        // nueva con handshake.
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut transport = SerialTransport::from_stream(
+            Box::new(DropFlagStream {
+                dropped: std::sync::Arc::clone(&dropped),
+            }),
+            "COM6",
+        );
+        let error = transport
+            .reopen_with_open(|_name| {
+                assert!(
+                    dropped.load(std::sync::atomic::Ordering::SeqCst),
+                    "the old handle must be released even on the failure path"
+                );
+                Err(ChannelError::Usb(
+                    "Access is denied. (os error 5)".to_string(),
+                ))
+            })
+            .unwrap_err();
+        assert!(error.is_access_denied());
+        let write_error = transport
+            .write(&[0x4f], Duration::from_secs(1))
+            .unwrap_err();
+        assert!(
+            write_error.to_string().contains("serial port is closed"),
+            "unexpected error: {write_error}"
+        );
+        let read_error = transport
+            .read_packet(Duration::from_millis(100))
+            .unwrap_err();
+        assert!(
+            read_error.to_string().contains("serial port is closed"),
+            "unexpected error: {read_error}"
+        );
     }
 }

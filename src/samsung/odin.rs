@@ -1515,19 +1515,27 @@ impl OdinSession {
     /// Reabre el transporte de la sesión sin tocarla: la sesión
     /// Odin vive en el bootloader, el puerto es solo el tubo.
     /// Devuelve true si el transporte se reabrió de verdad
-    /// (serie); false en bulk (no-op). Si la reapertura falla
-    /// con acceso denegado, el error dice claro que el COM está
-    /// ocupado y que hay que cerrar SamFw/Odin/otra herramienta
-    /// que lo tenga abierto, en vez de un genérico "Access is
-    /// denied".
+    /// (serie); false en bulk (no-op). El transporte suelta
+    /// nuestro handle ANTES de abrir el nuevo (en Windows el
+    /// COM es exclusivo: abrir con el viejo en mano falla
+    /// siempre con acceso denegado por nuestro propio handle,
+    /// log 2026-11-20 13:06 UTC), así que si la reapertura
+    /// falla con acceso denegado es porque el puerto no se
+    /// pudo volver a adquirir: otro programa lo tomó en ese
+    /// momento o el driver no lo soltó. En ese caso la sesión
+    /// quedó SIN puerto y hay que abrir una nueva con
+    /// handshake; el error lo dice claro en vez de acusar a
+    /// SamFw/Odin de un fallo nuestro.
     pub fn reopen_transport(&mut self) -> Result<bool, ChannelError> {
         self.transport.reopen().map_err(|error| {
             if error.is_access_denied() {
                 ChannelError::Usb(format!(
-                    "serial port is busy: the COM port is in use by another program; close SamFw, Odin or any other tool using the port and try again (underlying error: {error})"
+                    "could not reopen the serial port: our handle was already released before re-opening, so the port could not be re-acquired — it is in use by another program or the driver has not released it yet; close SamFw, Odin or any other tool using the port and try again. The Odin session lost its port and must be opened again with a new handshake (underlying error: {error})"
                 ))
             } else {
-                error
+                ChannelError::Usb(format!(
+                    "could not reopen the serial port: the Odin session lost its port and must be opened again with a new handshake (underlying error: {error})"
+                ))
             }
         })
     }
@@ -2325,6 +2333,58 @@ pub(crate) mod fake_transport {
 
     use super::{ChannelError, OdinSession, OdinTransport};
 
+/// Registro de puertos "abiertos" compartido entre
+/// transportes falsos: modela la exclusividad del COM en
+/// Windows (CreateFile con share mode 0). Abrir un nombre que
+/// ya está abierto falla con acceso denegado, como en el
+/// equipo real. Es lo que la reapertura anterior no modelaba:
+/// abría el COM nuevo con el viejo en mano y fallaba siempre
+/// por nuestro propio handle (log 2026-11-20 13:06 UTC).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExclusivePortRegistry {
+    open: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl ExclusivePortRegistry {
+    /// Marca `name` como abierto si estaba libre y devuelve su
+    /// guarda; si ya estaba abierto, acceso denegado (el COM
+    /// ocupado, como en Windows).
+    pub(crate) fn acquire(&self, name: &str) -> Result<ExclusivePortGuard, ChannelError> {
+        let mut open = self
+            .open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if open.contains(name) {
+            return Err(ChannelError::Usb(
+                "Access is denied. (os error 5)".to_string(),
+            ));
+        }
+        open.insert(name.to_string());
+        Ok(ExclusivePortGuard {
+            name: name.to_string(),
+            registry: self.clone(),
+        })
+    }
+}
+
+/// Guarda de un puerto "abierto": al soltarse libera el nombre
+/// en el registro, como cerrar el handle del COM.
+#[derive(Debug)]
+pub(crate) struct ExclusivePortGuard {
+    name: String,
+    registry: ExclusivePortRegistry,
+}
+
+impl Drop for ExclusivePortGuard {
+    fn drop(&mut self) {
+        self.registry
+            .open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.name);
+    }
+}
+
 /// Transporte falso con respuestas enlatadas: lo escrito se
 /// guarda en un búfer compartido y las lecturas devuelven
 /// las respuestas en orden.
@@ -2348,6 +2408,14 @@ pub(crate) struct FakeOdinTransport {
     fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
     fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
     write_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Puerto serie exclusivo que este fake mantiene abierto
+    /// (None = sin modelo de exclusividad, comportamiento de
+    /// antes). Con Some, reopen() suelta el handle viejo
+    /// ANTES de adquirir el nuevo, igual que
+    /// SerialTransport::reopen().
+    port_name: Option<String>,
+    port_registry: ExclusivePortRegistry,
+    port_handle: Option<ExclusivePortGuard>,
 }
 
 /// Controles del transporte falso: se clonan antes de mover
@@ -2412,7 +2480,31 @@ impl FakeOdinTransport {
             fail_writes: std::sync::Arc::new(std::sync::Mutex::new(0)),
             fail_write_index: std::sync::Arc::new(std::sync::Mutex::new(None)),
             write_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            port_name: None,
+            port_registry: ExclusivePortRegistry::default(),
+            port_handle: None,
         }
+    }
+
+    /// Fake con un puerto serie exclusivo (COM): adquiere el
+    /// nombre en el registro al construirse, como Self::open()
+    /// del puerto real. El reopen() del fake suelta el handle
+    /// viejo ANTES de adquirir el nuevo, igual que
+    /// SerialTransport::reopen().
+    pub(crate) fn with_exclusive_port(
+        packet_replies: Vec<Vec<u8>>,
+        exact_replies: Vec<Vec<u8>>,
+        port_name: &str,
+        registry: ExclusivePortRegistry,
+    ) -> Self {
+        let handle = registry
+            .acquire(port_name)
+            .expect("test setup: exclusive port already held");
+        let mut fake = Self::new(packet_replies, exact_replies);
+        fake.port_name = Some(port_name.to_string());
+        fake.port_registry = registry;
+        fake.port_handle = Some(handle);
+        fake
     }
 
     pub(crate) fn written_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
@@ -2503,6 +2595,12 @@ impl OdinTransport for FakeOdinTransport {
     fn reopen(&mut self) -> Result<bool, ChannelError> {
         self.reopen_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // ORDEN (log 2026-11-20 13:06 UTC): soltar el handle
+        // viejo ANTES de cualquier intento de reapertura, igual
+        // que SerialTransport::reopen(). Si la reapertura falla,
+        // la sesión queda SIN puerto (handle soltado, como en
+        // el transporte real); el que llama lo dice claro.
+        self.port_handle = None;
         if self
             .fail_reopen
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2514,6 +2612,9 @@ impl OdinTransport for FakeOdinTransport {
             return Err(ChannelError::Usb(
                 "Access is denied. (os error 5)".to_string(),
             ));
+        }
+        if let Some(name) = self.port_name.clone() {
+            self.port_handle = Some(self.port_registry.acquire(&name)?);
         }
         Ok(true)
     }
@@ -2567,6 +2668,35 @@ impl OdinTransport for FakeOdinTransport {
         let session = OdinSession::begin_with_transport(Box::new(fake))
             .expect("fake session handshake must succeed");
         (session, written, dropped, controls)
+    }
+
+    /// Como session_with_controls, pero sobre un fake con puerto
+    /// serie exclusivo (COM): la sesión nace con el handle
+    /// adquirido en el registro. Devuelve la sesión, el búfer
+    /// de lo escrito, los controles y el registro (para que el
+    /// test pueda intentar abrir el mismo puerto por otro lado).
+    pub(crate) fn session_with_exclusive_port(
+        packet_replies: Vec<Vec<u8>>,
+        exact_replies: Vec<Vec<u8>>,
+        port_name: &str,
+    ) -> (
+        OdinSession,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        FakeTransportControls,
+        ExclusivePortRegistry,
+    ) {
+        let registry = ExclusivePortRegistry::default();
+        let fake = FakeOdinTransport::with_exclusive_port(
+            packet_replies,
+            exact_replies,
+            port_name,
+            registry.clone(),
+        );
+        let written = fake.written_handle();
+        let controls = fake.controls();
+        let session = OdinSession::begin_with_transport(Box::new(fake))
+            .expect("fake session handshake must succeed");
+        (session, written, controls, registry)
     }
 }
 
@@ -3346,6 +3476,30 @@ mod tests {
         (session, written, controls)
     }
 
+    /// Como fake_session_with_controls, pero la sesión nace
+    /// sobre un puerto serie exclusivo (COM6): modela el COM
+    /// de Windows, donde abrir el mismo nombre con un handle
+    /// vivo falla con acceso denegado.
+    fn fake_exclusive_session_with_controls(
+        exact_replies: Vec<Vec<u8>>,
+    ) -> (
+        OdinSession,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        super::fake_transport::FakeTransportControls,
+        super::fake_transport::ExclusivePortRegistry,
+    ) {
+        let mut replies = vec![
+            odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+            odin_response(ODIN_CMD_SESSION, 0),
+        ];
+        replies.extend(exact_replies);
+        super::fake_transport::session_with_exclusive_port(
+            vec![b"LOKE".to_vec()],
+            replies,
+            "COM6",
+        )
+    }
+
     #[test]
     fn zero_overwrite_reopens_port_before_first_write() {
         // Log 2026-11-20 12:19 UTC: la sesión guardada
@@ -3406,8 +3560,10 @@ mod tests {
     #[test]
     fn zero_overwrite_reopen_failure_is_clear_and_writes_nothing() {
         // Si la reapertura proactiva falla (COM ocupado por
-        // SamFw/Odin), el error lo dice claro y no se escribe
-        // nada: solo quedan las cajas del inicio de sesión.
+        // SamFw/Odin tras soltar nuestro handle), el error lo
+        // dice claro — que la sesión quedó sin puerto y hay que
+        // abrir una nueva con handshake — y no se escribe nada:
+        // solo quedan las cajas del inicio de sesión.
         let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
         let frp = parsed.find_entry("frp").unwrap().clone();
         let (mut session, written, controls) = fake_session_with_controls(vec![]);
@@ -3415,8 +3571,11 @@ mod tests {
         let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
         assert!(result.is_err());
         let message = result.unwrap_err().to_string();
-        assert!(message.contains("busy"), "unexpected error: {message}");
         assert!(message.contains("SamFw"), "unexpected error: {message}");
+        assert!(
+            message.contains("lost its port"),
+            "unexpected error: {message}"
+        );
         assert_eq!(controls.reopen_count(), 1);
         let bytes = written_bytes(&written);
         assert_eq!(bytes.len(), 4 + 2 * ODIN_REQUEST_SIZE);
@@ -3448,6 +3607,78 @@ mod tests {
         // "ODIN" + inicio (2) + set_total + 0x66/0x00 fallida.
         assert_eq!(bytes.len(), 4 + 4 * ODIN_REQUEST_SIZE);
         assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
+    }
+
+    #[test]
+    fn exclusive_port_second_open_while_held_fails() {
+        // Modelo de la exclusividad del COM en Windows: abrir
+        // el mismo nombre mientras un handle está vivo falla
+        // con acceso denegado. Esto es exactamente lo que hacía
+        // la reapertura anterior (abrir el nuevo antes de
+        // soltar el viejo): fallaba el 100% de las veces por
+        // nuestro propio handle (log 2026-11-20 13:06 UTC).
+        // Al soltar el primero, el nombre vuelve a estar libre.
+        let registry = super::fake_transport::ExclusivePortRegistry::default();
+        let first = registry.acquire("COM6").unwrap();
+        let error = registry.acquire("COM6").unwrap_err();
+        assert!(error.is_access_denied());
+        drop(first);
+        assert!(registry.acquire("COM6").is_ok());
+    }
+
+    #[test]
+    fn zero_overwrite_reopens_exclusive_port_and_writes() {
+        // Log 2026-11-20 13:06 UTC: las lecturas del PIT
+        // funcionan siempre y la escritura nunca, porque la
+        // reapertura abría el COM nuevo con el viejo en mano.
+        // Con el orden corregido (soltar primero), el
+        // overwrite sobre un puerto exclusivo reabre OK y la
+        // escritura completa: un solo handshake, 8 cajas + 1 MiB.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let mut replies = one_partition_flash_replies();
+        replies.push(odin_response(ODIN_CMD_CLOSE, 0));
+        let (mut session, written, controls, _registry) =
+            fake_exclusive_session_with_controls(replies);
+        let outcome = session
+            .overwrite_partitions_with_zeros_and_reboot(&[frp])
+            .unwrap();
+        assert!(outcome.port_reopened);
+        assert_eq!(controls.reopen_count(), 1);
+        assert!(outcome.reboot_sent);
+        let bytes = written_bytes(&written);
+        assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+    }
+
+    #[test]
+    fn zero_overwrite_reopen_failure_releases_handle_and_reports_lost_port() {
+        // Si la reapertura falla tras soltar nuestro handle
+        // (el puerto lo tomó otro programa en ese momento),
+        // la sesión queda SIN puerto: el registro ya no tiene
+        // COM6 ocupado (otro puede adquirirlo) y el error dice
+        // claro que la sesión se perdió y hay que abrir una
+        // nueva con handshake. Nada escrito más allá del
+        // inicio de sesión.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let (mut session, written, controls, registry) =
+            fake_exclusive_session_with_controls(vec![]);
+        controls.set_fail_reopen(true);
+        let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
+        assert!(result.is_err());
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("SamFw"), "unexpected error: {message}");
+        assert!(
+            message.contains("lost its port"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(controls.reopen_count(), 1);
+        // El handle viejo se soltó antes de fallar: el puerto
+        // quedó libre en el registro.
+        assert!(registry.acquire("COM6").is_ok());
+        let bytes = written_bytes(&written);
+        assert_eq!(bytes.len(), 4 + 2 * ODIN_REQUEST_SIZE);
     }
 
     #[test]

@@ -1,10 +1,8 @@
 // build.rs — platform-tools embebido (adb.exe + fastboot.exe +
 // AdbWinApi.dll + AdbWinUsbApi.dll).
 //
-// ALEJA Tool habla ADB por dos vías: USB propio (nusb) y, desde
-// este lote, el adb.exe de platform-tools. Para que el .exe sea
-// autocontenido (sin depender de platform-tools instalado ni del
-// PATH), los 4 binarios van EMBEBIDOS en el binario con
+// ALEJA Tool ejecuta ADB y Fastboot mediante platform-tools. Para
+// que el .exe sea autocontenido, los 4 ficheros van EMBEBIDOS con
 // include_bytes! (ver src/adb/embedded.rs) y en runtime se
 // extraen a una carpeta caché junto al .exe.
 //

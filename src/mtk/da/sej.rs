@@ -273,10 +273,12 @@ impl From<ChannelError> for SejError {
 pub fn sej_base_for_hw_code(hw_code: u16) -> Option<u32> {
     Some(match hw_code {
         0x0279 | 0x0326 | 0x0551 | 0x0562 | 0x0598 | 0x0601 | 0x0633 | 0x0690 | 0x0699 | 0x0707
-        | 0x0717 | 0x0725 | 0x0766 | 0x0788 | 0x0813 | 0x0816 | 0x0886 | 0x0907 | 0x0950 | 0x0959
-        | 0x0989 | 0x0992 | 0x0996 | 0x1066 | 0x1129 | 0x1208 | 0x1209 | 0x2523 | 0x2601 | 0x2625
-        | 0x6580 | 0x6582 | 0x6583 | 0x6592 | 0x6595 | 0x6752 | 0x6795 | 0x8127 | 0x8163 | 0x8167
-        | 0x8168 | 0x8172 | 0x8176 | 0x8512 | 0x8590 | 0x8695 => 0x1000A000,
+        | 0x0717 | 0x0725 | 0x0766 | 0x0788 | 0x0813 | 0x0816 | 0x0886 | 0x0907 | 0x0950
+        | 0x0959 | 0x0989 | 0x0992 | 0x0996 | 0x1066 | 0x1129 | 0x1208 | 0x1209 | 0x2523
+        | 0x2601 | 0x2625 | 0x6580 | 0x6582 | 0x6583 | 0x6592 | 0x6595 | 0x6752 | 0x6795
+        | 0x8127 | 0x8163 | 0x8167 | 0x8168 | 0x8172 | 0x8176 | 0x8512 | 0x8590 | 0x8695 => {
+            0x1000A000
+        }
         0x0321 | 0x0335 | 0x0337 => 0x10008000,
         0x0688 => 0x10080000,
         0x1172 | 0x1229 | 0x1296 => 0x1C009000,
@@ -405,10 +407,7 @@ impl Sej {
     /// Valor de ACON para la operación: CBC + AES-128 + ENC
     /// (0x3) o DEC (0x2), sin cambio de byte order.
     fn acon_setting(encrypt: bool) -> u32 {
-        HACC_AES_CHG_BO_OFF
-            | HACC_AES_CBC
-            | HACC_AES_128
-            | if encrypt { HACC_AES_ENC } else { 0 }
+        HACC_AES_CHG_BO_OFF | HACC_AES_CBC | HACC_AES_128 | if encrypt { HACC_AES_ENC } else { 0 }
     }
 
     /// Inicializa el HACC (mtkclient `SEJ_V3_Init`):
@@ -488,11 +487,7 @@ impl Sej {
     /// 0x1830 bytes (387 bloques). Si el motor no marca listo,
     /// error `NotReady` (mtkclient avisa y sigue con datos
     /// posiblemente erróneos; aquí no).
-    fn hacc_v3_run_multi(
-        &self,
-        session: &mut DaSession,
-        data: &[u8],
-    ) -> Result<Vec<u8>, SejError> {
+    fn hacc_v3_run_multi(&self, session: &mut DaSession, data: &[u8]) -> Result<Vec<u8>, SejError> {
         let mut out = vec![0u8; data.len()];
         for (block, chunk) in data.chunks_exact(16).enumerate() {
             for (i, offset) in HACC_ASRC.iter().enumerate() {
@@ -521,11 +516,7 @@ impl Sej {
     /// AOUT0-3 como dwords LE. Si el motor no marca listo,
     /// error `NotReady` (mtkclient avisa y sigue con datos
     /// posiblemente erróneos; aquí no).
-    fn hacc_v3_run(
-        &self,
-        session: &mut DaSession,
-        data: &[u8; 32],
-    ) -> Result<[u8; 32], SejError> {
+    fn hacc_v3_run(&self, session: &mut DaSession, data: &[u8; 32]) -> Result<[u8; 32], SejError> {
         let out = self.hacc_v3_run_multi(session, data)?;
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&out);
@@ -758,8 +749,10 @@ mod tests {
         Sej::xor_data(&mut data);
         assert_eq!(
             &data[..16],
-            [0x00, 0x04, 0xD4, 0x9E, 0xA1, 0x84, 0xE8, 0x00, 0xBD, 0x83, 0xF0, 0xE3, 0x8A, 0x6D,
-                0x4E, 0x2F]
+            [
+                0x00, 0x04, 0xD4, 0x9E, 0xA1, 0x84, 0xE8, 0x00, 0xBD, 0x83, 0xF0, 0xE3, 0x8A, 0x6D,
+                0x4E, 0x2F
+            ]
         );
         assert_eq!(&data[16..], [0u8; 16]);
         // XOR dos veces = identidad.

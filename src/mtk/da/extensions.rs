@@ -177,10 +177,7 @@ pub enum DaExtError {
     /// El fichero del binario de la extensión no existe: el
     /// mensaje dice qué fichero se espera, de dónde debe
     /// venir y qué contiene. Sin él no hay extensiones.
-    BinaryMissing {
-        kind: ExtensionKind,
-        path: String,
-    },
+    BinaryMissing { kind: ExtensionKind, path: String },
     /// El fichero existe pero no se pudo leer (permisos, …).
     BinaryUnreadable {
         kind: ExtensionKind,
@@ -198,16 +195,11 @@ pub enum DaExtError {
     /// direcciones de la DA2, o no es un binario de la
     /// familia Penumbra (el de mtkclient usa otro protocolo
     /// de extensiones y no vale para este host).
-    PointerTableMissing {
-        kind: ExtensionKind,
-    },
+    PointerTableMissing { kind: ExtensionKind },
     /// El contenedor v6 (`da_xml.bin` / `extloader_v6.bin`)
     /// no se entiende: magic, cabecera o offsets fuera de
     /// rango. El motivo dice qué falló.
-    InvalidContainer {
-        kind: ExtensionKind,
-        reason: String,
-    },
+    InvalidContainer { kind: ExtensionKind, reason: String },
     /// El empalme del extloader en la DA2 se sale del
     /// binario (offset + longitud > tamaño de la DA2).
     PatchOutOfBounds {
@@ -251,11 +243,14 @@ impl fmt::Display for DaExtError {
                 mtkclient's da_x.bin uses a different extension protocol and is not \
                 compatible with this host"
             ),
-            DaExtError::InvalidContainer { kind, reason } => write!(
-                f,
-                "invalid v6 extension container for {kind}: {reason}"
-            ),
-            DaExtError::PatchOutOfBounds { offset, extloader_len, da2_len } => write!(
+            DaExtError::InvalidContainer { kind, reason } => {
+                write!(f, "invalid v6 extension container for {kind}: {reason}")
+            }
+            DaExtError::PatchOutOfBounds {
+                offset,
+                extloader_len,
+                da2_len,
+            } => write!(
                 f,
                 "extloader patch out of bounds: offset 0x{offset:x} + {extloader_len} bytes \
                 exceeds DA2 size {da2_len}"
@@ -909,11 +904,7 @@ impl XmlExtension {
     /// Lee el contenedor `da_xml.bin` de `path`, elige la
     /// variante (`arm64 = true` en equipos ARM64) y la deja
     /// lista para subir (dirección por defecto).
-    pub fn load_from_file(
-        path: &str,
-        arm64: bool,
-        ctx: XmlDaCtx,
-    ) -> Result<Self, DaExtError> {
+    pub fn load_from_file(path: &str, arm64: bool, ctx: XmlDaCtx) -> Result<Self, DaExtError> {
         let bytes = read_extension_file(ExtensionKind::Xml, path)?;
         let variant = select_v6_variant(&bytes, arm64)?;
         Self::from_binary(variant.to_vec(), ctx)
@@ -1025,14 +1016,7 @@ mod tests {
         // da2_size, write_pkt_len, read_pkt_len, storage_type,
         // usb_log, todo LE u32.
         let ctx = XFlashDaCtx::new(
-            0x1000A000,
-            0x20000000,
-            0x40000000,
-            0x00080000,
-            0x00100000,
-            0x00100000,
-            0x1,
-            true,
+            0x1000A000, 0x20000000, 0x40000000, 0x00080000, 0x00100000, 0x00100000, 0x1, true,
         );
         let bytes = ctx.to_bytes();
         assert_eq!(bytes.len(), 32);
@@ -1049,7 +1033,14 @@ mod tests {
     #[test]
     fn xflash_da_ctx_for_hw_code_resolves_sej_base() {
         // 0x6582 tiene base SEJ 0x1000A000 en la tabla.
-        let ctx = XFlashDaCtx::for_hw_code(0x6582, 0x40000000, 0x80000, 0x100000, 0x100000, FlashKind::Emmc);
+        let ctx = XFlashDaCtx::for_hw_code(
+            0x6582,
+            0x40000000,
+            0x80000,
+            0x100000,
+            0x100000,
+            FlashKind::Emmc,
+        );
         assert!(ctx.is_some());
         if let Some(ctx) = ctx {
             assert_eq!(ctx.sej_base, 0x1000A000);
@@ -1058,20 +1049,20 @@ mod tests {
             assert!(ctx.usb_log);
         }
         // Hw_code desconocido: sin base SEJ.
-        assert!(XFlashDaCtx::for_hw_code(0xFFFF, 0x40000000, 0x80000, 0x100000, 0x100000, FlashKind::Emmc).is_none());
+        assert!(XFlashDaCtx::for_hw_code(
+            0xFFFF,
+            0x40000000,
+            0x80000,
+            0x100000,
+            0x100000,
+            FlashKind::Emmc
+        )
+        .is_none());
     }
 
     #[test]
     fn xml_da_ctx_args_format() {
-        let ctx = XmlDaCtx::new(
-            0x1000A000,
-            0,
-            0,
-            0x40000000,
-            0x80000,
-            FlashKind::Ufs,
-            false,
-        );
+        let ctx = XmlDaCtx::new(0x1000A000, 0, 0, 0x40000000, 0x80000, FlashKind::Ufs, false);
         assert_eq!(
             ctx.to_args(),
             "<sej_base>0x1000A000</sej_base><tzcc_base>0x0</tzcc_base><ssr_base>0x0</ssr_base><da2_base>0x40000000</da2_base><da2_size>0x80000</da2_size><storage>UFS</storage><usb_log>no</usb_log>"
@@ -1147,7 +1138,9 @@ mod tests {
 
     #[test]
     fn extension_from_binary_rejects_unpatched() {
-        let ctx = XFlashDaCtx::new(0x1000A000, 0, 0x40000000, 0x80000, 0x100000, 0x100000, 0x1, true);
+        let ctx = XFlashDaCtx::new(
+            0x1000A000, 0, 0x40000000, 0x80000, 0x100000, 0x100000, 0x1, true,
+        );
         // Sin tabla al final: PointerTableMissing.
         let plain = vec![0u8; 100];
         assert!(matches!(
@@ -1168,12 +1161,11 @@ mod tests {
 
     #[test]
     fn load_from_file_missing_names_the_file() {
-        let ctx = XFlashDaCtx::new(0x1000A000, 0, 0x40000000, 0x80000, 0x100000, 0x100000, 0x1, true);
+        let ctx = XFlashDaCtx::new(
+            0x1000A000, 0, 0x40000000, 0x80000, 0x100000, 0x100000, 0x1, true,
+        );
         let result = XFlashExtension::load_from_file("/no/existe/da_x.bin", ctx);
-        assert!(matches!(
-            result,
-            Err(DaExtError::BinaryMissing { .. })
-        ));
+        assert!(matches!(result, Err(DaExtError::BinaryMissing { .. })));
         if let Err(error) = result {
             let text = error.to_string();
             assert!(text.contains("da_x.bin"));

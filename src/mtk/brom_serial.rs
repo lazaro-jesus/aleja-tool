@@ -380,7 +380,11 @@ impl BromTransport for SerialChannel {
         self.read_exact_timeout(needed, self.timeout)
     }
 
-    fn read_exact_timeout(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+    fn read_exact_timeout(
+        &mut self,
+        needed: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError> {
         if needed == 0 {
             return Ok(Vec::new());
         }
@@ -675,7 +679,13 @@ mod tests {
 
     #[test]
     fn brom_pid_scores_highest_and_sets_brom_mode() {
-        let info = usb_info("COM3", MTK_VENDOR_ID, 0x0003, Some("MediaTek"), Some("USB Port"));
+        let info = usb_info(
+            "COM3",
+            MTK_VENDOR_ID,
+            0x0003,
+            Some("MediaTek"),
+            Some("USB Port"),
+        );
         assert_eq!(score_mtk_port(&info), 6);
         let candidate = candidate_from(&info, score_mtk_port(&info));
         assert_eq!(candidate.mode, Some(BromMode::Brom));
@@ -683,7 +693,13 @@ mod tests {
 
     #[test]
     fn preloader_pid_scores_lower_than_brom() {
-        let info = usb_info("COM4", MTK_VENDOR_ID, 0x2000, Some("MediaTek"), Some("USB Port"));
+        let info = usb_info(
+            "COM4",
+            MTK_VENDOR_ID,
+            0x2000,
+            Some("MediaTek"),
+            Some("USB Port"),
+        );
         assert_eq!(score_mtk_port(&info), 5);
         let candidate = candidate_from(&info, score_mtk_port(&info));
         assert_eq!(candidate.mode, Some(BromMode::Preloader));
@@ -699,7 +715,13 @@ mod tests {
 
     #[test]
     fn description_without_vid_is_enough() {
-        let info = usb_info("COM6", 0x1234, 0x5678, Some("MediaTek Inc."), Some("USB Port"));
+        let info = usb_info(
+            "COM6",
+            0x1234,
+            0x5678,
+            Some("MediaTek Inc."),
+            Some("USB Port"),
+        );
         assert_eq!(score_mtk_port(&info), 2);
     }
 

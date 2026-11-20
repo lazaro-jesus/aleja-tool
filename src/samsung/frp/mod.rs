@@ -55,7 +55,7 @@
 //! 4. `enable_adb()` manda los seis comandos en orden y devuelve
 //!    el resultado de cada uno (comando, respuesta, éxito).
 //! 5. Con ADB activo, `run_manual_frp_bypass(conn)` ejecuta los
-//!    comandos de settings por `AdbConnection::shell()`.
+//!    comandos de settings mediante `adb.exe shell`.
 //!
 //! # Lo que se corrigió respecto al original
 //!
@@ -83,7 +83,7 @@ use std::time::{Duration, Instant};
 
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
-use crate::core::usb_monitor::{InterfaceSummary, UsbDevice, is_phone_serial_port, list_devices};
+use crate::core::usb_monitor::{is_phone_serial_port, list_devices, InterfaceSummary, UsbDevice};
 
 /// VID USB de Samsung (el mismo que usa el resto del proyecto).
 pub const SAMSUNG_VENDOR_ID: u16 = 0x04e8;
@@ -124,7 +124,7 @@ pub const MAX_ENABLE_ADB_ROUNDS: u8 = 10;
 
 /// Comandos de settings del bypass manual por ADB, en orden, como
 /// en `manualFRPBypass` del original. Se ejecutan con
-/// `AdbConnection::shell()` (shell v1: sin código de salida, la
+/// `adb.exe shell` (sin código de salida, la
 /// salida vacía es lo normal en estos comandos).
 pub const MANUAL_FRP_SHELL_COMMANDS: &[&str] = &[
     "settings put global setup_wizard_has_run 1",
@@ -273,13 +273,34 @@ pub fn find_samsung_ports() -> Result<Vec<SerialCandidate>, ChannelError> {
     Ok(candidates)
 }
 
+/// Clasificación conservadora de la respuesta de un comando AT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtStatus {
+    /// La respuesta terminó con `OK`.
+    Success,
+    /// La respuesta terminó con `ERROR`.
+    Failure,
+    /// No hubo una respuesta terminal reconocida.
+    Indeterminate,
+}
+
+impl AtStatus {
+    fn label(self) -> &'static str {
+        match self {
+            AtStatus::Success => "OK",
+            AtStatus::Failure => "FAIL",
+            AtStatus::Indeterminate => "UNCONFIRMED",
+        }
+    }
+}
+
 /// Resultado de un comando AT: el comando, la respuesta cruda y
-/// si se considera éxito (reglas de `classify_reply`).
+/// su estado reconocido (sin tratar respuestas desconocidas como éxito).
 #[derive(Debug, Clone)]
 pub struct AtResult {
     pub command: String,
     pub reply: String,
-    pub success: bool,
+    pub status: AtStatus,
 }
 
 impl AtResult {
@@ -288,34 +309,61 @@ impl AtResult {
     pub fn display(&self) -> String {
         let reply: String = self.reply.chars().take(200).collect();
         let reply = reply.replace("\r\n", " | ");
+        let diagnostic = response_diagnostic(self);
+        let diagnostic = diagnostic
+            .map(|message| format!(" [{message}]"))
+            .unwrap_or_default();
         format!(
-            "{} -> {} ({})",
+            "{} -> {}{} ({})",
             self.command,
-            if self.success { "OK" } else { "FAIL" },
+            self.status.label(),
+            diagnostic,
             reply.trim()
         )
     }
 }
 
-/// Clasifica una respuesta AT con las reglas del `ATSend`
-/// original: "OK\r\n" es éxito; "ERROR\r\n" es fallo; una
-/// respuesta vacía (o solo "\r\n") es fallo; si la respuesta es
-/// solo el eco del comando, es éxito; cualquier otra respuesta no
-/// vacía también cuenta como éxito (el módem contestó algo).
-fn classify_reply(command: &str, reply: &str) -> bool {
-    if reply.contains("OK\r\n") {
-        return true;
+fn response_diagnostic(result: &AtResult) -> Option<&'static str> {
+    let has_exact_echo = result
+        .reply
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(&result.command));
+    match (
+        result.status,
+        result.reply.trim().is_empty(),
+        has_exact_echo,
+    ) {
+        (AtStatus::Indeterminate, true, _) => Some("no reply bytes or AT terminal"),
+        (AtStatus::Indeterminate, false, true) => {
+            Some("command echo received without final OK/ERROR")
+        }
+        (AtStatus::Indeterminate, false, false) => {
+            Some("no exact command echo or final OK/ERROR; response may be delayed or interleaved")
+        }
+        (_, _, false) => Some("terminal seen without exact command echo; attribution is uncertain"),
+        _ => None,
     }
-    if reply.contains("ERROR\r\n") {
-        return false;
-    }
-    if reply.trim().is_empty() {
-        return false;
-    }
-    if reply.trim() == command {
-        return true;
-    }
-    true
+}
+
+/// Clasifica solo los terminadores AT explícitos. El eco, las
+/// notificaciones intercaladas y las respuestas desconocidas no
+/// confirman que el módem haya aceptado el comando.
+fn classify_reply(_command: &str, reply: &str) -> AtStatus {
+    reply
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            if line.eq_ignore_ascii_case("OK") {
+                Some(AtStatus::Success)
+            } else if line.eq_ignore_ascii_case("ERROR") {
+                Some(AtStatus::Failure)
+            } else {
+                None
+            }
+        })
+        .last()
+        .unwrap_or(AtStatus::Indeterminate)
 }
 
 /// Resultado de la secuencia que activa ADB: un `AtResult` por
@@ -328,14 +376,24 @@ pub struct EnableAdbReport {
 impl EnableAdbReport {
     /// True si todos los comandos de la secuencia tuvieron éxito.
     pub fn all_succeeded(&self) -> bool {
-        self.results.iter().all(|result| result.success)
+        self.results
+            .iter()
+            .all(|result| result.status == AtStatus::Success)
     }
 
     /// Los comandos que fallaron, si hay alguno.
     pub fn failed(&self) -> Vec<&AtResult> {
         self.results
             .iter()
-            .filter(|result| !result.success)
+            .filter(|result| result.status == AtStatus::Failure)
+            .collect()
+    }
+
+    /// Comandos cuya respuesta no confirmó éxito ni fallo.
+    pub fn unconfirmed(&self) -> Vec<&AtResult> {
+        self.results
+            .iter()
+            .filter(|result| result.status == AtStatus::Indeterminate)
             .collect()
     }
 
@@ -452,10 +510,8 @@ fn run_enable_adb_rounds(
                 // puerto y sigue. Cualquier otro error también
                 // para (no tiene sentido seguir mandando), pero
                 // no se marca como transporte.
-                report.transport_failed = matches!(
-                    error,
-                    ChannelError::Usb(_) | ChannelError::Transfer(_)
-                );
+                report.transport_failed =
+                    matches!(error, ChannelError::Usb(_) | ChannelError::Transfer(_));
                 report.error = Some(error.to_string());
                 break;
             }
@@ -472,10 +528,11 @@ fn run_enable_adb_rounds(
 pub struct FrpAtSession {
     port: Box<dyn serialport::SerialPort>,
     port_name: String,
-    /// True si ya se mandó el sondeo `AT+KSTRINGB=0,3` en esta
-    /// sesión. `enable_adb()` lo exige: la secuencia solo vale
-    /// tras confirmar el modo `*#0*#`.
-    test_mode_probed: bool,
+    /// Estado del sondeo `AT+KSTRINGB=0,3` en esta sesión. El
+    /// sondeo puede ser inconcluso en algunos Samsung.
+    test_mode_probe: Option<AtStatus>,
+    /// Confirmación manual de que el usuario activó `*#0*#`.
+    test_mode_confirmed_by_user: bool,
 }
 
 impl FrpAtSession {
@@ -497,7 +554,8 @@ impl FrpAtSession {
         Self {
             port,
             port_name,
-            test_mode_probed: false,
+            test_mode_probe: None,
+            test_mode_confirmed_by_user: false,
         }
     }
 
@@ -531,10 +589,7 @@ impl FrpAtSession {
                 Ok(Self::new(port, candidates[0].port_name.clone()))
             }
             _ => {
-                let names: Vec<String> = candidates
-                    .iter()
-                    .map(SerialCandidate::display)
-                    .collect();
+                let names: Vec<String> = candidates.iter().map(SerialCandidate::display).collect();
                 Err(ChannelError::Protocol(format!(
                     "several Samsung serial ports found, choose one by name: {}",
                     names.join("; ")
@@ -590,7 +645,12 @@ impl FrpAtSession {
     /// True si ya se mandó el sondeo de modo de test en esta
     /// sesión.
     pub fn was_test_mode_probed(&self) -> bool {
-        self.test_mode_probed
+        self.test_mode_probe.is_some()
+    }
+
+    /// Estado de la respuesta al sondeo, si ya se ejecutó.
+    pub fn test_mode_probe_status(&self) -> Option<AtStatus> {
+        self.test_mode_probe
     }
 
     /// Manda un comando AT (sin "\r\n": se añade aquí) y devuelve
@@ -598,21 +658,19 @@ impl FrpAtSession {
     /// drena lo que haya en el buffer, como el `ATSend` original.
     /// Un fallo de transporte (puerto cerrado, desconexión)
     /// devuelve Err; una respuesta ERROR del módem devuelve
-    /// `AtResult` con `success = false`.
+    /// `AtResult` con estado `Failure` o `Indeterminate`.
     pub fn send(&mut self, command: &str) -> Result<AtResult, ChannelError> {
         let full = format!("{command}\r\n");
-        self.port
-            .write_all(full.as_bytes())
-            .map_err(io_err)?;
+        self.port.write_all(full.as_bytes()).map_err(io_err)?;
         self.port.flush().map_err(io_err)?;
         std::thread::sleep(FRP_SETTLE_DELAY);
         let reply = self.read_reply()?;
         let reply_text = String::from_utf8_lossy(&reply).into_owned();
-        let success = classify_reply(command, &reply_text);
+        let status = classify_reply(command, &reply_text);
         Ok(AtResult {
             command: command.to_string(),
             reply: reply_text,
-            success,
+            status,
         })
     }
 
@@ -673,35 +731,42 @@ impl FrpAtSession {
         Ok(out)
     }
 
-    /// Sondeo del modo de test (`AT+KSTRINGB=0,3`). Marca la
-    /// sesión como sondeada para que `enable_adb()` pueda correr.
-    /// El resultado se informa y no es fatal: el propio original
-    /// dice que esta comprobación no funcionaba en su Samsung.
-    /// Quien necesite la confirmación (la GUI exige el modo de
-    /// prueba antes de la fase 2) debe mirar `result.success`:
-    /// un sondeo con ERROR no confirma nada, aunque el transporte
-    /// fuera bien.
+    /// Sondeo del modo de test (`AT+KSTRINGB=0,3`). El resultado
+    /// se informa, pero puede ser inconcluso en algunos Samsung.
     pub fn probe_test_mode(&mut self) -> Result<AtResult, ChannelError> {
         let result = self.send(AT_PROBE_TEST_MODE)?;
-        self.test_mode_probed = true;
+        self.test_mode_probe = Some(result.status);
+        self.test_mode_confirmed_by_user = false;
         Ok(result)
     }
 
-    /// Manda la secuencia que activa la depuración USB, en orden,
-    /// y devuelve el resultado de cada comando. Exige haber
-    /// llamado antes a `probe_test_mode()` y que el usuario haya
-    /// entrado `*#0*#` en el marcador de emergencia: si no se ha
-    /// sondeado, devuelve un error claro en vez de mandar la
-    /// secuencia a ciegas. Un comando con respuesta ERROR se
-    /// registra como fallo y la secuencia sigue con el siguiente
-    /// (como el original); solo un fallo de transporte aborta.
-    pub fn enable_adb(&mut self) -> Result<EnableAdbReport, ChannelError> {
-        if !self.test_mode_probed {
+    /// Registra la confirmación manual que el usuario hizo en la
+    /// interfaz antes de iniciar la secuencia AT.
+    pub fn confirm_test_mode_by_user(&mut self) -> Result<(), ChannelError> {
+        if self.test_mode_probe.is_none() {
             return Err(ChannelError::Protocol(
-                "run probe_test_mode() and confirm *#0*# mode first: \
-                 the enable-ADB sequence must only run after the user \
-                 enters *#0*# in the emergency dialer"
-                    .to_string(),
+                "run the test-mode probe before recording the user's confirmation".to_string(),
+            ));
+        }
+        self.test_mode_confirmed_by_user = true;
+        Ok(())
+    }
+
+    /// Manda la secuencia que activa la depuración USB, en orden,
+    /// y devuelve el resultado de cada comando. Exige un sondeo y
+    /// una confirmación manual explícita, incluso si el sondeo fue
+    /// inconcluso. Un comando con respuesta ERROR se registra como
+    /// fallo y la secuencia sigue con el siguiente; solo un fallo
+    /// de transporte aborta.
+    pub fn enable_adb(&mut self) -> Result<EnableAdbReport, ChannelError> {
+        if self.test_mode_probe.is_none() {
+            return Err(ChannelError::Protocol(
+                "run probe_test_mode() before the enable-ADB sequence".to_string(),
+            ));
+        }
+        if !self.test_mode_confirmed_by_user {
+            return Err(ChannelError::Protocol(
+                "the user must confirm *#0*# mode before the enable-ADB sequence".to_string(),
             ));
         }
         let mut results = Vec::with_capacity(ENABLE_ADB_COMMANDS.len());
@@ -730,12 +795,7 @@ impl FrpAtSession {
         pause: Duration,
     ) -> EnableAdbRoundsReport {
         let mut no_progress = |_round: u8| {};
-        self.enable_adb_repeated_up_to(
-            MAX_ENABLE_ADB_ROUNDS,
-            check_adb,
-            pause,
-            &mut no_progress,
-        )
+        self.enable_adb_repeated_up_to(MAX_ENABLE_ADB_ROUNDS, check_adb, pause, &mut no_progress)
     }
 
     /// Como `enable_adb_repeated`, pero con tope propio
@@ -760,7 +820,6 @@ impl FrpAtSession {
             on_round,
         )
     }
-
 }
 
 /// Resultado de un paso del bypass manual por ADB.
@@ -795,11 +854,12 @@ pub struct ManualFrpReport {
     /// Un resultado por comando de settings (6) más la apertura
     /// de Ajustes.
     pub steps: Vec<ShellStepResult>,
-    /// True si se pidió el reinicio (se pide siempre al final).
+    /// True si se intentó enviar el comando de reinicio.
     pub reboot_requested: bool,
-    /// Salida del `reboot`, si el shell llegó a contestar antes
-    /// de que la conexión se cortara (puede ser None: es normal).
+    /// Respuesta del shell al comando `reboot`, si la hubo.
     pub reboot_output: Option<String>,
+    /// Error devuelto al enviar el comando `reboot`, si lo hubo.
+    pub reboot_error: Option<String>,
 }
 
 impl ManualFrpReport {
@@ -811,19 +871,23 @@ impl ManualFrpReport {
     /// Un resumen legible, una línea por paso, más el recordatorio
     /// del restablecimiento de fábrica manual.
     pub fn display(&self) -> String {
-        let mut lines: Vec<String> = self
-            .steps
-            .iter()
-            .map(ShellStepResult::display)
-            .collect();
-        lines.push(format!(
-            "reboot -> {}",
-            if self.reboot_requested {
-                "requested"
+        let mut lines: Vec<String> = self.steps.iter().map(ShellStepResult::display).collect();
+        let reboot_status = if !self.reboot_requested {
+            "not requested".to_string()
+        } else if let Some(error) = &self.reboot_error {
+            format!("attempted; not confirmed: {error}")
+        } else if let Some(output) = &self.reboot_output {
+            let output: String = output.chars().take(200).collect();
+            let output = output.trim();
+            if output.is_empty() {
+                "command sent; device reboot not confirmed (empty response)".to_string()
             } else {
-                "not requested"
+                format!("command sent; device reboot not confirmed; response: {output}")
             }
-        ));
+        } else {
+            "command sent; device reboot not confirmed (no response)".to_string()
+        };
+        lines.push(format!("reboot -> {reboot_status}"));
         lines.push(
             "manual next step on the device: Backup and reset > Factory data reset".to_string(),
         );
@@ -831,47 +895,10 @@ impl ManualFrpReport {
     }
 }
 
-/// Visibilidad ADB: detección por interfaz, no por `mode`.
-///
-/// El bug real de la prueba del A505G (2026-11-18, log
-/// last-logs_7_fdbt.txt): el ADB sí se activó — Lachi lo
-/// comprobó con `adb devices` antes y después, y el equipo
-/// salió autorizado — pero la herramienta dijo "no ADB device
-/// appeared". El fallo está en la clasificación, no en el bus:
-///
-/// - Un Samsung compuesto en AT+MTP+ADB sigue con el PID
-///   0x6860, y `detect_mode` (usb_monitor.rs) lo clasifica como
-///   MTP antes de mirar el ADB: el paso 0 devuelve Mtp si hay
-///   alguna interfaz de clase 0x06, y el paso 2 se queda con la
-///   primera interfaz que casa (MTP o CDC antes que el ADB).
-/// - `find_adb_devices()` filtra por `mode == Adb`, así que no
-///   ve el equipo; la espera de la fase 2 nunca intenta conectar.
-/// - Y aunque lo encontrara, `AdbConnection::connect` y
-///   `handshake_once` (adb/mod.rs) vuelven a exigir
-///   `mode == Adb` y lo rechazarían con WrongMode.
-///
-/// El resumen de interfaces (`UsbDevice::interfaces`, que sale
-/// del descriptor de configuración y no necesita reclamar nada)
-/// sí trae la interfaz ADB aunque el driver sea el de Samsung:
-/// la detección MTP del 2026-11-17 ya demostró que
-/// `interfaces()` funciona en ese Windows. Por eso estas
-/// funciones buscan la interfaz ADB (0xff, subclase 0x42,
-/// protocolo 0x01) directamente en el resumen, sin fiarse del
-/// `mode` clasificado. No arreglan la conexión — eso exige
-/// que `detect_mode` prefiera la interfaz ADB en compuestos
-/// (usb_monitor.rs) y que el handshake acepte el equipo
-/// (adb/mod.rs) — pero sí dicen con precisión dónde se pierde
-/// el dispositivo: en el bus no hay interfaz ADB, o la hay y
-/// la app no puede abrirla (ver `adb_connect_hint`).
-///
-/// Lo que queda por comprobar en hardware, tras arreglar la
-/// clasificación: reclamar la interfaz ADB con el driver de
-/// Samsung ligado puede fallar con "incompatible driver is
-/// installed for this interface" (nusb 0.2.9, Windows: la
-/// interfaz hija de usbccgp exige servicio WinUSB). Si falla,
-/// el remedio es Zadig/WinUSB para la interfaz ADB — y cambiar
-/// el driver puede afectar al adb de platform-tools, así que
-/// es decisión del usuario, no automática.
+/// Detección de interfaz ADB para el flujo AT: la activación del
+/// servicio ADB se confirma por el descriptor USB antes de intentar
+/// `adb.exe`. Se consulta la interfaz directamente, porque un equipo
+/// compuesto puede clasificarse como MTP aunque también exponga ADB.
 
 /// Terna de la interfaz ADB (la misma que usan `detect_mode` y
 /// `BulkChannel::open`).
@@ -915,34 +942,14 @@ pub fn find_devices_with_adb_interface() -> Vec<UsbDevice> {
     filter_devices_with_adb_interface(list_devices())
 }
 
-/// Pista legible para un fallo al abrir/conectar por ADB, según
-/// el error. Distingue los dos casos que se pueden distinguir
-/// sin hardware:
-///
-/// - `WrongMode` ("expected ADB, got Mtp"): la app clasifica el
-///   equipo como no-ADB y se niega a abrirlo aunque la interfaz
-///   ADB esté en el bus. Problema de clasificación
-///   (`detect_mode`), no del driver todavía.
-/// - `Usb` con "incompatible driver": la interfaz ADB está ligada
-///   a un driver que nusb no puede usar; necesita WinUSB
-///   (Zadig para la interfaz ADB). Cambiar el driver puede
-///   afectar al adb de platform-tools.
-///
-/// Devuelve None para el resto de errores (autorización,
-/// transporte, protocolo): ahí no hay pista que dar.
+/// Pista legible cuando `adb.exe` no logra abrir una shell.
 pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
     match error {
-        ChannelError::WrongMode(_) => Some(
-            "the app classifies this device as non-ADB (see its mode in the device list) \
-             and refuses to open it, even though the ADB interface is on the bus: \
-             mode detection (detect_mode) must prefer the ADB interface on composite \
-             devices. This is a classification problem, not a driver problem yet.",
+        ChannelError::NotFound(_) => Some(
+            "Check that `adb devices` lists this serial as `device`; accept the USB debugging authorization prompt if needed.",
         ),
-        ChannelError::Usb(message) if message.contains("incompatible driver") => Some(
-            "the ADB interface is bound to a driver nusb cannot use: it needs WinUSB, \
-             installable with Zadig for the ADB interface. Note: changing the driver \
-             may affect platform-tools adb, which uses its own driver for the same \
-             interface — switching it is your call, not automatic.",
+        ChannelError::Usb(_) => Some(
+            "Check that the embedded platform-tools files can be extracted and that `adb.exe` can start its server.",
         ),
         _ => None,
     }
@@ -953,23 +960,22 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 /// `AdbShell::shell()`, espera 5 s, abre Ajustes, espera
 /// 5 s y pide el reinicio.
 ///
-/// Genérico sobre el transporte (USB propio o adb.exe): el
-/// llamador abre la shell con transport::open_adb_shell y aquí
-/// solo se corre el bypass. Las pausas son interrumpibles por
+/// Genérico sobre la shell CLI: el llamador abre la shell con
+/// transport::open_adb_shell y aquí solo se corre el bypass.
+/// Las pausas son interrumpibles por
 /// el Stop (ver core/cancel.rs).
 ///
 /// Precondición: ADB ya está activo y `shell` es una shell ADB
 /// válida (la que deja el paso AT). No se sube ni se ejecuta
 /// ningún binario: solo comandos de settings auditables.
 ///
-/// El `reboot` corta la conexión ADB: se pide con timeout corto y
-/// cualquier resultado (Ok o Err) se registra como "pedido", sin
-/// fallar el informe. El restablecimiento de fábrica completo
+/// El `reboot` corta la conexión ADB: se envía con timeout corto;
+/// tanto la respuesta como el error se conservan en el informe,
+/// sin implicar que el reinicio haya sido confirmado. El
+/// restablecimiento de fábrica completo
 /// ("Backup and reset > Factory data reset") es un paso manual
 /// posterior, en el equipo, y no se hace aquí.
-pub fn run_manual_frp_bypass<S: AdbShell>(
-    shell: &mut S,
-) -> Result<ManualFrpReport, ChannelError> {
+pub fn run_manual_frp_bypass<S: AdbShell>(shell: &mut S) -> Result<ManualFrpReport, ChannelError> {
     let mut steps = Vec::with_capacity(MANUAL_FRP_SHELL_COMMANDS.len() + 1);
     for command in MANUAL_FRP_SHELL_COMMANDS {
         let output = shell.shell(command)?;
@@ -991,16 +997,16 @@ pub fn run_manual_frp_bypass<S: AdbShell>(
     if crate::core::cancel::sleep_or_cancel(MANUAL_FRP_WAIT_AFTER_SETTINGS) {
         return Err(ChannelError::Protocol("stopped by user".to_string()));
     }
-    let reboot_output = match shell
-        .shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10))
-    {
-        Ok(output) => Some(output),
-        Err(_) => None,
-    };
+    let (reboot_output, reboot_error) =
+        match shell.shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10)) {
+            Ok(output) => (Some(output), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
     Ok(ManualFrpReport {
         steps,
         reboot_requested: true,
         reboot_output,
+        reboot_error,
     })
 }
 
@@ -1051,37 +1057,29 @@ mod tests {
     }
 
     #[test]
-    fn adb_hint_for_wrong_mode_points_at_classification() {
-        let error = ChannelError::WrongMode("expected ADB, got Mtp".to_string());
+    fn adb_hint_for_missing_cli_device_checks_authorization() {
+        let error = ChannelError::NotFound("adb devices did not list serial".to_string());
         let hint = adb_connect_hint(&error).unwrap_or("");
         assert!(
-            hint.contains("classifies"),
-            "hint should blame classification: {hint}"
+            hint.contains("adb devices"),
+            "hint should direct the user to adb devices: {hint}"
         );
     }
 
     #[test]
-    fn adb_hint_for_incompatible_driver_points_at_winusb() {
-        let error = ChannelError::Usb(
-            "incompatible driver is installed for this interface".to_string(),
-        );
+    fn adb_hint_for_cli_launch_failure_checks_embedded_files() {
+        let error = ChannelError::Usb("could not launch adb.exe".to_string());
         let hint = adb_connect_hint(&error).unwrap_or("");
-        assert!(hint.contains("WinUSB"), "hint should mention WinUSB: {hint}");
-        let error = ChannelError::Usb(
-            "incompatible driver is installed for this device".to_string(),
-        );
-        assert!(adb_connect_hint(&error).is_some());
+        assert!(hint.contains("platform-tools"));
     }
 
     #[test]
     fn adb_hint_none_for_other_errors() {
         assert!(adb_connect_hint(&ChannelError::Auth("denied".to_string())).is_none());
-        assert!(adb_connect_hint(&ChannelError::NotFound("gone".to_string())).is_none());
     }
 
-    // El clasificador NO se toca: estos dos tests fijan el
-    // comportamiento confirmado por Lachi el 2026-11-18, para
-    // que nadie vuelva a tratar las líneas CME como fallo.
+    // Las notificaciones CME no son terminadores AT: con un OK
+    // posterior el resultado se confirma como éxito.
     #[test]
     fn cme_line_with_ok_is_success() {
         // Respuesta real del log (last-logs_7_fdbt.txt): la línea
@@ -1090,9 +1088,12 @@ mod tests {
         // Lachi comprobó con `adb devices` que el ADB sí se
         // activó tras esta secuencia, así que es éxito.
         let reply = "AT+SWATD=0\r\n+CME Error:PACM(AP),PROTECTED_NO_TOK\r\nOK\r\n";
-        assert!(classify_reply("AT+SWATD=0", reply));
+        assert_eq!(classify_reply("AT+SWATD=0", reply), AtStatus::Success);
         let reply = "AT+ACTIVATE=0,0,0\r\n+CME Error:PACM(AP),PROTECTED_NO_TOK\r\nOK\r\n";
-        assert!(classify_reply("AT+ACTIVATE=0,0,0", reply));
+        assert_eq!(
+            classify_reply("AT+ACTIVATE=0,0,0", reply),
+            AtStatus::Success
+        );
     }
 
     #[test]
@@ -1100,9 +1101,33 @@ mod tests {
         // Sondeo real del log: ERROR sin OK. Es lo que alimenta
         // la puerta de la fase 1 en la GUI.
         let reply = "AT+KSTRINGB=0,3\r\n\r\nERROR\r\n";
-        assert!(!classify_reply("AT+KSTRINGB=0,3", reply));
+        assert_eq!(classify_reply("AT+KSTRINGB=0,3", reply), AtStatus::Failure);
         let reply = "AT+DUMPCTRL=1,0\r\nDUMPCTRL:OK\r\nOK\r\n";
-        assert!(classify_reply("AT+DUMPCTRL=1,0", reply));
+        assert_eq!(classify_reply("AT+DUMPCTRL=1,0", reply), AtStatus::Success);
+    }
+
+    #[test]
+    fn unknown_and_echo_only_at_replies_are_unconfirmed() {
+        assert_eq!(
+            classify_reply("AT+SWATD=0", "AT+SWATD=0\r\n+CME ERROR: transient\r\n"),
+            AtStatus::Indeterminate
+        );
+        assert_eq!(
+            classify_reply("AT+SWATD=0", "AT+SWATD=0\r\n"),
+            AtStatus::Indeterminate
+        );
+    }
+
+    #[test]
+    fn at_result_display_explains_uncorrelated_responses() {
+        let result = AtResult {
+            command: "AT+SWATD=0".to_string(),
+            reply: "[DR]: CHANGE TO DDEXEAT+SWATD=0\r\n[ATD]: CHANGE TO DDEXE".to_string(),
+            status: AtStatus::Indeterminate,
+        };
+        assert!(result
+            .display()
+            .contains("response may be delayed or interleaved"));
     }
 
     #[test]
@@ -1112,12 +1137,12 @@ mod tests {
                 AtResult {
                     command: "AT+DUMPCTRL=1,0".to_string(),
                     reply: "OK\r\n".to_string(),
-                    success: true,
+                    status: AtStatus::Success,
                 },
                 AtResult {
                     command: "AT+KSTRINGB=0,3".to_string(),
                     reply: "ERROR\r\n".to_string(),
-                    success: false,
+                    status: AtStatus::Failure,
                 },
             ],
         };
@@ -1125,11 +1150,26 @@ mod tests {
         assert_eq!(report.failed().len(), 1);
     }
 
+    #[test]
+    fn manual_report_preserves_reboot_error_and_does_not_claim_reboot() {
+        let report = ManualFrpReport {
+            steps: Vec::new(),
+            reboot_requested: true,
+            reboot_output: None,
+            reboot_error: Some("ADB connection closed".to_string()),
+        };
+        let display = report.display();
+        assert!(display.contains("attempted; not confirmed: ADB connection closed"));
+        assert!(!display.contains("device rebooted"));
+    }
+
     // Modo rápido (run_enable_adb_rounds, sin hardware): la
     // ronda y el check_adb son falsos; la pausa es cero para
     // que los tests no duerman.
     fn ok_round() -> EnableAdbReport {
-        EnableAdbReport { results: Vec::new() }
+        EnableAdbReport {
+            results: Vec::new(),
+        }
     }
 
     #[test]
@@ -1232,5 +1272,4 @@ mod tests {
         assert!(!report.transport_failed);
         assert!(report.error.is_some());
     }
-
 }

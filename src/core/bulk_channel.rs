@@ -44,7 +44,7 @@ use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, ControlOut, Direction, In, Out, TransferError};
 use nusb::{DeviceInfo, Endpoint, Interface, MaybeFuture};
 
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, is_phone_device, open_with_retry};
+use crate::core::usb_monitor::{is_phone_device, open_with_retry, DeviceMode, UsbDevice};
 
 /// Tiempo máximo de espera de una transferencia bulk.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -186,7 +186,15 @@ impl BulkChannel {
         matches: impl Fn(u8, u8, u8) -> bool,
         matches_fallback: impl Fn(u8, u8, u8) -> bool,
     ) -> Result<Self, ChannelError> {
-        Self::open_matching(info, not_found, &matches, &matches_fallback, false, None, &DEFAULT_FALLBACK_PAIRS)
+        Self::open_matching(
+            info,
+            not_found,
+            &matches,
+            &matches_fallback,
+            false,
+            None,
+            &DEFAULT_FALLBACK_PAIRS,
+        )
     }
 
     /// Como open_interface_matching(), pero si ninguna interfaz
@@ -198,7 +206,15 @@ impl BulkChannel {
         not_found: &str,
         matches: impl Fn(u8, u8, u8) -> bool,
     ) -> Result<Self, ChannelError> {
-        Self::open_matching(info, not_found, &matches, &|_, _, _| false, true, None, &DEFAULT_FALLBACK_PAIRS)
+        Self::open_matching(
+            info,
+            not_found,
+            &matches,
+            &|_, _, _| false,
+            true,
+            None,
+            &DEFAULT_FALLBACK_PAIRS,
+        )
     }
 
     /// Como open_interface_matching_any_bulk(), pero con los dos
@@ -376,9 +392,8 @@ impl BulkChannel {
                         break;
                     }
                 }
-                found.ok_or_else(|| {
-                    ChannelError::NotFound("no bulk endpoints found".to_string())
-                })?
+                found
+                    .ok_or_else(|| ChannelError::NotFound("no bulk endpoints found".to_string()))?
             }
         };
 

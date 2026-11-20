@@ -12,8 +12,8 @@ use super::extensions::{DaExtError, XmlExtension};
 use super::flash_info::{FlashInfo, FlashKind};
 use super::sej_ext::{SejExtError, SejParams};
 use super::xflash::{
-    XF_HEADER_SIZE, XF_MAGIC, XF_MAX_PACKET, XF_MAX_PARTITION_NAME, XF_TYPE_MESSAGE,
-    XF_TYPE_PROTOCOL_FLOW, xflash_header,
+    xflash_header, XF_HEADER_SIZE, XF_MAGIC, XF_MAX_PACKET, XF_MAX_PARTITION_NAME, XF_TYPE_MESSAGE,
+    XF_TYPE_PROTOCOL_FLOW,
 };
 use super::{DA_CMD_TIMEOUT, DA_PACKET_TIMEOUT};
 
@@ -113,12 +113,7 @@ const XML_ACK: &str = "OK\0\0";
 /// de <arg>...</arg>; None no pone sección <arg>. `extra` es
 /// una sección más tras </arg> (p. ej. <adv>...</adv> de
 /// SET-RUNTIME-PARAMETER).
-fn xml_document(
-    version: &str,
-    command: &str,
-    arg: Option<&str>,
-    extra: Option<&str>,
-) -> String {
+fn xml_document(version: &str, command: &str, arg: Option<&str>, extra: Option<&str>) -> String {
     let mut doc = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><da><version>{version}</version><command>{command}</command>"
     );
@@ -137,12 +132,11 @@ fn xml_document(
 /// download_raw y Penumbra process_upload_data).
 fn parse_ok_size(packet: &str) -> Result<u64, ChannelError> {
     let trimmed = packet.trim_end_matches('\0').trim();
-    let hex = trimmed.strip_prefix("OK@0x").ok_or_else(|| {
-        ChannelError::Protocol(format!("expected OK@0x<size>, got: {packet}"))
-    })?;
-    u64::from_str_radix(hex, 16).map_err(|_| {
-        ChannelError::Protocol(format!("bad OK@0x<size> value: {packet}"))
-    })
+    let hex = trimmed
+        .strip_prefix("OK@0x")
+        .ok_or_else(|| ChannelError::Protocol(format!("expected OK@0x<size>, got: {packet}")))?;
+    u64::from_str_radix(hex, 16)
+        .map_err(|_| ChannelError::Protocol(format!("bad OK@0x<size> value: {packet}")))
 }
 
 /// Extrae <packet_length>0x...</packet_length> (hex) de un
@@ -197,34 +191,23 @@ fn parse_hw_info_xml(xml: &str) -> Result<FlashInfo, ChannelError> {
     match storage {
         "UFS" => {
             info.kind = FlashKind::Ufs;
-            info.block_size_bytes =
-                xml_tag_text(xml, "block_size").and_then(parse_hex_u64);
-            info.total_size_bytes =
-                xml_tag_text(xml, "lua2_size").and_then(parse_hex_u64);
-            info.boot1_size_bytes =
-                xml_tag_text(xml, "lua0_size").and_then(parse_hex_u64);
-            info.boot2_size_bytes =
-                xml_tag_text(xml, "lua1_size").and_then(parse_hex_u64);
+            info.block_size_bytes = xml_tag_text(xml, "block_size").and_then(parse_hex_u64);
+            info.total_size_bytes = xml_tag_text(xml, "lua2_size").and_then(parse_hex_u64);
+            info.boot1_size_bytes = xml_tag_text(xml, "lua0_size").and_then(parse_hex_u64);
+            info.boot2_size_bytes = xml_tag_text(xml, "lua1_size").and_then(parse_hex_u64);
         }
         "EMMC" => {
             info.kind = FlashKind::Emmc;
-            info.block_size_bytes =
-                xml_tag_text(xml, "block_size").and_then(parse_hex_u64);
-            info.total_size_bytes =
-                xml_tag_text(xml, "user_size").and_then(parse_hex_u64);
-            info.boot1_size_bytes =
-                xml_tag_text(xml, "boot1_size").and_then(parse_hex_u64);
-            info.boot2_size_bytes =
-                xml_tag_text(xml, "boot2_size").and_then(parse_hex_u64);
-            info.rpmb_size_bytes =
-                xml_tag_text(xml, "rpmb_size").and_then(parse_hex_u64);
+            info.block_size_bytes = xml_tag_text(xml, "block_size").and_then(parse_hex_u64);
+            info.total_size_bytes = xml_tag_text(xml, "user_size").and_then(parse_hex_u64);
+            info.boot1_size_bytes = xml_tag_text(xml, "boot1_size").and_then(parse_hex_u64);
+            info.boot2_size_bytes = xml_tag_text(xml, "boot2_size").and_then(parse_hex_u64);
+            info.rpmb_size_bytes = xml_tag_text(xml, "rpmb_size").and_then(parse_hex_u64);
         }
         "NAND" => {
             info.kind = FlashKind::Nand;
-            info.block_size_bytes =
-                xml_tag_text(xml, "block_size").and_then(parse_hex_u64);
-            info.total_size_bytes =
-                xml_tag_text(xml, "total_size").and_then(parse_hex_u64);
+            info.block_size_bytes = xml_tag_text(xml, "block_size").and_then(parse_hex_u64);
+            info.total_size_bytes = xml_tag_text(xml, "total_size").and_then(parse_hex_u64);
         }
         other => {
             return Err(ChannelError::Protocol(format!(
@@ -347,9 +330,7 @@ impl XmlSession {
             let header = match self.pending_header.take() {
                 Some(header) => header,
                 None => {
-                    let header = self
-                        .channel
-                        .read_exact_timeout(XF_HEADER_SIZE, timeout)?;
+                    let header = self.channel.read_exact_timeout(XF_HEADER_SIZE, timeout)?;
                     match header.try_into() {
                         Ok(header) => header,
                         Err(_) => {
@@ -456,10 +437,7 @@ impl XmlSession {
                 if length < 4 {
                     break;
                 }
-                let _priority = match self
-                    .channel
-                    .read_exact_timeout(4, XF_FLUSH_TIMEOUT)
-                {
+                let _priority = match self.channel.read_exact_timeout(4, XF_FLUSH_TIMEOUT) {
                     Ok(priority) => priority,
                     Err(_) => break,
                 };
@@ -505,9 +483,7 @@ impl XmlSession {
         if packet.starts_with("OK") {
             Ok(())
         } else if packet.starts_with("ERR") {
-            Err(ChannelError::Protocol(format!(
-                "XML DA error: {packet}"
-            )))
+            Err(ChannelError::Protocol(format!("XML DA error: {packet}")))
         } else {
             Err(ChannelError::Protocol(format!(
                 "expected XML DA ACK (OK), got: {packet}"
@@ -580,7 +556,9 @@ impl XmlSession {
         let xml = xml_document(
             "1.0",
             XML_CMD_HOST_SUPPORTED_COMMANDS,
-            Some(&format!("<host_capability>{XML_HOST_CAPABILITY}</host_capability>")),
+            Some(&format!(
+                "<host_capability>{XML_HOST_CAPABILITY}</host_capability>"
+            )),
             None,
         );
         self.send_command(&xml)?;
@@ -677,10 +655,7 @@ impl XmlSession {
     /// download_raw, Penumbra process_upload_data), extraído
     /// para compartirlo con get_hw_info: la única diferencia
     /// es que GET-HW-INFO no espera ACK tras mandar el comando.
-    fn download_file_to_writer(
-        &mut self,
-        writer: &mut dyn Write,
-    ) -> Result<u64, ChannelError> {
+    fn download_file_to_writer(&mut self, writer: &mut dyn Write) -> Result<u64, ChannelError> {
         // La DA responde con CMD:UPLOAD-FILE (packet_length e
         // info): se confirma con OK.
         let upload = self.read_packet_timeout(DA_CMD_TIMEOUT)?;
@@ -1002,11 +977,8 @@ impl XmlSession {
             ));
         }
         if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "xml write_partition",
-                name.to_string(),
-                data.len() as u64,
-            );
+            self.dry_run
+                .record("xml write_partition", name.to_string(), data.len() as u64);
             return Ok(());
         }
         let xml = xml_document(

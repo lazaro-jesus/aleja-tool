@@ -74,15 +74,15 @@ use std::error::Error;
 use std::fmt;
 
 use crate::core::bulk_channel::ChannelError;
-use crate::core::gpt::{GptTable, resolve_partition};
+use crate::core::gpt::{resolve_partition, GptTable};
 
 use super::seccfg::{
-    SECCFG_PARTITION_NAME, SECCFG_READ_LEN, Seccfg, SeccfgAlgo, SeccfgError, SeccfgLockState,
-    SeccfgWriteReport, build_seccfg_bytes_with_transport, parse_seccfg_with_transport,
+    build_seccfg_bytes_with_transport, parse_seccfg_with_transport, Seccfg, SeccfgAlgo,
+    SeccfgError, SeccfgLockState, SeccfgWriteReport, SECCFG_PARTITION_NAME, SECCFG_READ_LEN,
 };
 use super::seccfg_v3::{
-    SECCFG_V3_READ_LEN, SeccfgV3, SeccfgV3Error, SeccfgV3WriteReport,
-    build_seccfg_v3_bytes_with_transport, parse_seccfg_v3_with_transport,
+    build_seccfg_v3_bytes_with_transport, parse_seccfg_v3_with_transport, SeccfgV3, SeccfgV3Error,
+    SeccfgV3WriteReport, SECCFG_V3_READ_LEN,
 };
 use super::xflash::XFlashSession;
 use super::xml::XmlSession;
@@ -737,10 +737,7 @@ mod tests {
             key_size: SejKeySize::Key256,
             reserved: 0,
         };
-        assert_eq!(
-            params.to_bytes(),
-            [32, 0, 0, 0, 1, 1, 0, 1, 1, 0, 2, 0]
-        );
+        assert_eq!(params.to_bytes(), [32, 0, 0, 0, 1, 1, 0, 1, 1, 0, 2, 0]);
     }
 
     #[test]

@@ -109,15 +109,15 @@
 
 use std::fmt;
 
-use aes::Aes256;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::Aes256;
 use sha2::{Digest, Sha256};
 
-use crate::core::bulk_channel::ChannelError;
-use crate::core::gpt::{GptTable, resolve_partition};
 use super::legacy::DaSession;
 use super::sej::{Sej, SejError, SejVariant};
 use super::sej_ext::{SejAesTransport, SejExtError};
+use crate::core::bulk_channel::ChannelError;
+use crate::core::gpt::{resolve_partition, GptTable};
 
 /// Nombre de la partición seccfg en la GPT.
 pub const SECCFG_PARTITION_NAME: &str = "seccfg";
@@ -163,8 +163,7 @@ const SECCFG_SW_KEY: &[u8; 32] = b"25A1763A21BC854CD569DC23B4782B63";
 /// IV fijo del algoritmo SW (mtkclient `sej_sec_cfg_sw`:
 /// `bytes.fromhex("57325A5A125497661254976657325A5A")`).
 const SECCFG_SW_IV: [u8; 16] = [
-    0x57, 0x32, 0x5A, 0x5A, 0x12, 0x54, 0x97, 0x66, 0x12, 0x54, 0x97, 0x66, 0x57, 0x32, 0x5A,
-    0x5A,
+    0x57, 0x32, 0x5A, 0x5A, 0x12, 0x54, 0x97, 0x66, 0x12, 0x54, 0x97, 0x66, 0x57, 0x32, 0x5A, 0x5A,
 ];
 
 /// Estado de bloqueo leído de un seccfg (valores de hacc
@@ -636,9 +635,8 @@ pub(crate) fn aes256_cbc_encrypt_sw(data: &mut [u8]) -> Result<(), SeccfgError> 
         // `clone_from_slice` está deprecado en generic-array:
         // TryFrom es el reemplazo (el chunk siempre tiene 16
         // bytes por chunks_exact_mut, el error no se alcanza).
-        let mut block = Array::try_from(&*chunk).map_err(|_| {
-            SeccfgError::Crypto("SW hash chunk is not 16 bytes".to_string())
-        })?;
+        let mut block = Array::try_from(&*chunk)
+            .map_err(|_| SeccfgError::Crypto("SW hash chunk is not 16 bytes".to_string()))?;
         cipher.encrypt_block(&mut block);
         chunk.copy_from_slice(block.as_slice());
         // El cifrado de este bloque es el IV del siguiente.
@@ -665,9 +663,8 @@ pub(crate) fn aes256_cbc_decrypt_sw(data: &mut [u8]) -> Result<(), SeccfgError> 
         // bloque siguiente (CBC: P[i] = D(C[i]) XOR C[i-1]).
         let mut ciphertext = [0u8; 16];
         ciphertext.copy_from_slice(chunk);
-        let mut block = Array::try_from(&*chunk).map_err(|_| {
-            SeccfgError::Crypto("SW hash chunk is not 16 bytes".to_string())
-        })?;
+        let mut block = Array::try_from(&*chunk)
+            .map_err(|_| SeccfgError::Crypto("SW hash chunk is not 16 bytes".to_string()))?;
         cipher.decrypt_block(&mut block);
         // P[i] = D(C[i]) XOR C[i-1]: el bloque descifrado se
         // combina con el cifrado anterior (o el IV).
@@ -748,19 +745,20 @@ pub fn verify_hash_with_session(
 /// Lee los campos de un seccfg V4 y valida magias, versión y
 /// tamaño (sin verificar el hash). Lo comparten `parse_seccfg`
 /// (host) y `parse_seccfg_with_session` (host + SEJ).
-fn parse_seccfg_fields(data: &[u8]) -> Result<(SeccfgLock, SeccfgVerity, u32, [u8; 32]), SeccfgError> {
+fn parse_seccfg_fields(
+    data: &[u8],
+) -> Result<(SeccfgLock, SeccfgVerity, u32, [u8; 32]), SeccfgError> {
     if data.len() < SECCFG_SIZE {
         return Err(SeccfgError::TooShort(data.len()));
     }
     let start = read_u32_le(data, 0).ok_or(SeccfgError::TooShort(data.len()))?;
     let version = read_u32_le(data, 4).ok_or(SeccfgError::TooShort(data.len()))?;
     let size = read_u32_le(data, 8).ok_or(SeccfgError::TooShort(data.len()))?;
-    let lock_raw = read_u32_le(data, SECCFG_LOCK_STATE_OFFSET)
-        .ok_or(SeccfgError::TooShort(data.len()))?;
-    let verity_raw = read_u32_le(data, SECCFG_DM_VERITY_OFFSET)
-        .ok_or(SeccfgError::TooShort(data.len()))?;
-    let sboot_runtime =
-        read_u32_le(data, 20).ok_or(SeccfgError::TooShort(data.len()))?;
+    let lock_raw =
+        read_u32_le(data, SECCFG_LOCK_STATE_OFFSET).ok_or(SeccfgError::TooShort(data.len()))?;
+    let verity_raw =
+        read_u32_le(data, SECCFG_DM_VERITY_OFFSET).ok_or(SeccfgError::TooShort(data.len()))?;
+    let sboot_runtime = read_u32_le(data, 20).ok_or(SeccfgError::TooShort(data.len()))?;
     let end = read_u32_le(data, 24).ok_or(SeccfgError::TooShort(data.len()))?;
     let mut stored = [0u8; SECCFG_HASH_LEN];
     stored.copy_from_slice(
@@ -793,8 +791,7 @@ fn parse_seccfg_fields(data: &[u8]) -> Result<(SeccfgLock, SeccfgVerity, u32, [u
 /// (`parse_seccfg_with_session`).
 pub fn parse_seccfg(data: &[u8]) -> Result<Seccfg, SeccfgError> {
     let (lock, dm_verity, sboot_runtime, stored) = parse_seccfg_fields(data)?;
-    let algo = verify_hash(&data[..SECCFG_HEADER_LEN], &stored)
-        .ok_or(SeccfgError::HashMismatch)?;
+    let algo = verify_hash(&data[..SECCFG_HEADER_LEN], &stored).ok_or(SeccfgError::HashMismatch)?;
     Ok(Seccfg {
         lock,
         dm_verity,
@@ -957,12 +954,11 @@ pub fn build_seccfg_bytes(
             return Err(SejError::SessionRequired.into());
         }
     }
-    bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN]
-        .copy_from_slice(&stored);
+    bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN].copy_from_slice(&stored);
     // Verificar el hash nuevo con el mismo algoritmo antes de
     // devolver los bytes (sin USB): si no cuadra, no se escribe.
-    let check = verify_hash(&bytes[..SECCFG_HEADER_LEN], &stored)
-        .ok_or(SeccfgError::HashMismatch)?;
+    let check =
+        verify_hash(&bytes[..SECCFG_HEADER_LEN], &stored).ok_or(SeccfgError::HashMismatch)?;
     if check != current.algo {
         return Err(SeccfgError::HashMismatch);
     }
@@ -996,8 +992,7 @@ pub fn build_seccfg_bytes_with_session(
             stored = sej.encrypt(session, variant, &new_hash)?;
         }
     }
-    bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN]
-        .copy_from_slice(&stored);
+    bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN].copy_from_slice(&stored);
     // Verificar el hash nuevo con el mismo algoritmo antes de
     // devolver los bytes (con el motor si es HW): si no cuadra,
     // no se escribe.
@@ -1039,8 +1034,7 @@ pub fn build_seccfg_bytes_with_transport(
             stored.copy_from_slice(&encrypted);
         }
     }
-    bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN]
-        .copy_from_slice(&stored);
+    bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN].copy_from_slice(&stored);
     // Verificar el hash nuevo con el mismo algoritmo antes de
     // devolver los bytes (por la extensión si es HW): si no
     // cuadra, no se escribe.
@@ -1071,7 +1065,9 @@ fn write_seccfg_bytes(
     }
     let address = u32::try_from(location.address)
         .map_err(|_| SeccfgError::AddressOutOfRange(location.address))?;
-    session.write_flash(address, data).map_err(SeccfgError::from)
+    session
+        .write_flash(address, data)
+        .map_err(SeccfgError::from)
 }
 
 /// Resultado de `write_seccfg`.
@@ -1192,8 +1188,7 @@ pub fn write_seccfg(
     let back = match read_seccfg(session, table, explicit_address) {
         Ok(back) => back,
         Err(error) => {
-            let restore =
-                write_seccfg_bytes(session, table, &location, &current.raw);
+            let restore = write_seccfg_bytes(session, table, &location, &current.raw);
             return Err(match restore {
                 Ok(()) => SeccfgError::ReadbackMismatch(format!(
                     "readback after write could not be verified ({error}); original bytes restored",
@@ -1209,8 +1204,7 @@ pub fn write_seccfg(
     if back.raw.as_slice() != new_bytes.as_slice() {
         // Restaurar los bytes originales antes de dar el error:
         // dejar un seccfg a medias es peor que fallar.
-        let restore =
-            write_seccfg_bytes(session, table, &location, &current.raw);
+        let restore = write_seccfg_bytes(session, table, &location, &current.raw);
         return Err(match restore {
             Ok(()) => SeccfgError::ReadbackMismatch(format!(
                 "readback of {} bytes at 0x{:x} differs from written data; original bytes restored",
@@ -1273,9 +1267,9 @@ mod tests {
         // 8ea2b7ca516745bfeafc49904b496089. Con IV cero y un solo
         // bloque, CBC es igual a ECB.
         let key = [
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-            0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
-            0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
         ];
         let mut key_arr = Array::<u8, _>::default();
         key_arr.copy_from_slice(&key);
@@ -1289,16 +1283,16 @@ mod tests {
         assert_eq!(
             block.as_slice(),
             [
-                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b,
-                0x49, 0x60, 0x89
+                0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49,
+                0x60, 0x89
             ]
         );
         cipher.decrypt_block(&mut block);
         assert_eq!(
             block.as_slice(),
             [
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
             ]
         );
     }
@@ -1334,9 +1328,7 @@ mod tests {
         );
         let sw_data = synthetic_sw_seccfg(SECCFG_LOCK_UNLOCKED);
         assert!(sw_data.is_some(), "synthetic SW seccfg must build");
-        let sw = sw_data
-            .as_ref()
-            .and_then(|data| parse_seccfg(data).ok());
+        let sw = sw_data.as_ref().and_then(|data| parse_seccfg(data).ok());
         assert_eq!(sw.as_ref().map(|s| s.algo), Some(SeccfgAlgo::Sw));
         assert_eq!(sw.as_ref().map(|s| s.lock), Some(SeccfgLock::Unlock));
         assert_eq!(sw.map(|s| s.lock.is_unlocked()), Some(true));
@@ -1389,25 +1381,21 @@ mod tests {
             .and_then(|c| build_seccfg_bytes(c, SeccfgLockState::Unlocked, false).ok());
         assert!(unlocked.is_some(), "unlock must build");
         assert_ne!(unlocked, current.as_ref().map(|c| c.raw.clone()));
-        let reparsed = unlocked
-            .as_ref()
-            .and_then(|bytes| parse_seccfg(bytes).ok());
+        let reparsed = unlocked.as_ref().and_then(|bytes| parse_seccfg(bytes).ok());
         assert_eq!(reparsed.as_ref().map(|s| s.lock), Some(SeccfgLock::Unlock));
         assert_eq!(reparsed.as_ref().map(|s| s.algo), Some(SeccfgAlgo::Sha));
         // Con critical, desbloquear pone dm_verity a 1.
         let critical = current
             .as_ref()
             .and_then(|c| build_seccfg_bytes(c, SeccfgLockState::Unlocked, true).ok());
-        let reparsed = critical
-            .as_ref()
-            .and_then(|bytes| parse_seccfg(bytes).ok());
+        let reparsed = critical.as_ref().and_then(|bytes| parse_seccfg(bytes).ok());
         assert_eq!(
             reparsed.as_ref().map(|s| s.dm_verity),
             Some(SeccfgVerity::GeneralError)
         );
         // El camino SW también reconstruye y verifica.
-        let current_sw = synthetic_sw_seccfg(SECCFG_LOCK_UNLOCKED)
-            .and_then(|data| parse_seccfg(&data).ok());
+        let current_sw =
+            synthetic_sw_seccfg(SECCFG_LOCK_UNLOCKED).and_then(|data| parse_seccfg(&data).ok());
         assert!(current_sw.is_some(), "synthetic SW seccfg must parse");
         let locked_sw = current_sw
             .as_ref()

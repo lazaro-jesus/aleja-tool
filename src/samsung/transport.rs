@@ -29,7 +29,7 @@ use nusb::DeviceInfo;
 
 use crate::core::bulk_channel::{BulkChannel, ChannelError};
 
-use super::frp::{SerialCandidate, find_samsung_ports};
+use super::frp::{find_samsung_ports, SerialCandidate};
 
 /// Tiempo de espera de un paquete vacío de drenaje (100 ms, samloader).
 pub(crate) const ODIN_EMPTY_PACKET_TIMEOUT: Duration = Duration::from_millis(100);
@@ -144,7 +144,24 @@ impl BulkTransport {
             &format!("no {} interface found", kind.label()),
             |class, subclass, protocol| kind.matches(class, subclass, protocol),
             |class, subclass, protocol| kind.matches_fallback(class, subclass, protocol),
-        )?;
+        );
+        let channel = match channel {
+            Ok(channel) => channel,
+            Err(error) => {
+                #[cfg(windows)]
+                if kind == TransportKind::Mtp
+                    && error
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("incompatible driver")
+                {
+                    return Err(ChannelError::Usb(format!(
+                        "{error}; Windows has a non-WinUSB driver bound to this interface (commonly WPD/MTP). Raw MTP access needs WinUSB, but replacing the driver can disable normal Windows MTP file access; the error does not identify the exact installed driver"
+                    )));
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             in_address: channel.in_address,
             out_address: channel.out_address,
@@ -186,7 +203,11 @@ impl BulkTransport {
     /// falta. Los paquetes vacíos (ZLP) se saltan: algunos equipos
     /// mandan uno antes de la respuesta. Si llegan más de 10 seguidos,
     /// se da por terminada la lectura con error de lectura corta.
-    pub(crate) fn read_exact(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+    pub(crate) fn read_exact(
+        &mut self,
+        needed: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError> {
         self.channel.read_exact_skip_empty(needed, timeout)
     }
 }
@@ -640,9 +661,7 @@ mod tests {
         let data = [0x4c, 0x4f, 0x4b, 0x45, 0x01, 0x02, 0x03, 0x04];
         let mut transport =
             SerialTransport::from_stream(Box::new(MemStream::with_data(&data, 3)), "COM6");
-        let out = transport
-            .read_exact(8, Duration::from_secs(3))
-            .unwrap();
+        let out = transport.read_exact(8, Duration::from_secs(3)).unwrap();
         assert_eq!(out, data);
     }
 
@@ -679,13 +698,9 @@ mod tests {
 
     #[test]
     fn serial_read_packet_returns_what_arrived() {
-        let mut transport = SerialTransport::from_stream(
-            Box::new(MemStream::with_data(b"LOKE", 64)),
-            "COM6",
-        );
-        let out = transport
-            .read_packet(Duration::from_secs(1))
-            .unwrap();
+        let mut transport =
+            SerialTransport::from_stream(Box::new(MemStream::with_data(b"LOKE", 64)), "COM6");
+        let out = transport.read_packet(Duration::from_secs(1)).unwrap();
         assert_eq!(out, b"LOKE");
     }
 
@@ -694,9 +709,7 @@ mod tests {
         let data = vec![0xAAu8; 100];
         let mut transport =
             SerialTransport::from_stream(Box::new(MemStream::with_data(&data, 100)), "COM6");
-        let out = transport
-            .read_packet(Duration::from_secs(1))
-            .unwrap();
+        let out = transport.read_packet(Duration::from_secs(1)).unwrap();
         assert_eq!(out.len(), 64);
     }
 
@@ -707,9 +720,7 @@ mod tests {
         // como mismatch y los drenajes lo ignoran).
         let mut transport =
             SerialTransport::from_stream(Box::new(MemStream::empty_timeout()), "COM6");
-        let out = transport
-            .read_packet(Duration::from_millis(50))
-            .unwrap();
+        let out = transport.read_packet(Duration::from_millis(50)).unwrap();
         assert!(out.is_empty());
     }
 

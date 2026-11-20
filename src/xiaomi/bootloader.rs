@@ -1,9 +1,9 @@
 // bootloader.rs — Estado del bootloader Xiaomi por Fastboot y
 // entrada a EDL.
 //
-// Parte de xiaomi/ (ver mod.rs). No hay transporte propio: todo pasa
-// por FastbootConnection (fastboot/protocol.rs) y AdbConnection
-// (adb/mod.rs). El parseo es puro y testeable sin hardware.
+// Parte de xiaomi/ (ver mod.rs). Fastboot y ADB se ejecutan mediante
+// los clientes CLI de platform-tools. El parseo es puro y testeable
+// sin hardware.
 //
 // Formato real de `fastboot oem device-info` (INFO del bootloader,
 // el OKAY final viene vacío: por eso se usa command_with_info(),
@@ -18,7 +18,7 @@
 
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
-use crate::fastboot::FastbootConnection;
+use crate::fastboot::FastbootCli;
 
 /// Estado del bootloader leído con `fastboot oem device-info`.
 /// Los campos que el bootloader no devolvió quedan en None.
@@ -126,10 +126,8 @@ pub fn parse_anti_rollback_value(output: &str) -> Option<u64> {
 /// Lee el estado del bootloader con `fastboot oem device-info`.
 /// El equipo tiene que estar en Fastboot. Si el bootloader no conoce
 /// el comando (equipos muy viejos), devuelve el error de Fastboot.
-pub fn device_info(
-    connection: &mut FastbootConnection,
-) -> Result<XiaomiBootloaderInfo, ChannelError> {
-    let (infos, _okay) = connection.command_with_info("oem device-info")?;
+pub fn device_info(connection: &mut FastbootCli) -> Result<XiaomiBootloaderInfo, ChannelError> {
+    let infos = connection.oem_device_info()?;
     Ok(parse_oem_device_info(&infos))
 }
 
@@ -138,9 +136,7 @@ pub fn device_info(
 /// parsea; si el bootloader no conoce la variable, devuelve el
 /// error de Fastboot (el llamador decide si eso es "sin dato" o
 /// un fallo).
-pub fn anti_rollback(
-    connection: &mut FastbootConnection,
-) -> Result<Option<u64>, ChannelError> {
+pub fn anti_rollback(connection: &mut FastbootCli) -> Result<Option<u64>, ChannelError> {
     let output = connection.get_var("anti")?;
     Ok(parse_anti_rollback_value(&output))
 }
@@ -150,11 +146,8 @@ pub fn anti_rollback(
 /// deshabilitado y devuelve FAIL: eso es el bootloader negándose,
 /// no un fallo de transporte. Una vez en EDL, el que habla es
 /// qualcomm::SaharaSession.
-pub fn enter_edl_via_fastboot(
-    connection: &mut FastbootConnection,
-) -> Result<(), ChannelError> {
-    connection.command("oem edl")?;
-    Ok(())
+pub fn enter_edl_via_fastboot(connection: &mut FastbootCli) -> Result<(), ChannelError> {
+    connection.enter_edl()
 }
 
 /// Reinicia el equipo a EDL (Qualcomm 9008) por ADB (`reboot edl`).
@@ -167,9 +160,7 @@ pub fn enter_edl_via_adb<S: AdbShell>(shell: &mut S) -> Result<(), ChannelError>
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        parse_anti_rollback_value, parse_oem_device_info, XiaomiBootloaderInfo,
-    };
+    use super::{parse_anti_rollback_value, parse_oem_device_info, XiaomiBootloaderInfo};
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(|line| line.to_string()).collect()
@@ -241,10 +232,7 @@ mod tests {
     #[test]
     fn anti_rollback_parses_with_prefix_and_hex() {
         assert_eq!(parse_anti_rollback_value("anti: 4"), Some(4));
-        assert_eq!(
-            parse_anti_rollback_value("(bootloader) anti: 2"),
-            Some(2)
-        );
+        assert_eq!(parse_anti_rollback_value("(bootloader) anti: 2"), Some(2));
         assert_eq!(parse_anti_rollback_value("0x4"), Some(4));
         assert_eq!(parse_anti_rollback_value("0X1a"), Some(26));
     }

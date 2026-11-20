@@ -1,7 +1,7 @@
 // Paneles Samsung de la GUI (egui): MTP y Download/Odin.
 //
 // Espejo de las funciones de consola de menu.rs (mtp_list_root,
-// odin_dump_pit, odin_flash_lz4): llaman a las MISMAS APIs de
+// odin_backup_pit, odin_flash_lz4): llaman a las MISMAS APIs de
 // samsung/ (MtpSession, OdinSession), pero todo el trabajo USB
 // que bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 // Los resultados del job llegan al log de GuiApp por el canal y
@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::samsung::{MTP_PARENT_ROOT, MtpSession, OdinSession};
+use crate::samsung::{MtpSession, OdinSession, MTP_PARENT_ROOT};
 
 use crate::gui::app::{GuiApp, JobOutput};
 
@@ -219,12 +219,14 @@ fn mtp_list_root_job(tx: &Sender<String>, device: UsbDevice) {
     let _ = session.close();
 }
 
-/// Download/Odin: vuelca el PIT del dispositivo seleccionado,
-/// como menu.rs::odin_dump_pit.
+/// Download/Odin: descarga y respalda exclusivamente el archivo PIT
+/// del dispositivo seleccionado, como menu.rs::odin_backup_pit.
 pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: dump PIT");
+    ui.heading("Download / Odin: backup PIT file");
     ui.label(selected_device_line(app));
-    ui.label("Reads the partition table (PIT) of the device in Download Mode.");
+    ui.label("Reads only the PIT table and saves its original binary to a local backup file.");
+    ui.label("This does not read or back up the content of any partition.");
+    ui.label("%LOCALAPPDATA%\\ALEJA Tool\\pit-backups");
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Dump PIT"))
@@ -232,7 +234,7 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
-                app.spawn_job("Odin dump PIT", JobOutput::OdinPit, move |tx| {
+                app.spawn_job("Odin PIT backup", JobOutput::OdinPit, move |tx| {
                     odin_dump_pit_job(&tx, device);
                 });
             }
@@ -242,9 +244,12 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_output(ui, &app.samsung_state.pit_output, app.is_busy());
 }
 
-/// Trabajo del job del PIT (hilo de trabajo, nunca UI).
+/// Trabajo del job de respaldo exclusivo del archivo PIT.
 fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
-    send_line(tx, &format!("Odin: dumping PIT of {}", device.display()));
+    send_line(
+        tx,
+        &format!("Odin: backing up PIT file of {}", device.display()),
+    );
     let mut session = match OdinSession::begin_by_id(device.id) {
         Ok(session) => session,
         Err(error) => {
@@ -252,12 +257,34 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice) {
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
     match session.dump_pit() {
-        Ok(pit) => send_block(tx, &pit.display()),
-        Err(error) => send_line(tx, &format!("Could not dump PIT: {error}")),
+        Ok(pit) => {
+            send_block(tx, &pit.display());
+            match crate::samsung::odin::save_pit_backup(&pit) {
+                Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
+                Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
+            }
+            match session.finish_to_download() {
+                Ok(()) => send_line(tx, "Device returned to Download Mode."),
+                Err(error) => send_line(
+                    tx,
+                    &format!("PIT read, but failed to return to Download Mode: {error}"),
+                ),
+            }
+        }
+        Err(error) => {
+            send_line(tx, &format!("Could not back up PIT file: {error}"));
+            let _ = session.end_session();
+        }
     }
-    let _ = session.end_session();
 }
 
 /// Download/Odin: borra TODOS los datos de usuario del equipo
@@ -373,7 +400,14 @@ fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
     session.set_dry_run(dry_run);
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is erased.");
@@ -389,7 +423,10 @@ fn odin_erase_userdata_job(tx: &Sender<String>, device: UsbDevice, dry_run: bool
                 send_block(tx, &session.dry_run_plan());
             } else {
                 session_closed = true;
-                send_line(tx, &format!("Erase OK (device erase sector size: {}).", outcome.sectors));
+                send_line(
+                    tx,
+                    &format!("Erase OK (device erase sector size: {}).", outcome.sectors),
+                );
                 if outcome.reboot_sent {
                     send_line(tx, "Reboot sent: the phone restarts to the system.");
                 } else {
@@ -429,7 +466,9 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.text_edit_singleline(&mut app.samsung_state.lz4_partition);
     ui.label("File (.lz4):");
     ui.text_edit_singleline(&mut app.samsung_state.lz4_path);
-    ui.label("Expected decompressed size in bytes (empty if unknown; only needed without passthrough):");
+    ui.label(
+        "Expected decompressed size in bytes (empty if unknown; only needed without passthrough):",
+    );
     ui.text_edit_singleline(&mut app.samsung_state.lz4_expected_size);
     if !app.samsung_state.lz4_error.is_empty() {
         ui.colored_label(
@@ -438,10 +477,7 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Flash"))
-        .clicked()
-    {
+    if ui.add_enabled(!busy, egui::Button::new("Flash")).clicked() {
         // Validación en el hilo de UI: sin USB, sin bloqueo.
         app.samsung_state.lz4_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::DownloadMode) {
@@ -569,10 +605,7 @@ fn odin_flash_lz4_job(
 ) {
     send_line(
         tx,
-        &format!(
-            "Odin: flashing {} from {}",
-            request.partition, request.path
-        ),
+        &format!("Odin: flashing {} from {}", request.partition, request.path),
     );
     let compressed = match std::fs::read(&request.path) {
         Ok(bytes) => bytes,
@@ -588,7 +621,14 @@ fn odin_flash_lz4_job(
             return;
         }
     };
-    send_line(tx, &format!("Odin protocol v{} ({})", session.protocol_version, session.transport_description()));
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
     session.set_dry_run(dry_run);
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
@@ -596,7 +636,7 @@ fn odin_flash_lz4_job(
     let pit = match session.dump_pit() {
         Ok(pit) => pit,
         Err(error) => {
-            send_line(tx, &format!("Could not dump PIT: {error}"));
+            send_line(tx, &format!("Could not back up PIT file: {error}"));
             let _ = session.end_session();
             return;
         }
@@ -626,7 +666,11 @@ fn odin_flash_lz4_job(
     send_line(tx, &format!("  {}", entry.display()));
     send_line(
         tx,
-        &format!("  file: {} ({} compressed bytes)", request.path, compressed.len()),
+        &format!(
+            "  file: {} ({} compressed bytes)",
+            request.path,
+            compressed.len()
+        ),
     );
     if let Some(size) = request.expected_size {
         send_line(tx, &format!("  expected decompressed size: {size} bytes"));
@@ -642,7 +686,10 @@ fn odin_flash_lz4_job(
                 send_line(tx, "Dry-run OK (nothing written):");
                 send_block(tx, &session.dry_run_plan());
             } else {
-                send_line(tx, "Flash OK. Reboot the phone by hand to apply the change.");
+                send_line(
+                    tx,
+                    "Flash OK. Reboot the phone by hand to apply the change.",
+                );
             }
         }
         Err(error) => send_line(tx, &format!("Flash failed: {error}")),

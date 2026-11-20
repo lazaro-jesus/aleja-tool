@@ -3,14 +3,14 @@
 // ([[bin]] path = "src/main.rs") y los módulos viven en src/,
 // en carpetas por funcionalidad:
 //   core/ (usb_monitor, bulk_channel, device_info, gpt),
-//   adb/ (mod, auth, sync), fastboot/ (mod, protocol, commands), samsung/ (mod, mtp, odin,
+//   adb/ (CLI + recursos embebidos), fastboot/ (CLI), samsung/ (mod, mtp, odin,
 //   frp, transport), qualcomm/ (mod, sahara, firehose, transport),
 //   spreadtrum/ (mod, protocol, transport, commands), mtk/ (mod, da/), xiaomi/ (mod, bootloader), menu.rs.
 //
-// Al arrancar lista lo conectado (VID/PID y modo), carga o genera la
-// clave RSA del host y abre el menú interactivo de consola
-// (menu.rs, con flechas y Enter): listar equipos, información por
-// modo, shell ADB, sync, getvar, MTP, PIT, Sahara, Spreadtrum,
+// Al arrancar lista lo conectado (VID/PID y modo) y abre el menú
+// interactivo de consola (menu.rs, con flechas y Enter): listar
+// equipos, información por modo, shell/reboot ADB y Fastboot,
+// MTP, PIT, Sahara, Spreadtrum,
 // BROM y DA, FRP Samsung por AT, y el modo automático de
 // vigilancia. En Windows el binario es de subsistema GUI: doble
 // clic desde el Explorador abre la GUI directa, y desde una
@@ -20,7 +20,7 @@
 //   cargo run -- --gui    abre la interfaz gráfica (egui/eframe).
 //   cargo run -- --watch  salta directo al modo automático:
 //                        vigila y prueba cada equipo al conectar
-//                        (ADB con shell y sync, MTP, Download,
+//                        (ADB/Fastboot por platform-tools, MTP, Download,
 //                        EDL, Spreadtrum y MTK con DA si hay un
 //                        fichero MTK_AllInOne_DA.bin en el
 //                        directorio actual).
@@ -29,8 +29,8 @@ mod adb;
 mod core;
 mod fastboot;
 mod gui;
-mod mtk;
 mod menu;
+mod mtk;
 mod navigation;
 mod qualcomm;
 mod samsung;
@@ -44,23 +44,26 @@ use std::time::Duration;
 // raíz del crate y se usa sin importar en este fichero;
 // menu.rs sí lo importa con `use crate::clog;`.
 
-use adb::{AdbAuthOptions, AdbConnection, AdbEvent, find_adb_devices, probe_adb_device, spawn_adb_watcher};
-use adb::transport::open_adb_shell;
-use adb::auth::AdbKey;
-use adb::sync::SyncClient;
+use adb::transport::{open_adb_shell, AdbShell};
 use core::bulk_channel::ChannelError;
-use core::device_info::{read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info, read_samsung_device_info, read_samsung_mtp_info, read_spd_info};
-use core::gpt::parse_gpt;
-use core::usb_monitor::{DeviceMode, UsbDevice, UsbEvent, find_device_info, format_table, list_devices, spawn_usb_watcher};
-use fastboot::{FastbootConnection, FastbootEvent, find_fastboot_devices, probe_fastboot_device, spawn_fastboot_watcher};
-use mtk::{BromSession, DaKind, da_file_kind};
-use mtk::da::{DaSession, FlashInfo, FlashKind, LegacyFlashType, XmlSession, parse_da_file};
-use qualcomm::SaharaSession;
-use samsung::{MTP_PARENT_ROOT, MtpSession, OdinSession};
-use samsung::frp::{
-    FrpAtSession, MAX_ENABLE_ADB_ROUNDS, adb_connect_hint, find_devices_with_adb_interface,
-    run_manual_frp_bypass,
+use core::device_info::{
+    read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
+    read_samsung_device_info, read_samsung_mtp_info, read_spd_info,
 };
+use core::gpt::parse_gpt;
+use core::usb_monitor::{
+    find_device_info, format_table, list_devices, spawn_usb_watcher, DeviceMode, UsbDevice,
+    UsbEvent,
+};
+use fastboot::FastbootCli;
+use mtk::da::{parse_da_file, DaSession, FlashInfo, FlashKind, LegacyFlashType, XmlSession};
+use mtk::{da_file_kind, BromSession, DaKind};
+use qualcomm::SaharaSession;
+use samsung::frp::{
+    adb_connect_hint, find_devices_with_adb_interface, run_manual_frp_bypass, AtStatus,
+    FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
+};
+use samsung::{MtpSession, OdinSession, MTP_PARENT_ROOT};
 use spreadtrum::SpdSession;
 
 /// Arranque en Windows (solo cfg(windows); en Linux este módulo
@@ -158,18 +161,17 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
     let has_flag = |flag: &str| args.iter().any(|arg| arg == flag);
-    let key_path = AdbKey::default_path();
     #[cfg(windows)]
     {
         if has_flag("--gui") {
-            crate::gui::run_gui(key_path.clone());
+            crate::gui::run_gui();
             crate::core::file_log::flush_global_file_log();
             return;
         }
         if has_flag("--frp") || has_flag("--watch") {
             console_startup::ensure_console();
         } else if !console_startup::attach_parent_console() {
-            crate::gui::run_gui(key_path.clone());
+            crate::gui::run_gui();
             crate::core::file_log::flush_global_file_log();
             return;
         }
@@ -181,30 +183,10 @@ fn main() {
     clog!("Connected USB devices ({}):", devices.len());
     clog!("{}", format_table(&devices));
 
-    // Clave RSA del host para ADB: la carga si existe, o genera una
-    // nueva de 2048 bits y la guarda en %USERPROFILE%\.android\adbkey
-    // (con su .pub). Sin clave, la prueba ADB se hace sin autenticar.
-    let key = match &key_path {
-        Some(path) => match AdbKey::load_or_generate(path) {
-            Ok(key) => {
-                clog!("ADB key ready: {}", path.display());
-                Some(key)
-            }
-            Err(error) => {
-                clog!("ADB key unavailable: {error} (probing without auth)");
-                None
-            }
-        },
-        None => {
-            clog!("ADB key unavailable: no home directory (probing without auth)");
-            None
-        }
-    };
-
     // --frp: bypass FRP de Samsung por comandos AT (puerto módem) y
     // luego por ADB; sale al terminar, no vigila.
     if std::env::args().any(|arg| arg == "--frp") {
-        probe_samsung_frp(key.as_ref());
+        probe_samsung_frp();
         crate::core::file_log::flush_global_file_log();
         return;
     }
@@ -212,7 +194,7 @@ fn main() {
     // --watch: modo automático (sin menú): vigila y prueba cada
     // equipo al conectar, como hacía main() antes del menú.
     if std::env::args().any(|arg| arg == "--watch") {
-        watch_mode(key.as_ref());
+        watch_mode();
         return;
     }
 
@@ -221,148 +203,44 @@ fn main() {
     // menú de consola). La GUI no guarda la clave ADB: solo
     // recibe su ruta y cada trabajo la carga en su hilo.
     if std::env::args().any(|arg| arg == "--gui") {
-        crate::gui::run_gui(key_path);
+        crate::gui::run_gui();
         crate::core::file_log::flush_global_file_log();
         return;
     }
 
     // Por defecto: menú interactivo de consola (menu.rs).
-    menu::run(key.as_ref());
+    menu::run();
     crate::core::file_log::flush_global_file_log();
 }
 
-/// Modo automático (antes era todo main()): lista los equipos
-/// ADB/Fastboot, arranca los tres watchers y prueba cada equipo
-/// al conectar. No vuelve nunca: sal con Ctrl+C.
-fn watch_mode(key: Option<&AdbKey>) {
-    // ADB y Fastboot por separado, con prueba al conectar.
-    let adb_devices = find_adb_devices();
-    clog!("ADB devices ({}):", adb_devices.len());
-    for device in &adb_devices {
-        clog!("  {}", device.display_detailed());
-    }
-    let fastboot_devices = find_fastboot_devices();
-    clog!("Fastboot devices ({}):", fastboot_devices.len());
-    for device in &fastboot_devices {
+/// Modo automático: el watcher USB compartido detecta modos y
+/// platform-tools ejecuta las operaciones ADB/Fastboot.
+fn watch_mode() {
+    let devices = list_devices();
+    clog!("Connected USB devices ({}):", devices.len());
+    for device in &devices {
         clog!("  {}", device.display_detailed());
     }
 
-    let (adb_tx, adb_rx) = std::sync::mpsc::channel();
-    let (fastboot_tx, fastboot_rx) = std::sync::mpsc::channel();
     let (usb_tx, usb_rx) = std::sync::mpsc::channel();
-    let _adb_handle = spawn_adb_watcher(adb_tx);
-    let _fastboot_handle = spawn_fastboot_watcher(fastboot_tx);
     let _usb_handle = spawn_usb_watcher(usb_tx);
 
     clog!("Monitoring ADB, Fastboot, MTP, Download, EDL, Spreadtrum and MTK. Connect / disconnect a device...");
     loop {
-        while let Ok(event) = adb_rx.try_recv() {
-            match event {
-                AdbEvent::Connected(device) => {
-                    clog!("[+] ADB CONNECTED {}", device.display_detailed());
-                    match key {
-                        Some(key) => {
-                            match AdbConnection::connect_with_auth_by_id(
-                                device.id,
-                                key,
-                                AdbAuthOptions::default(),
-                            ) {
-                                Ok(mut connection) => {
-                                    clog!("    {}", connection.display());
-                                    match connection.shell("getprop ro.product.model") {
-                                        Ok(output) => {
-                                            clog!("    model: {}", output.trim());
-                                        }
-                                        Err(error) => {
-                                            clog!("    shell failed: {error}");
-                                        }
-                                    }
-                                    match SyncClient::open(&mut connection) {
-                                        Ok(mut sync) => {
-                                            match sync.list_dir("/sdcard") {
-                                                Ok(entries) => {
-                                                    clog!(
-                                                        "    /sdcard ({} entries):",
-                                                        entries.len()
-                                                    );
-                                                    for entry in entries.iter().take(10) {
-                                                        clog!(
-                                                            "      {} ({} bytes)",
-                                                            entry.name, entry.size
-                                                        );
-                                                    }
-                                                }
-                                                Err(error) => {
-                                                    clog!("    sync list failed: {error}");
-                                                }
-                                            }
-                                            let _ = sync.quit();
-                                        }
-                                        Err(error) => {
-                                            clog!("    sync failed: {error}");
-                                        }
-                                    }
-                                    match read_adb_info(&mut connection) {
-                                        Ok(info) => clog!("    device info:\n{}", info.display()),
-                                        Err(error) => {
-                                            clog!("    device info failed: {error}")
-                                        }
-                                    }
-                                }
-                                Err(error) => clog!("    probe failed: {error}"),
-                            }
-                        }
-                        None => match probe_adb_device(&device) {
-                            Ok(report) => clog!("    {}", report),
-                            Err(error) => clog!("    probe failed: {error}"),
-                        },
-                    }
-                }
-                AdbEvent::Disconnected(id) => {
-                    clog!("[-] ADB DISCONNECTED {:?}", id);
-                }
-            }
-        }
-        while let Ok(event) = fastboot_rx.try_recv() {
-            match event {
-                FastbootEvent::Connected(device) => {
-                    clog!("[+] FASTBOOT CONNECTED {}", device.display_detailed());
-                    match probe_fastboot_device(&device) {
-                        Ok(report) => clog!("    {}", report),
-                        Err(error) => clog!("    probe failed: {error}"),
-                    }
-                    match FastbootConnection::open_by_id(device.id) {
-                        Ok(mut connection) => match read_fastboot_info(&mut connection) {
-                            Ok(info) => clog!("    device info:\n{}", info.display()),
-                            Err(error) => clog!("    device info failed: {error}"),
-                        },
-                        Err(error) => clog!("    fastboot info open failed: {error}"),
-                    }
-                }
-                FastbootEvent::Disconnected(id) => {
-                    clog!("[-] FASTBOOT DISCONNECTED {:?}", id);
-                }
-            }
-        }
         while let Ok(event) = usb_rx.try_recv() {
             match event {
                 UsbEvent::Connected(device) => {
-                    // Un compuesto AT+MTP+ADB ya no llega como Mtp:
-                    // el watcher ADB lo prueba por ADB. Su MTP se
-                    // prueba aquí aparte para no perder el listado
-                    // que antes disparaba la rama Mtp; probe_mtp
-                    // abre por id (MtpSession::open_by_id), sin
-                    // mirar el modo.
                     if device.mode != DeviceMode::Mtp && device.has_mtp_interface() {
                         probe_mtp(&device);
                     }
                     match device.mode {
+                        DeviceMode::Adb => probe_adb_cli(&device),
+                        DeviceMode::Fastboot => probe_fastboot_cli(&device),
                         DeviceMode::Mtp => probe_mtp(&device),
                         DeviceMode::DownloadMode => probe_download(&device),
                         DeviceMode::Edl => probe_edl(&device),
                         DeviceMode::Spreadtrum => probe_spreadtrum(&device),
                         DeviceMode::Preloader | DeviceMode::Brom => probe_mediatek(&device),
-                        // ADB y Fastboot ya los cubren sus watchers.
                         _ => {}
                     }
                 }
@@ -372,6 +250,46 @@ fn watch_mode(key: Option<&AdbKey>) {
             }
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn probe_adb_cli(device: &UsbDevice) {
+    clog!("[+] ADB CONNECTED {}", device.display_detailed());
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let mut log = |line: &str| clog!("    {line}");
+    match open_adb_shell(&serial, &mut log) {
+        Ok(mut opened) => {
+            match opened.shell.shell("getprop ro.product.model") {
+                Ok(model) => clog!("    model: {}", model.trim()),
+                Err(error) => clog!("    shell failed: {error}"),
+            }
+            match opened.shell.shell("ls -la /sdcard") {
+                Ok(output) => {
+                    clog!("    /sdcard:");
+                    for line in output.lines().take(10) {
+                        clog!("      {line}");
+                    }
+                }
+                Err(error) => clog!("    /sdcard listing failed: {error}"),
+            }
+            match read_adb_info(&mut opened.shell) {
+                Ok(info) => clog!("    device info:\n{}", info.display()),
+                Err(error) => clog!("    device info failed: {error}"),
+            }
+        }
+        Err(error) => clog!("    probe failed: {error}"),
+    }
+}
+
+fn probe_fastboot_cli(device: &UsbDevice) {
+    clog!("[+] FASTBOOT CONNECTED {}", device.display_detailed());
+    let serial = device.serial_number.as_deref().unwrap_or_default();
+    match FastbootCli::connect(serial) {
+        Ok(mut client) => match read_fastboot_info(&mut client) {
+            Ok(info) => clog!("    device info:\n{}", info.display()),
+            Err(error) => clog!("    device info failed: {error}"),
+        },
+        Err(error) => clog!("    fastboot info open failed: {error}"),
     }
 }
 
@@ -426,7 +344,11 @@ fn probe_download(device: &UsbDevice) {
     clog!("[+] DOWNLOAD CONNECTED {}", device.display_detailed());
     match OdinSession::begin_by_id(device.id) {
         Ok(mut session) => {
-            clog!("    Odin protocol v{} ({})", session.protocol_version, session.transport_description());
+            clog!(
+                "    Odin protocol v{} ({})",
+                session.protocol_version,
+                session.transport_description()
+            );
             match read_odin_info(&mut session) {
                 Ok(info) => clog!("    device info:\n{}", info.display()),
                 Err(error) => clog!("    device info failed: {error}"),
@@ -655,9 +577,7 @@ fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
                     .as_ref()
                     .map_or(LegacyFlashType::Unknown, |info| info.flash_type);
                 if let (Some(da2), Some(da2_region)) = (da2, da2_region) {
-                    if let Err(error) =
-                        da.send_setup(hw_code, brom_ver, bl_ver, flash_type)
-                    {
+                    if let Err(error) = da.send_setup(hw_code, brom_ver, bl_ver, flash_type) {
                         clog!("    DA setup failed: {error}");
                     } else if let Err(error) = da.expect_soc_ok() {
                         clog!("    DA setup not accepted (SOC_OK): {error}");
@@ -740,14 +660,14 @@ pub(crate) fn ask_yes_no(question: &str) -> bool {
 
 /// Reabre el puerto módem FRP una sola vez tras perderlo por
 /// transporte (re-enumeración al activarse el ADB): primero por
-/// el mismo nombre, y si ya no existe — el COM puede cambiar
-/// de número al re-enumerar — con el único candidato a módem
-/// Samsung, si hay exactamente uno. Devuelve Err si no hay
-/// puerto que abrir.
+/// el mismo nombre; si desapareció, el COM puede cambiar de
+/// número y se busca el único candidato validado como módem
+/// Samsung. Otros errores no habilitan una selección distinta.
 fn reopen_frp_session(port_name: &str) -> Result<FrpAtSession, ChannelError> {
     match FrpAtSession::open_named(port_name) {
         Ok(session) => Ok(session),
-        Err(_) => FrpAtSession::open(),
+        Err(ChannelError::NotFound(_)) => FrpAtSession::open(),
+        Err(error) => Err(error),
     }
 }
 
@@ -760,7 +680,7 @@ fn reopen_frp_session(port_name: &str) -> Result<FrpAtSession, ChannelError> {
 /// originales. No escribe flash: solo comandos AT y de settings.
 ///
 /// El modo rápido (ver `enable_adb_repeated`): la secuencia se
-fn probe_samsung_frp(key: Option<&AdbKey>) {
+fn probe_samsung_frp() {
     clog!("[*] Samsung FRP (AT): the device must already expose its modem/AT port (modem mode)");
     let mut session = match FrpAtSession::open() {
         Ok(session) => session,
@@ -773,18 +693,8 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
     match session.probe_test_mode() {
         Ok(result) => {
             clog!("    {}", result.display());
-            if !result.success {
-                // El sondeo dijo ERROR, pero eso no confirma que
-                // el exploit no funcione: en el A505G el sondeo
-                // da ERROR aunque la secuencia activa el ADB
-                // (y SamFw ni comprueba el modo de prueba). Se
-                // pregunta, por defecto NO, en vez de bloquear.
-                clog!("    WARNING: test mode not detected (probe answered ERROR): enter *#0*# in the emergency dialer before continuing — otherwise the modem will likely reject the enable-ADB sequence");
-                if !ask_yes_no("    Continue anyway?") {
-                    clog!("    stopped: rerun after entering *#0*# in the emergency dialer");
-                    return;
-                }
-                clog!("    continuing anyway (user choice): the enable-ADB sequence may still work — the probe is not reliable on every Samsung");
+            if result.status != AtStatus::Success {
+                clog!("    WARNING: the test-mode probe did not confirm the mode; manually verify *#0*# before continuing");
             }
         }
         Err(error) => {
@@ -798,10 +708,13 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
         Ok(info) => clog!("    device info:\n{}", info.display()),
         Err(error) => clog!("    device info failed: {error}"),
     }
-    clog!("    Enter *#0*# in the emergency dialer, then press Enter here.");
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        clog!("    stdin read failed");
+    clog!("    Enter *#0*# in the emergency dialer.");
+    if !ask_yes_no("    Confirm that *#0*# is active and continue?") {
+        clog!("    stopped: test-mode confirmation is required");
+        return;
+    }
+    if let Err(error) = session.confirm_test_mode_by_user() {
+        clog!("    test-mode confirmation failed: {error}");
         return;
     }
     // Modo rápido: rondas de la secuencia hasta que
@@ -810,9 +723,7 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
     let mut check_adb = || !find_devices_with_adb_interface().is_empty();
     let pause_between_rounds = Duration::from_secs(1);
     let mut on_round = |round: u8| {
-        clog!(
-            "    Ronda {round}/{MAX_ENABLE_ADB_ROUNDS} — sending enable-ADB sequence..."
-        );
+        clog!("    Ronda {round}/{MAX_ENABLE_ADB_ROUNDS} — sending enable-ADB sequence...");
     };
     let mut report = session.enable_adb_repeated_up_to(
         MAX_ENABLE_ADB_ROUNDS,
@@ -848,8 +759,12 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
                 match reopen_frp_session(&port_name) {
                     Ok(mut new_session) => match new_session.probe_test_mode() {
                         Ok(probe) => {
-                            if !probe.success {
-                                clog!("    WARNING: probe after reopen answered ERROR — continuing anyway (rapid mode does not rely on the probe)");
+                            if probe.status != AtStatus::Success {
+                                clog!("    WARNING: test mode was not confirmed by the probe after reopen");
+                            }
+                            if let Err(error) = new_session.confirm_test_mode_by_user() {
+                                clog!("    test-mode confirmation after reopen failed: {error}");
+                                return;
                             }
                             let done_before = total_rounds;
                             let mut on_round_resumed = move |round: u8| {
@@ -888,7 +803,6 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
     }
     clog!("    ADB appeared after {total_rounds} round(s)");
     wait_for_adb_and_run_bypass(
-        key,
         "Check *#0*# and the AT replies above; if `adb devices` (platform-tools) does see it, this app is not seeing the interface (mode detection / driver)",
     );
 }
@@ -900,7 +814,7 @@ fn probe_samsung_frp(key: Option<&AdbKey>) {
 /// vería aunque el ADB esté activo (ver frp/mod.rs).
 /// `no_adb_hint` es la pista que se imprime si no aparece
 /// ningún ADB (distinta si el método usaba *#0*# o no).
-fn wait_for_adb_and_run_bypass(key: Option<&AdbKey>, no_adb_hint: &str) {
+fn wait_for_adb_and_run_bypass(no_adb_hint: &str) {
     clog!("    waiting for the device to appear over ADB...");
     clog!("    Check the phone screen: tap Allow on the USB debugging authorization dialog. If the dialog does not appear, unplug the USB cable and plug it back in.");
     let mut adb_device = None;
@@ -920,16 +834,11 @@ fn wait_for_adb_and_run_bypass(key: Option<&AdbKey>, no_adb_hint: &str) {
         device.display(),
         device.mode.label()
     );
-    // La clave RSA solo la usa el USB propio: si no hay clave,
-    // el CLI no la necesita y la cadena sigue igual. El bypass
-    // corre por adb.exe cuando el USB no abre el ADB (el caso
-    // del A505G): la cadena lo intenta todo y registra cada
-    // intento, con recuperación automática incluida.
     let serial = device.serial_number.clone().unwrap_or_default();
     let mut log = |line: &str| clog!("    {line}");
-    match open_adb_shell(device.id, &serial, key, &mut log) {
+    match open_adb_shell(&serial, &mut log) {
         Ok(mut opened) => {
-            clog!("    ADB por {} (serie {})", opened.via.label(), opened.serial);
+            clog!("    ADB por adb.exe (serie {})", opened.serial);
             match run_manual_frp_bypass(&mut opened.shell) {
                 Ok(report) => clog!("    {}", report.display()),
                 Err(error) => clog!("    manual FRP bypass failed: {error}"),

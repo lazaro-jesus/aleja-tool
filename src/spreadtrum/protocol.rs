@@ -213,7 +213,11 @@ pub(crate) fn encode_frame(packet: &[u8], checksum: ChecksumMode, transcode: boo
 /// Decodifica una trama HDLC completa (con sus 0x7e) y devuelve el
 /// paquete, tras validar el checksum. Primero se des-escapa TODA la
 /// trama y luego se separan los dos últimos bytes como CRC.
-pub(crate) fn decode_frame(frame: &[u8], checksum: ChecksumMode, transcode: bool) -> Result<Vec<u8>, SpdError> {
+pub(crate) fn decode_frame(
+    frame: &[u8],
+    checksum: ChecksumMode,
+    transcode: bool,
+) -> Result<Vec<u8>, SpdError> {
     if frame.len() < 2 || frame[0] != HDLC_FLAG || frame[frame.len() - 1] != HDLC_FLAG {
         return Err(SpdError::Protocol(
             "frame without 0x7E delimiters".to_string(),

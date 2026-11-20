@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "devices": [
+    {
+      "manufacturer": "Samsung",
+      "model": "Galaxy A50",
+      "model_code": "SM-A505G",
+      "variant": "A505GUBU9CVE1",
+      "chipset": "Exynos 9610",
+      "android_version": "11",
+      "build": "RP1A.200720.012",
+      "security_patch": "2022-05-01",
+      "method": "Manual lab procedure",
+      "outcome": "passed",
+      "tested_at": "2026-11-19 UTC",
+      "notes": "ADB became available",
+      "session_log": ""
+    }
+  ]
+}

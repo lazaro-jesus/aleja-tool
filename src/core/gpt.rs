@@ -304,10 +304,7 @@ impl GptTable {
 /// bytes: la vía obligada para escribir por nombre (nunca por
 /// dirección cruda sin resolver antes). La comparación no
 /// distingue mayúsculas de minúsculas en ASCII.
-pub fn resolve_partition(
-    name: &str,
-    table: &GptTable,
-) -> Result<(u64, u64), GptError> {
+pub fn resolve_partition(name: &str, table: &GptTable) -> Result<(u64, u64), GptError> {
     match table.find(name) {
         Some(partition) => Ok((partition.offset_bytes, partition.size_bytes)),
         None => Err(GptError::PartitionNotFound(name.to_string())),
@@ -463,9 +460,7 @@ fn parse_header_at(
     let entry_size = read_u32_le(data, offset + 84).ok_or(GptError::TooShort)?;
     let entries_crc = read_u32_le(data, offset + 88).ok_or(GptError::TooShort)?;
 
-    if (entry_size as usize) < options.min_entry_size
-        || entry_size as usize > GPT_MAX_ENTRY_SIZE
-    {
+    if (entry_size as usize) < options.min_entry_size || entry_size as usize > GPT_MAX_ENTRY_SIZE {
         return Err(GptError::BadEntrySize {
             size: entry_size,
             min: options.min_entry_size,

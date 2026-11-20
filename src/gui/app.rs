@@ -5,9 +5,7 @@
 // define su estado (Default) y una función show_* por panel
 // que recibe (&mut GuiApp, &mut egui::Ui):
 //   panels_devices: DevicesState, show_devices, show_info
-//   panels_adb:     AdbState, show_adb_reboot (reboot e info),
-//                   show_fastboot
-//   panels_test_adb: show_test_adb (sección propia Test ADB).
+//   panels_adb:     AdbState, show_adb_reboot, show_fastboot_reboot,
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
 //                   show_odin_lz4, show_odin_erase_userdata
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
@@ -24,19 +22,17 @@
 //                   show_watch
 //   panels_xiaomi:  XiaomiState, show_xiaomi_device_info,
 //                   show_xiaomi_anti, show_xiaomi_edl
+//   panels_tested_devices: persistent lab device catalog
 //
 // Los trabajos largos (conectar, flashear, ...) nunca corren
 // en el hilo de la UI: el panel llama a GuiApp::spawn_job,
 // que lanza un hilo; el hilo manda líneas por un canal y
-// GuiApp las vacía en cada frame. La app nunca guarda la
-// clave ADB (AdbKey no es Clone): solo key_path, y cada
-// trabajo la carga dentro de su hilo con
-// AdbKey::load_or_generate.
+// GuiApp las vacía en cada frame. ADB/Fastboot se delegan a los
+// ejecutables externos de platform-tools.
 //
 // eframe 0.37 no tiene App::update: el trabajo por frame va
 // en logic() y el layout en ui().
 
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,24 +41,29 @@ use eframe::egui;
 
 use crate::core::usb_monitor::UsbDevice;
 use crate::gui::panels_adb::AdbState;
-use crate::navigation::Section;
 use crate::gui::panels_devices::DevicesState;
 use crate::gui::panels_edl::EdlState;
 use crate::gui::panels_frp::FrpState;
 use crate::gui::panels_mtk::MtkState;
 use crate::gui::panels_samsung::SamsungState;
 use crate::gui::panels_spd::SpdState;
+use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
-use crate::gui::{panels_adb, panels_devices, panels_edl, panels_edl_firehose, panels_frp, panels_mtk, panels_mtk_seccfg, panels_samsung, panels_spd, panels_test_adb, panels_xiaomi};
+use crate::gui::{
+    panels_adb, panels_devices, panels_edl, panels_edl_firehose, panels_frp, panels_mtk,
+    panels_mtk_seccfg, panels_samsung, panels_spd, panels_tested_devices, panels_xiaomi,
+};
+use crate::navigation::Section;
 
 /// Paneles de la barra lateral (uno por operación del menú).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Panel {
     #[default]
     Devices,
+    TestedDevices,
     Info,
     AdbReboot,
-    Fastboot,
+    FastbootReboot,
     Mtp,
     OdinPit,
     OdinLz4,
@@ -87,7 +88,6 @@ pub enum Panel {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
-    TestAdb,
 }
 
 impl Panel {
@@ -95,9 +95,10 @@ impl Panel {
     /// (agrupados por sección en show_side_panel).
     pub const ALL: [Panel; 29] = [
         Panel::Devices,
+        Panel::TestedDevices,
         Panel::Info,
         Panel::AdbReboot,
-        Panel::Fastboot,
+        Panel::FastbootReboot,
         Panel::Mtp,
         Panel::OdinPit,
         Panel::OdinLz4,
@@ -122,7 +123,6 @@ impl Panel {
         Panel::XiaomiDeviceInfo,
         Panel::XiaomiAnti,
         Panel::XiaomiEdl,
-        Panel::TestAdb,
     ];
 
     /// Sección de navegación del panel (navigation.rs): la
@@ -132,10 +132,8 @@ impl Panel {
     /// dentro lea por módem AT en Samsung MTP.
     pub fn section(&self) -> Section {
         match self {
-            Panel::Devices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbReboot => Section::Adb,
-            Panel::TestAdb => Section::TestAdb,
-            Panel::Fastboot => Section::Fastboot,
+            Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
+            Panel::AdbReboot | Panel::FastbootReboot => Section::AdbFastboot,
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -152,12 +150,8 @@ impl Panel {
             | Panel::SpdPartitions
             | Panel::SpdRead
             | Panel::SpdErase => Section::Spreadtrum,
-            Panel::MtkBrom | Panel::MtkSerial | Panel::MtkDa | Panel::MtkSeccfg => {
-                Section::Mtk
-            }
-            Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl => {
-                Section::Xiaomi
-            }
+            Panel::MtkBrom | Panel::MtkSerial | Panel::MtkDa | Panel::MtkSeccfg => Section::Mtk,
+            Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl => Section::Xiaomi,
         }
     }
 
@@ -165,9 +159,10 @@ impl Panel {
     pub fn title(&self) -> &'static str {
         match self {
             Panel::Devices => "Dispositivos USB",
+            Panel::TestedDevices => "Tested Devices",
             Panel::Info => "Información del equipo",
             Panel::AdbReboot => "ADB: reboot e info",
-            Panel::Fastboot => "Fastboot: getvar",
+            Panel::FastbootReboot => "Fastboot: reboot e info",
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
@@ -192,7 +187,6 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
             Panel::XiaomiEdl => "Xiaomi: entrar a EDL",
-            Panel::TestAdb => "ADB: probar métodos (Test ADB)",
         }
     }
 }
@@ -225,7 +219,7 @@ const MAX_PANEL_OUTPUT_LINES: usize = 2000;
 pub enum JobOutput {
     Info,
     AdbReboot,
-    Fastboot,
+    FastbootReboot,
     Mtp,
     OdinPit,
     OdinLz4,
@@ -250,7 +244,6 @@ pub enum JobOutput {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
-    TestAdb,
 }
 
 /// Estado de la aplicación GUI.
@@ -280,10 +273,6 @@ pub struct GuiApp {
     pub devices: Vec<UsbDevice>,
     /// Índice en `devices` del equipo elegido, si hay uno.
     pub selected: Option<usize>,
-    /// Ruta de la clave RSA del host para ADB (None si no
-    /// hay directorio home): los trabajos la cargan dentro
-    /// de su hilo; la app no guarda la clave.
-    pub key_path: Option<PathBuf>,
     /// Estado del panel de dispositivos e información.
     pub devices_state: DevicesState,
     /// Estado de los paneles ADB y Fastboot.
@@ -300,6 +289,8 @@ pub struct GuiApp {
     pub frp_state: FrpState,
     /// Estado de los paneles Xiaomi.
     pub xiaomi_state: XiaomiState,
+    /// Catálogo persistente de dispositivos comprobados en laboratorio.
+    pub tested_devices_state: TestedDevicesState,
     /// Extremo emisor del canal de trabajos (se clona uno
     /// por trabajo; el receptor se vacía en logic()).
     tx: Sender<String>,
@@ -315,7 +306,7 @@ impl GuiApp {
     /// Crea la app: canal de trabajos, panel inicial
     /// (Devices) y estados de paneles en su Default. Todos
     /// los acordeones de la barra lateral arrancan abiertos.
-    pub fn new(key_path: Option<PathBuf>) -> Self {
+    pub fn new() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             log: Vec::new(),
@@ -325,7 +316,6 @@ impl GuiApp {
             sections_open: [true; Section::ALL.len()],
             devices: Vec::new(),
             selected: None,
-            key_path,
             devices_state: DevicesState::default(),
             adb_state: AdbState::default(),
             samsung_state: SamsungState::default(),
@@ -334,6 +324,7 @@ impl GuiApp {
             mtk_state: MtkState::default(),
             frp_state: FrpState::default(),
             xiaomi_state: XiaomiState::default(),
+            tested_devices_state: TestedDevicesState::default(),
             tx,
             rx,
             job_output: None,
@@ -357,9 +348,7 @@ impl GuiApp {
         job: impl FnOnce(Sender<String>) + Send + 'static,
     ) {
         if let Some(running) = &self.busy {
-            let message = format!(
-                "Ya hay un trabajo en curso ({running}); espera a que termine."
-            );
+            let message = format!("Ya hay un trabajo en curso ({running}); espera a que termine.");
             self.log_line(message.clone());
             let output = self.output_for_mut(target);
             output.clear();
@@ -388,7 +377,7 @@ impl GuiApp {
         match target {
             JobOutput::Info => &mut self.devices_state.info_output,
             JobOutput::AdbReboot => &mut self.adb_state.reboot_output,
-            JobOutput::Fastboot => &mut self.adb_state.fastboot_output,
+            JobOutput::FastbootReboot => &mut self.adb_state.fastboot_reboot_output,
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinLz4 => &mut self.samsung_state.lz4_output,
@@ -413,7 +402,6 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &mut self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &mut self.xiaomi_state.edl_output,
-            JobOutput::TestAdb => &mut self.adb_state.test_output,
         }
     }
 
@@ -473,9 +461,10 @@ impl GuiApp {
     fn show_current_panel(&mut self, ui: &mut egui::Ui) {
         match self.panel {
             Panel::Devices => panels_devices::show_devices(self, ui),
+            Panel::TestedDevices => panels_tested_devices::show_tested_devices(self, ui),
             Panel::Info => panels_devices::show_info(self, ui),
             Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
-            Panel::Fastboot => panels_adb::show_fastboot(self, ui),
+            Panel::FastbootReboot => panels_adb::show_fastboot_reboot(self, ui),
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
@@ -500,7 +489,6 @@ impl GuiApp {
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
             Panel::XiaomiAnti => panels_xiaomi::show_xiaomi_anti(self, ui),
             Panel::XiaomiEdl => panels_xiaomi::show_xiaomi_edl(self, ui),
-            Panel::TestAdb => panels_test_adb::show_test_adb(self, ui),
         }
     }
 
@@ -581,8 +569,11 @@ impl GuiApp {
                                         let clicked = ui
                                             .horizontal(|ui| {
                                                 ui.add_space(12.0);
-                                                ui.selectable_label(self.panel == panel, panel.title())
-                                                    .clicked()
+                                                ui.selectable_label(
+                                                    self.panel == panel,
+                                                    panel.title(),
+                                                )
+                                                .clicked()
                                             })
                                             .inner;
                                         if clicked {
@@ -595,8 +586,7 @@ impl GuiApp {
                                     }
                                 });
                             if response.header_response.clicked() {
-                                self.sections_open[index] =
-                                    !self.sections_open[index];
+                                self.sections_open[index] = !self.sections_open[index];
                             }
                             ui.add_space(4.0);
                         }
@@ -727,11 +717,8 @@ impl Drop for DoneGuard {
 }
 
 /// Abre la ventana principal (1100x700, renderer glow) y no
-/// vuelve hasta que se cierra. `key_path` es la ruta de la
-/// clave RSA del host para ADB (la resuelve main.rs con
-/// AdbKey::default_path()); los trabajos la cargan dentro de
-/// su hilo con AdbKey::load_or_generate.
-pub fn run_gui(key_path: Option<PathBuf>) {
+/// vuelve hasta que se cierra.
+pub fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ALEJA Tool")
@@ -742,7 +729,7 @@ pub fn run_gui(key_path: Option<PathBuf>) {
     if let Err(error) = eframe::run_native(
         "ALEJA Tool",
         options,
-        Box::new(|_cc| Ok(Box::new(GuiApp::new(key_path)))),
+        Box::new(|_cc| Ok(Box::new(GuiApp::new()))),
     ) {
         eprintln!("GUI error: {error}");
     }
@@ -772,45 +759,29 @@ mod tests {
 
     #[test]
     fn panel_titles_are_unique() {
-        let titles: HashSet<&str> =
-            Panel::ALL.iter().map(|panel| panel.title()).collect();
+        let titles: HashSet<&str> = Panel::ALL.iter().map(|panel| panel.title()).collect();
         assert_eq!(titles.len(), Panel::ALL.len());
     }
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 3, ADB 1, Fastboot 1, Samsung 6, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3, Test ADB 1 = 29.
-        assert_eq!(panels_in(Section::General).len(), 3);
-        assert_eq!(panels_in(Section::Adb).len(), 1);
-        assert_eq!(panels_in(Section::Fastboot).len(), 1);
+        // General 4, ADB/Fastboot 2, Samsung 6, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3 = 29.
+        assert_eq!(panels_in(Section::General).len(), 4);
+        assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
         assert_eq!(panels_in(Section::Samsung).len(), 6);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
         assert_eq!(panels_in(Section::Mtk).len(), 4);
         assert_eq!(panels_in(Section::Xiaomi).len(), 3);
-        assert_eq!(panels_in(Section::TestAdb).len(), 1);
     }
 
     #[test]
-    fn adb_section_holds_only_reboot_and_info() {
-        // El submódulo ADB es solo reboot e info (2026-11-19):
-        // shell y /sdcard se quitaron; Test ADB es sección
-        // propia.
-        assert_eq!(panels_in(Section::Adb), vec![Panel::AdbReboot]);
-    }
-
-    #[test]
-    fn test_adb_is_its_own_section() {
-        // Test ADB no se borró: es sección propia de nivel
-        // superior, con su panel intacto.
-        assert_eq!(panels_in(Section::TestAdb), vec![Panel::TestAdb]);
-        assert_eq!(Panel::TestAdb.section(), Section::TestAdb);
-    }
-
-    #[test]
-    fn fastboot_section_holds_only_getvar() {
-        assert_eq!(panels_in(Section::Fastboot), vec![Panel::Fastboot]);
+    fn adb_fastboot_section_holds_both_panels() {
+        assert_eq!(
+            panels_in(Section::AdbFastboot),
+            vec![Panel::AdbReboot, Panel::FastbootReboot]
+        );
     }
 
     #[test]
@@ -825,8 +796,9 @@ mod tests {
         // El panel Info queda en las secciones generales,
         // aunque por dentro lea por módem AT en Samsung MTP.
         assert_eq!(Panel::Info.section(), Section::General);
-        assert_eq!(panels_in(Section::General).len(), 3);
+        assert_eq!(panels_in(Section::General).len(), 4);
         assert!(panels_in(Section::General).contains(&Panel::Devices));
+        assert!(panels_in(Section::General).contains(&Panel::TestedDevices));
         assert!(panels_in(Section::General).contains(&Panel::Info));
         assert!(panels_in(Section::General).contains(&Panel::Watch));
     }
@@ -836,11 +808,7 @@ mod tests {
         let xiaomi = panels_in(Section::Xiaomi);
         assert_eq!(
             xiaomi,
-            vec![
-                Panel::XiaomiDeviceInfo,
-                Panel::XiaomiAnti,
-                Panel::XiaomiEdl,
-            ]
+            vec![Panel::XiaomiDeviceInfo, Panel::XiaomiAnti, Panel::XiaomiEdl,]
         );
     }
 
@@ -860,7 +828,7 @@ mod tests {
         // Los acordeones de la barra lateral arrancan todos
         // abiertos, como antes, y la sección del panel
         // inicial (General, con Devices) está abierta.
-        let app = super::GuiApp::new(None);
+        let app = super::GuiApp::new();
         assert_eq!(app.sections_open.len(), Section::ALL.len());
         assert!(app.sections_open.iter().all(|open| *open));
         assert!(app.sections_open[app.panel.section().index()]);

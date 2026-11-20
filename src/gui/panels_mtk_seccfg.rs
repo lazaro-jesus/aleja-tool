@@ -21,15 +21,15 @@ use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::mtk::da::{
-    DaSession, SecCfgFormat, SeccfgLockState, detect_seccfg_format, read_seccfg, read_seccfg_v3,
-    write_seccfg, write_seccfg_v3, SECCFG_PARTITION_NAME,
+    detect_seccfg_format, read_seccfg, read_seccfg_v3, write_seccfg, write_seccfg_v3, DaSession,
+    SecCfgFormat, SeccfgLockState, SECCFG_PARTITION_NAME,
 };
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
     parse_u64, selected_device_in_modes, selected_device_line, show_output,
 };
-use super::panels_mtk::{MtkSeccfgRequest, run_da_chain};
+use super::panels_mtk::{run_da_chain, MtkSeccfgRequest};
 
 /// Lee los primeros bytes de la partición seccfg para detectar
 /// su formato (V3 o V4) antes de leerla o escribirla: por GPT
@@ -49,10 +49,7 @@ fn detect_seccfg(
         match session.read_partition_any(SECCFG_PARTITION_NAME, gpt, pmt, 16) {
             Ok(bytes) => Some(bytes),
             Err(error) => {
-                send_line(
-                    tx,
-                    &format!("Could not read the seccfg partition: {error}"),
-                );
+                send_line(tx, &format!("Could not read the seccfg partition: {error}"));
                 match explicit_address {
                     Some(address) => match u32::try_from(address) {
                         Ok(address) => match session.read_flash(address, 16) {
@@ -167,10 +164,7 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
         "Critical: also change dm-verity (V4 only; unlock + critical -> 1, lock + critical -> 0)",
     );
     if !app.mtk_state.seccfg_error.is_empty() {
-        ui.colored_label(
-            egui::Color32::LIGHT_RED,
-            app.mtk_state.seccfg_error.clone(),
-        );
+        ui.colored_label(egui::Color32::LIGHT_RED, app.mtk_state.seccfg_error.clone());
     }
     let busy = app.is_busy();
     ui.horizontal(|ui| {
@@ -336,14 +330,21 @@ fn seccfg_read_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgReq
     );
     match format {
         Some(SecCfgFormat::V3) => {
-            match read_seccfg_v3(&mut chain.session, chain.gpt.as_ref(), request.explicit_address)
-            {
+            match read_seccfg_v3(
+                &mut chain.session,
+                chain.gpt.as_ref(),
+                request.explicit_address,
+            ) {
                 Ok(seccfg) => send_block(tx, &seccfg.display()),
                 Err(error) => send_line(tx, &format!("Could not read seccfg V3: {error}")),
             }
         }
         Some(SecCfgFormat::V4) => {
-            match read_seccfg(&mut chain.session, chain.gpt.as_ref(), request.explicit_address) {
+            match read_seccfg(
+                &mut chain.session,
+                chain.gpt.as_ref(),
+                request.explicit_address,
+            ) {
                 Ok(seccfg) => send_block(tx, &seccfg.display()),
                 Err(error) => send_line(tx, &format!("Could not read seccfg: {error}")),
             }

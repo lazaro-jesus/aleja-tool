@@ -40,25 +40,24 @@
 // Y la detección es POR INTERFAZ, no por mode: un Samsung
 // compuesto en AT+MTP+ADB se clasifica como MTP y el filtro
 // mode==Adb no lo ve (ver frp/mod.rs, "Visibilidad ADB"). El
-// botón de bypass usa ese escaneo; si la conexión luego se
-// niega por WrongMode o por driver, el job lo dice claro en
-// vez de fingir que no hay nada.
+// botón de bypass usa ese escaneo; la conexión y los comandos
+// se ejecutan mediante adb.exe.
 
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::core::bulk_channel::ChannelError;
 use crate::core::device_info::read_at_info;
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, list_devices};
-use crate::samsung::frp::{
-    EnableAdbReport, FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
-    filter_devices_with_adb_interface, find_devices_with_adb_interface,
-    run_manual_frp_bypass,
-};
+use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
 use crate::samsung::frp::frp14::{
-    FRP14_NOTES, Frp14AttemptLog, Frp14Guide, Frp14StepStatus, probe_android_version,
-    run_frp14_adb_bypass, verify_setup_flags,
+    probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide,
+    Frp14StepStatus, FRP14_NOTES,
+};
+use crate::samsung::frp::{
+    filter_devices_with_adb_interface, find_devices_with_adb_interface, run_manual_frp_bypass,
+    AtStatus, EnableAdbReport, FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
 };
 
 use super::panels_adb::open_adb_shell_for;
@@ -245,10 +244,10 @@ fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
 /// FRP Samsung por AT, en UN SOLO flujo (sin fases): el
 /// botón "Enable ADB (MTP) (Test Mode)" abre una ventana
 /// emergente que indica activar el test mode marcando *#0*#
-/// en el teléfono; al pulsar Continuar, un solo job abre el
-/// puerto módem, sondea (sin ser puerta: si contesta ERROR
-/// se avisa y se sigue, como SamFw que ni lo comprueba), lee
-/// la info por AT y manda la secuencia que activa ADB en modo
+/// en el teléfono; el botón de confirmación inicia un solo job
+/// que abre el puerto módem, sondea (el sondeo no confirma por
+/// sí solo el modo), lee la info por AT y manda la secuencia
+/// que activa ADB en modo
 /// rápido: repite la secuencia hasta MAX_ENABLE_ADB_ROUNDS rondas
 /// (10) o hasta que aparece la interfaz ADB, informando
 /// "Ronda X/10" en el registro; cada ronda espera unos 2 s
@@ -296,7 +295,7 @@ pub fn show_frp_at(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.frp_state.bypass_done {
         ui.colored_label(
             egui::Color32::LIGHT_GREEN,
-            "Manual FRP bypass delivered over ADB; the device rebooted.",
+            "Manual FRP bypass commands delivered over ADB; check the output for reboot status.",
         );
         ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
         if ui.button("Start again").clicked() {
@@ -343,10 +342,10 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
                 egui::Color32::YELLOW,
                 "On the phone, open the emergency dialer and type *#0*# to open the test mode.",
             );
-            ui.label("Keep *#0*# active on the phone, then press Continue: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 10 rounds) and runs the FRP bypass over ADB when it appears.");
-            ui.label("The phone must already expose its modem/AT port (modem mode).");
+            ui.label("Keep *#0*# active on the phone, then confirm below: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 10 rounds) and runs the FRP bypass over ADB when it appears.");
+            ui.label(            "The phone must already expose its modem/AT port (modem mode).");
             ui.horizontal(|ui| {
-                if ui.button("Continue").clicked() {
+                if ui.button("I opened *#0*# — Continue").clicked() {
                     start = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -360,10 +359,13 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
     if start {
         app.frp_state.test_mode_popup = false;
         app.frp_state.bypass_done = false;
-        let key_path = app.key_path.clone();
-        app.spawn_job("FRP: Enable ADB (MTP) (Test Mode)", JobOutput::FrpAt, move |tx| {
-            frp_at_enable_adb_job(&tx, key_path);
-        });
+        app.spawn_job(
+            "FRP: Enable ADB (MTP) (Test Mode)",
+            JobOutput::FrpAt,
+            move |tx| {
+                frp_at_enable_adb_job(&tx);
+            },
+        );
     }
 }
 
@@ -389,8 +391,7 @@ fn refresh_adb_scan(app: &mut GuiApp) {
     let devices = list_devices();
     app.frp_state.adb_devices = filter_devices_with_adb_interface(devices.clone());
     app.devices = devices;
-    app.selected = selected_id
-        .and_then(|id| app.devices.iter().position(|device| device.id == id));
+    app.selected = selected_id.and_then(|id| app.devices.iter().position(|device| device.id == id));
     app.frp_state.adb_last_scan = Some(Instant::now());
 }
 
@@ -400,23 +401,19 @@ fn refresh_adb_scan(app: &mut GuiApp) {
 /// (frp/mod.rs), no por `mode`: un Samsung compuesto se
 /// clasifica como MTP y el filtro mode==Adb no lo vería.
 ///
-/// Sin equipo ADB a la vista, el botón sale deshabilitado y el
-/// panel dice por qué puede ser: o el teléfono aún no expuso el
-/// ADB (revisar *#0*# y las respuestas AT de arriba), o lo
-/// expuso y esta app no lo ve (clasificación / driver — el
-/// intento lo dirá en el registro). No se pide platform-tools:
-/// el ADB de esta app es propio, puro Rust por USB.
+/// Sin interfaz ADB a la vista, el botón sale deshabilitado y el
+/// panel indica que el teléfono aún no expuso ADB.
 fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
     ui.heading("Manual FRP bypass over ADB");
-    ui.label("Runs the settings bypass on a device that already exposes ADB. No platform-tools needed: this app's ADB is built-in (pure Rust over USB).");
+    ui.label("Runs the settings bypass on a device that already exposes ADB using the embedded or installed adb.exe.");
     let adb_devices = app.frp_state.adb_devices.clone();
     if adb_devices.is_empty() {
         ui.colored_label(
             egui::Color32::YELLOW,
             "No ADB device detected by this app (live scan, refreshed every 2 s).",
         );
-        ui.label("If the phone already exposes ADB — check with `adb devices` from platform-tools — this app is not seeing it: either the ADB interface is not on the bus yet (check *#0*# and the AT replies above), or the device is misclassified / its driver cannot be opened (see the log after pressing the button).");
+        ui.label("If the phone already exposes ADB, verify its USB interface and serial; the job uses the embedded or installed adb.exe.");
         ui.add_enabled(false, egui::Button::new("FRP (ADB)"));
         return;
     }
@@ -425,9 +422,7 @@ fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label(format!("ADB device: {}", device.display()));
         } else {
             // Interfaz ADB presente pero `mode` distinto: el
-            // intento de conexión lo dirá en el registro
-            // (WrongMode = clasificación; "incompatible driver"
-            // = WinUSB con Zadig). No se finge que no hay nada.
+            // interfaz presente aunque el modo principal sea otro.
             ui.colored_label(
                 egui::Color32::YELLOW,
                 format!(
@@ -444,9 +439,8 @@ fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
     {
         if let Some(device) = adb_devices.into_iter().next() {
-            let key_path = app.key_path.clone();
             app.spawn_job("FRP (ADB)", JobOutput::FrpAt, move |tx| {
-                frp_at_adb_bypass_job(&tx, device, key_path);
+                frp_at_adb_bypass_job(&tx, device);
             });
         }
     }
@@ -489,10 +483,9 @@ pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
 /// job). La sesión vive solo dentro de este job: al salir se
 /// suelta y el puerto se cierra, en todos los caminos.
 ///
-/// El sondeo NO es puerta: si contesta ERROR se avisa y se
-/// sigue — en el A505G el sondeo da ERROR aunque el exploit
-/// funcione, y SamFw ni lo comprueba. Solo un fallo de
-/// transporte (sin respuesta) aborta el flujo.
+/// El sondeo no confirma por sí solo el modo: se informa el
+/// resultado, pero el usuario debe confirmar manualmente *#0*#
+/// antes de continuar. Solo un fallo de transporte aborta.
 ///
 /// Modo rápido: la secuencia se repite hasta MAX_ENABLE_ADB_ROUNDS
 /// rondas (10) o hasta que aparece la interfaz ADB, como el
@@ -515,8 +508,11 @@ pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
 /// visible de revisar la pantalla del teléfono (centinela
 /// FRP_AT_WAITING_FOR_ADB); se quita cuando el ADB aparece o el
 /// flujo termina.
-fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBuf>) {
-    send_line(tx, "FRP AT: the device must already expose its modem/AT port (modem mode)");
+fn frp_at_enable_adb_job(tx: &Sender<String>) {
+    send_line(
+        tx,
+        "FRP AT: the device must already expose its modem/AT port (modem mode)",
+    );
     let mut session = match FrpAtSession::open() {
         Ok(session) => session,
         Err(error) => {
@@ -533,10 +529,10 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBu
     match session.probe_test_mode() {
         Ok(result) => {
             send_line(tx, &result.display());
-            if !result.success {
+            if result.status != AtStatus::Success {
                 send_line(
                     tx,
-                    "test mode not detected (probe answered ERROR): continuing anyway — the probe is not reliable on every Samsung; make sure *#0*# is active on the phone",
+                    "test mode not confirmed by the probe; the probe is inconclusive on some Samsung devices. Continue only if you manually confirmed *#0*# on the phone.",
                 );
             }
         }
@@ -544,6 +540,10 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBu
             send_line(tx, &format!("test mode probe failed: {error}"));
             return;
         }
+    }
+    if let Err(error) = session.confirm_test_mode_by_user() {
+        send_line(tx, &format!("test mode confirmation failed: {error}"));
+        return;
     }
     // Información del equipo por AT antes del bypass: fabricante,
     // modelo, revisión e IMEI si el módem los da. No es fatal.
@@ -615,13 +615,11 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBu
     let Some(device) = adb_device else {
         // Caso (a): no hay interfaz ADB en el bus — el teléfono
         // no expuso el ADB. Revisar *#0*# y las respuestas AT
-        // de arriba. Si `adb devices` (platform-tools) sí lo ve,
-        // esta app no está viendo la interfaz (clasificación /
-        // driver): eso es el caso (b) y lo diría el intento de
-        // conexión, que aquí ni llega a ocurrir.
+        // de arriba. Se detecta la interfaz antes de consultar
+        // `adb.exe`, que usa la serie reportada por el dispositivo.
         send_line(
             tx,
-            "no ADB device appeared: no ADB interface (ff:42:01) was seen on the bus — the phone did not expose ADB. Check *#0*# was entered and the AT replies above; if `adb devices` (platform-tools) does see it, this app is not seeing the interface (mode detection / driver).",
+            "no ADB device appeared: no ADB interface (ff:42:01) was seen on the bus — the phone did not expose ADB. Check *#0*# was entered and the AT replies above.",
         );
         send_line(tx, FRP_AT_SESSION_LOST);
         return;
@@ -635,10 +633,8 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, key_path: Option<std::path::PathBu
         ),
     );
     send_line(tx, FRP_AT_ADB_ENABLED);
-    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
-        // Caso (b): hay interfaz ADB pero no se puede abrir o
-        // conectar — open_adb_shell_for ya registró el error
-        // (CLI, USB y recuperación automática, en ese orden).
+    let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
+        // open_adb_shell_for ya registró el error y el reintento CLI.
         send_line(tx, FRP_AT_SESSION_LOST);
         return;
     };
@@ -679,9 +675,11 @@ fn rapid_round(
             send_line(tx, &format!("round {round}: enable-ADB report:"));
             send_block(tx, &report.display());
             if !report.all_succeeded() {
+                let failed = report.failed().len();
+                let unconfirmed = report.unconfirmed().len();
                 send_line(
                     tx,
-                    &format!("round {round}: some AT commands failed — ADB may not be enabled yet, continuing with the next round"),
+                    &format!("round {round}: AT responses: {failed} failed, {unconfirmed} unconfirmed — ADB may not be enabled yet, continuing with the next round"),
                 );
             }
             *session = Some(current);
@@ -725,9 +723,11 @@ fn reopen_round(
             );
             send_block(tx, &report.display());
             if !report.all_succeeded() {
+                let failed = report.failed().len();
+                let unconfirmed = report.unconfirmed().len();
                 send_line(
                     tx,
-                    &format!("round {round}: some AT commands failed on the reopened port — ADB may not be enabled yet, continuing with the next round"),
+                    &format!("round {round}: AT responses on reopened port: {failed} failed, {unconfirmed} unconfirmed — ADB may not be enabled yet, continuing with the next round"),
                 );
             }
             *session = Some(new_session);
@@ -783,10 +783,18 @@ fn reopen_probe_enable(
     tx: &Sender<String>,
     port_name: &str,
 ) -> Option<(EnableAdbReport, FrpAtSession)> {
-    let mut session = match FrpAtSession::open_named(port_name)
-        .or_else(|_| FrpAtSession::open_named_unchecked(port_name))
-    {
+    let mut session = match FrpAtSession::open_named(port_name) {
         Ok(session) => session,
+        Err(ChannelError::WrongMode(_)) => match FrpAtSession::open_named_unchecked(port_name) {
+            Ok(session) => session,
+            Err(error) => {
+                send_line(
+                    tx,
+                    &format!("could not reopen the modem port {port_name}: {error}"),
+                );
+                return None;
+            }
+        },
         Err(error) => {
             send_line(
                 tx,
@@ -798,10 +806,10 @@ fn reopen_probe_enable(
     match session.probe_test_mode() {
         Ok(result) => {
             send_line(tx, &result.display());
-            if !result.success {
+            if result.status != AtStatus::Success {
                 send_line(
                     tx,
-                    "test mode not detected on the reopened port: continuing anyway — the probe is not reliable on every Samsung",
+                    "test mode not confirmed by the probe on the reopened port; continuing only on the user's earlier manual confirmation",
                 );
             }
         }
@@ -809,6 +817,13 @@ fn reopen_probe_enable(
             send_line(tx, &format!("test mode probe failed on the retry: {error}"));
             return None;
         }
+    }
+    if let Err(error) = session.confirm_test_mode_by_user() {
+        send_line(
+            tx,
+            &format!("test mode confirmation failed on the retry: {error}"),
+        );
+        return None;
     }
     match session.enable_adb() {
         Ok(report) => Some((report, session)),
@@ -824,12 +839,8 @@ fn reopen_probe_enable(
 /// vivo y corre el bypass manual por settings. Sin sesión AT:
 /// el ADB ya está activo y el módem no pinta nada aquí. Si la
 /// conexión se niega, open_adb_shell_for registra el error y la
-/// pista (clasificación WrongMode o driver WinUSB/Zadig).
-fn frp_at_adb_bypass_job(
-    tx: &Sender<String>,
-    device: UsbDevice,
-    key_path: Option<std::path::PathBuf>,
-) {
+/// pista sobre adb.exe o la autorización USB.
+fn frp_at_adb_bypass_job(tx: &Sender<String>, device: UsbDevice) {
     send_line(tx, &format!("ADB bypass: device {}", device.display()));
     if device.mode != DeviceMode::Adb {
         send_line(
@@ -840,7 +851,7 @@ fn frp_at_adb_bypass_job(
             ),
         );
     }
-    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
+    let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         return;
     };
     match run_manual_frp_bypass(&mut opened.shell) {
@@ -862,10 +873,9 @@ fn frp_at_adb_bypass_job(
 /// por equipo y día.
 pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("FRP Samsung TalkBack / Chrome (Android 14/15)");
-    egui::CollapsingHeader::new("Notes: what is verified and what is not")
-        .show(ui, |ui| {
-            ui.label(FRP14_NOTES);
-        });
+    egui::CollapsingHeader::new("Notes: what is verified and what is not").show(ui, |ui| {
+        ui.label(FRP14_NOTES);
+    });
     ui.label(app.frp_state.attempts.display());
     if app.frp_state.attempts.attempts_left() == 0 {
         ui.colored_label(
@@ -944,9 +954,8 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         {
             match selected_adb_device(app) {
                 Ok(device) => {
-                    let key_path = app.key_path.clone();
                     app.spawn_job("FRP 14/15 probe version", JobOutput::Frp14, move |tx| {
-                        frp14_probe_version_job(&tx, device, key_path);
+                        frp14_probe_version_job(&tx, device);
                     });
                 }
                 Err(message) => app.log_line(message),
@@ -957,15 +966,17 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         let bypass_blocked =
             app.frp_state.guide.diagnostic_failed() || app.frp_state.attempts.attempts_left() == 0;
         if ui
-            .add_enabled(!busy && !bypass_blocked, egui::Button::new("Run ADB bypass"))
+            .add_enabled(
+                !busy && !bypass_blocked,
+                egui::Button::new("Run ADB bypass"),
+            )
             .clicked()
         {
             match selected_adb_device(app) {
                 Ok(device) => match app.frp_state.attempts.record_attempt() {
                     Ok(()) => {
-                        let key_path = app.key_path.clone();
                         app.spawn_job("FRP 14/15 ADB bypass", JobOutput::Frp14, move |tx| {
-                            frp14_adb_bypass_job(&tx, device, key_path);
+                            frp14_adb_bypass_job(&tx, device);
                         });
                     }
                     Err(message) => app.log_line(message),
@@ -979,16 +990,15 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         {
             match selected_adb_device(app) {
                 Ok(device) => {
-                    let key_path = app.key_path.clone();
                     app.spawn_job("FRP 14/15 verify flags", JobOutput::Frp14, move |tx| {
-                        frp14_verify_flags_job(&tx, device, key_path);
+                        frp14_verify_flags_job(&tx, device);
                     });
                 }
                 Err(message) => app.log_line(message),
             }
         }
     });
-    ui.label("After the bypass reboots the device, reconnect it over ADB and press \"Verify setup flags\": that readback is the only real confirmation.");
+    ui.label("If the bypass reboots the device, reconnect it over ADB and press \"Verify setup flags\": that readback is the only real confirmation.");
     show_output(ui, &app.frp_state.frp14_output, app.is_busy());
 }
 
@@ -1004,12 +1014,8 @@ pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job de sonda de versión (hilo de trabajo, nunca
 /// UI): lee release, SDK y parche de seguridad por ADB.
-fn frp14_probe_version_job(
-    tx: &Sender<String>,
-    device: UsbDevice,
-    key_path: Option<std::path::PathBuf>,
-) {
-    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
+fn frp14_probe_version_job(tx: &Sender<String>, device: UsbDevice) {
+    let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         return;
     };
     match probe_android_version(&mut opened.shell) {
@@ -1032,12 +1038,8 @@ fn frp14_probe_version_job(
 /// UI): sonda la versión y reutiliza el bypass manual por
 /// settings de frp/mod.rs. El reinicio corta la conexión ADB: la
 /// verificación de lectura la hace el usuario tras reconectar.
-fn frp14_adb_bypass_job(
-    tx: &Sender<String>,
-    device: UsbDevice,
-    key_path: Option<std::path::PathBuf>,
-) {
-    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
+fn frp14_adb_bypass_job(tx: &Sender<String>, device: UsbDevice) {
+    let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         return;
     };
     match run_frp14_adb_bypass(&mut opened.shell) {
@@ -1057,12 +1059,8 @@ fn frp14_adb_bypass_job(
 /// Trabajo del job de verificación de flags (hilo de trabajo,
 /// nunca UI): lee los flags de setup tras reconectar después del
 /// reinicio. Solo lectura.
-fn frp14_verify_flags_job(
-    tx: &Sender<String>,
-    device: UsbDevice,
-    key_path: Option<std::path::PathBuf>,
-) {
-    let Ok(mut opened) = open_adb_shell_for(&device, key_path, tx) else {
+fn frp14_verify_flags_job(tx: &Sender<String>, device: UsbDevice) {
+    let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         return;
     };
     match verify_setup_flags(&mut opened.shell) {
@@ -1133,7 +1131,10 @@ mod tests {
     #[test]
     fn adb_enabled_clears_the_waiting_banner() {
         let mut state = FrpState::default();
-        note_frp_at_line(&mut state, "[frp-at] waiting for ADB: check the phone screen");
+        note_frp_at_line(
+            &mut state,
+            "[frp-at] waiting for ADB: check the phone screen",
+        );
         assert!(state.at_waiting_for_adb);
         note_frp_at_line(&mut state, FRP_AT_ADB_ENABLED);
         assert!(!state.at_waiting_for_adb);
@@ -1166,5 +1167,4 @@ mod tests {
         assert!(!state.at_waiting_for_adb);
         assert!(!state.bypass_done);
     }
-
 }

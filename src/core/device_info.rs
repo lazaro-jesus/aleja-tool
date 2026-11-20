@@ -5,10 +5,10 @@
 //! módulo más seguro del proyecto.
 //!
 //! Un lector por modo (fuente entre paréntesis):
-//! - ADB (`AdbConnection::shell`: un `getprop` y parseo de las
+//! - ADB (`adb.exe shell getprop` y parseo de las
 //!   líneas `[clave]: [valor]`, `service call iphonesubinfo 1`
 //!   para el IMEI y `which su` para la detección de root).
-//! - Fastboot (`FastbootConnection::get_var`, un getvar por variable).
+//! - Fastboot (`fastboot.exe getvar`, un getvar por variable).
 //! - MTP (campo `MtpSession.device_info`, ya leído al abrir la
 //!   sesión; aquí no se manda nada nuevo).
 //! - Samsung en modo MTP/normal (`read_samsung_device_info`):
@@ -53,7 +53,8 @@
 //! - Odin no tiene consulta de información del equipo: no hay
 //!   modelo, serie ni versión por protocolo; solo la versión del
 //!   protocolo negociada, el código de modelo (si el equipo lo da)
-//!   y el PIT. Por eso en modo Download la fuente principal de
+//!   y el PIT. La familia 0x66 se usa para escribir y este módulo
+//!   no implementa una lectura de contenido de particiones. Por eso en modo Download la fuente principal de
 //!   info es el módem AT (`read_samsung_download_info`): el
 //!   Odin solo enriquece si abre. Los campos que SamFw muestra
 //!   en Download y no tienen equivalente AT conocido (CSC, AP,
@@ -87,13 +88,13 @@
 
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
-use crate::fastboot::FastbootConnection;
-use crate::mtk::{BromSession, chip_name};
-use crate::qualcomm::SaharaSession;
-use crate::samsung::{MtpSession, OdinSession};
-use crate::samsung::frp::FrpAtSession;
-use crate::spreadtrum::SpdSession;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+use crate::fastboot::FastbootCli;
+use crate::mtk::{chip_name, BromSession};
+use crate::qualcomm::SaharaSession;
+use crate::samsung::frp::{AtStatus, FrpAtSession};
+use crate::samsung::{MtpSession, OdinSession};
+use crate::spreadtrum::SpdSession;
 
 /// Información leída de un equipo en un modo. Los campos que no se
 /// pudieron leer quedan en None y el motivo en `warnings`; `extra`
@@ -239,10 +240,7 @@ fn note_error(
 /// Cierre común de los lectores: si no se leyó nada y hay un error
 /// de transporte guardado, la lectura entera falla con ese error;
 /// en cualquier otro caso se devuelve lo leído, con sus avisos.
-fn finish(
-    info: DeviceInfo,
-    first_error: Option<ChannelError>,
-) -> Result<DeviceInfo, ChannelError> {
+fn finish(info: DeviceInfo, first_error: Option<ChannelError>) -> Result<DeviceInfo, ChannelError> {
     if info.is_empty() {
         if let Some(error) = first_error {
             return Err(error);
@@ -437,12 +435,9 @@ fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u32>() {
             Ok(sdk) => info.sdk = Some(sdk),
             Err(_) => {
-                info.warnings.push(format!(
-                    "could not parse sdk {:?} as a number",
-                    raw.trim()
-                ));
-                info.extra
-                    .push(("sdk".to_string(), raw.trim().to_string()));
+                info.warnings
+                    .push(format!("could not parse sdk {:?} as a number", raw.trim()));
+                info.extra.push(("sdk".to_string(), raw.trim().to_string()));
             }
         },
         _ => info.warnings.push("sdk not available".to_string()),
@@ -453,8 +448,8 @@ fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
         "bootloader version",
         prop(props, "ro.bootloader"),
     );
-    let baseband = prop(props, "gsm.version.baseband")
-        .or_else(|| prop(props, "ro.build.version.baseband"));
+    let baseband =
+        prop(props, "gsm.version.baseband").or_else(|| prop(props, "ro.build.version.baseband"));
     take_field(
         &mut info.baseband_version,
         &mut info.warnings,
@@ -502,15 +497,8 @@ fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
     // (MCC+MNC). Solo se avisa si no hay ninguno de los dos.
     let operator = prop(props, "gsm.operator.alpha")
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            prop(props, "gsm.operator.numeric").filter(|value| !value.trim().is_empty())
-        });
-    take_extra_or_warn(
-        &mut info.extra,
-        &mut info.warnings,
-        "operator",
-        operator,
-    );
+        .or_else(|| prop(props, "gsm.operator.numeric").filter(|value| !value.trim().is_empty()));
+    take_extra_or_warn(&mut info.extra, &mut info.warnings, "operator", operator);
     take_extra_or_warn(
         &mut info.extra,
         &mut info.warnings,
@@ -551,8 +539,7 @@ pub fn read_adb_info<S: AdbShell>(shell: &mut S) -> Result<DeviceInfo, ChannelEr
     let mut info = DeviceInfo::new(DeviceMode::Adb);
     let output = shell.shell("getprop")?;
     let props = if output.trim().is_empty() {
-        info.warnings
-            .push("getprop returned no output".to_string());
+        info.warnings.push("getprop returned no output".to_string());
         Vec::new()
     } else {
         let parsed = parse_getprop(&output);
@@ -599,7 +586,7 @@ pub fn read_adb_info<S: AdbShell>(shell: &mut S) -> Result<DeviceInfo, ChannelEr
 /// Lee una variable Fastboot con getvar: el valor si viene, None
 /// con aviso si viene vacío o el getvar falla.
 fn fastboot_var(
-    conn: &mut FastbootConnection,
+    conn: &mut FastbootCli,
     first_error: &mut Option<ChannelError>,
     warnings: &mut Vec<String>,
     name: &str,
@@ -611,7 +598,12 @@ fn fastboot_var(
             None
         }
         Err(error) => {
-            note_error(first_error, warnings, &format!("fastboot getvar:{name}"), error);
+            note_error(
+                first_error,
+                warnings,
+                &format!("fastboot getvar:{name}"),
+                error,
+            );
             None
         }
     }
@@ -622,17 +614,13 @@ fn fastboot_var(
 /// unlocked, secure). Cada getvar que falla queda en aviso y se
 /// sigue con la siguiente; solo si no se leyó nada y hubo un error
 /// de transporte devuelve Err.
-pub fn read_fastboot_info(
-    conn: &mut FastbootConnection,
-) -> Result<DeviceInfo, ChannelError> {
+pub fn read_fastboot_info(conn: &mut FastbootCli) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(DeviceMode::Fastboot);
     let mut first_error: Option<ChannelError> = None;
-    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "product")
-    {
+    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "product") {
         info.model = Some(value);
     }
-    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "serialno")
-    {
+    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "serialno") {
         info.serial = Some(value);
     }
     if let Some(value) = fastboot_var(
@@ -651,16 +639,13 @@ pub fn read_fastboot_info(
     ) {
         info.baseband_version = Some(value);
     }
-    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "version")
-    {
+    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "version") {
         info.extra.push(("fastboot version".to_string(), value));
     }
-    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "unlocked")
-    {
+    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "unlocked") {
         info.extra.push(("unlocked".to_string(), value));
     }
-    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "secure")
-    {
+    if let Some(value) = fastboot_var(conn, &mut first_error, &mut info.warnings, "secure") {
         info.extra.push(("secure".to_string(), value));
     }
     finish(info, first_error)
@@ -707,8 +692,7 @@ pub fn read_mtp_info(session: &MtpSession) -> Result<DeviceInfo, ChannelError> {
     take_extra(
         &mut info.extra,
         "vendor extension",
-        (!device.vendor_extension_desc.is_empty())
-            .then_some(device.vendor_extension_desc.as_str()),
+        (!device.vendor_extension_desc.is_empty()).then_some(device.vendor_extension_desc.as_str()),
     );
     info.extra.push((
         "functional mode".to_string(),
@@ -735,9 +719,7 @@ pub fn merge_device_info(primary: DeviceInfo, fallback: DeviceInfo) -> DeviceInf
     merged.imei = primary.imei.or(fallback.imei);
     merged.android_version = primary.android_version.or(fallback.android_version);
     merged.sdk = primary.sdk.or(fallback.sdk);
-    merged.bootloader_version = primary
-        .bootloader_version
-        .or(fallback.bootloader_version);
+    merged.bootloader_version = primary.bootloader_version.or(fallback.bootloader_version);
     merged.baseband_version = primary.baseband_version.or(fallback.baseband_version);
     merged.hw_code = primary.hw_code.or(fallback.hw_code);
     merged.chip = primary.chip.or(fallback.chip);
@@ -786,9 +768,9 @@ pub fn read_samsung_mtp_info(session: &MtpSession) -> Result<DeviceInfo, Channel
                 Ok(merged)
             }
             Err(error) => {
-                mtp_info.warnings.push(format!(
-                    "modem AT info failed ({error}); MTP info only"
-                ));
+                mtp_info
+                    .warnings
+                    .push(format!("modem AT info failed ({error}); MTP info only"));
                 Ok(mtp_info)
             }
         },
@@ -828,9 +810,9 @@ pub fn combine_samsung_info(
         }
         (Some(mut at_info), None) => {
             if let Some(error) = mtp_error {
-                at_info.warnings.push(format!(
-                    "MTP info not available ({error}); AT info only"
-                ));
+                at_info
+                    .warnings
+                    .push(format!("MTP info not available ({error}); AT info only"));
             }
             // El equipo está en modo MTP: el AT solo da la
             // lectura, no cambia el modo que se muestra.
@@ -888,9 +870,9 @@ pub fn combine_download_info(
         }
         (Some(mut at_info), None) => {
             if let Some(error) = odin_error {
-                at_info.warnings.push(format!(
-                    "Odin info not available ({error}); AT info only"
-                ));
+                at_info
+                    .warnings
+                    .push(format!("Odin info not available ({error}); AT info only"));
             }
             // El equipo está en modo Download: el AT solo da la
             // lectura, no cambia el modo que se muestra.
@@ -939,9 +921,7 @@ pub fn combine_download_info(
 /// abre el puerto, lee cuatro comandos de información y lo
 /// cierra al soltar la sesión; la sesión MTP se cierra tras leer
 /// su GetDeviceInfo.
-pub fn read_samsung_device_info(
-    device: &UsbDevice,
-) -> Result<DeviceInfo, ChannelError> {
+pub fn read_samsung_device_info(device: &UsbDevice) -> Result<DeviceInfo, ChannelError> {
     let (at, at_error) = match FrpAtSession::open() {
         Ok(mut session) => match read_at_info(&mut session) {
             Ok(info) => (Some(info), None),
@@ -992,9 +972,7 @@ pub fn read_samsung_device_info(
 /// Bit, FWVER 0003, Unique number, DID, storage, disk) no se
 /// intentan: no hay comando AT documentado para ellos y no se
 /// inventa ninguno.
-pub fn read_samsung_download_info(
-    device: &UsbDevice,
-) -> Result<DeviceInfo, ChannelError> {
+pub fn read_samsung_download_info(device: &UsbDevice) -> Result<DeviceInfo, ChannelError> {
     let (at, at_error) = match FrpAtSession::open() {
         Ok(mut session) => match read_at_info(&mut session) {
             Ok(info) => (Some(info), None),
@@ -1005,10 +983,27 @@ pub fn read_samsung_download_info(
     let (odin, odin_error) = match OdinSession::begin_by_id(device.id) {
         Ok(mut session) => {
             let info = read_odin_info(&mut session);
-            let _ = session.end_session();
-            match info {
-                Ok(info) => (Some(info), None),
-                Err(error) => (None, Some(error)),
+            let return_to_download = session.finish_to_download();
+            match (info, return_to_download) {
+                (Ok(mut info), Ok(())) => {
+                    info.extra.push((
+                        "return to Download Mode".to_string(),
+                        "reboot requested".to_string(),
+                    ));
+                    (Some(info), None)
+                }
+                (Ok(mut info), Err(error)) => {
+                    info.warnings
+                        .push(format!("return to Download Mode failed: {error}"));
+                    (Some(info), None)
+                }
+                (Err(error), Ok(())) => (None, Some(error)),
+                (Err(info_error), Err(reboot_error)) => (
+                    None,
+                    Some(ChannelError::Protocol(format!(
+                        "Odin info failed ({info_error}); return to Download Mode failed ({reboot_error})"
+                    ))),
+                ),
             }
         }
         Err(error) => (None, Some(error)),
@@ -1117,7 +1112,8 @@ pub fn read_edl_info(session: &mut SaharaSession) -> Result<DeviceInfo, ChannelE
 pub fn read_spd_info(session: &SpdSession) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(DeviceMode::Spreadtrum);
     if let Some(version) = session.version() {
-        info.extra.push(("version".to_string(), version.to_string()));
+        info.extra
+            .push(("version".to_string(), version.to_string()));
     }
     info.extra
         .push(("stage".to_string(), format!("{:?}", session.stage())));
@@ -1143,34 +1139,25 @@ fn fill_from_chip_info(info: &mut DeviceInfo, chip: &crate::mtk::ChipInfo) {
         "hw sub code".to_string(),
         format!("0x{:04x}", chip.hw_sub_code),
     ));
-    info.extra.push((
-        "hw version".to_string(),
-        format!("0x{:04x}", chip.hw_ver),
-    ));
-    info.extra.push((
-        "sw version".to_string(),
-        format!("0x{:04x}", chip.sw_ver),
-    ));
+    info.extra
+        .push(("hw version".to_string(), format!("0x{:04x}", chip.hw_ver)));
+    info.extra
+        .push(("sw version".to_string(), format!("0x{:04x}", chip.sw_ver)));
     if let Some(config) = chip.target_config {
         info.extra
             .push(("target config".to_string(), config.display()));
         if config.sla || config.daa {
-            info.warnings.push(
-                "device requires SLA/DAA (OEM-signed DA needed)".to_string(),
-            );
+            info.warnings
+                .push("device requires SLA/DAA (OEM-signed DA needed)".to_string());
         }
     }
     if let Some(version) = chip.brom_version {
-        info.extra.push((
-            "brom version".to_string(),
-            format!("0x{version:02x}"),
-        ));
+        info.extra
+            .push(("brom version".to_string(), format!("0x{version:02x}")));
     }
     if let Some(version) = chip.preloader_version {
-        info.extra.push((
-            "preloader version".to_string(),
-            format!("0x{version:02x}"),
-        ));
+        info.extra
+            .push(("preloader version".to_string(), format!("0x{version:02x}")));
     }
 }
 
@@ -1193,64 +1180,44 @@ pub fn read_mtk_info(session: &mut BromSession) -> Result<DeviceInfo, ChannelErr
                     info.hw_code = Some(code);
                     info.chip = chip_name(code).map(|name| name.to_string());
                 }
-                Err(error) => {
-                    note_error(&mut first_error, &mut info.warnings, "hw_code", error)
-                }
+                Err(error) => note_error(&mut first_error, &mut info.warnings, "hw_code", error),
             }
             match session.hw_sw_ver() {
                 Ok((sub, ver, sw)) => {
-                    info.extra.push((
-                        "hw sub code".to_string(),
-                        format!("0x{sub:04x}"),
-                    ));
-                    info.extra.push((
-                        "hw version".to_string(),
-                        format!("0x{ver:04x}"),
-                    ));
+                    info.extra
+                        .push(("hw sub code".to_string(), format!("0x{sub:04x}")));
+                    info.extra
+                        .push(("hw version".to_string(), format!("0x{ver:04x}")));
                     info.extra
                         .push(("sw version".to_string(), format!("0x{sw:04x}")));
                 }
-                Err(error) => note_error(
-                    &mut first_error,
-                    &mut info.warnings,
-                    "hw_sw_ver",
-                    error,
-                ),
+                Err(error) => note_error(&mut first_error, &mut info.warnings, "hw_sw_ver", error),
             }
             match session.target_config() {
                 Ok(config) => {
                     info.extra
                         .push(("target config".to_string(), config.display()));
                     if config.sla || config.daa {
-                        info.warnings.push(
-                            "device requires SLA/DAA (OEM-signed DA needed)".to_string(),
-                        );
+                        info.warnings
+                            .push("device requires SLA/DAA (OEM-signed DA needed)".to_string());
                     }
                 }
-                Err(error) => note_error(
-                    &mut first_error,
-                    &mut info.warnings,
-                    "target_config",
-                    error,
-                ),
+                Err(error) => {
+                    note_error(&mut first_error, &mut info.warnings, "target_config", error)
+                }
             }
             match session.brom_version() {
-                Ok(version) => info.extra.push((
-                    "brom version".to_string(),
-                    format!("0x{version:02x}"),
-                )),
-                Err(error) => note_error(
-                    &mut first_error,
-                    &mut info.warnings,
-                    "brom_version",
-                    error,
-                ),
+                Ok(version) => info
+                    .extra
+                    .push(("brom version".to_string(), format!("0x{version:02x}"))),
+                Err(error) => {
+                    note_error(&mut first_error, &mut info.warnings, "brom_version", error)
+                }
             }
             match session.preloader_version() {
-                Ok(version) => info.extra.push((
-                    "preloader version".to_string(),
-                    format!("0x{version:02x}"),
-                )),
+                Ok(version) => info
+                    .extra
+                    .push(("preloader version".to_string(), format!("0x{version:02x}"))),
                 Err(error) => note_error(
                     &mut first_error,
                     &mut info.warnings,
@@ -1270,13 +1237,18 @@ pub fn read_mtk_info(session: &mut BromSession) -> Result<DeviceInfo, ChannelErr
     finish(info, first_error)
 }
 
-/// Valor de una respuesta AT: quita el eco del comando, las líneas
-/// OK/ERROR y las vacías; si la línea trae prefijo "+CMD: ", quita
-/// el prefijo. Devuelve la primera línea que queda.
+/// Valor de una respuesta AT: quita el eco, los terminadores,
+/// errores y avisos asíncronos. Si la línea trae prefijo "+CMD: ",
+/// quita el prefijo. Devuelve la primera línea de datos.
 fn at_value(reply: &str, command: &str) -> Option<String> {
     for line in reply.lines() {
         let line = line.trim();
-        if line.is_empty() || line == "OK" || line == "ERROR" || line == command {
+        if line.is_empty()
+            || line.eq_ignore_ascii_case("OK")
+            || line.eq_ignore_ascii_case("ERROR")
+            || line.eq_ignore_ascii_case(command)
+            || is_at_error_or_notification(line)
+        {
             continue;
         }
         if line.starts_with('+') {
@@ -1293,6 +1265,31 @@ fn at_value(reply: &str, command: &str) -> Option<String> {
     None
 }
 
+fn is_at_error_or_notification(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    [
+        "+CME ERROR",
+        "CME ERROR",
+        "+CMS ERROR",
+        "CMS ERROR",
+        "NO CARRIER",
+        "NO ANSWER",
+        "BUSY",
+        "[DR]:",
+        "[ATD]:",
+        "BOOTING COMPLETED",
+        "SETTING TYPE",
+        "RIL_SW_VER PROP",
+        "+USB READY",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix))
+}
+
+fn is_valid_imei(value: &str) -> bool {
+    (value.len() == 15 || value.len() == 16) && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Manda un comando AT de información: el valor si el módem
 /// contestó bien, None con aviso si el comando falló o no trajo
 /// valor.
@@ -1304,17 +1301,28 @@ fn at_query(
 ) -> Option<String> {
     match session.send(command) {
         Ok(result) => {
-            if !result.success {
-                if result.reply.trim().is_empty() {
+            if result.status != AtStatus::Success {
+                if result.status == AtStatus::Indeterminate && result.reply.trim().is_empty() {
                     // El módem no contestó nada (ni OK ni ERROR):
                     // pasa con AT+CGSN en algunos módems Samsung.
                     warnings.push(format!("{command} failed: no reply from modem"));
+                } else if result.status == AtStatus::Indeterminate {
+                    warnings.push(format!(
+                        "{command} response was not confirmed: {}",
+                        result.reply.trim()
+                    ));
                 } else {
                     warnings.push(format!("{command} failed: {}", result.reply.trim()));
                 }
                 return None;
             }
             match at_value(&result.reply, command) {
+                Some(value) if command == "AT+CGSN" && !is_valid_imei(&value) => {
+                    warnings.push(format!(
+                        "{command} returned an invalid IMEI/IMEISV value; discarded"
+                    ));
+                    None
+                }
                 Some(value) => Some(value),
                 None => {
                     warnings.push(format!("{command} returned no value"));
@@ -1342,44 +1350,19 @@ fn at_query(
 pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(DeviceMode::Serial);
     let mut first_error: Option<ChannelError> = None;
-    if let Some(value) = at_query(
-        session,
-        &mut first_error,
-        &mut info.warnings,
-        "AT+CGMI",
-    ) {
+    if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+CGMI") {
         info.manufacturer = Some(value);
     }
-    if let Some(value) = at_query(
-        session,
-        &mut first_error,
-        &mut info.warnings,
-        "AT+CGMM",
-    ) {
+    if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+CGMM") {
         info.model = Some(value);
     }
-    if let Some(value) = at_query(
-        session,
-        &mut first_error,
-        &mut info.warnings,
-        "AT+CGMR",
-    ) {
+    if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+CGMR") {
         info.extra.push(("firmware revision".to_string(), value));
     }
-    if let Some(value) = at_query(
-        session,
-        &mut first_error,
-        &mut info.warnings,
-        "AT+SWVER",
-    ) {
+    if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+SWVER") {
         info.extra.push(("software version".to_string(), value));
     }
-    if let Some(value) = at_query(
-        session,
-        &mut first_error,
-        &mut info.warnings,
-        "AT+CGSN",
-    ) {
+    if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+CGSN") {
         info.imei = Some(value);
     }
     finish(info, first_error)
@@ -1428,11 +1411,7 @@ mod tests {
         // El modo es el del fallback (MTP): el llamador lo fija.
         assert_eq!(merged.mode, DeviceMode::Mtp);
         // Extras: primero los del AT, luego los de MTP.
-        let keys: Vec<&str> = merged
-            .extra
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
+        let keys: Vec<&str> = merged.extra.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, ["firmware revision", "device version", "mtp version"]);
         // El aviso del AT+CGSN que no contestó sigue presente.
         assert!(
@@ -1493,8 +1472,7 @@ mod tests {
 
     #[test]
     fn combine_both_sources_merges_at_first() {
-        let result =
-            combine_samsung_info(Some(at_info()), None, Some(mtp_info()), None);
+        let result = combine_samsung_info(Some(at_info()), None, Some(mtp_info()), None);
         assert!(result.is_ok(), "both sources present: {result:?}");
         if let Ok(merged) = result {
             assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
@@ -1585,10 +1563,7 @@ mod tests {
             let message = error.to_string();
             assert!(message.contains("modem AT failed"), "error: {message}");
             assert!(message.contains("MTP failed"), "error: {message}");
-            assert!(
-                message.contains("incompatible driver"),
-                "error: {message}"
-            );
+            assert!(message.contains("incompatible driver"), "error: {message}");
         }
     }
 
@@ -1618,19 +1593,14 @@ mod tests {
 
     #[test]
     fn combine_download_both_sources_merges_at_first() {
-        let result =
-            combine_download_info(Some(at_info()), None, Some(odin_info()), None);
+        let result = combine_download_info(Some(at_info()), None, Some(odin_info()), None);
         assert!(result.is_ok(), "both sources present: {result:?}");
         if let Ok(merged) = result {
             assert_eq!(merged.manufacturer.as_deref(), Some("SAMSUNG"));
             assert_eq!(merged.model.as_deref(), Some("SM-A505G"));
             assert_eq!(merged.mode, DeviceMode::DownloadMode);
             // Extras: primero los del AT, luego los del Odin.
-            let keys: Vec<&str> = merged
-                .extra
-                .iter()
-                .map(|(key, _)| key.as_str())
-                .collect();
+            let keys: Vec<&str> = merged.extra.iter().map(|(key, _)| key.as_str()).collect();
             assert_eq!(
                 keys,
                 ["firmware revision", "odin protocol version", "partitions"]
@@ -1716,10 +1686,7 @@ mod tests {
             let message = error.to_string();
             assert!(message.contains("modem AT failed"), "error: {message}");
             assert!(message.contains("Odin failed"), "error: {message}");
-            assert!(
-                message.contains("incompatible driver"),
-                "error: {message}"
-            );
+            assert!(message.contains("incompatible driver"), "error: {message}");
         }
     }
 
@@ -1752,6 +1719,33 @@ mod tests {
         assert_eq!(at_value("", "AT+CGSN"), None);
         // ERROR: tampoco.
         assert_eq!(at_value("AT+CGSN\r\nERROR\r\n", "AT+CGSN"), None);
+    }
+
+    #[test]
+    fn at_value_discards_modem_errors_and_async_status_lines() {
+        assert_eq!(
+            at_value(
+                "AT+CGMM\r\n+CME Error:PACM(AP),NOT_ALLOWED_CRO\r\nOK\r\n",
+                "AT+CGMM"
+            ),
+            None
+        );
+        assert_eq!(
+            at_value(
+                "AT+CGMM\r\nBOOTING COMPLETED\r\nSETTING TYPE : NONE\r\nSM-A505G\r\nOK\r\n",
+                "AT+CGMM"
+            )
+            .as_deref(),
+            Some("SM-A505G")
+        );
+    }
+
+    #[test]
+    fn imei_values_must_be_15_or_16_ascii_digits() {
+        assert!(is_valid_imei("354462102486010"));
+        assert!(is_valid_imei("3544621024860101"));
+        assert!(!is_valid_imei("+CME Error:PACM(AP),NOT_ALLOWED_CRO"));
+        assert!(!is_valid_imei("35446210248601"));
     }
 
     /// Fixture getprop: lo que contestaría un SM-A205U (Android
@@ -1797,14 +1791,8 @@ mod tests {
         assert_eq!(info.serial.as_deref(), Some("R58MB4D497M"));
         assert_eq!(info.android_version.as_deref(), Some("10"));
         assert_eq!(info.sdk, Some(29));
-        assert_eq!(
-            info.bootloader_version.as_deref(),
-            Some("A205USQS9CWB1")
-        );
-        assert_eq!(
-            info.baseband_version.as_deref(),
-            Some("A205USQS9CWB1")
-        );
+        assert_eq!(info.bootloader_version.as_deref(), Some("A205USQS9CWB1"));
+        assert_eq!(info.baseband_version.as_deref(), Some("A205USQS9CWB1"));
         assert_eq!(info.chip.as_deref(), Some("exynos7885"));
         // El IMEI no sale por getprop: lo da el service call.
         assert_eq!(info.imei, None);
@@ -1888,10 +1876,7 @@ mod tests {
             assert!(!shown.contains(label), "display:\n{shown}");
         }
         // El motivo sigue en los avisos.
-        assert!(
-            shown.contains("connection timed out"),
-            "display:\n{shown}"
-        );
+        assert!(shown.contains("connection timed out"), "display:\n{shown}");
     }
 
     #[test]
@@ -1933,9 +1918,8 @@ mod tests {
 
     #[test]
     fn adb_info_operator_falls_back_to_numeric() {
-        let props = parse_getprop(
-            "[gsm.operator.numeric]: [310260]\n[ro.product.model]: [SM-A205U]\n",
-        );
+        let props =
+            parse_getprop("[gsm.operator.numeric]: [310260]\n[ro.product.model]: [SM-A205U]\n");
         let mut info = DeviceInfo::new(DeviceMode::Adb);
         fill_adb_info(&mut info, &props);
         let operator = info

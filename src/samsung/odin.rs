@@ -6,20 +6,30 @@
 // host con lz4_flex) y modo dry-run (core::dry_run): en dry-run
 // flash()/flash_lz4()/send_pit()/erase_userdata() validan y
 // anotan sin USB.
+//
+// Alcance de lectura: hoy Odin implementa la descarga de tabla PIT
+// (0x65/0x01-0x03) y el respaldo local de ese archivo. No se debe
+// confundir el PIT con el contenido de las particiones: 0x66 es la
+// familia de transferencia que este modulo usa para escribir/flash;
+// no hay implementado aqui un comando 0x66 de lectura ni un backup
+// de contenido de particion. No agregar esa operacion sin un protocolo
+// verificado, limites de tamaño y pruebas solo de lectura.
 
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nusb::DeviceInfo;
 
-use crate::core::bulk_channel::{ChannelError, find_first_device_info};
+use crate::core::bulk_channel::{find_first_device_info, ChannelError};
 use crate::core::dry_run::DryRun;
-use crate::core::usb_monitor::{DeviceMode, UsbDevice, find_device_info, list_devices};
+use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 
 use super::transport::{
-    BulkTransport, ODIN_EMPTY_PACKET_TIMEOUT, OdinTransport, SerialTransport, TransportKind,
-    find_unique_samsung_serial_port,
+    find_unique_samsung_serial_port, BulkTransport, OdinTransport, SerialTransport, TransportKind,
+    ODIN_EMPTY_PACKET_TIMEOUT,
 };
 
 /// Tiempo de espera del handshake ODIN/LOKE (1 s, como samloader).
@@ -70,6 +80,10 @@ const PIT_MAGIC: u32 = 0x1234_9876;
 const PIT_HEADER_SIZE: usize = 28;
 /// Tamaño de cada entrada PIT.
 const PIT_ENTRY_SIZE: usize = 132;
+const PIT_DEVICE_TYPE_MMC: u32 = 2;
+const PIT_DEVICE_TYPE_UFS: u32 = 8;
+const PIT_MMC_BLOCK_SIZE_BYTES: u64 = 512;
+const PIT_UFS_BLOCK_SIZE_BYTES: u64 = 4096;
 /// Tamaño de un bloque de lectura/escritura PIT (500 bytes).
 const PIT_BLOCK_SIZE: usize = 500;
 /// Nº máximo de entradas PIT que se aceptan.
@@ -85,7 +99,10 @@ pub struct PitEntry {
     pub partition_id: u32,
     pub attributes: u32,
     pub update_attributes: u32,
+    /// Campo PIT heredado: en los PIT adjuntos representa el bloque inicial,
+    /// no el tamaño de cada bloque. Algunas versiones de LOKE lo interpretan distinto.
     pub block_size: u32,
+    /// Número de bloques de almacenamiento de la partición; su tamaño depende del dispositivo.
     pub block_count: u32,
     pub name: String,
     pub flash_filename: String,
@@ -105,7 +122,7 @@ impl PitEntry {
 
     pub fn display(&self) -> String {
         format!(
-            "{} (id={}, type={}, device={}, blocks={}x{})",
+            "{} (id={}, type={}, device={}, blocks={}, block_size/offset={})",
             self.name,
             self.partition_id,
             if self.is_ap() { "AP" } else { "CP" },
@@ -138,6 +155,53 @@ impl PitData {
     }
 }
 
+/// Guarda los bytes originales de un PIT en la carpeta local de backups.
+pub fn save_pit_backup(pit: &PitData) -> Result<PathBuf, String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "LOCALAPPDATA is not available; cannot save PIT backup".to_string())?;
+    let directory = PathBuf::from(local_app_data)
+        .join("ALEJA Tool")
+        .join("pit-backups");
+    save_pit_backup_to(&directory, pit)
+}
+
+fn save_pit_backup_to(directory: &Path, pit: &PitData) -> Result<PathBuf, String> {
+    fs::create_dir_all(directory).map_err(|error| {
+        format!(
+            "cannot create PIT backup directory {}: {error}",
+            directory.display()
+        )
+    })?;
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("system clock is before UNIX epoch: {error}"))?;
+    let path = directory.join(format!(
+        "pit-{}-{}-{}.pit",
+        elapsed.as_secs(),
+        elapsed.subsec_nanos(),
+        std::process::id()
+    ));
+    let mut created = false;
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("cannot create PIT backup {}: {error}", path.display()))?;
+        created = true;
+        file.write_all(&pit.raw)
+            .map_err(|error| format!("cannot write PIT backup {}: {error}", path.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot flush PIT backup {}: {error}", path.display()))?;
+        Ok(path.clone())
+    })();
+    if result.is_err() && created {
+        let _ = fs::remove_file(&path);
+    }
+    result
+}
+
 /// Lee una cadena ASCII de longitud fija, hasta el primer NUL.
 fn pit_ascii(data: &[u8]) -> String {
     let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
@@ -146,8 +210,7 @@ fn pit_ascii(data: &[u8]) -> String {
 
 /// Parsea y valida un archivo PIT. Valida: magic, nº de entradas
 /// entre 1 y 512, tamaño suficiente, partition id no cero y único,
-/// nombres ASCII imprimibles sin '/' ni '\\', y que
-/// block_size * block_count quepa en u32.
+/// y nombres ASCII imprimibles sin '/' ni '\\'.
 pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
     if bytes.len() < PIT_HEADER_SIZE {
         return Err(ChannelError::Protocol(format!(
@@ -212,13 +275,6 @@ pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
         {
             return Err(ChannelError::Protocol(format!(
                 "PIT entry {i} has invalid name {:?}",
-                entry.name
-            )));
-        }
-        let total = entry.block_size as u64 * entry.block_count as u64;
-        if total > u32::MAX as u64 {
-            return Err(ChannelError::Protocol(format!(
-                "PIT entry {} size overflows u32",
                 entry.name
             )));
         }
@@ -613,9 +669,9 @@ pub fn decompress_lz4_frame(data: &[u8], max_bytes: u64) -> Result<Vec<u8>, Chan
     let mut out: Vec<u8> = Vec::new();
     let mut buf = [0u8; LZ4_DECODE_BUFFER_SIZE];
     loop {
-        let n = decoder.read(&mut buf).map_err(|e| {
-            ChannelError::Protocol(format!("LZ4 frame decode failed: {e}"))
-        })?;
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| ChannelError::Protocol(format!("LZ4 frame decode failed: {e}")))?;
         if n == 0 {
             break;
         }
@@ -786,15 +842,27 @@ fn lz4_compressed_slices<'a>(
     Ok(slices)
 }
 
-/// Capacidad en bytes de una partición PIT, o None si el PIT no
-/// la determina (block_size o block_count a cero: hay PITs que
-/// dejan el tamaño en 0 y el bootloader lo resuelve; en ese caso
-/// no se puede validar el encaje y se documenta, no se inventa).
-fn partition_capacity(entry: &PitEntry) -> Option<u64> {
-    if entry.block_size == 0 || entry.block_count == 0 {
-        None
+/// Capacidad en bytes cuando se conoce el tamaño de bloque del dispositivo.
+/// En MMC cada bloque es de 512 bytes; en UFS, 4096. El campo block_size/offset
+/// no es una unidad de capacidad. Otros tipos quedan sin capacidad inferida.
+fn partition_capacity(entry: &PitEntry) -> Result<Option<u64>, ChannelError> {
+    let block_size_bytes = match entry.device_type {
+        PIT_DEVICE_TYPE_MMC => PIT_MMC_BLOCK_SIZE_BYTES,
+        PIT_DEVICE_TYPE_UFS => PIT_UFS_BLOCK_SIZE_BYTES,
+        _ => return Ok(None),
+    };
+    if entry.block_count == 0 {
+        Ok(None)
     } else {
-        Some(entry.block_size as u64 * entry.block_count as u64)
+        (entry.block_count as u64)
+            .checked_mul(block_size_bytes)
+            .map(Some)
+            .ok_or_else(|| {
+                ChannelError::Protocol(format!(
+                    "PIT entry {} capacity overflows u64 (block_count {}, block size {})",
+                    entry.name, entry.block_count, block_size_bytes
+                ))
+            })
     }
 }
 
@@ -808,7 +876,7 @@ fn check_flash_bounds(entry: &PitEntry, size: u64) -> Result<(), ChannelError> {
             entry.name
         )));
     }
-    if let Some(capacity) = partition_capacity(entry) {
+    if let Some(capacity) = partition_capacity(entry)? {
         if size > capacity {
             return Err(ChannelError::Protocol(format!(
                 "image ({} bytes) does not fit partition {} (id {}, capacity {} bytes): refusing, never truncating",
@@ -879,9 +947,7 @@ impl OdinSession {
     /// Inicio de sesión compartido por begin() y begin_serial():
     /// handshake ODIN/LOKE, 0x64/0x00, pausa de 3 s y 0x64/0x05
     /// si el protocolo es >= 2. Idéntico en los dos transportes.
-    fn begin_with_transport(
-        mut transport: Box<dyn OdinTransport>,
-    ) -> Result<Self, ChannelError> {
+    fn begin_with_transport(mut transport: Box<dyn OdinTransport>) -> Result<Self, ChannelError> {
         // Handshake: "ODIN" -> "LOKE" (1 s).
         transport.write(b"ODIN", ODIN_HANDSHAKE_TIMEOUT)?;
         let reply = transport.read_packet(ODIN_HANDSHAKE_TIMEOUT)?;
@@ -917,12 +983,8 @@ impl OdinSession {
         // Iniciar sesión: 0x64/0x00, intData[0] = versión pedida.
         // samloader pide 0x05 (verificado en un log real con un
         // Galaxy S9); el documento de odin4 dice 0x7FFFFFFF.
-        let value = session.request_and_response(
-            ODIN_CMD_SESSION,
-            0x00,
-            &[0x05],
-            ODIN_COMMAND_TIMEOUT,
-        )?;
+        let value =
+            session.request_and_response(ODIN_CMD_SESSION, 0x00, &[0x05], ODIN_COMMAND_TIMEOUT)?;
         // ack 0 = versión 1 (bootloaders viejos); si no, la versión va
         // en los 16 bits altos. El bit 0x8000 marca soporte LZ4.
         session.protocol_version = if value == 0 { 1 } else { value >> 16 };
@@ -1106,37 +1168,37 @@ impl OdinSession {
         )
     }
 
-/// Borra TODOS los datos de usuario (0x64/0x07) y, si el
-/// borrado fue real, cierra la sesión y reinicia el equipo
-/// al sistema (0x67/0x01). Si el borrado falla, NO se
-/// reinicia. En dry-run no se borra ni se reinicia: solo
-/// anota el plan (lo hace erase_userdata()). El fallo del
-/// reinicio no invalida el borrado ya hecho: se refleja en
-/// reboot_sent y se devuelve el tamaño igual.
-pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, ChannelError> {
-    let sectors = self.erase_userdata()?;
-    if self.dry_run.is_enabled() {
-        return Ok(EraseUserdataOutcome {
+    /// Borra TODOS los datos de usuario (0x64/0x07) y, si el
+    /// borrado fue real, cierra la sesión y reinicia el equipo
+    /// al sistema (0x67/0x01). Si el borrado falla, NO se
+    /// reinicia. En dry-run no se borra ni se reinicia: solo
+    /// anota el plan (lo hace erase_userdata()). El fallo del
+    /// reinicio no invalida el borrado ya hecho: se refleja en
+    /// reboot_sent y se devuelve el tamaño igual.
+    pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, ChannelError> {
+        let sectors = self.erase_userdata()?;
+        if self.dry_run.is_enabled() {
+            return Ok(EraseUserdataOutcome {
+                sectors,
+                reboot_sent: false,
+            });
+        }
+        // Como Heimdall: la sesión se termina siempre antes de
+        // reiniciar. Ambos pasos son best-effort: el borrado ya
+        // se hizo, y el que llama registra el resultado.
+        let _ = self.end_session();
+        let reboot_sent = self.reboot_device().is_ok();
+        Ok(EraseUserdataOutcome {
             sectors,
-            reboot_sent: false,
-        });
+            reboot_sent,
+        })
     }
-    // Como Heimdall: la sesión se termina siempre antes de
-    // reiniciar. Ambos pasos son best-effort: el borrado ya
-    // se hizo, y el que llama registra el resultado.
-    let _ = self.end_session();
-    let reboot_sent = self.reboot_device().is_ok();
-    Ok(EraseUserdataOutcome {
-        sectors,
-        reboot_sent,
-    })
-}
 
     /// Descarga el PIT del equipo (0x65/0x01 tamaño, bloques de 500
     /// bytes con 0x65/0x02, fin con 0x65/0x03) y lo parsea y valida.
     pub fn dump_pit(&mut self) -> Result<PitData, ChannelError> {
-        let total = self.request_and_response(ODIN_CMD_PIT, 0x01, &[], ODIN_COMMAND_TIMEOUT)?
-            as usize;
+        let total =
+            self.request_and_response(ODIN_CMD_PIT, 0x01, &[], ODIN_COMMAND_TIMEOUT)? as usize;
         if total == 0 || total > 1 << 20 {
             return Err(ChannelError::Protocol(format!(
                 "bad PIT size from device: {total}"
@@ -1154,9 +1216,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         }
         // Drenaje best-effort de un posible paquete vacío final
         // (algunos equipos viejos, p. ej. Tab S2 VE, lo mandan).
-        let _ = self
-            .transport
-            .read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
+        let _ = self.transport.read_packet(ODIN_EMPTY_PACKET_TIMEOUT);
         // Cierre best-effort: los datos del PIT ya están
         // completos y parse_pit los valida; si el equipo no
         // contesta el fin de transferencia, el volcado sigue
@@ -1193,8 +1253,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         self.request_ok(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)?;
 
         // Datos en bruto, tal cual (sin rellenar a packet_size).
-        self.transport
-            .write(&pit.raw, ODIN_COMMAND_TIMEOUT)?;
+        self.transport.write(&pit.raw, ODIN_COMMAND_TIMEOUT)?;
         // Tras los datos, el equipo responde con un ACK de trozo
         // (tipo 0x00) o con una respuesta 0x65 (samloader acepta las dos).
         let response = self.read_response(ODIN_COMMAND_TIMEOUT)?;
@@ -1280,7 +1339,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
             }
         }
         let known_size = expected_size.or(header_size);
-        let capacity = partition_capacity(entry);
+        let capacity = partition_capacity(entry)?;
         // Límite duro de la descompresión: la capacidad de la
         // partición si el PIT la determina; si no, el tamaño
         // conocido (esperado o de cabecera). Sin ningún límite
@@ -1411,8 +1470,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         }
         if info.has_dict_id {
             return Err(ChannelError::Protocol(
-                "LZ4 frame with dict id cannot be streamed compressed; use flash_lz4()"
-                    .to_string(),
+                "LZ4 frame with dict id cannot be streamed compressed; use flash_lz4()".to_string(),
             ));
         }
         check_flash_bounds(entry, content_size)?;
@@ -1464,12 +1522,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         self.request_ok(ODIN_CMD_TRANSMIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
         // Anunciar el slice: tamaño redondeado a 128 KiB (0x66/0x02).
         let announced = (slice.len() as u32).div_ceil(0x20000) * 0x20000;
-        self.request_ok(
-            ODIN_CMD_TRANSMIT,
-            0x02,
-            &[announced],
-            ODIN_COMMAND_TIMEOUT,
-        )?;
+        self.request_ok(ODIN_CMD_TRANSMIT, 0x02, &[announced], ODIN_COMMAND_TIMEOUT)?;
         self.send_slice_chunks(slice)?;
 
         // Confirmar el slice (0x66/0x03) con el tamaño REAL del slice
@@ -1557,12 +1610,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
     /// protocolo < 3 y la partición es CP. El documento de odin4
     /// describe además flags EFS/bootloader que samloader no tiene:
     /// no se mandan.
-    fn slice_commit_data(
-        &self,
-        entry: &PitEntry,
-        slice_size: u32,
-        is_last: bool,
-    ) -> Vec<u32> {
+    fn slice_commit_data(&self, entry: &PitEntry, slice_size: u32, is_last: bool) -> Vec<u32> {
         let last = u32::from(is_last);
         if self.protocol_version >= 3 || entry.is_ap() {
             vec![
@@ -1622,6 +1670,13 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         ended
     }
 
+    /// Termina la sesión y devuelve el equipo a Download Mode.
+    pub fn finish_to_download(&mut self) -> Result<(), ChannelError> {
+        let ended = self.end_session();
+        self.reboot_to_download()?;
+        ended
+    }
+
     /// Manda una caja de comando de 1024 bytes (id, subcomando,
     /// intData). Si zlp_after_commands está activo y 1024 es múltiplo
     /// del paquete, manda un paquete vacío detrás (best-effort).
@@ -1637,9 +1692,7 @@ pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, Chan
         if self.transport.zlp_after_commands()
             && ODIN_REQUEST_SIZE % self.transport.max_packet_size() == 0
         {
-            let _ = self
-                .transport
-                .write_empty(ODIN_EMPTY_PACKET_TIMEOUT);
+            let _ = self.transport.write_empty(ODIN_EMPTY_PACKET_TIMEOUT);
         }
         Ok(())
     }
@@ -1722,6 +1775,86 @@ fn build_request_box(id: u32, sub: u32, int_data: &[u32]) -> [u8; ODIN_REQUEST_S
 mod tests {
     use super::*;
 
+    fn pit_with_partition_fields(device_type: u32, block_size: u32, block_count: u32) -> Vec<u8> {
+        let mut pit = vec![0; PIT_HEADER_SIZE + PIT_ENTRY_SIZE];
+        pit[0..4].copy_from_slice(&PIT_MAGIC.to_le_bytes());
+        pit[4..8].copy_from_slice(&1u32.to_le_bytes());
+
+        let entry = &mut pit[PIT_HEADER_SIZE..];
+        entry[4..8].copy_from_slice(&device_type.to_le_bytes());
+        entry[8..12].copy_from_slice(&1u32.to_le_bytes());
+        entry[20..24].copy_from_slice(&block_size.to_le_bytes());
+        entry[24..28].copy_from_slice(&block_count.to_le_bytes());
+        entry[36..41].copy_from_slice(b"cache");
+        pit
+    }
+
+    #[test]
+    fn pit_backup_preserves_the_original_bytes() {
+        let bytes = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 0, 8);
+        let pit = parse_pit(&bytes).unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("aleja-pit-backup-{}-{nonce}", std::process::id()));
+
+        let backup_path = save_pit_backup_to(&directory, &pit).unwrap();
+        assert_eq!(fs::read(&backup_path).unwrap(), bytes);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn parse_pit_capacity_uses_block_count_not_offset() {
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 49_152, 131_072);
+        let parsed = parse_pit(&pit).unwrap();
+        let capacity = 67_108_864u64;
+
+        assert_eq!(
+            partition_capacity(&parsed.entries[0]).unwrap(),
+            Some(capacity)
+        );
+        assert!(check_flash_bounds(&parsed.entries[0], capacity).is_ok());
+    }
+
+    #[test]
+    fn partition_capacity_accepts_zero_start_offset() {
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 0, 8);
+        let parsed = parse_pit(&pit).unwrap();
+
+        assert_eq!(partition_capacity(&parsed.entries[0]).unwrap(), Some(4_096));
+    }
+
+    #[test]
+    fn parse_pit_accepts_large_mmc_partition_capacity() {
+        // Valores de la partición super del PIT SM-A137F compartido:
+        // block_size es el offset, block_count son sectores de 512 bytes.
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 1_343_488, 12_533_760);
+        let parsed = parse_pit(&pit).unwrap();
+        let capacity = 6_417_285_120u64;
+
+        assert!(capacity > u32::MAX as u64);
+        assert_eq!(
+            partition_capacity(&parsed.entries[0]).unwrap(),
+            Some(capacity)
+        );
+        assert!(check_flash_bounds(&parsed.entries[0], capacity).is_ok());
+    }
+
+    #[test]
+    fn parse_pit_uses_ufs_block_size_for_capacity() {
+        // Los PIT A156U/A165M usan device_type 8 y 1/8 de los bloques
+        // que los PIT MMC muestran para particiones del mismo tamaño.
+        let pit = pit_with_partition_fields(PIT_DEVICE_TYPE_UFS, 6_144, 16_384);
+        let parsed = parse_pit(&pit).unwrap();
+
+        assert_eq!(
+            partition_capacity(&parsed.entries[0]).unwrap(),
+            Some(67_108_864)
+        );
+    }
+
     #[test]
     fn erase_userdata_request_box() {
         // El borrado es 0x64/0x07 sin intData: caja de 1024
@@ -1739,6 +1872,17 @@ mod tests {
     fn erase_userdata_subcommand_is_seven() {
         assert_eq!(ODIN_SESSION_ERASE_USERDATA, 0x07);
         assert_eq!(ODIN_CMD_SESSION, 0x64);
+    }
+
+    #[test]
+    fn finish_to_download_ends_session_and_requests_download_reboot() {
+        let (mut session, written) =
+            fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
+        session.finish_to_download().unwrap();
+
+        let bytes = written.borrow();
+        assert_eq!(written_box(&bytes, 2), (ODIN_CMD_CLOSE, 0x00));
+        assert_eq!(written_box(&bytes, 3), (ODIN_CMD_CLOSE, 0x02));
     }
 
     /// Caja de comando en `written` en el índice `n` (tras el
@@ -1809,9 +1953,7 @@ mod tests {
     fn erase_failure_sends_no_reboot() {
         // Si el borrado falla, no se manda ni el cierre ni
         // el reinicio: el equipo se queda en Download.
-        let (mut session, written) = fake_session_with_replies(vec![
-            odin_response(0xffff_ffff, 0),
-        ]);
+        let (mut session, written) = fake_session_with_replies(vec![odin_response(0xffff_ffff, 0)]);
         let result = session.erase_userdata_and_reboot();
         assert!(result.is_err());
         let bytes = written.borrow();
@@ -1825,10 +1967,7 @@ mod tests {
         // nunca se desborda la caja.
         let request = build_request_box(0x64, 0x00, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(u32::from_le_bytes(request[8..12].try_into().unwrap()), 1);
-        assert_eq!(
-            u32::from_le_bytes(request[40..44].try_into().unwrap()),
-            9
-        );
+        assert_eq!(u32::from_le_bytes(request[40..44].try_into().unwrap()), 9);
         assert_eq!(request.len(), ODIN_REQUEST_SIZE);
     }
     /// Frame sintético para `lz4_compressed_slices`: cabecera de
@@ -1876,7 +2015,8 @@ mod tests {
         // corte por cobertura, el divisor seguía leyendo hasta
         // 30 bloques y chocaba con el EndMark.
         let mib = 1024 * 1024;
-        let (data, info) = synthetic_frame(11, &[mib, mib, mib / 2], 2 * mib as u64 + mib as u64 / 2);
+        let (data, info) =
+            synthetic_frame(11, &[mib, mib, mib / 2], 2 * mib as u64 + mib as u64 / 2);
         let slices = split(&data, &info);
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0].decompressed_size, 2 * mib + mib / 2);
@@ -1971,7 +2111,11 @@ mod tests {
             Ok(self.packet_replies.pop_front().unwrap_or_default())
         }
 
-        fn read_exact(&mut self, needed: usize, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+        fn read_exact(
+            &mut self,
+            needed: usize,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, ChannelError> {
             match self.exact_replies.pop_front() {
                 Some(reply) if reply.len() == needed => Ok(reply),
                 Some(reply) => Err(ChannelError::Protocol(format!(

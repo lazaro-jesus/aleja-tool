@@ -3,7 +3,7 @@
 // y se sacan sus bytes, su dirección de carga y su sig_len.
 
 use crate::core::bulk_channel::ChannelError;
-use crate::mtk::{DA_HEADER_LEN, DaKind, da_file_kind};
+use crate::mtk::{da_file_kind, DaKind, DA_HEADER_LEN};
 
 // ---------------------------------------------------------------------
 // Parser del fichero DA.
@@ -129,7 +129,10 @@ pub fn parse_da_file(data: &[u8]) -> Result<DaFile, ChannelError> {
     }
     // ID del fichero: ASCII en 0x20..0x60, con NULs al final.
     let file_id_raw = &data[0x20..0x60];
-    let file_id_end = file_id_raw.iter().position(|&b| b == 0).unwrap_or(file_id_raw.len());
+    let file_id_end = file_id_raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(file_id_raw.len());
     let file_id = String::from_utf8_lossy(&file_id_raw[..file_id_end]).to_string();
     let version = read_u32_le(data, 0x60)?;
     let da_magic = read_u32_le(data, 0x64)?;
@@ -265,11 +268,7 @@ impl DaFile {
 
     /// Bytes de una región del fichero original. `length` incluye
     /// la firma; usa region_length para los datos sin firma.
-    pub fn region_bytes<'a>(
-        &self,
-        data: &'a [u8],
-        region: &DaRegion,
-    ) -> Option<&'a [u8]> {
+    pub fn region_bytes<'a>(&self, data: &'a [u8], region: &DaRegion) -> Option<&'a [u8]> {
         let start = region.file_offset as usize;
         let end = start.checked_add(region.length as usize)?;
         data.get(start..end)

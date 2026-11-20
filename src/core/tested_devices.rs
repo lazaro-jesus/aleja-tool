@@ -1,15 +1,123 @@
 //! Read-only catalog of devices verified in the lab.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const STORE_VERSION: u32 = 1;
 const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 10_000;
 pub const MAX_LOG_BYTES: usize = 1024 * 1024;
 const EMBEDDED_CATALOG: &str = include_str!("../../assets/tested-devices.json");
+
+/// How a lab test was performed: a stable procedure identity, not free
+/// text. The serialized form is a snake_case id that NEVER changes; the
+/// visible label is derived from the variant, so renaming the label
+/// never loses which procedure it was. Unknown methods survive as
+/// `Other` with the original text, so the catalog never fails to load
+/// over a method it does not know yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestMethod {
+    SamsungFrpEnableAdbMtpTestMode,
+    SamsungFrpAdbBypass,
+    Frp14TalkbackChrome,
+    OdinDumpPit,
+    OdinEraseUserdata,
+    OdinZeroFillPartitions,
+    AdbReadInfo,
+    AdbTest,
+    Other(String),
+}
+
+impl TestMethod {
+    /// Stable serialized id. For `Other` it is the original text itself.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::SamsungFrpEnableAdbMtpTestMode => "samsung_frp_enable_adb_mtp_test_mode",
+            Self::SamsungFrpAdbBypass => "samsung_frp_adb_bypass",
+            Self::Frp14TalkbackChrome => "frp14_talkback_chrome",
+            Self::OdinDumpPit => "odin_dump_pit",
+            Self::OdinEraseUserdata => "odin_erase_userdata",
+            Self::OdinZeroFillPartitions => "odin_zero_fill_partitions",
+            Self::AdbReadInfo => "adb_read_info",
+            Self::AdbTest => "adb_test",
+            Self::Other(text) => text,
+        }
+    }
+
+    /// Human-readable label shown in the UI. Renaming a label never
+    /// changes the procedure identity (see `id`).
+    pub fn label(&self) -> &str {
+        match self {
+            Self::SamsungFrpEnableAdbMtpTestMode => "Samsung FRP Enable ADB (MTP) (Test Mode)",
+            Self::SamsungFrpAdbBypass => "Samsung FRP (ADB)",
+            Self::Frp14TalkbackChrome => "FRP 14/15 TalkBack → Chrome",
+            Self::OdinDumpPit => "Odin: dump PIT",
+            Self::OdinEraseUserdata => "Odin: erase userdata",
+            Self::OdinZeroFillPartitions => "Odin: overwrite partitions with zeros",
+            Self::AdbReadInfo => "ADB: read info",
+            Self::AdbTest => "Test ADB",
+            Self::Other(text) => text,
+        }
+    }
+
+    /// Parse a stored method: accepts the stable id, the visible label,
+    /// and the legacy free-text values ("Manual lab procedure" was the
+    /// A505G record, whose procedure is the FRP enable-ADB one).
+    /// Anything else is kept verbatim as `Other`, never an error.
+    pub fn from_str(value: &str) -> Self {
+        match value {
+            "samsung_frp_enable_adb_mtp_test_mode"
+            | "Samsung FRP Enable ADB (MTP) (Test Mode)"
+            | "Manual lab procedure" => Self::SamsungFrpEnableAdbMtpTestMode,
+            "samsung_frp_adb_bypass" | "Samsung FRP (ADB)" => Self::SamsungFrpAdbBypass,
+            "frp14_talkback_chrome" | "FRP 14/15 TalkBack → Chrome" => {
+                Self::Frp14TalkbackChrome
+            }
+            "odin_dump_pit" | "Odin: dump PIT" => Self::OdinDumpPit,
+            "odin_erase_userdata" | "Odin: erase userdata" => Self::OdinEraseUserdata,
+            "odin_zero_fill_partitions" | "Odin: overwrite partitions with zeros" => {
+                Self::OdinZeroFillPartitions
+            }
+            "adb_read_info" | "ADB: read info" => Self::AdbReadInfo,
+            "adb_test" | "Test ADB" => Self::AdbTest,
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+impl Serialize for TestMethod {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.id())
+    }
+}
+
+impl<'de> Deserialize<'de> for TestMethod {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_string(MethodVisitor)
+    }
+}
+
+struct MethodVisitor;
+
+impl Visitor<'_> for MethodVisitor {
+    type Value = TestMethod;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a test method id or label string")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<TestMethod, E> {
+        Ok(TestMethod::from_str(value))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<TestMethod, E> {
+        Ok(TestMethod::from_str(&value))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestedDevice {
@@ -21,7 +129,7 @@ pub struct TestedDevice {
     pub android_version: String,
     pub build: String,
     pub security_patch: String,
-    pub method: String,
+    pub method: TestMethod,
     pub outcome: TestOutcome,
     pub tested_at: String,
     pub notes: String,
@@ -154,7 +262,7 @@ mod tests {
             android_version: String::new(),
             build: String::new(),
             security_patch: String::new(),
-            method: "Manual".to_string(),
+            method: TestMethod::Other("Manual".to_string()),
             outcome: TestOutcome::Passed,
             tested_at: "2026-11-19 UTC".to_string(),
             notes: String::new(),
@@ -166,6 +274,72 @@ mod tests {
     fn embedded_catalog_contains_the_tested_galaxy_a50() {
         let devices = load_embedded().unwrap();
         assert!(devices.iter().any(|device| device.model_code == "SM-A505G"));
+    }
+
+    #[test]
+    fn embedded_a505g_record_uses_the_stable_frp_method_id() {
+        let devices = load_embedded().unwrap();
+        let device = devices
+            .iter()
+            .find(|device| device.model_code == "SM-A505G")
+            .unwrap();
+        assert_eq!(device.method, TestMethod::SamsungFrpEnableAdbMtpTestMode);
+        assert_eq!(
+            device.method.label(),
+            "Samsung FRP Enable ADB (MTP) (Test Mode)"
+        );
+    }
+
+    #[test]
+    fn method_id_deserializes_to_the_frp_variant() {
+        let method: TestMethod =
+            serde_json::from_str("\"samsung_frp_enable_adb_mtp_test_mode\"").unwrap();
+        assert_eq!(method, TestMethod::SamsungFrpEnableAdbMtpTestMode);
+        assert_eq!(method.id(), "samsung_frp_enable_adb_mtp_test_mode");
+        assert_eq!(method.label(), "Samsung FRP Enable ADB (MTP) (Test Mode)");
+    }
+
+    #[test]
+    fn legacy_method_texts_migrate_to_their_variant() {
+        // Old free-text values still load, mapped to the procedure they were.
+        let from_label: TestMethod =
+            serde_json::from_str("\"Samsung FRP Enable ADB (MTP) (Test Mode)\"").unwrap();
+        assert_eq!(from_label, TestMethod::SamsungFrpEnableAdbMtpTestMode);
+        let from_old_label: TestMethod =
+            serde_json::from_str("\"Manual lab procedure\"").unwrap();
+        assert_eq!(from_old_label, TestMethod::SamsungFrpEnableAdbMtpTestMode);
+        // "Manual" names no procedure: it is kept verbatim, never lost.
+        let manual: TestMethod = serde_json::from_str("\"Manual\"").unwrap();
+        assert_eq!(manual, TestMethod::Other("Manual".to_string()));
+    }
+
+    #[test]
+    fn unknown_method_loads_as_other_without_breaking_the_catalog() {
+        let mut device = sample_device();
+        device.method = TestMethod::Other("brand new procedure".to_string());
+        let store = Store {
+            version: STORE_VERSION,
+            devices: vec![device],
+        };
+        let devices = parse_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(
+            devices[0].method,
+            TestMethod::Other("brand new procedure".to_string())
+        );
+    }
+
+    #[test]
+    fn renaming_the_label_keeps_the_procedure_identity() {
+        // The id is what identifies the procedure: the same whether the
+        // stored text was the id or the visible label, and it survives
+        // a serialize/deserialize round trip unchanged.
+        let from_id = TestMethod::from_str("samsung_frp_enable_adb_mtp_test_mode");
+        let from_label = TestMethod::from_str("Samsung FRP Enable ADB (MTP) (Test Mode)");
+        assert_eq!(from_id, from_label);
+        assert_eq!(from_id.id(), "samsung_frp_enable_adb_mtp_test_mode");
+        let back: TestMethod =
+            serde_json::from_str(&serde_json::to_string(&from_id).unwrap()).unwrap();
+        assert_eq!(back, from_id);
     }
 
     #[test]

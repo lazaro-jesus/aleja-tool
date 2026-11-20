@@ -44,6 +44,7 @@ impl Default for TestedDevicesState {
 pub fn show_tested_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Tested Devices");
     ui.label("Read-only lab catalog. Search and inspect verified device records.");
+    ui.label("Method is a stable procedure id: its visible name may change, the procedure stays the same.");
     ui.label("To add or update entries, edit the JSON file manually and restart ALEJA Tool.");
     ui.small("Bundled catalog: assets/tested-devices.json");
     if let Some(path) = &app.tested_devices_state.store_path {
@@ -103,7 +104,7 @@ pub fn show_tested_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
                             detail_row(ui, "Android version", &device.android_version);
                             detail_row(ui, "Build / fingerprint", &device.build);
                             detail_row(ui, "Security patch", &device.security_patch);
-                            detail_row(ui, "Method", &device.method);
+                            detail_row(ui, "Method", device.method.label());
                             detail_row(ui, "Result", device.outcome.label());
                             if !device.notes.is_empty() {
                                 detail_row(ui, "Notes", &device.notes);
@@ -144,7 +145,7 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tested_devices::TestOutcome;
+    use crate::core::tested_devices::{TestMethod, TestOutcome};
 
     fn device(model: &str, model_code: &str) -> TestedDevice {
         TestedDevice {
@@ -156,7 +157,7 @@ mod tests {
             android_version: String::new(),
             build: String::new(),
             security_patch: String::new(),
-            method: String::new(),
+            method: TestMethod::Other(String::new()),
             outcome: TestOutcome::Passed,
             tested_at: String::new(),
             notes: String::new(),

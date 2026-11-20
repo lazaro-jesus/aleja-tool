@@ -10,7 +10,7 @@
       "android_version": "11",
       "build": "RP1A.200720.012",
       "security_patch": "2022-05-01",
-      "method": "Manual lab procedure",
+      "method": "Samsung FRP Enable ADB (MTP) (Test Mode)",
       "outcome": "passed",
       "tested_at": "2026-11-19 UTC",
       "notes": "ADB became available",

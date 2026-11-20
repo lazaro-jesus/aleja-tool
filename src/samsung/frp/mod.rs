@@ -273,13 +273,34 @@ pub fn find_samsung_ports() -> Result<Vec<SerialCandidate>, ChannelError> {
     Ok(candidates)
 }
 
+/// Clasificación conservadora de la respuesta de un comando AT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtStatus {
+    /// La respuesta terminó con `OK`.
+    Success,
+    /// La respuesta terminó con `ERROR`.
+    Failure,
+    /// No hubo una respuesta terminal reconocida.
+    Indeterminate,
+}
+
+impl AtStatus {
+    fn label(self) -> &'static str {
+        match self {
+            AtStatus::Success => "OK",
+            AtStatus::Failure => "FAIL",
+            AtStatus::Indeterminate => "UNCONFIRMED",
+        }
+    }
+}
+
 /// Resultado de un comando AT: el comando, la respuesta cruda y
-/// si se considera éxito (reglas de `classify_reply`).
+/// su estado reconocido (sin tratar respuestas desconocidas como éxito).
 #[derive(Debug, Clone)]
 pub struct AtResult {
     pub command: String,
     pub reply: String,
-    pub success: bool,
+    pub status: AtStatus,
 }
 
 impl AtResult {
@@ -291,31 +312,31 @@ impl AtResult {
         format!(
             "{} -> {} ({})",
             self.command,
-            if self.success { "OK" } else { "FAIL" },
+            self.status.label(),
             reply.trim()
         )
     }
 }
 
-/// Clasifica una respuesta AT con las reglas del `ATSend`
-/// original: "OK\r\n" es éxito; "ERROR\r\n" es fallo; una
-/// respuesta vacía (o solo "\r\n") es fallo; si la respuesta es
-/// solo el eco del comando, es éxito; cualquier otra respuesta no
-/// vacía también cuenta como éxito (el módem contestó algo).
-fn classify_reply(command: &str, reply: &str) -> bool {
-    if reply.contains("OK\r\n") {
-        return true;
-    }
-    if reply.contains("ERROR\r\n") {
-        return false;
-    }
-    if reply.trim().is_empty() {
-        return false;
-    }
-    if reply.trim() == command {
-        return true;
-    }
-    true
+/// Clasifica solo los terminadores AT explícitos. El eco, las
+/// notificaciones intercaladas y las respuestas desconocidas no
+/// confirman que el módem haya aceptado el comando.
+fn classify_reply(_command: &str, reply: &str) -> AtStatus {
+    reply
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            if line.eq_ignore_ascii_case("OK") {
+                Some(AtStatus::Success)
+            } else if line.eq_ignore_ascii_case("ERROR") {
+                Some(AtStatus::Failure)
+            } else {
+                None
+            }
+        })
+        .last()
+        .unwrap_or(AtStatus::Indeterminate)
 }
 
 /// Resultado de la secuencia que activa ADB: un `AtResult` por
@@ -328,14 +349,24 @@ pub struct EnableAdbReport {
 impl EnableAdbReport {
     /// True si todos los comandos de la secuencia tuvieron éxito.
     pub fn all_succeeded(&self) -> bool {
-        self.results.iter().all(|result| result.success)
+        self.results
+            .iter()
+            .all(|result| result.status == AtStatus::Success)
     }
 
     /// Los comandos que fallaron, si hay alguno.
     pub fn failed(&self) -> Vec<&AtResult> {
         self.results
             .iter()
-            .filter(|result| !result.success)
+            .filter(|result| result.status == AtStatus::Failure)
+            .collect()
+    }
+
+    /// Comandos cuya respuesta no confirmó éxito ni fallo.
+    pub fn unconfirmed(&self) -> Vec<&AtResult> {
+        self.results
+            .iter()
+            .filter(|result| result.status == AtStatus::Indeterminate)
             .collect()
     }
 
@@ -470,10 +501,11 @@ fn run_enable_adb_rounds(
 pub struct FrpAtSession {
     port: Box<dyn serialport::SerialPort>,
     port_name: String,
-    /// True si ya se mandó el sondeo `AT+KSTRINGB=0,3` en esta
-    /// sesión. `enable_adb()` lo exige: la secuencia solo vale
-    /// tras confirmar el modo `*#0*#`.
-    test_mode_probed: bool,
+    /// Estado del sondeo `AT+KSTRINGB=0,3` en esta sesión. El
+    /// sondeo puede ser inconcluso en algunos Samsung.
+    test_mode_probe: Option<AtStatus>,
+    /// Confirmación manual de que el usuario activó `*#0*#`.
+    test_mode_confirmed_by_user: bool,
 }
 
 impl FrpAtSession {
@@ -495,7 +527,8 @@ impl FrpAtSession {
         Self {
             port,
             port_name,
-            test_mode_probed: false,
+            test_mode_probe: None,
+            test_mode_confirmed_by_user: false,
         }
     }
 
@@ -585,7 +618,12 @@ impl FrpAtSession {
     /// True si ya se mandó el sondeo de modo de test en esta
     /// sesión.
     pub fn was_test_mode_probed(&self) -> bool {
-        self.test_mode_probed
+        self.test_mode_probe.is_some()
+    }
+
+    /// Estado de la respuesta al sondeo, si ya se ejecutó.
+    pub fn test_mode_probe_status(&self) -> Option<AtStatus> {
+        self.test_mode_probe
     }
 
     /// Manda un comando AT (sin "\r\n": se añade aquí) y devuelve
@@ -593,7 +631,7 @@ impl FrpAtSession {
     /// drena lo que haya en el buffer, como el `ATSend` original.
     /// Un fallo de transporte (puerto cerrado, desconexión)
     /// devuelve Err; una respuesta ERROR del módem devuelve
-    /// `AtResult` con `success = false`.
+    /// `AtResult` con estado `Failure` o `Indeterminate`.
     pub fn send(&mut self, command: &str) -> Result<AtResult, ChannelError> {
         let full = format!("{command}\r\n");
         self.port.write_all(full.as_bytes()).map_err(io_err)?;
@@ -601,11 +639,11 @@ impl FrpAtSession {
         std::thread::sleep(FRP_SETTLE_DELAY);
         let reply = self.read_reply()?;
         let reply_text = String::from_utf8_lossy(&reply).into_owned();
-        let success = classify_reply(command, &reply_text);
+        let status = classify_reply(command, &reply_text);
         Ok(AtResult {
             command: command.to_string(),
             reply: reply_text,
-            success,
+            status,
         })
     }
 
@@ -666,35 +704,42 @@ impl FrpAtSession {
         Ok(out)
     }
 
-    /// Sondeo del modo de test (`AT+KSTRINGB=0,3`). Marca la
-    /// sesión como sondeada para que `enable_adb()` pueda correr.
-    /// El resultado se informa y no es fatal: el propio original
-    /// dice que esta comprobación no funcionaba en su Samsung.
-    /// Quien necesite la confirmación (la GUI exige el modo de
-    /// prueba antes de la fase 2) debe mirar `result.success`:
-    /// un sondeo con ERROR no confirma nada, aunque el transporte
-    /// fuera bien.
+    /// Sondeo del modo de test (`AT+KSTRINGB=0,3`). El resultado
+    /// se informa, pero puede ser inconcluso en algunos Samsung.
     pub fn probe_test_mode(&mut self) -> Result<AtResult, ChannelError> {
         let result = self.send(AT_PROBE_TEST_MODE)?;
-        self.test_mode_probed = true;
+        self.test_mode_probe = Some(result.status);
+        self.test_mode_confirmed_by_user = false;
         Ok(result)
     }
 
-    /// Manda la secuencia que activa la depuración USB, en orden,
-    /// y devuelve el resultado de cada comando. Exige haber
-    /// llamado antes a `probe_test_mode()` y que el usuario haya
-    /// entrado `*#0*#` en el marcador de emergencia: si no se ha
-    /// sondeado, devuelve un error claro en vez de mandar la
-    /// secuencia a ciegas. Un comando con respuesta ERROR se
-    /// registra como fallo y la secuencia sigue con el siguiente
-    /// (como el original); solo un fallo de transporte aborta.
-    pub fn enable_adb(&mut self) -> Result<EnableAdbReport, ChannelError> {
-        if !self.test_mode_probed {
+    /// Registra la confirmación manual que el usuario hizo en la
+    /// interfaz antes de iniciar la secuencia AT.
+    pub fn confirm_test_mode_by_user(&mut self) -> Result<(), ChannelError> {
+        if self.test_mode_probe.is_none() {
             return Err(ChannelError::Protocol(
-                "run probe_test_mode() and confirm *#0*# mode first: \
-                 the enable-ADB sequence must only run after the user \
-                 enters *#0*# in the emergency dialer"
-                    .to_string(),
+                "run the test-mode probe before recording the user's confirmation".to_string(),
+            ));
+        }
+        self.test_mode_confirmed_by_user = true;
+        Ok(())
+    }
+
+    /// Manda la secuencia que activa la depuración USB, en orden,
+    /// y devuelve el resultado de cada comando. Exige un sondeo y
+    /// una confirmación manual explícita, incluso si el sondeo fue
+    /// inconcluso. Un comando con respuesta ERROR se registra como
+    /// fallo y la secuencia sigue con el siguiente; solo un fallo
+    /// de transporte aborta.
+    pub fn enable_adb(&mut self) -> Result<EnableAdbReport, ChannelError> {
+        if self.test_mode_probe.is_none() {
+            return Err(ChannelError::Protocol(
+                "run probe_test_mode() before the enable-ADB sequence".to_string(),
+            ));
+        }
+        if !self.test_mode_confirmed_by_user {
+            return Err(ChannelError::Protocol(
+                "the user must confirm *#0*# mode before the enable-ADB sequence".to_string(),
             ));
         }
         let mut results = Vec::with_capacity(ENABLE_ADB_COMMANDS.len());
@@ -782,11 +827,12 @@ pub struct ManualFrpReport {
     /// Un resultado por comando de settings (6) más la apertura
     /// de Ajustes.
     pub steps: Vec<ShellStepResult>,
-    /// True si se pidió el reinicio (se pide siempre al final).
+    /// True si se intentó enviar el comando de reinicio.
     pub reboot_requested: bool,
-    /// Salida del `reboot`, si el shell llegó a contestar antes
-    /// de que la conexión se cortara (puede ser None: es normal).
+    /// Respuesta del shell al comando `reboot`, si la hubo.
     pub reboot_output: Option<String>,
+    /// Error devuelto al enviar el comando `reboot`, si lo hubo.
+    pub reboot_error: Option<String>,
 }
 
 impl ManualFrpReport {
@@ -799,14 +845,22 @@ impl ManualFrpReport {
     /// del restablecimiento de fábrica manual.
     pub fn display(&self) -> String {
         let mut lines: Vec<String> = self.steps.iter().map(ShellStepResult::display).collect();
-        lines.push(format!(
-            "reboot -> {}",
-            if self.reboot_requested {
-                "requested"
+        let reboot_status = if !self.reboot_requested {
+            "not requested".to_string()
+        } else if let Some(error) = &self.reboot_error {
+            format!("attempted; not confirmed: {error}")
+        } else if let Some(output) = &self.reboot_output {
+            let output: String = output.chars().take(200).collect();
+            let output = output.trim();
+            if output.is_empty() {
+                "command sent; device reboot not confirmed (empty response)".to_string()
             } else {
-                "not requested"
+                format!("command sent; device reboot not confirmed; response: {output}")
             }
-        ));
+        } else {
+            "command sent; device reboot not confirmed (no response)".to_string()
+        };
+        lines.push(format!("reboot -> {reboot_status}"));
         lines.push(
             "manual next step on the device: Backup and reset > Factory data reset".to_string(),
         );
@@ -888,9 +942,10 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 /// válida (la que deja el paso AT). No se sube ni se ejecuta
 /// ningún binario: solo comandos de settings auditables.
 ///
-/// El `reboot` corta la conexión ADB: se pide con timeout corto y
-/// cualquier resultado (Ok o Err) se registra como "pedido", sin
-/// fallar el informe. El restablecimiento de fábrica completo
+/// El `reboot` corta la conexión ADB: se envía con timeout corto;
+/// tanto la respuesta como el error se conservan en el informe,
+/// sin implicar que el reinicio haya sido confirmado. El
+/// restablecimiento de fábrica completo
 /// ("Backup and reset > Factory data reset") es un paso manual
 /// posterior, en el equipo, y no se hace aquí.
 pub fn run_manual_frp_bypass<S: AdbShell>(shell: &mut S) -> Result<ManualFrpReport, ChannelError> {
@@ -915,15 +970,16 @@ pub fn run_manual_frp_bypass<S: AdbShell>(shell: &mut S) -> Result<ManualFrpRepo
     if crate::core::cancel::sleep_or_cancel(MANUAL_FRP_WAIT_AFTER_SETTINGS) {
         return Err(ChannelError::Protocol("stopped by user".to_string()));
     }
-    let reboot_output =
+    let (reboot_output, reboot_error) =
         match shell.shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10)) {
-            Ok(output) => Some(output),
-            Err(_) => None,
+            Ok(output) => (Some(output), None),
+            Err(error) => (None, Some(error.to_string())),
         };
     Ok(ManualFrpReport {
         steps,
         reboot_requested: true,
         reboot_output,
+        reboot_error,
     })
 }
 
@@ -995,9 +1051,8 @@ mod tests {
         assert!(adb_connect_hint(&ChannelError::Auth("denied".to_string())).is_none());
     }
 
-    // El clasificador NO se toca: estos dos tests fijan el
-    // comportamiento confirmado por Lachi el 2026-11-18, para
-    // que nadie vuelva a tratar las líneas CME como fallo.
+    // Las notificaciones CME no son terminadores AT: con un OK
+    // posterior el resultado se confirma como éxito.
     #[test]
     fn cme_line_with_ok_is_success() {
         // Respuesta real del log (last-logs_7_fdbt.txt): la línea
@@ -1006,9 +1061,12 @@ mod tests {
         // Lachi comprobó con `adb devices` que el ADB sí se
         // activó tras esta secuencia, así que es éxito.
         let reply = "AT+SWATD=0\r\n+CME Error:PACM(AP),PROTECTED_NO_TOK\r\nOK\r\n";
-        assert!(classify_reply("AT+SWATD=0", reply));
+        assert_eq!(classify_reply("AT+SWATD=0", reply), AtStatus::Success);
         let reply = "AT+ACTIVATE=0,0,0\r\n+CME Error:PACM(AP),PROTECTED_NO_TOK\r\nOK\r\n";
-        assert!(classify_reply("AT+ACTIVATE=0,0,0", reply));
+        assert_eq!(
+            classify_reply("AT+ACTIVATE=0,0,0", reply),
+            AtStatus::Success
+        );
     }
 
     #[test]
@@ -1016,9 +1074,21 @@ mod tests {
         // Sondeo real del log: ERROR sin OK. Es lo que alimenta
         // la puerta de la fase 1 en la GUI.
         let reply = "AT+KSTRINGB=0,3\r\n\r\nERROR\r\n";
-        assert!(!classify_reply("AT+KSTRINGB=0,3", reply));
+        assert_eq!(classify_reply("AT+KSTRINGB=0,3", reply), AtStatus::Failure);
         let reply = "AT+DUMPCTRL=1,0\r\nDUMPCTRL:OK\r\nOK\r\n";
-        assert!(classify_reply("AT+DUMPCTRL=1,0", reply));
+        assert_eq!(classify_reply("AT+DUMPCTRL=1,0", reply), AtStatus::Success);
+    }
+
+    #[test]
+    fn unknown_and_echo_only_at_replies_are_unconfirmed() {
+        assert_eq!(
+            classify_reply("AT+SWATD=0", "AT+SWATD=0\r\n+CME ERROR: transient\r\n"),
+            AtStatus::Indeterminate
+        );
+        assert_eq!(
+            classify_reply("AT+SWATD=0", "AT+SWATD=0\r\n"),
+            AtStatus::Indeterminate
+        );
     }
 
     #[test]
@@ -1028,17 +1098,30 @@ mod tests {
                 AtResult {
                     command: "AT+DUMPCTRL=1,0".to_string(),
                     reply: "OK\r\n".to_string(),
-                    success: true,
+                    status: AtStatus::Success,
                 },
                 AtResult {
                     command: "AT+KSTRINGB=0,3".to_string(),
                     reply: "ERROR\r\n".to_string(),
-                    success: false,
+                    status: AtStatus::Failure,
                 },
             ],
         };
         assert!(!report.all_succeeded());
         assert_eq!(report.failed().len(), 1);
+    }
+
+    #[test]
+    fn manual_report_preserves_reboot_error_and_does_not_claim_reboot() {
+        let report = ManualFrpReport {
+            steps: Vec::new(),
+            reboot_requested: true,
+            reboot_output: None,
+            reboot_error: Some("ADB connection closed".to_string()),
+        };
+        let display = report.display();
+        assert!(display.contains("attempted; not confirmed: ADB connection closed"));
+        assert!(!display.contains("device rebooted"));
     }
 
     // Modo rápido (run_enable_adb_rounds, sin hardware): la

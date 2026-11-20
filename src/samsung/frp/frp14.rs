@@ -600,10 +600,9 @@ pub const SETUP_FLAG_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Verifica por ADB (solo lectura) si los flags de setup
-/// quedaron en "1" tras el bypass. Se llama DESPUÉS de
-/// reconectar tras el reinicio: `run_frp14_adb_bypass` reinicia
-/// el equipo y eso corta la conexión ADB, así que esta lectura
-/// no puede ir en el mismo informe. Un "0" o "null" significa
+/// quedaron en "1" tras el bypass. Si el dispositivo se reinició,
+/// hay que reconectarlo antes de leer: el comando de reinicio no
+/// confirma que el equipo haya reiniciado. Un "0" o "null" significa
 /// que el ajuste no quedó aplicado aunque el comando se
 /// entregara (la shell v1 no da código de salida).
 pub fn verify_setup_flags<S: AdbShell>(shell: &mut S) -> Result<Vec<Frp14FlagCheck>, ChannelError> {
@@ -660,7 +659,7 @@ impl Frp14AdbReport {
         }
         lines.push(self.manual.display());
         lines.push(
-            "after reboot, reconnect over ADB and call verify_setup_flags to confirm the flags read back as 1"
+            "if the device rebooted, reconnect over ADB and call verify_setup_flags to confirm the flags read back as 1"
                 .to_string(),
         );
         lines.join("\n")
@@ -676,11 +675,11 @@ impl Frp14AdbReport {
 /// 2. Reutiliza `run_manual_frp_bypass` de frp.rs: los mismos
 ///    comandos de settings (`setup_wizard_has_run`,
 ///    `user_setup_complete`, `DEVICE_PROVISIONED`,
-///    `INSTALL_NON_MARKET_APPS`, abrir HOME y Ajustes) y el
-///    reinicio final. No se duplica esa secuencia aquí.
-/// 3. El reinicio corta la conexión ADB: la verificación de
-///    lectura (`verify_setup_flags`) la hace el llamador tras
-///    reconectar, no este informe.
+///    `INSTALL_NON_MARKET_APPS`, abrir HOME y Ajustes) e intenta
+///    reiniciar. No se duplica esa secuencia aquí.
+/// 3. El informe conserva el resultado del comando de reinicio;
+///    la verificación de lectura (`verify_setup_flags`) la hace
+///    el llamador tras reconectar si el equipo reinició.
 ///
 /// No escribe en flash: solo comandos `settings` y `am start`.
 pub fn run_frp14_adb_bypass<S: AdbShell>(shell: &mut S) -> Result<Frp14AdbReport, ChannelError> {

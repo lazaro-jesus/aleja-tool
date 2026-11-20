@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::core::bulk_channel::ChannelError;
 use crate::core::device_info::read_at_info;
 use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
 use crate::samsung::frp::frp14::{
@@ -56,7 +57,7 @@ use crate::samsung::frp::frp14::{
 };
 use crate::samsung::frp::{
     filter_devices_with_adb_interface, find_devices_with_adb_interface, run_manual_frp_bypass,
-    EnableAdbReport, FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
+    AtStatus, EnableAdbReport, FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
 };
 
 use super::panels_adb::open_adb_shell_for;
@@ -243,10 +244,10 @@ fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
 /// FRP Samsung por AT, en UN SOLO flujo (sin fases): el
 /// botón "Enable ADB (MTP) (Test Mode)" abre una ventana
 /// emergente que indica activar el test mode marcando *#0*#
-/// en el teléfono; al pulsar Continuar, un solo job abre el
-/// puerto módem, sondea (sin ser puerta: si contesta ERROR
-/// se avisa y se sigue, como SamFw que ni lo comprueba), lee
-/// la info por AT y manda la secuencia que activa ADB en modo
+/// en el teléfono; el botón de confirmación inicia un solo job
+/// que abre el puerto módem, sondea (el sondeo no confirma por
+/// sí solo el modo), lee la info por AT y manda la secuencia
+/// que activa ADB en modo
 /// rápido: repite la secuencia hasta MAX_ENABLE_ADB_ROUNDS rondas
 /// (10) o hasta que aparece la interfaz ADB, informando
 /// "Ronda X/10" en el registro; cada ronda espera unos 2 s
@@ -294,7 +295,7 @@ pub fn show_frp_at(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.frp_state.bypass_done {
         ui.colored_label(
             egui::Color32::LIGHT_GREEN,
-            "Manual FRP bypass delivered over ADB; the device rebooted.",
+            "Manual FRP bypass commands delivered over ADB; check the output for reboot status.",
         );
         ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
         if ui.button("Start again").clicked() {
@@ -341,10 +342,10 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
                 egui::Color32::YELLOW,
                 "On the phone, open the emergency dialer and type *#0*# to open the test mode.",
             );
-            ui.label("Keep *#0*# active on the phone, then press Continue: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 10 rounds) and runs the FRP bypass over ADB when it appears.");
-            ui.label("The phone must already expose its modem/AT port (modem mode).");
+            ui.label("Keep *#0*# active on the phone, then confirm below: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 10 rounds) and runs the FRP bypass over ADB when it appears.");
+            ui.label(            "The phone must already expose its modem/AT port (modem mode).");
             ui.horizontal(|ui| {
-                if ui.button("Continue").clicked() {
+                if ui.button("I opened *#0*# — Continue").clicked() {
                     start = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -482,10 +483,9 @@ pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
 /// job). La sesión vive solo dentro de este job: al salir se
 /// suelta y el puerto se cierra, en todos los caminos.
 ///
-/// El sondeo NO es puerta: si contesta ERROR se avisa y se
-/// sigue — en el A505G el sondeo da ERROR aunque el exploit
-/// funcione, y SamFw ni lo comprueba. Solo un fallo de
-/// transporte (sin respuesta) aborta el flujo.
+/// El sondeo no confirma por sí solo el modo: se informa el
+/// resultado, pero el usuario debe confirmar manualmente *#0*#
+/// antes de continuar. Solo un fallo de transporte aborta.
 ///
 /// Modo rápido: la secuencia se repite hasta MAX_ENABLE_ADB_ROUNDS
 /// rondas (10) o hasta que aparece la interfaz ADB, como el
@@ -529,10 +529,10 @@ fn frp_at_enable_adb_job(tx: &Sender<String>) {
     match session.probe_test_mode() {
         Ok(result) => {
             send_line(tx, &result.display());
-            if !result.success {
+            if result.status != AtStatus::Success {
                 send_line(
                     tx,
-                    "test mode not detected (probe answered ERROR): continuing anyway — the probe is not reliable on every Samsung; make sure *#0*# is active on the phone",
+                    "test mode not confirmed by the probe; the probe is inconclusive on some Samsung devices. Continue only if you manually confirmed *#0*# on the phone.",
                 );
             }
         }
@@ -540,6 +540,10 @@ fn frp_at_enable_adb_job(tx: &Sender<String>) {
             send_line(tx, &format!("test mode probe failed: {error}"));
             return;
         }
+    }
+    if let Err(error) = session.confirm_test_mode_by_user() {
+        send_line(tx, &format!("test mode confirmation failed: {error}"));
+        return;
     }
     // Información del equipo por AT antes del bypass: fabricante,
     // modelo, revisión e IMEI si el módem los da. No es fatal.
@@ -671,9 +675,11 @@ fn rapid_round(
             send_line(tx, &format!("round {round}: enable-ADB report:"));
             send_block(tx, &report.display());
             if !report.all_succeeded() {
+                let failed = report.failed().len();
+                let unconfirmed = report.unconfirmed().len();
                 send_line(
                     tx,
-                    &format!("round {round}: some AT commands failed — ADB may not be enabled yet, continuing with the next round"),
+                    &format!("round {round}: AT responses: {failed} failed, {unconfirmed} unconfirmed — ADB may not be enabled yet, continuing with the next round"),
                 );
             }
             *session = Some(current);
@@ -717,9 +723,11 @@ fn reopen_round(
             );
             send_block(tx, &report.display());
             if !report.all_succeeded() {
+                let failed = report.failed().len();
+                let unconfirmed = report.unconfirmed().len();
                 send_line(
                     tx,
-                    &format!("round {round}: some AT commands failed on the reopened port — ADB may not be enabled yet, continuing with the next round"),
+                    &format!("round {round}: AT responses on reopened port: {failed} failed, {unconfirmed} unconfirmed — ADB may not be enabled yet, continuing with the next round"),
                 );
             }
             *session = Some(new_session);
@@ -775,10 +783,18 @@ fn reopen_probe_enable(
     tx: &Sender<String>,
     port_name: &str,
 ) -> Option<(EnableAdbReport, FrpAtSession)> {
-    let mut session = match FrpAtSession::open_named(port_name)
-        .or_else(|_| FrpAtSession::open_named_unchecked(port_name))
-    {
+    let mut session = match FrpAtSession::open_named(port_name) {
         Ok(session) => session,
+        Err(ChannelError::WrongMode(_)) => match FrpAtSession::open_named_unchecked(port_name) {
+            Ok(session) => session,
+            Err(error) => {
+                send_line(
+                    tx,
+                    &format!("could not reopen the modem port {port_name}: {error}"),
+                );
+                return None;
+            }
+        },
         Err(error) => {
             send_line(
                 tx,
@@ -790,10 +806,10 @@ fn reopen_probe_enable(
     match session.probe_test_mode() {
         Ok(result) => {
             send_line(tx, &result.display());
-            if !result.success {
+            if result.status != AtStatus::Success {
                 send_line(
                     tx,
-                    "test mode not detected on the reopened port: continuing anyway — the probe is not reliable on every Samsung",
+                    "test mode not confirmed by the probe on the reopened port; continuing only on the user's earlier manual confirmation",
                 );
             }
         }
@@ -801,6 +817,13 @@ fn reopen_probe_enable(
             send_line(tx, &format!("test mode probe failed on the retry: {error}"));
             return None;
         }
+    }
+    if let Err(error) = session.confirm_test_mode_by_user() {
+        send_line(
+            tx,
+            &format!("test mode confirmation failed on the retry: {error}"),
+        );
+        return None;
     }
     match session.enable_adb() {
         Ok(report) => Some((report, session)),
@@ -975,7 +998,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.label("After the bypass reboots the device, reconnect it over ADB and press \"Verify setup flags\": that readback is the only real confirmation.");
+    ui.label("If the bypass reboots the device, reconnect it over ADB and press \"Verify setup flags\": that readback is the only real confirmation.");
     show_output(ui, &app.frp_state.frp14_output, app.is_busy());
 }
 

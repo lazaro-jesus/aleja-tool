@@ -60,8 +60,8 @@ use mtk::da::{parse_da_file, DaSession, FlashInfo, FlashKind, LegacyFlashType, X
 use mtk::{da_file_kind, BromSession, DaKind};
 use qualcomm::SaharaSession;
 use samsung::frp::{
-    adb_connect_hint, find_devices_with_adb_interface, run_manual_frp_bypass, FrpAtSession,
-    MAX_ENABLE_ADB_ROUNDS,
+    adb_connect_hint, find_devices_with_adb_interface, run_manual_frp_bypass, AtStatus,
+    FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
 };
 use samsung::{MtpSession, OdinSession, MTP_PARENT_ROOT};
 use spreadtrum::SpdSession;
@@ -660,14 +660,14 @@ pub(crate) fn ask_yes_no(question: &str) -> bool {
 
 /// Reabre el puerto módem FRP una sola vez tras perderlo por
 /// transporte (re-enumeración al activarse el ADB): primero por
-/// el mismo nombre, y si ya no existe — el COM puede cambiar
-/// de número al re-enumerar — con el único candidato a módem
-/// Samsung, si hay exactamente uno. Devuelve Err si no hay
-/// puerto que abrir.
+/// el mismo nombre; si desapareció, el COM puede cambiar de
+/// número y se busca el único candidato validado como módem
+/// Samsung. Otros errores no habilitan una selección distinta.
 fn reopen_frp_session(port_name: &str) -> Result<FrpAtSession, ChannelError> {
     match FrpAtSession::open_named(port_name) {
         Ok(session) => Ok(session),
-        Err(_) => FrpAtSession::open(),
+        Err(ChannelError::NotFound(_)) => FrpAtSession::open(),
+        Err(error) => Err(error),
     }
 }
 
@@ -693,18 +693,8 @@ fn probe_samsung_frp() {
     match session.probe_test_mode() {
         Ok(result) => {
             clog!("    {}", result.display());
-            if !result.success {
-                // El sondeo dijo ERROR, pero eso no confirma que
-                // el exploit no funcione: en el A505G el sondeo
-                // da ERROR aunque la secuencia activa el ADB
-                // (y SamFw ni comprueba el modo de prueba). Se
-                // pregunta, por defecto NO, en vez de bloquear.
-                clog!("    WARNING: test mode not detected (probe answered ERROR): enter *#0*# in the emergency dialer before continuing — otherwise the modem will likely reject the enable-ADB sequence");
-                if !ask_yes_no("    Continue anyway?") {
-                    clog!("    stopped: rerun after entering *#0*# in the emergency dialer");
-                    return;
-                }
-                clog!("    continuing anyway (user choice): the enable-ADB sequence may still work — the probe is not reliable on every Samsung");
+            if result.status != AtStatus::Success {
+                clog!("    WARNING: the test-mode probe did not confirm the mode; manually verify *#0*# before continuing");
             }
         }
         Err(error) => {
@@ -718,10 +708,13 @@ fn probe_samsung_frp() {
         Ok(info) => clog!("    device info:\n{}", info.display()),
         Err(error) => clog!("    device info failed: {error}"),
     }
-    clog!("    Enter *#0*# in the emergency dialer, then press Enter here.");
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        clog!("    stdin read failed");
+    clog!("    Enter *#0*# in the emergency dialer.");
+    if !ask_yes_no("    Confirm that *#0*# is active and continue?") {
+        clog!("    stopped: test-mode confirmation is required");
+        return;
+    }
+    if let Err(error) = session.confirm_test_mode_by_user() {
+        clog!("    test-mode confirmation failed: {error}");
         return;
     }
     // Modo rápido: rondas de la secuencia hasta que
@@ -766,8 +759,12 @@ fn probe_samsung_frp() {
                 match reopen_frp_session(&port_name) {
                     Ok(mut new_session) => match new_session.probe_test_mode() {
                         Ok(probe) => {
-                            if !probe.success {
-                                clog!("    WARNING: probe after reopen answered ERROR — continuing anyway (rapid mode does not rely on the probe)");
+                            if probe.status != AtStatus::Success {
+                                clog!("    WARNING: test mode was not confirmed by the probe after reopen");
+                            }
+                            if let Err(error) = new_session.confirm_test_mode_by_user() {
+                                clog!("    test-mode confirmation after reopen failed: {error}");
+                                return;
                             }
                             let done_before = total_rounds;
                             let mut on_round_resumed = move |round: u8| {

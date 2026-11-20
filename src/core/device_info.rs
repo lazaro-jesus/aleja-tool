@@ -91,7 +91,7 @@ use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::fastboot::FastbootCli;
 use crate::mtk::{chip_name, BromSession};
 use crate::qualcomm::SaharaSession;
-use crate::samsung::frp::FrpAtSession;
+use crate::samsung::frp::{AtStatus, FrpAtSession};
 use crate::samsung::{MtpSession, OdinSession};
 use crate::spreadtrum::SpdSession;
 
@@ -1253,11 +1253,16 @@ fn at_query(
 ) -> Option<String> {
     match session.send(command) {
         Ok(result) => {
-            if !result.success {
-                if result.reply.trim().is_empty() {
+            if result.status != AtStatus::Success {
+                if result.status == AtStatus::Indeterminate && result.reply.trim().is_empty() {
                     // El módem no contestó nada (ni OK ni ERROR):
                     // pasa con AT+CGSN en algunos módems Samsung.
                     warnings.push(format!("{command} failed: no reply from modem"));
+                } else if result.status == AtStatus::Indeterminate {
+                    warnings.push(format!(
+                        "{command} response was not confirmed: {}",
+                        result.reply.trim()
+                    ));
                 } else {
                     warnings.push(format!("{command} failed: {}", result.reply.trim()));
                 }

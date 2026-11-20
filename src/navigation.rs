@@ -19,7 +19,7 @@
 //                   (la GUI añade Tested Devices)
 //   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info
 //   Samsung:        MTP, respaldo Odin PIT, Odin LZ4, Odin erase userdata,
-//                   Odin leer PIT y borrar particiones, FRP, FRP 14/15
+//                   Odin leer PIT y limpiar particiones con ceros, FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar
 //   MTK:            BROM, BROM por serie, DA + flash info
@@ -107,7 +107,7 @@ impl Section {
                 "Download/Odin: respaldar archivo PIT",
                 "Download/Odin: flashear .lz4",
                 "Download/Odin: borrar datos de usuario",
-                "Download/Odin: leer PIT y borrar particiones",
+                "Download/Odin: leer PIT y limpiar particiones con ceros",
                 "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
             ],
@@ -206,7 +206,7 @@ mod tests {
             .any(|item| item.contains("borrar datos de usuario")));
         assert!(items
             .iter()
-            .any(|item| item.contains("leer PIT y borrar particiones")));
+            .any(|item| item.contains("leer PIT y limpiar particiones con ceros")));
         assert!(items.iter().any(|item| item.contains("FRP")));
         assert!(items
             .iter()

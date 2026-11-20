@@ -37,9 +37,9 @@ use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::{
-    erasable_partitions, is_userdata_partition, parse_partition_selection, MtpSession,
-    OdinSession, PARTITION_ERASE_UNSUPPORTED, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
-    MTP_PARENT_ROOT,
+    is_userdata_partition, parse_partition_selection, zeroable_partitions, MtpSession,
+    OdinSession, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, MTP_PARENT_ROOT,
+    ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
@@ -180,7 +180,7 @@ fn run_section_action(
         (Section::Samsung, 1) => odin_backup_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
         (Section::Samsung, 3) => odin_erase_userdata(dry_run),
-        (Section::Samsung, 4) => odin_erase_partitions(dry_run),
+        (Section::Samsung, 4) => odin_zero_partitions(dry_run),
         (Section::Samsung, 5) => crate::probe_samsung_frp(),
         (Section::Samsung, 6) => frp14_guide(frp14_attempts),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
@@ -776,7 +776,7 @@ fn odin_erase_userdata(dry_run: bool) {
     }
 }
 
-/// 7d. Download/Odin: leer el PIT y borrar particiones.
+/// 7d. Download/Odin: leer el PIT y limpiar particiones con ceros.
 ///
 /// Flujo completo, en este orden:
 ///   1. Lee el PIT del equipo en Download (con reintentos del
@@ -786,18 +786,20 @@ fn odin_erase_userdata(dry_run: bool) {
 ///      a que el equipo reaparezca en Download (30 s) y
 ///      reabre la sesión Odin (también con reintentos). Si
 ///      no reaparece o no contesta LOKE, error claro y SIN
-///      borrar nada.
+///      escribir nada.
 ///   3. Lista las particiones del PIT leído y deja elegir
 ///      por números separados por comas. userdata aparece
 ///      marcada como no seleccionable: solo se borra con su
 ///      botón propio (NandErase 0x64/0x07).
-///   4. Tras confirmar, intenta el borrado... que HOY
-///      devuelve el error PARTITION_ERASE_UNSUPPORTED: no
-///      existe ningún comando Odin verificado para borrar
-///      una partición arbitraria (ver samsung/odin.rs). En
-///      dry-run valida y muestra el plan, sin enviar nada.
-///      Nunca se flashean ceros ni se inventa un subcomando.
-fn odin_erase_partitions(dry_run: bool) {
+///   4. Tras confirmar, sobrescribe cada partición elegida
+///      con ceros (imagen de ceros del tamaño del PIT,
+///      flasheada por 0x66) y reinicia al sistema. ESTO NO
+///      ES UN BORRADO: no existe ningún comando Odin
+///      verificado para borrar una partición arbitraria, y
+///      Odin no puede leer el contenido original antes, así
+///      que NO hay backup del contenido — solo del PIT.
+///      En dry-run valida y muestra el plan, sin enviar nada.
+fn odin_zero_partitions(dry_run: bool) {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -839,7 +841,7 @@ fn odin_erase_partitions(dry_run: bool) {
         ),
     }
     let Some(device) = OdinSession::wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
-        clog!("El equipo no reapareció en Download Mode en 30 s (o se canceló la espera): sin borrar nada, vuelve a intentarlo.");
+        clog!("El equipo no reapareció en Download Mode en 30 s (o se canceló la espera): sin escribir nada, vuelve a intentarlo.");
         return;
     };
     clog!("Equipo de vuelta en Download Mode: {}", device.display());
@@ -849,7 +851,7 @@ fn odin_erase_partitions(dry_run: bool) {
     ) {
         Ok(session) => session,
         Err(error) => {
-            clog!("El equipo reapareció, pero no se pudo reabrir Download/Odin: {error}. Sin borrar nada.");
+            clog!("El equipo reapareció, pero no se pudo reabrir Download/Odin: {error}. Sin escribir nada.");
             return;
         }
     };
@@ -868,7 +870,7 @@ fn odin_erase_partitions(dry_run: bool) {
     clog!(
         "Particiones del PIT ({}; {} seleccionables, userdata excluida):",
         pit.entries.len(),
-        erasable_partitions(&pit).len()
+        zeroable_partitions(&pit).len()
     );
     for (index, entry) in pit.entries.iter().enumerate() {
         if is_userdata_partition(entry) {
@@ -881,7 +883,7 @@ fn odin_erase_partitions(dry_run: bool) {
             clog!("  {}. {}", index + 1, entry.display());
         }
     }
-    let input = ask("Números de partición a borrar, separados por comas (vacío para cancelar): ");
+    let input = ask("Números de partición a sobrescribir con ceros, separados por comas (vacío para cancelar): ");
     if input.is_empty() {
         clog!("Cancelado.");
         let _ = session.end_session();
@@ -897,25 +899,47 @@ fn odin_erase_partitions(dry_run: bool) {
     };
     let names: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
     clog!("Particiones elegidas: {}", names.join(", "));
-    clog!("ATENCIÓN: el borrado de particiones es DESTRUCTIVO e irreversible.");
-    clog!("{PARTITION_ERASE_UNSUPPORTED}");
-    if !crate::ask_yes_no("¿Intentar el borrado de las particiones elegidas?") {
+    clog!("ATENCIÓN: sobrescribir una partición con ceros es DESTRUCTIVO e irreversible: su contenido original se pierde y no se puede recuperar.");
+    clog!("{ZERO_OVERWRITE_NOT_AN_ERASE}");
+    clog!("No hay backup del contenido original: solo existe el backup del PIT que se guardó al leerlo.");
+    if !crate::ask_yes_no("¿Sobrescribir con ceros las particiones elegidas?") {
         clog!("Cancelado.");
         let _ = session.end_session();
         return;
     }
-    match session.erase_partitions(&selected) {
-        Ok(()) => clog!("Borrado OK."),
+    // El helper ya cierra la sesión y reinicia al sistema
+    // tras una escritura real; en dry-run o si la escritura
+    // falla la sesión sigue abierta y se cierra aquí.
+    let mut session_closed = false;
+    match session.overwrite_partitions_with_zeros_and_reboot(&selected) {
+        Ok(outcome) => {
+            if dry_run {
+                clog!("Dry-run OK (nada escrito):");
+                clog!("{}", session.dry_run_plan());
+            } else {
+                session_closed = true;
+                for (name, size) in &outcome.overwritten {
+                    clog!("{name}: {size} bytes de ceros escritos.");
+                }
+                if outcome.reboot_sent {
+                    clog!("Reinicio enviado: el teléfono arranca al sistema; la limpieza solo tiene efecto en el arranque normal.");
+                } else {
+                    clog!("No se pudo mandar el reinicio; la escritura ya se hizo, reinicia el teléfono a mano.");
+                }
+            }
+        }
         Err(error) => {
             if dry_run {
                 clog!("Dry-run (nada enviado):");
                 clog!("{}", session.dry_run_plan());
             }
-            clog!("Borrado por partición no soportado: {error}");
-            clog!("No se envió nada al equipo.");
+            clog!("Limpieza con ceros falló: {error}");
+            clog!("No se reinició el equipo.");
         }
     }
-    let _ = session.end_session();
+    if !session_closed {
+        let _ = session.end_session();
+    }
 }
 
 /// 13. FRP Samsung TalkBack/Chrome (Android 14/15): imprime la

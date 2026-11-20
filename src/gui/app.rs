@@ -8,7 +8,7 @@
 //   panels_adb:     AdbState, show_adb_reboot, show_fastboot_reboot,
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
 //                   show_odin_lz4, show_odin_erase_userdata,
-//                   show_odin_erase_partitions
+//                   show_odin_zero_partitions
 //                   (note_pit_partition_line: centinelas del job
 //                   de particiones PIT -> estado del panel).
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
@@ -71,7 +71,7 @@ pub enum Panel {
     OdinPit,
     OdinLz4,
     OdinErase,
-    OdinErasePartitions,
+    OdinZeroPartitions,
     EdlSahara,
     EdlGpt,
     EdlRead,
@@ -107,7 +107,7 @@ impl Panel {
         Panel::OdinPit,
         Panel::OdinLz4,
         Panel::OdinErase,
-        Panel::OdinErasePartitions,
+        Panel::OdinZeroPartitions,
         Panel::EdlSahara,
         Panel::EdlGpt,
         Panel::EdlRead,
@@ -143,7 +143,7 @@ impl Panel {
             | Panel::OdinPit
             | Panel::OdinLz4
             | Panel::OdinErase
-            | Panel::OdinErasePartitions
+            | Panel::OdinZeroPartitions
             | Panel::FrpAt
             | Panel::Frp14 => Section::Samsung,
             Panel::EdlSahara
@@ -173,7 +173,7 @@ impl Panel {
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
             Panel::OdinErase => "Download/Odin: borrar datos de usuario",
-            Panel::OdinErasePartitions => "Download/Odin: borrar particiones",
+            Panel::OdinZeroPartitions => "Download/Odin: limpiar particiones con ceros",
             Panel::EdlSahara => "EDL: handshake Sahara",
             Panel::EdlGpt => "EDL: leer GPT",
             Panel::EdlRead => "EDL: leer partición",
@@ -231,7 +231,7 @@ pub enum JobOutput {
     OdinPit,
     OdinLz4,
     OdinErase,
-    OdinErasePartitions,
+    OdinZeroPartitions,
     EdlSahara,
     EdlGpt,
     EdlRead,
@@ -390,7 +390,7 @@ impl GuiApp {
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinLz4 => &mut self.samsung_state.lz4_output,
             JobOutput::OdinErase => &mut self.samsung_state.erase_output,
-            JobOutput::OdinErasePartitions => &mut self.samsung_state.partitions_output,
+            JobOutput::OdinZeroPartitions => &mut self.samsung_state.partitions_output,
             JobOutput::EdlSahara => &mut self.edl_state.hello_output,
             JobOutput::EdlGpt => &mut self.edl_state.gpt_output,
             JobOutput::EdlRead => &mut self.edl_state.read_output,
@@ -425,7 +425,7 @@ impl GuiApp {
             if target == JobOutput::FrpAt {
                 panels_frp::note_frp_at_line(&mut self.frp_state, &line);
             }
-            if target == JobOutput::OdinErasePartitions {
+            if target == JobOutput::OdinZeroPartitions {
                 panels_samsung::note_pit_partition_line(&mut self.samsung_state, &line);
             }
             push_panel_line(self.output_for_mut(target), line);
@@ -481,8 +481,8 @@ impl GuiApp {
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
             Panel::OdinErase => panels_samsung::show_odin_erase_userdata(self, ui),
-            Panel::OdinErasePartitions => {
-                panels_samsung::show_odin_erase_partitions(self, ui)
+            Panel::OdinZeroPartitions => {
+                panels_samsung::show_odin_zero_partitions(self, ui)
             }
             Panel::EdlSahara => panels_edl::show_edl_sahara(self, ui),
             Panel::EdlGpt => panels_edl::show_edl_gpt(self, ui),
@@ -834,7 +834,7 @@ mod tests {
         assert!(samsung.contains(&Panel::OdinPit));
         assert!(samsung.contains(&Panel::OdinLz4));
         assert!(samsung.contains(&Panel::OdinErase));
-        assert!(samsung.contains(&Panel::OdinErasePartitions));
+        assert!(samsung.contains(&Panel::OdinZeroPartitions));
         assert!(samsung.contains(&Panel::FrpAt));
         assert!(samsung.contains(&Panel::Frp14));
     }

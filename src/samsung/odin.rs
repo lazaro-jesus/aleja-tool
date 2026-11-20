@@ -65,26 +65,34 @@ pub const ODIN_OPEN_RETRY_DELAY: Duration = Duration::from_millis(500);
 pub const ODIN_REAPPEAR_TIMEOUT: Duration = Duration::from_secs(30);
 /// Intervalo de sondeo de la reaparición en Download Mode.
 const ODIN_REAPPEAR_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Error exacto del borrado por partición: NO existe ningún
-/// comando Odin verificado para borrar una partición
-/// arbitraria (por id, nombre o rango). Verificado contra
-/// libmjolnir, brokkr-flash, odin4 y samloader-rs: el único
-/// borrado real del protocolo es el NandErase 0x64/0x07, SOLO
-/// userdata, sin parámetros. No hay borrado por partición, no
-/// hay borrado por rango y ninguna referencia borra flasheando
-/// ceros: nunca se inventa un subcomando ni se flashean ceros
-/// presentándolos como borrado. El flujo de este lote lee el
-/// PIT, reinicia a Download y lista para seleccionar, y el
-/// borrado en sí devuelve este error sin enviar nada.
-pub const PARTITION_ERASE_UNSUPPORTED: &str = "Partition erase is not supported by the verified Odin protocol: no verified Odin command erases an arbitrary partition (by id, name or range). The only real erase in the protocol is NandErase 0x64/0x07, for userdata only. Nothing was sent to the device.";
+/// Tamaño máximo de una imagen de ceros para limpiar una
+/// partición (256 MiB): una imagen mayor no cabe en memoria
+/// como un solo búfer y no tiene sentido como "limpieza".
+/// Las particiones grandes (p. ej. super, cache) se rechazan
+/// con un error claro en vez de intentar generarlas.
+pub const MAX_ZERO_OVERWRITE_BYTES: u64 = 256 * 1024 * 1024;
+/// Nota de honestidad: NO existe ningún comando Odin
+/// verificado para borrar una partición arbitraria (por id,
+/// nombre o rango). Verificado contra libmjolnir,
+/// brokkr-flash, odin4 y samloader-rs: el único borrado real
+/// del protocolo es el NandErase 0x64/0x07, SOLO userdata,
+/// sin parámetros. Por eso este flujo NO borra: genera una
+/// imagen llena de ceros del tamaño de la partición (según
+/// el PIT) y la flashea por el camino normal de flasheo
+/// (0x66), y se presenta siempre como "sobrescribir con
+/// ceros" / "limpiar con ceros", nunca como borrado. Tampoco
+/// existe ningún comando verificado de lectura por
+/// partición, así que Odin NO puede leer el contenido
+/// original antes: NO hay backup del contenido, solo del PIT.
+pub const ZERO_OVERWRITE_NOT_AN_ERASE: &str = "This is NOT a real erase: there is no verified Odin command that erases an arbitrary partition. The selected partitions are overwritten with zeros (an all-zero image of the partition size, flashed with the normal 0x66 flash path). Odin cannot read the original content back, so there is no backup of it — only the PIT was backed up.";
 /// Error cuando la selección incluye userdata: userdata NO se
-/// borra por este camino. Decisión documentada (opción (b)):
+/// limpia con ceros por este camino. Decisión documentada:
 /// userdata se muestra deshabilitada / no seleccionable en la
 /// lista, y se borra solo con su botón propio ("Download/Odin:
 /// erase userdata", NandErase 0x64/0x07 con su warning propio
-/// y reinicio al sistema). Nunca se intenta un "erase por
-/// partición" sobre userdata distinto del NandErase.
-pub const USERDATA_NOT_ERASABLE_HERE: &str = "userdata cannot be erased from this panel: erase it only with its own button (\"Download/Odin: erase userdata\", NandErase 0x64/0x07), which factory-resets the device and reboots it to the system. Select other partitions here.";
+/// y reinicio al sistema). Nunca se le aplica una
+/// sobrescritura con ceros distinta del NandErase.
+pub const USERDATA_NOT_ZEROABLE_HERE: &str = "userdata cannot be overwritten with zeros from this panel: erase it only with its own button (\"Download/Odin: erase userdata\", NandErase 0x64/0x07), which factory-resets the device and reboots it to the system. Select other partitions here.";
 /// Tamaño de paquete negociado con protocolo < 2 (128 KiB).
 const ODIN_PACKET_SIZE_V1: usize = 0x20000;
 /// Tamaño de paquete negociado con protocolo >= 2 (1 MiB).
@@ -198,10 +206,10 @@ pub fn is_userdata_partition(entry: &PitEntry) -> bool {
 }
 
 /// Particiones del PIT que se pueden seleccionar en el panel
-/// de borrado por partición: TODAS menos userdata (ver
-/// USERDATA_NOT_ERASABLE_HERE: userdata solo se borra con su
+/// de limpieza con ceros: TODAS menos userdata (ver
+/// USERDATA_NOT_ZEROABLE_HERE: userdata solo se borra con su
 /// botón propio, NandErase 0x64/0x07).
-pub fn erasable_partitions(pit: &PitData) -> Vec<&PitEntry> {
+pub fn zeroable_partitions(pit: &PitData) -> Vec<&PitEntry> {
     pit.entries
         .iter()
         .filter(|entry| !is_userdata_partition(entry))
@@ -212,13 +220,13 @@ pub fn erasable_partitions(pit: &PitData) -> Vec<&PitEntry> {
 /// PIT: no vacía, todos los nombres existen y ninguno es
 /// userdata. Devuelve las entradas en el orden pedido (sin
 /// duplicados). No toca el equipo.
-pub fn validate_partition_erase_selection<'a>(
+pub fn validate_partition_zero_selection<'a>(
     pit: &'a PitData,
     names: &[String],
 ) -> Result<Vec<&'a PitEntry>, ChannelError> {
     if names.is_empty() {
         return Err(ChannelError::Protocol(
-            "no partition selected: nothing to erase".to_string(),
+            "no partition selected: nothing to overwrite with zeros".to_string(),
         ));
     }
     let mut selected: Vec<&PitEntry> = Vec::with_capacity(names.len());
@@ -230,7 +238,7 @@ pub fn validate_partition_erase_selection<'a>(
         };
         if is_userdata_partition(entry) {
             return Err(ChannelError::Protocol(
-                USERDATA_NOT_ERASABLE_HERE.to_string(),
+                USERDATA_NOT_ZEROABLE_HERE.to_string(),
             ));
         }
         if !selected.iter().any(|e| e.partition_id == entry.partition_id) {
@@ -243,7 +251,7 @@ pub fn validate_partition_erase_selection<'a>(
 /// Parsea una selección de consola ("40,41"): números de
 /// partición en base 1 según el orden del PIT, separados por
 /// comas, con duplicados eliminados. Valida rango y rechaza
-/// userdata (ver validate_partition_erase_selection). No toca
+/// userdata (ver validate_partition_zero_selection). No toca
 /// el equipo.
 pub fn parse_partition_selection(
     input: &str,
@@ -272,14 +280,14 @@ pub fn parse_partition_selection(
     }
     if indices.is_empty() {
         return Err(ChannelError::Protocol(
-            "no partition selected: nothing to erase".to_string(),
+            "no partition selected: nothing to overwrite with zeros".to_string(),
         ));
     }
     let names: Vec<String> = indices
         .iter()
         .map(|index| pit.entries[*index].name.clone())
         .collect();
-    let selected = validate_partition_erase_selection(pit, &names)?;
+    let selected = validate_partition_zero_selection(pit, &names)?;
     Ok(selected.into_iter().cloned().collect())
 }
 
@@ -1034,6 +1042,19 @@ pub struct OdinSession {
     dry_run: DryRun,
 }
 
+/// Resultado de overwrite_partitions_with_zeros_and_reboot():
+/// qué particiones se sobrescribieron con ceros (nombre y
+/// bytes de ceros escritos) y si el reinicio se mandó al sistema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZeroOverwriteOutcome {
+    /// (nombre de partición, bytes de ceros escritos), en el
+    /// orden de la selección.
+    pub overwritten: Vec<(String, u64)>,
+    /// True si se mandó el reinicio al sistema (solo en
+    /// escritura real; en dry-run siempre false).
+    pub reboot_sent: bool,
+}
+
 /// Resultado de erase_userdata_and_reboot(): el tamaño de
 /// sector de borrado y si el reinicio se mandó al sistema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1298,7 +1319,8 @@ impl OdinSession {
     /// confirmación explícita del que llama para escribir de
     /// verdad (§13.4, mismo patrón que DaSession/XFlashSession).
     /// En dry-run, flash(), flash_lz4(), send_pit(),
-    /// erase_userdata() y erase_userdata_and_reboot() validan
+    /// erase_userdata(), erase_userdata_and_reboot() y
+    /// overwrite_partitions_with_zeros_and_reboot() validan
     /// todo (límites, tamaños, partición destino) y anotan la
     /// acción en el plan, sin tráfico USB. La sesión nace con
     /// dry-run DESACTIVADO.
@@ -1401,50 +1423,119 @@ impl OdinSession {
         })
     }
 
-    /// Borra las particiones seleccionadas por el flujo
-    /// "Download/Odin: leer PIT y borrar particiones".
+    /// Sobrescribe las particiones seleccionadas con ceros,
+    /// por el flujo "Download/Odin: leer PIT y limpiar
+    /// particiones con ceros".
     ///
-    /// HOY SIEMPRE DEVUELVE ERROR, sin enviar nada al equipo:
+    /// ESTO NO ES UN BORRADO y nunca se presenta como tal:
     /// no existe ningún comando Odin verificado para borrar
     /// una partición arbitraria (ver
-    /// PARTITION_ERASE_UNSUPPORTED). El flujo completo existe
-    /// (leer PIT, reiniciar a Download, listar y seleccionar),
-    /// pero el borrado en sí no se puede hacer por el
-    /// protocolo verificado: ni se inventa un subcomando ni
-    /// se flashean ceros presentándolos como borrado. La
-    /// única excepción real es userdata, que tiene su propio
-    /// NandErase 0x64/0x07 (erase_userdata) y aquí se rechaza
-    /// con USERDATA_NOT_ERASABLE_HERE para que nunca se le
-    /// aplique un "erase por partición" distinto del NandErase.
+    /// ZERO_OVERWRITE_NOT_AN_ERASE). Lo que se hace es
+    /// generar una imagen llena de ceros del tamaño de cada
+    /// partición —tamaño tomado del PIT con
+    /// partition_capacity(), blocks × 512 en MMC y × 4096 en
+    /// UFS— y flashearla por el camino normal de flasheo
+    /// (flash(), 0x66), con sus validaciones (check_flash_bounds).
+    /// Odin no puede leer el contenido original antes, así
+    /// que NO hay backup del contenido: solo del PIT, que el
+    /// flujo guarda antes. DESTRUCTIVO e irreversible: el que
+    /// llama DEBE pedir confirmación explícita antes.
     ///
-    /// En dry-run valida la selección, anota el plan (lo que
-    /// se habría intentado) y devuelve el mismo error: el
-    /// plan muestra la intención, no una operación viable.
-    pub fn erase_partitions(&mut self, entries: &[PitEntry]) -> Result<(), ChannelError> {
+    /// Límites defensivos (regla anti-brick): se rechaza
+    /// cualquier partición con capacidad desconocida
+    /// (blocks=0, como userdata, o tipo de dispositivo sin
+    /// tamaño de bloque conocido) y cualquier partición de
+    /// más de MAX_ZERO_OVERWRITE_BYTES (256 MiB). userdata
+    /// se rechaza siempre con USERDATA_NOT_ZEROABLE_HERE:
+    /// su borrado es el NandErase 0x64/0x07 de su botón
+    /// propio. Toda la selección se valida ANTES de escribir
+    /// nada, así que un rechazo no deja la mitad hecha.
+    ///
+    /// Al terminar de escribir todas las seleccionadas,
+    /// cierra la sesión (0x67/0x00) y reinicia al sistema
+    /// (0x67/0x01), igual que erase_userdata_and_reboot():
+    /// la limpieza solo tiene efecto en el arranque normal.
+    /// Si una escritura falla, NO se reinicia. Si el
+    /// reinicio falla, no invalida la escritura: se refleja
+    /// en reboot_sent. En dry-run valida todo, anota el plan
+    /// (partición + tamaño de ceros) y no envía nada ni
+    /// reinicia.
+    pub fn overwrite_partitions_with_zeros_and_reboot(
+        &mut self,
+        entries: &[PitEntry],
+    ) -> Result<ZeroOverwriteOutcome, ChannelError> {
         if entries.is_empty() {
             return Err(ChannelError::Protocol(
-                "no partition selected: nothing to erase".to_string(),
+                "no partition selected: nothing to overwrite with zeros".to_string(),
             ));
         }
         if entries.iter().any(is_userdata_partition) {
             return Err(ChannelError::Protocol(
-                USERDATA_NOT_ERASABLE_HERE.to_string(),
+                USERDATA_NOT_ZEROABLE_HERE.to_string(),
             ));
         }
-        if self.dry_run.is_enabled() {
-            let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-            self.dry_run.record(
-                "odin erase partitions (NOT SUPPORTED)",
-                format!(
-                    "partitions {} — no verified Odin erase command exists; nothing would be sent",
-                    names.join(", ")
-                ),
-                0,
-            );
+        // Validación completa ANTES de escribir nada: tamaño
+        // conocido del PIT y dentro del límite de 256 MiB.
+        let mut plan: Vec<(&PitEntry, u64)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let capacity = match partition_capacity(entry)? {
+                Some(capacity) => capacity,
+                None => {
+                    return Err(ChannelError::Protocol(format!(
+                        "partition {} (id {}) has unknown size (blocks=0 or unknown device type {}): refusing to overwrite with zeros; the size must come from the PIT",
+                        entry.name, entry.partition_id, entry.device_type
+                    )));
+                }
+            };
+            if capacity > MAX_ZERO_OVERWRITE_BYTES {
+                return Err(ChannelError::Protocol(format!(
+                    "partition {} (id {}) is {} bytes, over the {} MiB zero-overwrite limit: refusing to build the zero image",
+                    entry.name,
+                    entry.partition_id,
+                    capacity,
+                    MAX_ZERO_OVERWRITE_BYTES / (1024 * 1024)
+                )));
+            }
+            plan.push((entry, capacity));
         }
-        Err(ChannelError::Protocol(
-            PARTITION_ERASE_UNSUPPORTED.to_string(),
-        ))
+        if self.dry_run.is_enabled() {
+            for (entry, size) in &plan {
+                self.dry_run.record(
+                    "odin overwrite partition with zeros",
+                    format!(
+                        "partition {} (id {}): {} zero bytes (NOT a real erase; no backup of the original content)",
+                        entry.name, entry.partition_id, size
+                    ),
+                    *size,
+                );
+            }
+            return Ok(ZeroOverwriteOutcome {
+                overwritten: plan
+                    .iter()
+                    .map(|(entry, size)| (entry.name.clone(), *size))
+                    .collect(),
+                reboot_sent: false,
+            });
+        }
+        let mut overwritten: Vec<(String, u64)> = Vec::with_capacity(plan.len());
+        for (entry, size) in &plan {
+            // La imagen entera vive en RAM, como flash() ya
+            // exige la imagen cruda entera; el límite de
+            // 256 MiB acota el búfer.
+            let zeros = vec![0u8; *size as usize];
+            self.flash(entry, &zeros)?;
+            overwritten.push((entry.name.clone(), *size));
+        }
+        // Como Heimdall: la sesión se termina siempre antes
+        // de reiniciar. Ambos pasos son best-effort: la
+        // escritura ya se hizo, y el que llama registra el
+        // resultado.
+        let _ = self.end_session();
+        let reboot_sent = self.reboot_device().is_ok();
+        Ok(ZeroOverwriteOutcome {
+            overwritten,
+            reboot_sent,
+        })
     }
 
     /// Descarga el PIT del equipo (0x65/0x01 tamaño, bloques de 500
@@ -2318,13 +2409,13 @@ mod tests {
     }
 
     #[test]
-    fn erasable_partitions_excludes_userdata_a505g() {
+    fn zeroable_partitions_excludes_userdata_a505g() {
         let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
-        let erasable = erasable_partitions(&parsed);
-        assert_eq!(erasable.len(), 54);
-        assert!(erasable.iter().all(|e| e.name != "userdata"));
-        assert!(erasable.iter().any(|e| e.name == "frp"));
-        assert!(erasable.iter().any(|e| e.name == "cache"));
+        let zeroable = zeroable_partitions(&parsed);
+        assert_eq!(zeroable.len(), 54);
+        assert!(zeroable.iter().all(|e| e.name != "userdata"));
+        assert!(zeroable.iter().any(|e| e.name == "frp"));
+        assert!(zeroable.iter().any(|e| e.name == "cache"));
     }
 
     #[test]
@@ -2374,20 +2465,20 @@ mod tests {
     #[test]
     fn validate_selection_rejects_unknown_name_and_userdata() {
         let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
-        assert!(validate_partition_erase_selection(
+        assert!(validate_partition_zero_selection(
             &parsed,
             &["nope".to_string()]
         )
         .is_err());
-        assert!(validate_partition_erase_selection(&parsed, &[]).is_err());
-        match validate_partition_erase_selection(&parsed, &["userdata".to_string()]) {
+        assert!(validate_partition_zero_selection(&parsed, &[]).is_err());
+        match validate_partition_zero_selection(&parsed, &["userdata".to_string()]) {
             Ok(_) => assert!(false, "userdata must be rejected"),
             Err(error) => assert!(
                 error.to_string().contains("erase userdata"),
                 "unexpected error: {error}"
             ),
         }
-        let ok = validate_partition_erase_selection(
+        let ok = validate_partition_zero_selection(
             &parsed,
             &["cache".to_string(), "cache".to_string()],
         )
@@ -2396,62 +2487,254 @@ mod tests {
         assert_eq!(ok[0].name, "cache");
     }
 
-    #[test]
-    fn erase_partitions_unsupported_sends_nothing() {
-        // El borrado por partición no existe en el protocolo
-        // verificado: error claro y ni una caja más por el
-        // transporte (solo el handshake de la sesión falsa).
-        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
-        let boot = parsed.find_entry("boot").unwrap().clone();
-        let (mut session, written) = fake_session_with_replies(vec![]);
-        let before = written.borrow().len();
-        match session.erase_partitions(&[boot]) {
-            Ok(()) => assert!(false, "partition erase must fail as unsupported"),
-            Err(error) => assert!(
-                error.to_string().contains("not supported"),
-                "unexpected error: {error}"
-            ),
-        }
-        assert_eq!(written.borrow().len(), before);
+    /// Respuestas enlatadas para flashear UNA partición de
+    /// como mucho 1 MiB (un solo trozo): set_total_bytes,
+    /// 0x66/0x00, 0x66/0x02, ACK del trozo 0 y 0x66/0x03.
+    fn one_partition_flash_replies() -> Vec<Vec<u8>> {
+        vec![
+            odin_response(ODIN_CMD_SESSION, 0),
+            odin_response(ODIN_CMD_TRANSMIT, 0),
+            odin_response(ODIN_CMD_TRANSMIT, 0),
+            odin_response(ODIN_STREAMING_CHUNK_ACK, 0),
+            odin_response(ODIN_CMD_TRANSMIT, 0),
+        ]
+    }
+
+    /// intData[i] de la caja de comando `n` en `written`
+    /// (tras el "ODIN" inicial de 4 bytes). Solo vale para
+    /// cajas consecutivas: tras un trozo de datos, las cajas
+    /// siguientes se desplazan (ver box_at).
+    fn written_int_data(bytes: &[u8], n: usize, i: usize) -> u32 {
+        let base = 4 + n * ODIN_REQUEST_SIZE + 8 + i * 4;
+        u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap())
+    }
+
+    /// (id, subcomando) de la caja que empieza en el offset
+    /// absoluto `offset` de `written`.
+    fn box_at(bytes: &[u8], offset: usize) -> (u32, u32) {
+        (
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()),
+        )
+    }
+
+    /// intData[i] de la caja que empieza en el offset
+    /// absoluto `offset` de `written`.
+    fn int_data_at(bytes: &[u8], offset: usize, i: usize) -> u32 {
+        let base = offset + 8 + i * 4;
+        u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap())
     }
 
     #[test]
-    fn erase_partitions_rejects_userdata_sends_nothing() {
+    fn zero_overwrite_frp_a505g_writes_only_zeros_and_reboots() {
+        // frp del PIT real del A505G: id=24, blocks=2048
+        // (MMC, 512 B) = 1 MiB exacto de ceros por 0x66,
+        // cierre 0x67/0x00 y reinicio al sistema 0x67/0x01.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        assert_eq!(partition_capacity(&frp).unwrap(), Some(1_048_576));
+        let mut replies = one_partition_flash_replies();
+        replies.push(odin_response(ODIN_CMD_CLOSE, 0)); // end_session
+        let (mut session, written) = fake_session_with_replies(replies);
+        let outcome = session
+            .overwrite_partitions_with_zeros_and_reboot(&[frp])
+            .unwrap();
+        assert_eq!(outcome.overwritten, vec![("frp".to_string(), 1_048_576)]);
+        assert!(outcome.reboot_sent);
+        let bytes = written.borrow();
+        // "ODIN" + inicio (2 cajas) + flasheo (set_total,
+        // 0x66/0x00, 0x66/0x02, trozo de 1 MiB, 0x66/0x03)
+        // + cierre + reinicio: 8 cajas + 1 MiB de datos.
+        assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+        assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
+        assert_eq!(written_box(&bytes, 4), (0x66, 0x02));
+        assert_eq!(written_int_data(&bytes, 4, 0), 1_048_576);
+        // Tras el trozo de 1 MiB: 0x66/0x03, cierre y reinicio.
+        let commit = 4 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
+        assert_eq!(box_at(&bytes, commit), (0x66, 0x03));
+        assert_eq!(int_data_at(&bytes, commit, 1), 1_048_576);
+        assert_eq!(box_at(&bytes, commit + ODIN_REQUEST_SIZE), (0x67, 0x00));
+        assert_eq!(
+            box_at(&bytes, commit + 2 * ODIN_REQUEST_SIZE),
+            (0x67, 0x01)
+        );
+        // El trozo mandado al equipo es solo ceros, del
+        // tamaño exacto de la partición.
+        let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+        assert!(bytes[chunk_start..chunk_start + 1_048_576]
+            .iter()
+            .all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn zero_overwrite_persistent_a505g_512kib() {
+        // persistent del PIT real del A505G: id=31,
+        // blocks=1024 = 512 KiB de ceros. El trozo se
+        // rellena con ceros hasta el packet_size de 1 MiB,
+        // así que lo mandado sigue siendo solo ceros.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let persistent = parsed.find_entry("persistent").unwrap().clone();
+        assert_eq!(partition_capacity(&persistent).unwrap(), Some(524_288));
+        let mut replies = one_partition_flash_replies();
+        replies.push(odin_response(ODIN_CMD_CLOSE, 0));
+        let (mut session, written) = fake_session_with_replies(replies);
+        let outcome = session
+            .overwrite_partitions_with_zeros_and_reboot(&[persistent])
+            .unwrap();
+        assert_eq!(
+            outcome.overwritten,
+            vec![("persistent".to_string(), 524_288)]
+        );
+        assert!(outcome.reboot_sent);
+        let bytes = written.borrow();
+        assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+        assert_eq!(written_int_data(&bytes, 4, 0), 524_288);
+        let commit = 4 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
+        assert_eq!(box_at(&bytes, commit), (0x66, 0x03));
+        assert_eq!(int_data_at(&bytes, commit, 1), 524_288);
+        let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+        assert!(bytes[chunk_start..chunk_start + 1_048_576]
+            .iter()
+            .all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn zero_overwrite_two_partitions_a505g() {
+        // Dos particiones en una sola llamada: se flashean
+        // las dos con ceros y se reinicia una sola vez al final.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let persistent = parsed.find_entry("persistent").unwrap().clone();
+        let mut replies = one_partition_flash_replies();
+        replies.extend(one_partition_flash_replies());
+        replies.push(odin_response(ODIN_CMD_CLOSE, 0));
+        let (mut session, written) = fake_session_with_replies(replies);
+        let outcome = session
+            .overwrite_partitions_with_zeros_and_reboot(&[frp, persistent])
+            .unwrap();
+        assert_eq!(
+            outcome.overwritten,
+            vec![
+                ("frp".to_string(), 1_048_576),
+                ("persistent".to_string(), 524_288),
+            ]
+        );
+        assert!(outcome.reboot_sent);
+        let bytes = written.borrow();
+        // "ODIN" + inicio (2) + 2 flasheos (4 cajas + trozo
+        // de 1 MiB cada uno) + cierre + reinicio.
+        assert_eq!(bytes.len(), 4 + 12 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
+        // Cierre y reinicio, tras los dos trozos de 1 MiB.
+        let close = 4 + 10 * ODIN_REQUEST_SIZE + 2 * 1_048_576;
+        assert_eq!(box_at(&bytes, close), (0x67, 0x00));
+        assert_eq!(box_at(&bytes, close + ODIN_REQUEST_SIZE), (0x67, 0x01));
+        let first_chunk = 4 + 5 * ODIN_REQUEST_SIZE;
+        let second_chunk = 4 + 9 * ODIN_REQUEST_SIZE + 1_048_576;
+        assert!(bytes[first_chunk..first_chunk + 1_048_576]
+            .iter()
+            .all(|byte| *byte == 0));
+        assert!(bytes[second_chunk..second_chunk + 1_048_576]
+            .iter()
+            .all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn zero_overwrite_rejects_unknown_size_oversize_and_userdata() {
+        // Rechazos defensivos, sin enviar nada al equipo:
+        // userdata (blocks=0, tamaño desconocido), super
+        // (~6 GiB, sobre el límite de 256 MiB) y una entrada
+        // de tipo FAT sin tamaño de bloque conocido.
         let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
         let userdata = parsed.find_entry("userdata").unwrap().clone();
+        let super_entry = parsed.find_entry("super").unwrap().clone();
+        assert_eq!(partition_capacity(&super_entry).unwrap(), Some(6_081_740_800));
+        let fat = PitEntry {
+            binary_type: 0,
+            device_type: 1,
+            partition_id: 99,
+            attributes: 0,
+            update_attributes: 0,
+            block_size: 0,
+            block_count: 100,
+            name: "fatpart".to_string(),
+            flash_filename: String::new(),
+            fota_filename: String::new(),
+        };
+        assert_eq!(partition_capacity(&fat).unwrap(), None);
         let (mut session, written) = fake_session_with_replies(vec![]);
         let before = written.borrow().len();
-        match session.erase_partitions(&[userdata]) {
-            Ok(()) => assert!(false, "userdata must not go through partition erase"),
+        match session.overwrite_partitions_with_zeros_and_reboot(&[userdata]) {
+            Ok(_) => assert!(false, "userdata must not be overwritten with zeros here"),
             Err(error) => assert!(
                 error.to_string().contains("userdata"),
                 "unexpected error: {error}"
             ),
         }
-        assert_eq!(written.borrow().len(), before);
-        assert!(session.erase_partitions(&[]).is_err());
-    }
-
-    #[test]
-    fn erase_partitions_dry_run_records_plan_and_still_errors() {
-        // En dry-run se valida y se anota el plan, pero el
-        // error de "no soportado" sigue ahí: el plan muestra
-        // la intención, no una operación viable.
-        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
-        let cache = parsed.find_entry("cache").unwrap().clone();
-        let (mut session, written) = fake_session_with_replies(vec![]);
-        session.set_dry_run(true);
-        let before = written.borrow().len();
-        match session.erase_partitions(&[cache]) {
-            Ok(()) => assert!(false, "dry-run partition erase must still fail"),
+        match session.overwrite_partitions_with_zeros_and_reboot(&[super_entry]) {
+            Ok(_) => assert!(false, "a >256 MiB partition must be rejected"),
             Err(error) => assert!(
-                error.to_string().contains("not supported"),
+                error.to_string().contains("256 MiB"),
                 "unexpected error: {error}"
             ),
         }
+        match session.overwrite_partitions_with_zeros_and_reboot(&[fat]) {
+            Ok(_) => assert!(false, "a partition of unknown size must be rejected"),
+            Err(error) => assert!(
+                error.to_string().contains("unknown size"),
+                "unexpected error: {error}"
+            ),
+        }
+        assert!(session
+            .overwrite_partitions_with_zeros_and_reboot(&[])
+            .is_err());
         assert_eq!(written.borrow().len(), before);
-        assert!(session.dry_run_plan().contains("NOT SUPPORTED"));
-        assert!(session.dry_run_plan().contains("cache"));
+    }
+
+    #[test]
+    fn zero_overwrite_dry_run_records_plan_and_sends_nothing() {
+        // En dry-run se valida y se anota el plan (partición
+        // + tamaño de ceros), sin enviar nada ni reiniciar.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let persistent = parsed.find_entry("persistent").unwrap().clone();
+        let (mut session, written) = fake_session_with_replies(vec![]);
+        session.set_dry_run(true);
+        let before = written.borrow().len();
+        let outcome = session
+            .overwrite_partitions_with_zeros_and_reboot(&[frp, persistent])
+            .unwrap();
+        assert_eq!(
+            outcome.overwritten,
+            vec![
+                ("frp".to_string(), 1_048_576),
+                ("persistent".to_string(), 524_288),
+            ]
+        );
+        assert!(!outcome.reboot_sent);
+        assert_eq!(written.borrow().len(), before);
+        let plan = session.dry_run_plan();
+        assert!(plan.contains("overwrite partition with zeros"));
+        assert!(plan.contains("frp"));
+        assert!(plan.contains("1048576"));
+        assert!(plan.contains("persistent"));
+        assert!(plan.contains("524288"));
+        assert!(plan.contains("NOT a real erase"));
+    }
+
+    #[test]
+    fn zero_overwrite_flash_failure_sends_no_reboot() {
+        // Si la escritura falla, no se manda ni el cierre ni
+        // el reinicio: el equipo se queda en Download.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let (mut session, written) =
+            fake_session_with_replies(vec![odin_response(0xffff_ffff, 0)]);
+        let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
+        assert!(result.is_err());
+        let bytes = written.borrow();
+        assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
     }
 
     #[test]

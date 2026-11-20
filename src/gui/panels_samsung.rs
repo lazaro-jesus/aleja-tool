@@ -17,7 +17,7 @@ use eframe::egui;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::samsung::{
     is_userdata_partition, MtpSession, OdinSession, PitEntry, MTP_PARENT_ROOT,
-    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, PARTITION_ERASE_UNSUPPORTED,
+    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
@@ -35,19 +35,20 @@ pub struct SamsungState {
     pub lz4_output: Vec<String>,
     /// Salida propia del último borrado de userdata.
     pub erase_output: Vec<String>,
-    /// Salida propia del último flujo de borrado por partición.
+    /// Salida propia del último flujo de limpieza con ceros
+    /// por partición.
     pub partitions_output: Vec<String>,
-    /// Particiones del PIT leído por el job de borrado por
-    /// partición (en orden del PIT; las rellena el job con
+    /// Particiones del PIT leído por el job de limpieza con
+    /// ceros (en orden del PIT; las rellena el job con
     /// líneas centinela, ver note_pit_partition_line).
     pub pit_partitions: Vec<PitEntry>,
     /// Checkbox por partición de `pit_partitions` (mismo
-    /// índice): true si está seleccionada para borrar.
-    /// userdata nunca se marca: su checkbox va deshabilitado.
+    /// índice): true si está seleccionada para limpiar con
+    /// ceros. userdata nunca se marca: su checkbox va deshabilitado.
     pub pit_selected: Vec<bool>,
-    /// True mientras la ventana de confirmación del borrado
-    /// por partición está abierta.
-    pub confirm_erase_partitions: bool,
+    /// True mientras la ventana de confirmación de la
+    /// limpieza con ceros está abierta.
+    pub confirm_zero_partitions: bool,
     /// Nombre de la partición a flashear (nombre del PIT).
     pub lz4_partition: String,
     /// Ruta del fichero .lz4.
@@ -713,8 +714,8 @@ fn odin_flash_lz4_job(
     let _ = session.end_session();
 }
 
-/// Centinelas del job de borrado por partición (ver
-/// show_odin_erase_partitions): el job no puede devolver el
+/// Centinelas del job de limpieza con ceros (ver
+/// show_odin_zero_partitions): el job no puede devolver el
 /// PIT al hilo de UI por el canal de texto, así que manda una
 /// línea centinela por partición y GuiApp las registra al
 /// vaciar el canal (note_pit_partition_line, llamada desde
@@ -764,8 +765,8 @@ pub(crate) fn note_pit_partition_line(state: &mut SamsungState, line: &str) {
     state.pit_selected.push(false);
 }
 
-/// Download/Odin: leer el PIT y borrar particiones, como
-/// menu.rs::odin_erase_partitions. Flujo en DOS jobs (la
+/// Download/Odin: leer el PIT y limpiar particiones con ceros, como
+/// menu.rs::odin_zero_partitions. Flujo en DOS jobs (la
 /// sesión Odin vive solo dentro de cada job):
 ///   1. "Read PIT, reboot to Download and list partitions":
 ///      lee el PIT (con reintentos del handshake), lo
@@ -773,35 +774,40 @@ pub(crate) fn note_pit_partition_line(state: &mut SamsungState, line: &str) {
 ///      que el equipo reaparezca (30 s, con soporte del
 ///      botón Stop) y reabre la sesión para comprobarlo. La
 ///      lista de particiones llega al panel por centinelas.
-///   2. "Erase selected partitions": reabre la sesión y
-///      llama a erase_partitions(), que HOY devuelve el error
-///      de "no soportado" (ver PARTITION_ERASE_UNSUPPORTED)
-///      sin enviar nada al equipo. userdata sale en la lista
-///      con el checkbox deshabilitado: solo se borra con su
-///      botón propio (NandErase 0x64/0x07). Con dry-run se
-///      valida y se muestra el plan, sin enviar nada.
+///   2. "Overwrite selected partitions with zeros": reabre
+///      la sesión y llama a
+///      overwrite_partitions_with_zeros_and_reboot(), que
+///      flashea una imagen de ceros del tamaño del PIT en
+///      cada partición elegida (0x66) y reinicia al sistema.
+///      ESTO NO ES UN BORRADO: no existe ningún comando Odin
+///      verificado para borrar una partición arbitraria (ver
+///      ZERO_OVERWRITE_NOT_AN_ERASE), y no hay backup del
+///      contenido original, solo del PIT. userdata sale en la
+///      lista con el checkbox deshabilitado: solo se borra
+///      con su botón propio (NandErase 0x64/0x07). Con
+///      dry-run se valida y se muestra el plan, sin enviar nada.
 ///
 /// El reinicio a Download de la fase 1 corre también con
 /// dry-run: es el paso del flujo en sí (como el panel de
 /// respaldo del PIT, que también devuelve el equipo a
 /// Download), no una escritura en flash; lo que el dry-run
-/// protege es el borrado, que nunca envía nada de todos modos.
-pub fn show_odin_erase_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: erase partitions");
+/// protege es la sobrescritura con ceros.
+pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Download / Odin: overwrite partitions with zeros");
     ui.label(selected_device_line(app));
     ui.colored_label(
         egui::Color32::LIGHT_RED,
-        "WARNING: erasing a partition is destructive and irreversible. There is no undo.",
+        "WARNING: overwriting a partition with zeros is destructive and irreversible. The original content is lost and cannot be recovered. There is no undo.",
     );
     ui.colored_label(
         egui::Color32::LIGHT_RED,
-        "Partition erase is NOT supported by the verified Odin protocol: no verified Odin command erases an arbitrary partition. The only real erase is NandErase 0x64/0x07, for userdata only. Trying to erase here reports that error and sends nothing to the device.",
+        "This is NOT a real erase: no verified Odin command erases an arbitrary partition. Each selected partition is overwritten with a zero image of its PIT size (normal 0x66 flash path). Odin cannot read the original content back, so there is no backup of it — only the PIT was backed up.",
     );
     ui.label("userdata is listed but cannot be selected here: erase it only with its own button (\"Download/Odin: erase userdata\").");
     if app.dry_run {
         ui.colored_label(
             egui::Color32::LIGHT_GREEN,
-            "DRY-RUN enabled: the erase is only validated and planned, nothing is sent.",
+            "DRY-RUN enabled: the zero-overwrite is only validated and planned, nothing is sent.",
         );
     }
     let busy = app.is_busy();
@@ -816,9 +822,9 @@ pub fn show_odin_erase_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
             Ok(device) => {
                 app.spawn_job(
                     "Odin PIT partitions",
-                    JobOutput::OdinErasePartitions,
+                    JobOutput::OdinZeroPartitions,
                     move |tx| {
-                        odin_erase_partitions_read_job(&tx, device);
+                        odin_zero_partitions_read_job(&tx, device);
                     },
                 );
             }
@@ -863,59 +869,64 @@ pub fn show_odin_erase_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         .filter(|entry| !is_userdata_partition(entry))
         .collect();
     if ui
-        .add_enabled(!busy && !selected.is_empty(), egui::Button::new("Erase selected partitions"))
+        .add_enabled(!busy && !selected.is_empty(), egui::Button::new("Overwrite selected partitions with zeros"))
         .clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
-            Ok(_) => app.samsung_state.confirm_erase_partitions = true,
+            Ok(_) => app.samsung_state.confirm_zero_partitions = true,
             Err(message) => app.log_line(message),
         }
     }
-    show_erase_partitions_confirm_window(app, ui, selected);
+    show_zero_partitions_confirm_window(app, ui, selected);
     show_output(ui, &app.samsung_state.partitions_output, app.is_busy());
 }
 
-/// Ventana de confirmación del borrado por partición: lista
-/// las particiones elegidas y avisa de que el borrado no está
-/// soportado por el protocolo verificado. La decisión se
-/// recoge en variables locales y el job se lanza fuera de la
+/// Ventana de confirmación de la limpieza con ceros: lista
+/// las particiones elegidas y avisa de que NO es un borrado
+/// real, es destructivo e irreversible y no hay backup del
+/// contenido original (solo del PIT). La decisión se recoge
+/// en variables locales y el job se lanza fuera de la
 /// ventana, para no prestar `app` dentro de su propio cierre.
-fn show_erase_partitions_confirm_window(
+fn show_zero_partitions_confirm_window(
     app: &mut GuiApp,
     ui: &mut egui::Ui,
     selected: Vec<PitEntry>,
 ) {
-    if !app.samsung_state.confirm_erase_partitions {
+    if !app.samsung_state.confirm_zero_partitions {
         return;
     }
     let dry_run = app.dry_run;
     let mut window_open = true;
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm erase partitions")
+    egui::Window::new("Confirm overwrite partitions with zeros")
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                "This would erase the selected partitions. There is no undo.",
+                "This would overwrite the selected partitions with zeros. The original content is lost and cannot be recovered. There is no undo.",
             );
             for entry in &selected {
                 ui.label(entry.display());
             }
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                PARTITION_ERASE_UNSUPPORTED,
+                ZERO_OVERWRITE_NOT_AN_ERASE,
+            );
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "There is no backup of the original content: only the PIT was backed up.",
             );
             if dry_run {
                 ui.label("DRY-RUN is on: confirming only validates and plans, nothing is sent.");
             }
             ui.horizontal(|ui| {
                 let label = if dry_run {
-                    "Try erase (dry-run)"
+                    "Overwrite with zeros (dry-run)"
                 } else {
-                    "Try erase"
+                    "Overwrite with zeros"
                 };
                 if ui.button(label).clicked() {
                     confirmed = true;
@@ -926,7 +937,7 @@ fn show_erase_partitions_confirm_window(
             });
         });
     if confirmed || cancelled || !window_open {
-        app.samsung_state.confirm_erase_partitions = false;
+        app.samsung_state.confirm_zero_partitions = false;
     }
     if confirmed {
         // El equipo puede haber cambiado mientras la ventana
@@ -934,10 +945,10 @@ fn show_erase_partitions_confirm_window(
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 app.spawn_job(
-                    "Odin erase partitions",
-                    JobOutput::OdinErasePartitions,
+                    "Odin overwrite partitions with zeros",
+                    JobOutput::OdinZeroPartitions,
                     move |tx| {
-                        odin_erase_partitions_job(&tx, device, selected, dry_run);
+                        odin_zero_partitions_job(&tx, device, selected, dry_run);
                     },
                 );
             }
@@ -951,9 +962,9 @@ fn show_erase_partitions_confirm_window(
 /// manda la lista por centinelas, reinicia a Download,
 /// espera la reaparición (30 s, Stop-aware) y reabre la
 /// sesión para comprobarla. Si el equipo no reaparece o no
-/// contesta LOKE, error claro y SIN borrar nada (la lista
-/// queda visible, pero el borrado reabrirá y fallará igual).
-fn odin_erase_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
+/// contesta LOKE, error claro y SIN escribir nada (la lista
+/// queda visible, pero la limpieza reabrirá y fallará igual).
+fn odin_zero_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
     send_line(
         tx,
         &format!(
@@ -1021,7 +1032,7 @@ fn odin_erase_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
     let Some(device) = OdinSession::wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
         send_line(
             tx,
-            "The device did not come back in Download Mode within 30 s (or the wait was stopped): nothing erased, try again.",
+            "The device did not come back in Download Mode within 30 s (or the wait was stopped): nothing written, try again.",
         );
         return;
     };
@@ -1034,7 +1045,7 @@ fn odin_erase_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
             send_line(
                 tx,
                 &format!(
-                    "Odin protocol v{} ({}) — session reopened after reboot. Select partitions above to erase.",
+                    "Odin protocol v{} ({}) — session reopened after reboot. Select partitions above to overwrite with zeros.",
                     reopened.protocol_version,
                     reopened.transport_description()
                 ),
@@ -1044,18 +1055,18 @@ fn odin_erase_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
         Err(error) => {
             send_line(
                 tx,
-                &format!("The device came back, but Download/Odin could not be reopened: {error}. Nothing erased."),
+                &format!("The device came back, but Download/Odin could not be reopened: {error}. Nothing written."),
             );
         }
     }
 }
 
-/// Trabajo del job de borrado (hilo de trabajo, nunca UI):
-/// reabre la sesión con reintentos y llama a
-/// erase_partitions(), que devuelve el error de "no
-/// soportado" sin enviar nada al equipo. En dry-run se
-/// muestra además el plan validado.
-fn odin_erase_partitions_job(
+/// Trabajo del job de limpieza con ceros (hilo de trabajo,
+/// nunca UI): reabre la sesión con reintentos y llama a
+/// overwrite_partitions_with_zeros_and_reboot(), que flashea
+/// ceros en cada partición elegida y reinicia al sistema.
+/// En dry-run se muestra además el plan validado.
+fn odin_zero_partitions_job(
     tx: &Sender<String>,
     device: UsbDevice,
     selected: Vec<PitEntry>,
@@ -1065,7 +1076,7 @@ fn odin_erase_partitions_job(
     send_line(
         tx,
         &format!(
-            "Odin: erasing partitions {} of {}",
+            "Odin: overwriting partitions {} of {} with zeros (NOT a real erase)",
             names.join(", "),
             device.display()
         ),
@@ -1092,16 +1103,43 @@ fn odin_erase_partitions_job(
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is sent to the device.");
     }
-    match session.erase_partitions(&selected) {
-        Ok(()) => send_line(tx, "Erase OK."),
+    // El helper ya cierra la sesión y reinicia al sistema
+    // tras una escritura real; en dry-run o si la escritura
+    // falla la sesión sigue abierta y se cierra aquí.
+    let mut session_closed = false;
+    match session.overwrite_partitions_with_zeros_and_reboot(&selected) {
+        Ok(outcome) => {
+            if dry_run {
+                send_line(tx, "Dry-run OK (nothing written):");
+                send_block(tx, &session.dry_run_plan());
+            } else {
+                session_closed = true;
+                for (name, size) in &outcome.overwritten {
+                    send_line(tx, &format!("{name}: {size} zero bytes written."));
+                }
+                if outcome.reboot_sent {
+                    send_line(
+                        tx,
+                        "Reboot sent: the phone boots to the system; the wipe only takes effect on a normal boot.",
+                    );
+                } else {
+                    send_line(
+                        tx,
+                        "Could not send the reboot; the write already happened, reboot the phone by hand.",
+                    );
+                }
+            }
+        }
         Err(error) => {
             if dry_run {
                 send_line(tx, "Dry-run (nothing sent):");
                 send_block(tx, &session.dry_run_plan());
             }
-            send_line(tx, &format!("Partition erase not supported: {error}"));
-            send_line(tx, "Nothing was sent to the device.");
+            send_line(tx, &format!("Zero-overwrite failed: {error}"));
+            send_line(tx, "The device was not rebooted.");
         }
     }
-    let _ = session.end_session();
+    if !session_closed {
+        let _ = session.end_session();
+    }
 }

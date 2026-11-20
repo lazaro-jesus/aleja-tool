@@ -33,8 +33,8 @@ pub use self::mtp::{
     MTP_FORMAT_UNDEFINED, MTP_PARENT_ALL, MTP_PARENT_ROOT,
 };
 pub use self::odin::{
-    erasable_partitions, is_userdata_partition, parse_partition_selection, parse_pit,
-    validate_partition_erase_selection, OdinSession, PitData, PitEntry,
-    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, PARTITION_ERASE_UNSUPPORTED,
-    USERDATA_NOT_ERASABLE_HERE,
+    is_userdata_partition, parse_partition_selection, parse_pit,
+    validate_partition_zero_selection, zeroable_partitions, OdinSession, PitData, PitEntry,
+    ZeroOverwriteOutcome, MAX_ZERO_OVERWRITE_BYTES, ODIN_OPEN_MAX_ATTEMPTS,
+    ODIN_REAPPEAR_TIMEOUT, USERDATA_NOT_ZEROABLE_HERE, ZERO_OVERWRITE_NOT_AN_ERASE,
 };

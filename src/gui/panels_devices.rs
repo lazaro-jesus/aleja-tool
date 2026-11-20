@@ -196,6 +196,14 @@ pub(crate) fn refresh_devices(app: &mut GuiApp) {
 /// vigilancia enumera una vez por tick para comparar y
 /// refrescar con la misma lista).
 pub(crate) fn refresh_devices_with(app: &mut GuiApp, devices: Vec<UsbDevice>) {
+    // La selección se sigue primero por el equipo que sigue
+    // en la lista y, si ya no está (reinicio a Download: el
+    // equipo desaparece unos segundos), por la memoria de
+    // selección, que recuerda su identidad hasta 60 s y lo
+    // reselecciona al reaparecer (log 2026-11-20 12:19 UTC:
+    // 11× "No device selected" tras el reinicio). Si el
+    // equipo reaparece, la memoria se refresca con su
+    // identidad actual (p. ej. con serie de nuevo).
     let previous = app
         .selected
         .and_then(|index| app.devices.get(index))
@@ -203,7 +211,13 @@ pub(crate) fn refresh_devices_with(app: &mut GuiApp, devices: Vec<UsbDevice>) {
     app.devices = devices;
     let current: Vec<crate::core::usb_monitor::DeviceIdentity> =
         app.devices.iter().map(|device| device.identity()).collect();
-    app.selected = crate::core::usb_monitor::reselect_index(previous.as_ref(), &current);
+    app.selected = crate::core::usb_monitor::reselect_index(previous.as_ref(), &current)
+        .or_else(|| app.selection_memory.reselect(&current));
+    if let Some(index) = app.selected {
+        if let Some(device) = app.devices.get(index) {
+            app.selection_memory.remember(device.identity());
+        }
+    }
 }
 
 /// Panel de dispositivos: lista en vivo con refresco manual y
@@ -264,6 +278,12 @@ pub fn show_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
             let selected = app.selected == Some(index);
             if ui.selectable_label(selected, row).clicked() {
                 app.selected = Some(index);
+                // El clic es la selección explícita: se
+                // recuerda para sobrevivir al hueco del
+                // reinicio a Download.
+                if let Some(device) = app.devices.get(index) {
+                    app.selection_memory.remember(device.identity());
+                }
             }
         }
     });

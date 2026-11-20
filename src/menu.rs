@@ -921,6 +921,9 @@ fn odin_zero_partitions(dry_run: bool) {
                 for (name, size) in &outcome.overwritten {
                     clog!("{name}: {size} bytes de ceros escritos.");
                 }
+                if outcome.port_reopened {
+                    clog!("Puerto serie reabierto antes de la primera escritura (sesión guardada).");
+                }
                 if outcome.reboot_sent {
                     clog!("Reinicio enviado: el teléfono arranca al sistema; la limpieza solo tiene efecto en el arranque normal.");
                 } else {

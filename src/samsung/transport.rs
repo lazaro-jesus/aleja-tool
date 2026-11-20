@@ -251,6 +251,16 @@ pub(crate) trait OdinTransport: Send {
     fn zlp_after_commands(&self) -> bool;
     /// Activa o desactiva el paquete vacío tras las cajas de comando.
     fn set_zlp_after_commands(&mut self, enabled: bool);
+    /// Reabre el transporte sin tocar la sesión Odin que corre
+    /// encima: cierra el tubo y lo vuelve a abrir por el mismo
+    /// nombre. La sesión vive en el bootloader, así que reabrir
+    /// no requiere un nuevo handshake ODIN→LOKE. Devuelve true
+    /// si el transporte se reabrió de verdad. El default es
+    /// no-op (false): el transporte bulk USB no tiene un handle
+    /// que muera en espera y su sesión no se guarda entre jobs.
+    fn reopen(&mut self) -> Result<bool, ChannelError> {
+        Ok(false)
+    }
     /// Tamaño de paquete del transporte (bulk USB: el del
     /// endpoint; serie: 512, ver SERIAL_MAX_PACKET_SIZE).
     fn max_packet_size(&self) -> usize;
@@ -498,6 +508,25 @@ impl OdinTransport for SerialTransport {
 
     fn set_zlp_after_commands(&mut self, enabled: bool) {
         self.zlp_after_commands = enabled;
+    }
+
+    fn reopen(&mut self) -> Result<bool, ChannelError> {
+        // Reapertura del puerto serie (log 2026-11-20 12:19
+        // UTC, A505G): el handle del COM que la sesión
+        // guardada mantiene se murió mientras esperaba entre
+        // la lectura del PIT y la escritura ("Access is denied.
+        // (os error 5)" en el primer write_all). La sesión
+        // Odin vive en el bootloader; el puerto es solo el
+        // tubo, así que reabrirlo NO requiere un nuevo
+        // handshake ODIN→LOKE ni manda nada al equipo. Mismo
+        // nombre, misma línea (115200 8N1, sin flujo), mismo
+        // timeout por lectura y misma limpieza del búfer de
+        // entrada que open(). Si la reapertura falla, el stream
+        // viejo se queda (la sesión se descarta en el error).
+        let name = self.port_name.clone();
+        let fresh = Self::open(&name)?;
+        self.stream = fresh.stream;
+        Ok(true)
     }
 
     fn max_packet_size(&self) -> usize {
@@ -761,5 +790,41 @@ mod tests {
         // Varios candidatos: nunca se toma el primero a ciegas.
         let candidates = vec![candidate("COM6"), candidate("COM7")];
         assert_eq!(select_unique_samsung_port(&candidates), None);
+    }
+
+    /// Transporte mínimo que no sobrescribe reopen(): el
+    /// default del trait es no-op y devuelve false, como el
+    /// bulk USB (que no tiene handle que reabrir).
+    struct StubTransport;
+
+    impl OdinTransport for StubTransport {
+        fn write(&mut self, _data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
+            Ok(())
+        }
+        fn write_empty(&mut self, _timeout: Duration) -> Result<(), ChannelError> {
+            Ok(())
+        }
+        fn read_packet(&mut self, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+            Ok(Vec::new())
+        }
+        fn read_exact(&mut self, _needed: usize, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+            Ok(Vec::new())
+        }
+        fn zlp_after_commands(&self) -> bool {
+            false
+        }
+        fn set_zlp_after_commands(&mut self, _enabled: bool) {}
+        fn max_packet_size(&self) -> usize {
+            512
+        }
+        fn description(&self) -> String {
+            "stub".to_string()
+        }
+    }
+
+    #[test]
+    fn reopen_default_is_noop() {
+        let mut transport = StubTransport;
+        assert_eq!(transport.reopen().unwrap(), false);
     }
 }

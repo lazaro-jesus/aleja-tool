@@ -55,7 +55,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nusb::hotplug::HotplugEvent;
 use nusb::{DeviceId, DeviceInfo, InterfaceInfo, MaybeFuture};
@@ -416,6 +416,70 @@ pub fn reselect_index(
         return Some(candidates[0]);
     }
     None
+}
+
+/// Tiempo que la memoria de selección recuerda al equipo
+/// elegido tras desaparecer de la lista: el reinicio a
+/// Download tarda segundos y el refresco global pasa cada
+/// 2 s, así que 60 s cubren el hueco con margen sin resucitar
+/// una selección vieja de hace rato.
+pub const SELECTION_MEMORY_TTL: Duration = Duration::from_secs(60);
+
+/// Memoria de la selección para el hueco del reinicio: en el
+/// flujo de lectura del PIT el equipo se reinicia a Download
+/// y DESAPARECE de la lista unos segundos (log 2026-11-20
+/// 12:19 UTC: 11× "No device selected" tras el reinicio).
+/// refresh_devices_with solo podía reseleccionar a partir del
+/// equipo que seguía en la lista, así que al desaparecer se
+/// perdía la selección y nada la recuperaba al reaparecer.
+/// Esta memoria guarda la identidad elegida (serie + VID) con
+/// su instante y sobrevive al hueco: al reaparecer el equipo,
+/// reselect_index lo vuelve a encontrar por las reglas 1–3.
+/// Expira a los 60 s (TTL) para no resucitar una selección
+/// vieja si el usuario desconectó el teléfono.
+#[derive(Clone, Debug)]
+pub struct SelectionMemory {
+    identity: Option<DeviceIdentity>,
+    at: Option<Instant>,
+}
+
+impl SelectionMemory {
+    /// Memoria vacía (sin selección recordada).
+    pub fn new() -> Self {
+        Self {
+            identity: None,
+            at: None,
+        }
+    }
+
+    /// Recuerda la identidad del equipo elegido ahora.
+    pub fn remember(&mut self, identity: DeviceIdentity) {
+        self.identity = Some(identity);
+        self.at = Some(Instant::now());
+    }
+
+    /// La identidad recordada, si sigue vigente (dentro del
+    /// TTL); None si no hay nada recordado o si expiró.
+    pub fn remembered(&self) -> Option<&DeviceIdentity> {
+        let at = self.at?;
+        if at.elapsed() > SELECTION_MEMORY_TTL {
+            return None;
+        }
+        self.identity.as_ref()
+    }
+
+    /// Índice del equipo recordado en la lista actual, por
+    /// las reglas de reselect_index; None si no hay nada
+    /// recordado, si expiró o si no se puede distinguir.
+    pub fn reselect(&self, current: &[DeviceIdentity]) -> Option<usize> {
+        reselect_index(self.remembered(), current)
+    }
+}
+
+impl Default for SelectionMemory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Detecta el modo sin abrir el dispositivo.
@@ -1018,5 +1082,52 @@ mod tests {
         let previous = identity(Some("R28M326Z4AB"), 0x04e8);
         let current = vec![identity(Some("R28M326Z4AB"), 0x2717)];
         assert_eq!(reselect_index(Some(&previous), &current), Some(0));
+    }
+
+    // El hueco del reinicio (log 2026-11-20 12:19 UTC): el
+    // A505G se reinicia a Download y DESAPARECE de la lista
+    // unos segundos; al reaparecer sin serie, la memoria lo
+    // vuelve a encontrar por la regla 3.
+    #[test]
+    fn selection_memory_survives_the_reboot_gap() {
+        let mut memory = SelectionMemory::new();
+        assert!(memory.remembered().is_none());
+        memory.remember(identity(Some("R28M326Z4AB"), 0x04e8));
+        // Mientras el equipo no está en la lista, no hay nada
+        // que reseleccionar, pero la memoria no se pierde.
+        assert_eq!(memory.reselect(&[]), None);
+        assert!(memory.remembered().is_some());
+        // Reaparece en Download, sin serie: el único Samsung
+        // sin serie es él.
+        let current = vec![
+            identity(Some("R58MB4D497M"), 0x04e8),
+            identity(None, 0x04e8),
+        ];
+        assert_eq!(memory.reselect(&current), Some(1));
+    }
+
+    // La memoria expira: pasado el TTL no resucita una
+    // selección vieja si el usuario desconectó el teléfono.
+    #[test]
+    fn selection_memory_expires_after_ttl() {
+        let mut memory = SelectionMemory::new();
+        memory.remember(identity(Some("R28M326Z4AB"), 0x04e8));
+        memory.at = Some(Instant::now() - SELECTION_MEMORY_TTL - Duration::from_secs(1));
+        assert!(memory.remembered().is_none());
+        let current = vec![identity(Some("R28M326Z4AB"), 0x04e8)];
+        assert_eq!(memory.reselect(&current), None);
+    }
+
+    // remember() sustituye a la identidad anterior.
+    #[test]
+    fn selection_memory_remember_replaces() {
+        let mut memory = SelectionMemory::new();
+        memory.remember(identity(Some("R58MB4D497M"), 0x04e8));
+        memory.remember(identity(Some("R28M326Z4AB"), 0x04e8));
+        let current = vec![
+            identity(Some("R58MB4D497M"), 0x04e8),
+            identity(Some("R28M326Z4AB"), 0x04e8),
+        ];
+        assert_eq!(memory.reselect(&current), Some(1));
     }
 }

@@ -1200,6 +1200,12 @@ fn run_zero_overwrite_with_session(
                 for (name, size) in &outcome.overwritten {
                     send_line(tx, &format!("{name}: {size} zero bytes written."));
                 }
+                if outcome.port_reopened {
+                    send_line(
+                        tx,
+                        "Serial port reopened before the first write (kept session).",
+                    );
+                }
                 if outcome.reboot_sent {
                     send_line(
                         tx,

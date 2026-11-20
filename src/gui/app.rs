@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::core::usb_monitor::UsbDevice;
+use crate::core::usb_monitor::{SelectionMemory, UsbDevice};
 use crate::gui::panels_adb::AdbState;
 use crate::gui::panels_devices::DevicesState;
 use crate::gui::panels_edl::EdlState;
@@ -281,6 +281,12 @@ pub struct GuiApp {
     pub devices: Vec<UsbDevice>,
     /// Índice en `devices` del equipo elegido, si hay uno.
     pub selected: Option<usize>,
+    /// Memoria de la selección para el hueco del reinicio
+    /// (ver core::usb_monitor::SelectionMemory): cuando el
+    /// equipo se reinicia a Download desaparece de la lista
+    /// unos segundos y la selección se perdería; esta memoria
+    /// recuerda su identidad y lo reselecciona al reaparecer.
+    pub selection_memory: SelectionMemory,
     /// Estado del panel de dispositivos e información.
     pub devices_state: DevicesState,
     /// Estado de los paneles ADB y Fastboot.
@@ -324,6 +330,7 @@ impl GuiApp {
             sections_open: [true; Section::ALL.len()],
             devices: Vec::new(),
             selected: None,
+            selection_memory: SelectionMemory::new(),
             devices_state: DevicesState::default(),
             adb_state: AdbState::default(),
             samsung_state: SamsungState::default(),

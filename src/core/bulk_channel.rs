@@ -73,6 +73,24 @@ impl ChannelError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, ChannelError::Transfer(TransferError::Cancelled))
     }
+
+    /// True si el sistema operativo denegó el acceso al puerto o al
+    /// dispositivo: en Windows es "Access is denied. (os error 5)",
+    /// que es el fallo que se ve cuando otro programa (SamFw, Odin,
+    /// otra instancia) tiene el COM abierto en exclusiva, o cuando
+    /// el handle del puerto serie murió mientras la sesión Odin
+    /// esperaba (log 2026-11-20 12:19 UTC, A505G). Solo mira el
+    /// texto del error Usb; un fallo de protocolo de LOKE no es
+    /// acceso denegado aunque también corte la escritura.
+    pub fn is_access_denied(&self) -> bool {
+        match self {
+            ChannelError::Usb(message) => {
+                let lower = message.to_lowercase();
+                lower.contains("access is denied") || lower.contains("os error 5")
+            }
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for ChannelError {

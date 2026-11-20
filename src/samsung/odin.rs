@@ -1144,6 +1144,10 @@ pub struct ZeroOverwriteOutcome {
     /// True si se mandó el reinicio al sistema (solo en
     /// escritura real; en dry-run siempre false).
     pub reboot_sent: bool,
+    /// True si el transporte se reabrió antes de la primera
+    /// escritura (serie: el puerto se cierra y se vuelve a
+    /// abrir por el mismo nombre; bulk: siempre false).
+    pub port_reopened: bool,
 }
 
 /// Resultado de erase_userdata_and_reboot(): el tamaño de
@@ -1459,6 +1463,50 @@ impl OdinSession {
         )
     }
 
+    /// Reabre el transporte de la sesión sin tocarla: la sesión
+    /// Odin vive en el bootloader, el puerto es solo el tubo.
+    /// Devuelve true si el transporte se reabrió de verdad
+    /// (serie); false en bulk (no-op). Si la reapertura falla
+    /// con acceso denegado, el error dice claro que el COM está
+    /// ocupado y que hay que cerrar SamFw/Odin/otra herramienta
+    /// que lo tenga abierto, en vez de un genérico "Access is
+    /// denied".
+    pub fn reopen_transport(&mut self) -> Result<bool, ChannelError> {
+        self.transport.reopen().map_err(|error| {
+            if error.is_access_denied() {
+                ChannelError::Usb(format!(
+                    "serial port is busy: the COM port is in use by another program; close SamFw, Odin or any other tool using the port and try again (underlying error: {error})"
+                ))
+            } else {
+                error
+            }
+        })
+    }
+
+    /// set_total_bytes con un solo reintento tras reapertura:
+    /// si la primera escritura falla con acceso denegado (el
+    /// handle del puerto murió en espera, log 2026-11-20 12:19
+    /// UTC), reabre el transporte UNA vez y reintenta esa misma
+    /// escritura una sola vez. set_total_bytes es una caja de
+    /// comando idempotente (solo anuncia el total), así que
+    /// reintentarla es seguro. Cualquier otro error, o un fallo
+    /// del reintento, se propaga sin más intentos; las demás
+    /// escrituras del flasheo no pasan por aquí y no se
+    /// reintentan.
+    fn set_total_bytes_with_reopen_retry(
+        &mut self,
+        total_bytes: u64,
+    ) -> Result<(), ChannelError> {
+        match self.set_total_bytes(total_bytes) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_access_denied() => {
+                self.reopen_transport()?;
+                self.set_total_bytes(total_bytes)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Borra TODOS los datos de usuario (factory reset) con el
     /// comando de sesión 0x64/0x07 (NandErase de samloader-rs:
     /// borrado hardware de la partición userdata por UEFI
@@ -1606,8 +1654,19 @@ impl OdinSession {
                     .map(|(entry, size)| (entry.name.clone(), *size))
                     .collect(),
                 reboot_sent: false,
+                port_reopened: false,
             });
         }
+        // Reapertura proactiva del puerto (log 2026-11-20
+        // 12:19 UTC, A505G): la sesión guardada mantuvo el
+        // COM abierto mientras esperaba entre la lectura del
+        // PIT y la escritura, y el handle se murió en ese
+        // rato ("Access is denied. (os error 5)" en el primer
+        // write_all). La sesión Odin vive en el bootloader;
+        // el puerto es solo el tubo, así que reabrirlo no
+        // requiere un nuevo handshake ODIN→LOKE. En bulk es
+        // no-op (reopen() devuelve false).
+        let port_reopened = self.reopen_transport()?;
         let mut overwritten: Vec<(String, u64)> = Vec::with_capacity(plan.len());
         for (entry, size) in &plan {
             // La imagen entera vive en RAM, como flash() ya
@@ -1626,6 +1685,7 @@ impl OdinSession {
         Ok(ZeroOverwriteOutcome {
             overwritten,
             reboot_sent,
+            port_reopened,
         })
     }
 
@@ -1727,7 +1787,7 @@ impl OdinSession {
             );
             return Ok(());
         }
-        self.set_total_bytes(data.len() as u64)?;
+        self.set_total_bytes_with_reopen_retry(data.len() as u64)?;
         let mut offset = 0;
         loop {
             let end = (offset + ODIN_MAX_SLICE_SIZE).min(data.len());
@@ -1938,7 +1998,7 @@ impl OdinSession {
         }
         // Total DESCOMPRIMIDO, como en el camino crudo (samloader
         // anuncia image.uncompressed_size() también en passthrough).
-        self.set_total_bytes(content_size)?;
+        self.set_total_bytes_with_reopen_retry(content_size)?;
         for (index, slice) in slices.iter().enumerate() {
             let is_last = index + 1 == slices.len();
             self.flash_lz4_slice(entry, slice, is_last)?;
@@ -2228,6 +2288,59 @@ pub(crate) struct FakeOdinTransport {
     /// del slot comprueban que la sesión vieja se cierra
     /// (se suelta el puerto) al reemplazarla o descartarla.
     dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Controles de reapertura para los tests del lote de
+    /// reapertura del puerto (log 2026-11-20 12:19 UTC):
+    /// cuántas veces se reabrió, si la reapertura debe
+    /// fallar, cuántas escrituras iniciales deben fallar con
+    /// acceso denegado y qué escritura exacta (por índice)
+    /// debe fallar. Los tests los mueven con controls().
+    reopen_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
+    fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
+    write_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Controles del transporte falso: se clonan antes de mover
+/// el fake a la sesión y se conservan en el test para
+/// programar fallos y leer el contador de reaperturas.
+#[derive(Clone)]
+pub(crate) struct FakeTransportControls {
+    reopen_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
+    fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
+}
+
+impl FakeTransportControls {
+    /// Cuántas veces se llamó a reopen() desde que se creó el fake.
+    pub(crate) fn reopen_count(&self) -> usize {
+        self.reopen_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Si true, reopen() falla con acceso denegado (como un
+    /// COM ocupado por SamFw/Odin).
+    pub(crate) fn set_fail_reopen(&self, fail: bool) {
+        self.fail_reopen
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Las próximas `count` escrituras fallan con acceso
+    /// denegado, después de quedar registradas en `written`
+    /// (como un write_all real que falla).
+    pub(crate) fn set_fail_writes(&self, count: usize) {
+        *self.fail_writes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = count;
+    }
+
+    /// Falla solo la escritura con este índice (0 = primera
+    /// tras el inicio de sesión); None lo desactiva.
+    pub(crate) fn set_fail_write_index(&self, index: Option<usize>) {
+        *self
+            .fail_write_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = index;
+    }
 }
 
 impl Drop for FakeOdinTransport {
@@ -2245,6 +2358,11 @@ impl FakeOdinTransport {
             exact_replies: exact_replies.into(),
             zlp_after_commands: false,
             dropped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reopen_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_reopen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_writes: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            fail_write_index: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            write_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -2255,11 +2373,48 @@ impl FakeOdinTransport {
     pub(crate) fn dropped_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::Arc::clone(&self.dropped)
     }
+
+    /// Controles de reapertura/fallos para los tests: se
+    /// clonan antes de mover el fake a la sesión.
+    pub(crate) fn controls(&self) -> FakeTransportControls {
+        FakeTransportControls {
+            reopen_count: std::sync::Arc::clone(&self.reopen_count),
+            fail_reopen: std::sync::Arc::clone(&self.fail_reopen),
+            fail_writes: std::sync::Arc::clone(&self.fail_writes),
+            fail_write_index: std::sync::Arc::clone(&self.fail_write_index),
+        }
+    }
 }
 
 impl OdinTransport for FakeOdinTransport {
     fn write(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
+        let index = self
+            .write_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // La escritura queda registrada ANTES de fallar, como
+        // en un write_all real que falla: el búfer muestra
+        // la caja que se intentó mandar.
         self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(data);
+        let mut fail_writes = self
+            .fail_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *fail_writes > 0 {
+            *fail_writes -= 1;
+            return Err(ChannelError::Usb(
+                "Access is denied. (os error 5)".to_string(),
+            ));
+        }
+        if *self
+            .fail_write_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            == Some(index)
+        {
+            return Err(ChannelError::Usb(
+                "Access is denied. (os error 5)".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -2296,6 +2451,24 @@ impl OdinTransport for FakeOdinTransport {
         self.zlp_after_commands = enabled;
     }
 
+    fn reopen(&mut self) -> Result<bool, ChannelError> {
+        self.reopen_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .fail_reopen
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // El error crudo del transporte (como el io error
+            // de serialport al abrir un COM ocupado); es
+            // reopen_transport() quien lo envuelve en el aviso
+            // claro de puerto ocupado.
+            return Err(ChannelError::Usb(
+                "Access is denied. (os error 5)".to_string(),
+            ));
+        }
+        Ok(true)
+    }
+
     fn max_packet_size(&self) -> usize {
         512
     }
@@ -2323,6 +2496,28 @@ impl OdinTransport for FakeOdinTransport {
         let session = OdinSession::begin_with_transport(Box::new(fake))
             .expect("fake session handshake must succeed");
         (session, written, dropped)
+    }
+
+    /// Como session_with_replies, pero devuelve además los
+    /// controles del transporte falso (contador de
+    /// reaperturas y fallos programables) para los tests del
+    /// lote de reapertura del puerto.
+    pub(crate) fn session_with_controls(
+        packet_replies: Vec<Vec<u8>>,
+        exact_replies: Vec<Vec<u8>>,
+    ) -> (
+        OdinSession,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        FakeTransportControls,
+    ) {
+        let fake = FakeOdinTransport::new(packet_replies, exact_replies);
+        let written = fake.written_handle();
+        let dropped = fake.dropped_flag();
+        let controls = fake.controls();
+        let session = OdinSession::begin_with_transport(Box::new(fake))
+            .expect("fake session handshake must succeed");
+        (session, written, dropped, controls)
     }
 }
 
@@ -3080,6 +3275,130 @@ mod tests {
         let bytes = written_bytes(&written);
         assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
         assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+    }
+
+    /// Como fake_session_with_replies, pero devuelve además
+    /// los controles del transporte falso (contador de
+    /// reaperturas y fallos programables).
+    fn fake_session_with_controls(
+        exact_replies: Vec<Vec<u8>>,
+    ) -> (
+        OdinSession,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        super::fake_transport::FakeTransportControls,
+    ) {
+        let mut replies = vec![
+            odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+            odin_response(ODIN_CMD_SESSION, 0),
+        ];
+        replies.extend(exact_replies);
+        let (session, written, _, controls) =
+            super::fake_transport::session_with_controls(vec![b"LOKE".to_vec()], replies);
+        (session, written, controls)
+    }
+
+    #[test]
+    fn zero_overwrite_reopens_port_before_first_write() {
+        // Log 2026-11-20 12:19 UTC: la sesión guardada
+        // mantuvo el COM abierto en espera y el primer
+        // write_all falló con acceso denegado. Ahora el
+        // overwrite reabre el puerto ANTES de la primera
+        // escritura: el contador crece una vez, no hay un
+        // segundo handshake (una sola cabecera "ODIN" y las
+        // mismas 8 cajas + 1 MiB de datos) y el outcome lo
+        // refleja.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let mut replies = one_partition_flash_replies();
+        replies.push(odin_response(ODIN_CMD_CLOSE, 0));
+        let (mut session, written, controls) = fake_session_with_controls(replies);
+        let outcome = session
+            .overwrite_partitions_with_zeros_and_reboot(&[frp])
+            .unwrap();
+        assert!(outcome.port_reopened);
+        assert_eq!(controls.reopen_count(), 1);
+        assert!(outcome.reboot_sent);
+        let bytes = written_bytes(&written);
+        assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+    }
+
+    #[test]
+    fn zero_overwrite_retries_first_write_once_after_access_denied() {
+        // El primer write tras la reapertura proactiva falla
+        // con acceso denegado (el fallo del log 12:19): se
+        // reabre UNA vez y se reintenta la misma caja
+        // (set_total_bytes, idempotente). La segunda
+        // escritura va bien: el overwrite completa, el
+        // contador de reaperturas es 2 (proactiva + reintento)
+        // y la caja fallida queda registrada dos veces en el
+        // búfer (el intento y el reintento).
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let mut replies = one_partition_flash_replies();
+        replies.push(odin_response(ODIN_CMD_CLOSE, 0));
+        let (mut session, written, controls) = fake_session_with_controls(replies);
+        controls.set_fail_writes(1);
+        let outcome = session
+            .overwrite_partitions_with_zeros_and_reboot(&[frp])
+            .unwrap();
+        assert!(outcome.port_reopened);
+        assert_eq!(controls.reopen_count(), 2);
+        assert!(outcome.reboot_sent);
+        let bytes = written_bytes(&written);
+        // "ODIN" + inicio (2) + set_total fallido + set_total
+        // reintentado + resto del flasheo: 9 cajas + 1 MiB.
+        assert_eq!(bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 1_048_576);
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+        assert_eq!(written_box(&bytes, 3), (0x64, 0x02));
+        assert_eq!(written_box(&bytes, 4), (0x66, 0x00));
+    }
+
+    #[test]
+    fn zero_overwrite_reopen_failure_is_clear_and_writes_nothing() {
+        // Si la reapertura proactiva falla (COM ocupado por
+        // SamFw/Odin), el error lo dice claro y no se escribe
+        // nada: solo quedan las cajas del inicio de sesión.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let (mut session, written, controls) = fake_session_with_controls(vec![]);
+        controls.set_fail_reopen(true);
+        let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
+        assert!(result.is_err());
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("busy"), "unexpected error: {message}");
+        assert!(message.contains("SamFw"), "unexpected error: {message}");
+        assert_eq!(controls.reopen_count(), 1);
+        let bytes = written_bytes(&written);
+        assert_eq!(bytes.len(), 4 + 2 * ODIN_REQUEST_SIZE);
+    }
+
+    #[test]
+    fn zero_overwrite_later_write_failure_is_not_retried() {
+        // El reintento cubre SOLO la primera escritura
+        // (set_total_bytes). Si falla una escritura posterior
+        // (aquí la 0x66/0x00), el error se propaga sin reabrir
+        // de nuevo: solo la reapertura proactiva queda contada.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let frp = parsed.find_entry("frp").unwrap().clone();
+        let mut replies = one_partition_flash_replies();
+        replies.push(odin_response(ODIN_CMD_CLOSE, 0));
+        let (mut session, written, controls) = fake_session_with_controls(replies);
+        // Escrituras del transporte: 0 "ODIN", 1 y 2 inicio
+        // de sesión, 3 set_total_bytes, 4 la 0x66/0x00.
+        controls.set_fail_write_index(Some(4));
+        let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
+        assert!(result.is_err());
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("Access is denied"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(controls.reopen_count(), 1);
+        let bytes = written_bytes(&written);
+        // "ODIN" + inicio (2) + set_total + 0x66/0x00 fallida.
+        assert_eq!(bytes.len(), 4 + 4 * ODIN_REQUEST_SIZE);
+        assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
     }
 
     #[test]

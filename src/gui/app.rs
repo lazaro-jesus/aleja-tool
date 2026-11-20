@@ -7,7 +7,10 @@
 //   panels_devices: DevicesState, show_devices, show_info
 //   panels_adb:     AdbState, show_adb_reboot, show_fastboot_reboot,
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
-//                   show_odin_lz4, show_odin_erase_userdata
+//                   show_odin_lz4, show_odin_erase_userdata,
+//                   show_odin_erase_partitions
+//                   (note_pit_partition_line: centinelas del job
+//                   de particiones PIT -> estado del panel).
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
 //                   (open_firehose compartido).
 //   panels_edl_firehose: show_edl_read, show_edl_program,
@@ -68,6 +71,7 @@ pub enum Panel {
     OdinPit,
     OdinLz4,
     OdinErase,
+    OdinErasePartitions,
     EdlSahara,
     EdlGpt,
     EdlRead,
@@ -93,7 +97,7 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 29] = [
+    pub const ALL: [Panel; 30] = [
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
@@ -103,6 +107,7 @@ impl Panel {
         Panel::OdinPit,
         Panel::OdinLz4,
         Panel::OdinErase,
+        Panel::OdinErasePartitions,
         Panel::EdlSahara,
         Panel::EdlGpt,
         Panel::EdlRead,
@@ -138,6 +143,7 @@ impl Panel {
             | Panel::OdinPit
             | Panel::OdinLz4
             | Panel::OdinErase
+            | Panel::OdinErasePartitions
             | Panel::FrpAt
             | Panel::Frp14 => Section::Samsung,
             Panel::EdlSahara
@@ -167,6 +173,7 @@ impl Panel {
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
             Panel::OdinErase => "Download/Odin: borrar datos de usuario",
+            Panel::OdinErasePartitions => "Download/Odin: borrar particiones",
             Panel::EdlSahara => "EDL: handshake Sahara",
             Panel::EdlGpt => "EDL: leer GPT",
             Panel::EdlRead => "EDL: leer partición",
@@ -224,6 +231,7 @@ pub enum JobOutput {
     OdinPit,
     OdinLz4,
     OdinErase,
+    OdinErasePartitions,
     EdlSahara,
     EdlGpt,
     EdlRead,
@@ -382,6 +390,7 @@ impl GuiApp {
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinLz4 => &mut self.samsung_state.lz4_output,
             JobOutput::OdinErase => &mut self.samsung_state.erase_output,
+            JobOutput::OdinErasePartitions => &mut self.samsung_state.partitions_output,
             JobOutput::EdlSahara => &mut self.edl_state.hello_output,
             JobOutput::EdlGpt => &mut self.edl_state.gpt_output,
             JobOutput::EdlRead => &mut self.edl_state.read_output,
@@ -415,6 +424,9 @@ impl GuiApp {
         if let Some(target) = target {
             if target == JobOutput::FrpAt {
                 panels_frp::note_frp_at_line(&mut self.frp_state, &line);
+            }
+            if target == JobOutput::OdinErasePartitions {
+                panels_samsung::note_pit_partition_line(&mut self.samsung_state, &line);
             }
             push_panel_line(self.output_for_mut(target), line);
         }
@@ -469,6 +481,9 @@ impl GuiApp {
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
             Panel::OdinErase => panels_samsung::show_odin_erase_userdata(self, ui),
+            Panel::OdinErasePartitions => {
+                panels_samsung::show_odin_erase_partitions(self, ui)
+            }
             Panel::EdlSahara => panels_edl::show_edl_sahara(self, ui),
             Panel::EdlGpt => panels_edl::show_edl_gpt(self, ui),
             Panel::EdlRead => panels_edl_firehose::show_edl_read(self, ui),
@@ -752,7 +767,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 29);
+        assert_eq!(Panel::ALL.len(), 30);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -765,11 +780,11 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 4, ADB/Fastboot 2, Samsung 6, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3 = 29.
+        // General 4, ADB/Fastboot 2, Samsung 7, Qualcomm 5,
+        // Spreadtrum 5, MTK 4, Xiaomi 3 = 30.
         assert_eq!(panels_in(Section::General).len(), 4);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
-        assert_eq!(panels_in(Section::Samsung).len(), 6);
+        assert_eq!(panels_in(Section::Samsung).len(), 7);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
         assert_eq!(panels_in(Section::Mtk).len(), 4);
@@ -819,6 +834,7 @@ mod tests {
         assert!(samsung.contains(&Panel::OdinPit));
         assert!(samsung.contains(&Panel::OdinLz4));
         assert!(samsung.contains(&Panel::OdinErase));
+        assert!(samsung.contains(&Panel::OdinErasePartitions));
         assert!(samsung.contains(&Panel::FrpAt));
         assert!(samsung.contains(&Panel::Frp14));
     }

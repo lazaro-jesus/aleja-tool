@@ -19,7 +19,7 @@
 //                   (la GUI añade Tested Devices)
 //   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info
 //   Samsung:        MTP, respaldo Odin PIT, Odin LZ4, Odin erase userdata,
-//                   FRP, FRP 14/15
+//                   Odin leer PIT y borrar particiones, FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar
 //   MTK:            BROM, BROM por serie, DA + flash info
@@ -107,6 +107,7 @@ impl Section {
                 "Download/Odin: respaldar archivo PIT",
                 "Download/Odin: flashear .lz4",
                 "Download/Odin: borrar datos de usuario",
+                "Download/Odin: leer PIT y borrar particiones",
                 "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
             ],
@@ -147,14 +148,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_21() {
+    fn console_action_count_is_22() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB/Fastboot + 6 Samsung + 1 EDL +
-        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 21.
-        assert_eq!(total, 21);
+        // 3 general + 2 ADB/Fastboot + 7 Samsung + 1 EDL +
+        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 22.
+        assert_eq!(total, 22);
     }
 
     #[test]
@@ -196,13 +197,16 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 7);
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
         assert!(items.iter().any(|item| item.contains("PIT")));
         assert!(items.iter().any(|item| item.contains(".lz4")));
         assert!(items
             .iter()
             .any(|item| item.contains("borrar datos de usuario")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("leer PIT y borrar particiones")));
         assert!(items.iter().any(|item| item.contains("FRP")));
         assert!(items
             .iter()

@@ -32,4 +32,9 @@ pub use self::mtp::{
     MtpDeviceInfo, MtpObject, MtpObjectInfo, MtpSession, MtpStorage, MTP_FORMAT_ASSOCIATION,
     MTP_FORMAT_UNDEFINED, MTP_PARENT_ALL, MTP_PARENT_ROOT,
 };
-pub use self::odin::{parse_pit, OdinSession, PitData, PitEntry};
+pub use self::odin::{
+    erasable_partitions, is_userdata_partition, parse_partition_selection, parse_pit,
+    validate_partition_erase_selection, OdinSession, PitData, PitEntry,
+    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, PARTITION_ERASE_UNSUPPORTED,
+    USERDATA_NOT_ERASABLE_HERE,
+};

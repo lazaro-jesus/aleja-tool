@@ -15,7 +15,10 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::samsung::{MtpSession, OdinSession, MTP_PARENT_ROOT};
+use crate::samsung::{
+    is_userdata_partition, MtpSession, OdinSession, PitEntry, MTP_PARENT_ROOT,
+    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, PARTITION_ERASE_UNSUPPORTED,
+};
 
 use crate::gui::app::{GuiApp, JobOutput};
 
@@ -32,6 +35,19 @@ pub struct SamsungState {
     pub lz4_output: Vec<String>,
     /// Salida propia del último borrado de userdata.
     pub erase_output: Vec<String>,
+    /// Salida propia del último flujo de borrado por partición.
+    pub partitions_output: Vec<String>,
+    /// Particiones del PIT leído por el job de borrado por
+    /// partición (en orden del PIT; las rellena el job con
+    /// líneas centinela, ver note_pit_partition_line).
+    pub pit_partitions: Vec<PitEntry>,
+    /// Checkbox por partición de `pit_partitions` (mismo
+    /// índice): true si está seleccionada para borrar.
+    /// userdata nunca se marca: su checkbox va deshabilitado.
+    pub pit_selected: Vec<bool>,
+    /// True mientras la ventana de confirmación del borrado
+    /// por partición está abierta.
+    pub confirm_erase_partitions: bool,
     /// Nombre de la partición a flashear (nombre del PIT).
     pub lz4_partition: String,
     /// Ruta del fichero .lz4.
@@ -693,6 +709,399 @@ fn odin_flash_lz4_job(
             }
         }
         Err(error) => send_line(tx, &format!("Flash failed: {error}")),
+    }
+    let _ = session.end_session();
+}
+
+/// Centinelas del job de borrado por partición (ver
+/// show_odin_erase_partitions): el job no puede devolver el
+/// PIT al hilo de UI por el canal de texto, así que manda una
+/// línea centinela por partición y GuiApp las registra al
+/// vaciar el canal (note_pit_partition_line, llamada desde
+/// app.rs::log_job_line), igual que las de FRP por AT
+/// (panels_frp::note_frp_at_line). Formato por partición:
+///   [pit-partition]\t<nombre>\t<binary_type>\t<device_type>
+///     \t<partition_id>\t<block_size>\t<block_count>
+/// La línea "[pit-partitions-begin]" vacía la lista antes de
+/// rellenarla (un reintento no duplica entradas).
+pub(crate) fn note_pit_partition_line(state: &mut SamsungState, line: &str) {
+    if line == "[pit-partitions-begin]" {
+        state.pit_partitions.clear();
+        state.pit_selected.clear();
+        return;
+    }
+    let Some(rest) = line.strip_prefix("[pit-partition]\t") else {
+        return;
+    };
+    let fields: Vec<&str> = rest.split('\t').collect();
+    if fields.len() != 6 {
+        return;
+    }
+    let parsed: Option<(u32, u32, u32, u32, u32)> = (|| {
+        Some((
+            fields[1].parse().ok()?,
+            fields[2].parse().ok()?,
+            fields[3].parse().ok()?,
+            fields[4].parse().ok()?,
+            fields[5].parse().ok()?,
+        ))
+    })();
+    let Some((binary_type, device_type, partition_id, block_size, block_count)) = parsed else {
+        return;
+    };
+    state.pit_partitions.push(PitEntry {
+        binary_type,
+        device_type,
+        partition_id,
+        attributes: 0,
+        update_attributes: 0,
+        block_size,
+        block_count,
+        name: fields[0].to_string(),
+        flash_filename: String::new(),
+        fota_filename: String::new(),
+    });
+    state.pit_selected.push(false);
+}
+
+/// Download/Odin: leer el PIT y borrar particiones, como
+/// menu.rs::odin_erase_partitions. Flujo en DOS jobs (la
+/// sesión Odin vive solo dentro de cada job):
+///   1. "Read PIT, reboot to Download and list partitions":
+///      lee el PIT (con reintentos del handshake), lo
+///      respalda, reinicia al MISMO modo Download, espera a
+///      que el equipo reaparezca (30 s, con soporte del
+///      botón Stop) y reabre la sesión para comprobarlo. La
+///      lista de particiones llega al panel por centinelas.
+///   2. "Erase selected partitions": reabre la sesión y
+///      llama a erase_partitions(), que HOY devuelve el error
+///      de "no soportado" (ver PARTITION_ERASE_UNSUPPORTED)
+///      sin enviar nada al equipo. userdata sale en la lista
+///      con el checkbox deshabilitado: solo se borra con su
+///      botón propio (NandErase 0x64/0x07). Con dry-run se
+///      valida y se muestra el plan, sin enviar nada.
+///
+/// El reinicio a Download de la fase 1 corre también con
+/// dry-run: es el paso del flujo en sí (como el panel de
+/// respaldo del PIT, que también devuelve el equipo a
+/// Download), no una escritura en flash; lo que el dry-run
+/// protege es el borrado, que nunca envía nada de todos modos.
+pub fn show_odin_erase_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Download / Odin: erase partitions");
+    ui.label(selected_device_line(app));
+    ui.colored_label(
+        egui::Color32::LIGHT_RED,
+        "WARNING: erasing a partition is destructive and irreversible. There is no undo.",
+    );
+    ui.colored_label(
+        egui::Color32::LIGHT_RED,
+        "Partition erase is NOT supported by the verified Odin protocol: no verified Odin command erases an arbitrary partition. The only real erase is NandErase 0x64/0x07, for userdata only. Trying to erase here reports that error and sends nothing to the device.",
+    );
+    ui.label("userdata is listed but cannot be selected here: erase it only with its own button (\"Download/Odin: erase userdata\").");
+    if app.dry_run {
+        ui.colored_label(
+            egui::Color32::LIGHT_GREEN,
+            "DRY-RUN enabled: the erase is only validated and planned, nothing is sent.",
+        );
+    }
+    let busy = app.is_busy();
+    if ui
+        .add_enabled(
+            !busy,
+            egui::Button::new("Read PIT, reboot to Download and list partitions"),
+        )
+        .clicked()
+    {
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => {
+                app.spawn_job(
+                    "Odin PIT partitions",
+                    JobOutput::OdinErasePartitions,
+                    move |tx| {
+                        odin_erase_partitions_read_job(&tx, device);
+                    },
+                );
+            }
+            Err(message) => app.log_line(message),
+        }
+    }
+    // Lista de particiones con checkboxes (userdata
+    // deshabilitada). Vacía hasta que el job de lectura
+    // mande sus centinelas.
+    if !app.samsung_state.pit_partitions.is_empty() {
+        ui.separator();
+        ui.label(format!(
+            "Partitions from the PIT read ({}):",
+            app.samsung_state.pit_partitions.len()
+        ));
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for index in 0..app.samsung_state.pit_partitions.len() {
+                    let entry = &app.samsung_state.pit_partitions[index];
+                    let label = entry.display();
+                    if is_userdata_partition(entry) {
+                        // userdata no se puede marcar: su
+                        // checkbox iría deshabilitado y sin
+                        // estado; se muestra como texto fijo.
+                        ui.label(format!(
+                            "[ ] {label} — userdata: use its own erase button"
+                        ));
+                    } else {
+                        ui.checkbox(&mut app.samsung_state.pit_selected[index], label);
+                    }
+                }
+            });
+    }
+    let selected: Vec<PitEntry> = app
+        .samsung_state
+        .pit_partitions
+        .iter()
+        .zip(app.samsung_state.pit_selected.iter())
+        .filter(|(_, selected)| **selected)
+        .map(|(entry, _)| entry.clone())
+        .filter(|entry| !is_userdata_partition(entry))
+        .collect();
+    if ui
+        .add_enabled(!busy && !selected.is_empty(), egui::Button::new("Erase selected partitions"))
+        .clicked()
+    {
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(_) => app.samsung_state.confirm_erase_partitions = true,
+            Err(message) => app.log_line(message),
+        }
+    }
+    show_erase_partitions_confirm_window(app, ui, selected);
+    show_output(ui, &app.samsung_state.partitions_output, app.is_busy());
+}
+
+/// Ventana de confirmación del borrado por partición: lista
+/// las particiones elegidas y avisa de que el borrado no está
+/// soportado por el protocolo verificado. La decisión se
+/// recoge en variables locales y el job se lanza fuera de la
+/// ventana, para no prestar `app` dentro de su propio cierre.
+fn show_erase_partitions_confirm_window(
+    app: &mut GuiApp,
+    ui: &mut egui::Ui,
+    selected: Vec<PitEntry>,
+) {
+    if !app.samsung_state.confirm_erase_partitions {
+        return;
+    }
+    let dry_run = app.dry_run;
+    let mut window_open = true;
+    let mut confirmed = false;
+    let mut cancelled = false;
+    egui::Window::new("Confirm erase partitions")
+        .open(&mut window_open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "This would erase the selected partitions. There is no undo.",
+            );
+            for entry in &selected {
+                ui.label(entry.display());
+            }
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                PARTITION_ERASE_UNSUPPORTED,
+            );
+            if dry_run {
+                ui.label("DRY-RUN is on: confirming only validates and plans, nothing is sent.");
+            }
+            ui.horizontal(|ui| {
+                let label = if dry_run {
+                    "Try erase (dry-run)"
+                } else {
+                    "Try erase"
+                };
+                if ui.button(label).clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if confirmed || cancelled || !window_open {
+        app.samsung_state.confirm_erase_partitions = false;
+    }
+    if confirmed {
+        // El equipo puede haber cambiado mientras la ventana
+        // estaba abierta: se vuelve a resolver la selección.
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => {
+                app.spawn_job(
+                    "Odin erase partitions",
+                    JobOutput::OdinErasePartitions,
+                    move |tx| {
+                        odin_erase_partitions_job(&tx, device, selected, dry_run);
+                    },
+                );
+            }
+            Err(message) => app.log_line(message),
+        }
+    }
+}
+
+/// Trabajo del job de lectura (hilo de trabajo, nunca UI):
+/// abre la sesión con reintentos, lee el PIT y lo respalda,
+/// manda la lista por centinelas, reinicia a Download,
+/// espera la reaparición (30 s, Stop-aware) y reabre la
+/// sesión para comprobarla. Si el equipo no reaparece o no
+/// contesta LOKE, error claro y SIN borrar nada (la lista
+/// queda visible, pero el borrado reabrirá y fallará igual).
+fn odin_erase_partitions_read_job(tx: &Sender<String>, device: UsbDevice) {
+    send_line(
+        tx,
+        &format!(
+            "Odin: reading PIT of {} to list partitions",
+            device.display()
+        ),
+    );
+    let mut session = match OdinSession::begin_by_id_with_retries(
+        device.id,
+        ODIN_OPEN_MAX_ATTEMPTS,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("Could not open Download/Odin: {error}"));
+            return;
+        }
+    };
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
+    let pit = match session.dump_pit() {
+        Ok(pit) => pit,
+        Err(error) => {
+            send_line(tx, &format!("Could not read PIT: {error}"));
+            let _ = session.end_session();
+            return;
+        }
+    };
+    match crate::samsung::odin::save_pit_backup(&pit) {
+        Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
+        Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
+    }
+    send_line(tx, "[pit-partitions-begin]");
+    send_block(tx, &pit.display());
+    for entry in &pit.entries {
+        send_line(
+            tx,
+            &format!(
+                "[pit-partition]\t{}\t{}\t{}\t{}\t{}\t{}",
+                entry.name,
+                entry.binary_type,
+                entry.device_type,
+                entry.partition_id,
+                entry.block_size,
+                entry.block_count
+            ),
+        );
+    }
+    send_line(
+        tx,
+        &format!("[pit-partitions-end] {} partitions", pit.entries.len()),
+    );
+    match session.finish_to_download() {
+        Ok(()) => send_line(tx, "Device rebooted to Download Mode; waiting for it to come back..."),
+        Err(error) => send_line(
+            tx,
+            &format!("Could not return the device to Download Mode ({error}); waiting for it to come back anyway..."),
+        ),
+    }
+    let Some(device) = OdinSession::wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
+        send_line(
+            tx,
+            "The device did not come back in Download Mode within 30 s (or the wait was stopped): nothing erased, try again.",
+        );
+        return;
+    };
+    send_line(
+        tx,
+        &format!("Device is back in Download Mode: {}", device.display()),
+    );
+    match OdinSession::begin_by_id_with_retries(device.id, ODIN_OPEN_MAX_ATTEMPTS) {
+        Ok(mut reopened) => {
+            send_line(
+                tx,
+                &format!(
+                    "Odin protocol v{} ({}) — session reopened after reboot. Select partitions above to erase.",
+                    reopened.protocol_version,
+                    reopened.transport_description()
+                ),
+            );
+            let _ = reopened.end_session();
+        }
+        Err(error) => {
+            send_line(
+                tx,
+                &format!("The device came back, but Download/Odin could not be reopened: {error}. Nothing erased."),
+            );
+        }
+    }
+}
+
+/// Trabajo del job de borrado (hilo de trabajo, nunca UI):
+/// reabre la sesión con reintentos y llama a
+/// erase_partitions(), que devuelve el error de "no
+/// soportado" sin enviar nada al equipo. En dry-run se
+/// muestra además el plan validado.
+fn odin_erase_partitions_job(
+    tx: &Sender<String>,
+    device: UsbDevice,
+    selected: Vec<PitEntry>,
+    dry_run: bool,
+) {
+    let names: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
+    send_line(
+        tx,
+        &format!(
+            "Odin: erasing partitions {} of {}",
+            names.join(", "),
+            device.display()
+        ),
+    );
+    let mut session = match OdinSession::begin_by_id_with_retries(
+        device.id,
+        ODIN_OPEN_MAX_ATTEMPTS,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("Could not open Download/Odin: {error}"));
+            return;
+        }
+    };
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
+    session.set_dry_run(dry_run);
+    if dry_run {
+        send_line(tx, "DRY-RUN enabled: nothing is sent to the device.");
+    }
+    match session.erase_partitions(&selected) {
+        Ok(()) => send_line(tx, "Erase OK."),
+        Err(error) => {
+            if dry_run {
+                send_line(tx, "Dry-run (nothing sent):");
+                send_block(tx, &session.dry_run_plan());
+            }
+            send_line(tx, &format!("Partition erase not supported: {error}"));
+            send_line(tx, "Nothing was sent to the device.");
+        }
     }
     let _ = session.end_session();
 }

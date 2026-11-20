@@ -36,7 +36,11 @@ use crate::mtk::BromSession;
 use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
-use crate::samsung::{MtpSession, OdinSession, MTP_PARENT_ROOT};
+use crate::samsung::{
+    erasable_partitions, is_userdata_partition, parse_partition_selection, MtpSession,
+    OdinSession, PARTITION_ERASE_UNSUPPORTED, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    MTP_PARENT_ROOT,
+};
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
     anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb, enter_edl_via_fastboot,
@@ -176,8 +180,9 @@ fn run_section_action(
         (Section::Samsung, 1) => odin_backup_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
         (Section::Samsung, 3) => odin_erase_userdata(dry_run),
-        (Section::Samsung, 4) => crate::probe_samsung_frp(),
-        (Section::Samsung, 5) => frp14_guide(frp14_attempts),
+        (Section::Samsung, 4) => odin_erase_partitions(dry_run),
+        (Section::Samsung, 5) => crate::probe_samsung_frp(),
+        (Section::Samsung, 6) => frp14_guide(frp14_attempts),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -769,6 +774,148 @@ fn odin_erase_userdata(dry_run: bool) {
     if !session_closed {
         let _ = session.end_session();
     }
+}
+
+/// 7d. Download/Odin: leer el PIT y borrar particiones.
+///
+/// Flujo completo, en este orden:
+///   1. Lee el PIT del equipo en Download (con reintentos del
+///      handshake: el LOKE serie es inestable en el A505G) y
+///      lo respalda.
+///   2. Reinicia al MISMO modo Download (0x67/0x02), espera
+///      a que el equipo reaparezca en Download (30 s) y
+///      reabre la sesión Odin (también con reintentos). Si
+///      no reaparece o no contesta LOKE, error claro y SIN
+///      borrar nada.
+///   3. Lista las particiones del PIT leído y deja elegir
+///      por números separados por comas. userdata aparece
+///      marcada como no seleccionable: solo se borra con su
+///      botón propio (NandErase 0x64/0x07).
+///   4. Tras confirmar, intenta el borrado... que HOY
+///      devuelve el error PARTITION_ERASE_UNSUPPORTED: no
+///      existe ningún comando Odin verificado para borrar
+///      una partición arbitraria (ver samsung/odin.rs). En
+///      dry-run valida y muestra el plan, sin enviar nada.
+///      Nunca se flashean ceros ni se inventa un subcomando.
+fn odin_erase_partitions(dry_run: bool) {
+    let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
+        return;
+    };
+    let mut session = match OdinSession::begin_by_id_with_retries(
+        device.id,
+        ODIN_OPEN_MAX_ATTEMPTS,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir Download/Odin: {error}");
+            return;
+        }
+    };
+    clog!(
+        "Odin protocol v{} ({})",
+        session.protocol_version,
+        session.transport_description()
+    );
+    let pit = match session.dump_pit() {
+        Ok(pit) => pit,
+        Err(error) => {
+            clog!("No se pudo leer el PIT: {error}");
+            let _ = session.end_session();
+            return;
+        }
+    };
+    clog!("{}", pit.display());
+    match crate::samsung::odin::save_pit_backup(&pit) {
+        Ok(path) => clog!("PIT backup saved: {}", path.display()),
+        Err(error) => clog!("PIT read, but backup failed: {error}"),
+    }
+    // Reinicio al mismo modo Download y reapertura: la sesión
+    // vieja se cierra (finish_to_download) y el equipo
+    // re-enumera con otro DeviceId.
+    match session.finish_to_download() {
+        Ok(()) => clog!("Equipo reiniciado a Download Mode; esperando a que reaparezca..."),
+        Err(error) => clog!(
+            "No se pudo devolver el equipo a Download Mode ({error}); esperando igualmente a que reaparezca..."
+        ),
+    }
+    let Some(device) = OdinSession::wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
+        clog!("El equipo no reapareció en Download Mode en 30 s (o se canceló la espera): sin borrar nada, vuelve a intentarlo.");
+        return;
+    };
+    clog!("Equipo de vuelta en Download Mode: {}", device.display());
+    let mut session = match OdinSession::begin_by_id_with_retries(
+        device.id,
+        ODIN_OPEN_MAX_ATTEMPTS,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("El equipo reapareció, pero no se pudo reabrir Download/Odin: {error}. Sin borrar nada.");
+            return;
+        }
+    };
+    clog!(
+        "Odin protocol v{} ({})",
+        session.protocol_version,
+        session.transport_description()
+    );
+    session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se envía nada al equipo.");
+    }
+    // Lista numerada del PIT leído: userdata marcada como no
+    // seleccionable (su borrado es el NandErase de su botón
+    // propio). La selección se valida contra este PIT.
+    clog!(
+        "Particiones del PIT ({}; {} seleccionables, userdata excluida):",
+        pit.entries.len(),
+        erasable_partitions(&pit).len()
+    );
+    for (index, entry) in pit.entries.iter().enumerate() {
+        if is_userdata_partition(entry) {
+            clog!(
+                "  {}. {} — NO SELECCIONABLE: userdata solo se borra con su botón propio (\"Download/Odin: borrar datos de usuario\").",
+                index + 1,
+                entry.display()
+            );
+        } else {
+            clog!("  {}. {}", index + 1, entry.display());
+        }
+    }
+    let input = ask("Números de partición a borrar, separados por comas (vacío para cancelar): ");
+    if input.is_empty() {
+        clog!("Cancelado.");
+        let _ = session.end_session();
+        return;
+    }
+    let selected = match parse_partition_selection(&input, &pit) {
+        Ok(selected) => selected,
+        Err(error) => {
+            clog!("Selección no válida: {error}");
+            let _ = session.end_session();
+            return;
+        }
+    };
+    let names: Vec<&str> = selected.iter().map(|entry| entry.name.as_str()).collect();
+    clog!("Particiones elegidas: {}", names.join(", "));
+    clog!("ATENCIÓN: el borrado de particiones es DESTRUCTIVO e irreversible.");
+    clog!("{PARTITION_ERASE_UNSUPPORTED}");
+    if !crate::ask_yes_no("¿Intentar el borrado de las particiones elegidas?") {
+        clog!("Cancelado.");
+        let _ = session.end_session();
+        return;
+    }
+    match session.erase_partitions(&selected) {
+        Ok(()) => clog!("Borrado OK."),
+        Err(error) => {
+            if dry_run {
+                clog!("Dry-run (nada enviado):");
+                clog!("{}", session.dry_run_plan());
+            }
+            clog!("Borrado por partición no soportado: {error}");
+            clog!("No se envió nada al equipo.");
+        }
+    }
+    let _ = session.end_session();
 }
 
 /// 13. FRP Samsung TalkBack/Chrome (Android 14/15): imprime la

@@ -19,7 +19,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nusb::DeviceInfo;
 
@@ -49,6 +49,42 @@ const ODIN_ERASE_TIMEOUT: Duration = Duration::from_secs(60);
 const ODIN_SESSION_ERASE_USERDATA: u32 = 0x07;
 /// Pausa tras iniciar la sesión Odin, antes de configurarla (samloader).
 const ODIN_SESSION_SETUP_DELAY: Duration = Duration::from_secs(3);
+/// Nº de intentos de apertura/handshake Odin antes de rendirse.
+/// El handshake serie es INESTABLE en hardware real (logs del
+/// A505G, 2026-11-20 03:37 y 04:18 UTC: "Odin handshake
+/// mismatch: expected LOKE, got ''" en el primer intento de
+/// PIT y en los 3 intentos de otra sesión, y el segundo
+/// intento sí abrió la sesión): un solo intento rinde el flujo
+/// por un fallo transitorio. 3 intentos con pausa corta.
+pub const ODIN_OPEN_MAX_ATTEMPTS: u32 = 3;
+/// Pausa entre intentos de apertura/handshake Odin.
+pub const ODIN_OPEN_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Tiempo máximo de espera a que el equipo reaparezca en
+/// Download Mode tras reiniciar a Download (0x67/0x02): el
+/// equipo desaparece y re-enumera con otro DeviceId.
+pub const ODIN_REAPPEAR_TIMEOUT: Duration = Duration::from_secs(30);
+/// Intervalo de sondeo de la reaparición en Download Mode.
+const ODIN_REAPPEAR_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Error exacto del borrado por partición: NO existe ningún
+/// comando Odin verificado para borrar una partición
+/// arbitraria (por id, nombre o rango). Verificado contra
+/// libmjolnir, brokkr-flash, odin4 y samloader-rs: el único
+/// borrado real del protocolo es el NandErase 0x64/0x07, SOLO
+/// userdata, sin parámetros. No hay borrado por partición, no
+/// hay borrado por rango y ninguna referencia borra flasheando
+/// ceros: nunca se inventa un subcomando ni se flashean ceros
+/// presentándolos como borrado. El flujo de este lote lee el
+/// PIT, reinicia a Download y lista para seleccionar, y el
+/// borrado en sí devuelve este error sin enviar nada.
+pub const PARTITION_ERASE_UNSUPPORTED: &str = "Partition erase is not supported by the verified Odin protocol: no verified Odin command erases an arbitrary partition (by id, name or range). The only real erase in the protocol is NandErase 0x64/0x07, for userdata only. Nothing was sent to the device.";
+/// Error cuando la selección incluye userdata: userdata NO se
+/// borra por este camino. Decisión documentada (opción (b)):
+/// userdata se muestra deshabilitada / no seleccionable en la
+/// lista, y se borra solo con su botón propio ("Download/Odin:
+/// erase userdata", NandErase 0x64/0x07 con su warning propio
+/// y reinicio al sistema). Nunca se intenta un "erase por
+/// partición" sobre userdata distinto del NandErase.
+pub const USERDATA_NOT_ERASABLE_HERE: &str = "userdata cannot be erased from this panel: erase it only with its own button (\"Download/Odin: erase userdata\", NandErase 0x64/0x07), which factory-resets the device and reboots it to the system. Select other partitions here.";
 /// Tamaño de paquete negociado con protocolo < 2 (128 KiB).
 const ODIN_PACKET_SIZE_V1: usize = 0x20000;
 /// Tamaño de paquete negociado con protocolo >= 2 (1 MiB).
@@ -153,6 +189,98 @@ impl PitData {
         }
         out
     }
+}
+
+/// True si la entrada es la partición userdata (por nombre,
+/// sin distinguir mayúsculas: el PIT la trae en minúsculas).
+pub fn is_userdata_partition(entry: &PitEntry) -> bool {
+    entry.name.eq_ignore_ascii_case("userdata")
+}
+
+/// Particiones del PIT que se pueden seleccionar en el panel
+/// de borrado por partición: TODAS menos userdata (ver
+/// USERDATA_NOT_ERASABLE_HERE: userdata solo se borra con su
+/// botón propio, NandErase 0x64/0x07).
+pub fn erasable_partitions(pit: &PitData) -> Vec<&PitEntry> {
+    pit.entries
+        .iter()
+        .filter(|entry| !is_userdata_partition(entry))
+        .collect()
+}
+
+/// Valida una selección de particiones por nombre contra el
+/// PIT: no vacía, todos los nombres existen y ninguno es
+/// userdata. Devuelve las entradas en el orden pedido (sin
+/// duplicados). No toca el equipo.
+pub fn validate_partition_erase_selection<'a>(
+    pit: &'a PitData,
+    names: &[String],
+) -> Result<Vec<&'a PitEntry>, ChannelError> {
+    if names.is_empty() {
+        return Err(ChannelError::Protocol(
+            "no partition selected: nothing to erase".to_string(),
+        ));
+    }
+    let mut selected: Vec<&PitEntry> = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(entry) = pit.find_entry(name) else {
+            return Err(ChannelError::Protocol(format!(
+                "no partition {name} in the PIT"
+            )));
+        };
+        if is_userdata_partition(entry) {
+            return Err(ChannelError::Protocol(
+                USERDATA_NOT_ERASABLE_HERE.to_string(),
+            ));
+        }
+        if !selected.iter().any(|e| e.partition_id == entry.partition_id) {
+            selected.push(entry);
+        }
+    }
+    Ok(selected)
+}
+
+/// Parsea una selección de consola ("40,41"): números de
+/// partición en base 1 según el orden del PIT, separados por
+/// comas, con duplicados eliminados. Valida rango y rechaza
+/// userdata (ver validate_partition_erase_selection). No toca
+/// el equipo.
+pub fn parse_partition_selection(
+    input: &str,
+    pit: &PitData,
+) -> Result<Vec<PitEntry>, ChannelError> {
+    let mut indices: Vec<usize> = Vec::new();
+    for token in input.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let number: usize = token.parse().map_err(|_| {
+            ChannelError::Protocol(format!(
+                "invalid partition selection {token:?}: use partition numbers separated by commas (e.g. 40,41)"
+            ))
+        })?;
+        if number == 0 || number > pit.entries.len() {
+            return Err(ChannelError::Protocol(format!(
+                "partition number {number} is out of range (1..={})",
+                pit.entries.len()
+            )));
+        }
+        if !indices.contains(&(number - 1)) {
+            indices.push(number - 1);
+        }
+    }
+    if indices.is_empty() {
+        return Err(ChannelError::Protocol(
+            "no partition selected: nothing to erase".to_string(),
+        ));
+    }
+    let names: Vec<String> = indices
+        .iter()
+        .map(|index| pit.entries[*index].name.clone())
+        .collect();
+    let selected = validate_partition_erase_selection(pit, &names)?;
+    Ok(selected.into_iter().cloned().collect())
 }
 
 /// Guarda los bytes originales de un PIT en la carpeta local de backups.
@@ -1066,6 +1194,85 @@ impl OdinSession {
         Self::begin(&info)
     }
 
+    /// Apertura con reintentos: llama a `open` hasta
+    /// `attempts` veces (mínimo 1), con una pausa corta entre
+    /// intentos. El handshake serie es inestable en hardware
+    /// real (A505G 2026-11-20: LOKE vacío en intentos sueltos
+    /// y éxito en el siguiente): rendirse al primer fallo
+    /// pierde sesiones que el segundo intento abre. Si todos
+    /// fallan, el error dice cuántos intentos se hicieron y
+    /// trae el último motivo.
+    fn open_with_retries<F>(mut open: F, attempts: u32) -> Result<Self, ChannelError>
+    where
+        F: FnMut() -> Result<Self, ChannelError>,
+    {
+        let attempts = attempts.max(1);
+        let mut last_error: Option<ChannelError> = None;
+        for attempt in 1..=attempts {
+            match open() {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < attempts {
+                        thread::sleep(ODIN_OPEN_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        match last_error {
+            Some(error) => Err(ChannelError::Protocol(format!(
+                "Odin open failed after {attempts} attempts: {error}"
+            ))),
+            None => Err(ChannelError::Protocol(
+                "Odin open failed: no attempt ran".to_string(),
+            )),
+        }
+    }
+
+    /// Como begin_by_id(), con reintentos del handshake
+    /// (ODIN_OPEN_MAX_ATTEMPTS). Úsala en los flujos que no
+    /// pueden permitirse perder la sesión por un LOKE vacío
+    /// transitorio (lectura del PIT, reapertura tras el
+    /// reinicio a Download).
+    pub fn begin_by_id_with_retries(
+        id: nusb::DeviceId,
+        attempts: u32,
+    ) -> Result<Self, ChannelError> {
+        Self::open_with_retries(|| Self::begin_by_id(id), attempts)
+    }
+
+    /// El primer equipo en Download Mode de la lista dada, o
+    /// None si no hay ninguno. Función pura para poder probar
+    /// la selección sin USB; la espera la usa con listas
+    /// frescas en cada sondeo.
+    pub fn find_download_device(devices: &[UsbDevice]) -> Option<UsbDevice> {
+        devices
+            .iter()
+            .find(|device| device.mode == DeviceMode::DownloadMode)
+            .cloned()
+    }
+
+    /// Espera a que un equipo en Download Mode aparezca (o
+    /// reaparezca tras un reinicio a Download), sondeando cada
+    /// 500 ms hasta `timeout`. El equipo re-enumera con otro
+    /// DeviceId, así que se devuelve el UsbDevice fresco y el
+    /// que llama reabre la sesión con su id. Devuelve None si
+    /// se agota el timeout o el usuario pulsa Stop (el botón
+    /// Stop de la GUI pone el token de cancelación): en ese
+    /// caso el que llama no borra nada y lo dice claro.
+    pub fn wait_for_download_device(timeout: Duration) -> Option<UsbDevice> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(device) = Self::find_download_device(&list_devices()) {
+                return Some(device);
+            }
+            if Instant::now() >= deadline || crate::core::cancel::cancel_requested() {
+                return None;
+            }
+            thread::sleep(ODIN_REAPPEAR_POLL_INTERVAL);
+        }
+    }
+
     /// Descripción del transporte de esta sesión ("serial COM6"
     /// o "USB bulk"), para que la UI lo registre.
     pub fn transport_description(&self) -> String {
@@ -1192,6 +1399,52 @@ impl OdinSession {
             sectors,
             reboot_sent,
         })
+    }
+
+    /// Borra las particiones seleccionadas por el flujo
+    /// "Download/Odin: leer PIT y borrar particiones".
+    ///
+    /// HOY SIEMPRE DEVUELVE ERROR, sin enviar nada al equipo:
+    /// no existe ningún comando Odin verificado para borrar
+    /// una partición arbitraria (ver
+    /// PARTITION_ERASE_UNSUPPORTED). El flujo completo existe
+    /// (leer PIT, reiniciar a Download, listar y seleccionar),
+    /// pero el borrado en sí no se puede hacer por el
+    /// protocolo verificado: ni se inventa un subcomando ni
+    /// se flashean ceros presentándolos como borrado. La
+    /// única excepción real es userdata, que tiene su propio
+    /// NandErase 0x64/0x07 (erase_userdata) y aquí se rechaza
+    /// con USERDATA_NOT_ERASABLE_HERE para que nunca se le
+    /// aplique un "erase por partición" distinto del NandErase.
+    ///
+    /// En dry-run valida la selección, anota el plan (lo que
+    /// se habría intentado) y devuelve el mismo error: el
+    /// plan muestra la intención, no una operación viable.
+    pub fn erase_partitions(&mut self, entries: &[PitEntry]) -> Result<(), ChannelError> {
+        if entries.is_empty() {
+            return Err(ChannelError::Protocol(
+                "no partition selected: nothing to erase".to_string(),
+            ));
+        }
+        if entries.iter().any(is_userdata_partition) {
+            return Err(ChannelError::Protocol(
+                USERDATA_NOT_ERASABLE_HERE.to_string(),
+            ));
+        }
+        if self.dry_run.is_enabled() {
+            let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+            self.dry_run.record(
+                "odin erase partitions (NOT SUPPORTED)",
+                format!(
+                    "partitions {} — no verified Odin erase command exists; nothing would be sent",
+                    names.join(", ")
+                ),
+                0,
+            );
+        }
+        Err(ChannelError::Protocol(
+            PARTITION_ERASE_UNSUPPORTED.to_string(),
+        ))
     }
 
     /// Descarga el PIT del equipo (0x65/0x01 tamaño, bloques de 500
@@ -1959,6 +2212,296 @@ mod tests {
         let bytes = written.borrow();
         assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
         assert_eq!(written_box(&bytes, 2), (0x64, 0x07));
+    }
+
+    // --- Borrado por partición (PIT real del A505G) ---
+    //
+    // Tabla (nombre, id, bloques, offset) copiada del log real
+    // 2026-11-20 03:37 UTC (A505G en Download, dump PIT por
+    // serie COM6, 55 entradas). userdata: id=50, blocks=0,
+    // offset=14817280 — el PIT no declara longitud fija para
+    // ella, así que su capacidad queda sin inferir.
+
+    /// Bytes de un PIT con las 55 entradas del A505G real.
+    fn a505g_pit_bytes() -> Vec<u8> {
+        let entries: [(&str, u32, u32, u32); 55] = [
+            ("bootloader", 80, 8192, 0),
+            ("pgpt", 70, 34, 0),
+            ("pit", 71, 32, 34),
+            ("md5hdr", 72, 8126, 66),
+            ("efs", 1, 16384, 8192),
+            ("sec_efs", 2, 16384, 24576),
+            ("steady", 3, 8192, 40960),
+            ("nvram", 4, 131072, 49152),
+            ("spmfw", 5, 2048, 180224),
+            ("scp1", 6, 2048, 182272),
+            ("sspm_1", 7, 2048, 184320),
+            ("uh", 8, 4096, 186368),
+            ("tee1", 9, 4096, 190464),
+            ("tzar", 10, 8192, 194560),
+            ("gz1", 11, 32768, 202752),
+            ("lk", 12, 4096, 235520),
+            ("dtbo", 13, 16384, 239616),
+            ("vbmeta", 14, 128, 256000),
+            ("btd", 15, 6016, 256128),
+            ("protect1", 16, 16384, 262144),
+            ("protect2", 17, 16384, 278528),
+            ("seccfg", 18, 16384, 294912),
+            ("bota", 19, 92160, 311296),
+            ("boot_para", 20, 2048, 403456),
+            ("para", 21, 1024, 405504),
+            ("misc", 22, 1024, 406528),
+            ("expdb", 23, 40960, 407552),
+            ("frp", 24, 2048, 448512),
+            ("nvcfg", 25, 65536, 450560),
+            ("nvdata", 26, 131072, 516096),
+            ("metadata", 27, 65536, 647168),
+            ("keyrefuge", 28, 32768, 712704),
+            ("keydata", 29, 32768, 745472),
+            ("md_udc", 30, 46288, 778240),
+            ("persistent", 31, 1024, 824528),
+            ("proinfo", 32, 6144, 825552),
+            ("md1img", 33, 204800, 831696),
+            ("param", 34, 8192, 1036496),
+            ("up_param", 35, 8192, 1044688),
+            ("boot", 36, 65536, 1052880),
+            ("recovery", 37, 65536, 1118416),
+            ("vbmeta_samsung", 38, 128, 1183952),
+            ("vbmeta_vendor", 39, 128, 1184080),
+            ("efuse", 40, 1024, 1184208),
+            ("reserved", 41, 10800, 1185232),
+            ("sec1", 42, 16384, 1196032),
+            ("super", 43, 11878400, 1212416),
+            ("prism", 44, 409600, 13090816),
+            ("optics", 45, 49152, 13500416),
+            ("cache", 46, 1032192, 13549568),
+            ("carrier", 47, 92160, 14581760),
+            ("omr", 48, 40960, 14673920),
+            ("spu", 49, 102400, 14714880),
+            ("userdata", 50, 0, 14817280),
+            ("sgpt", 73, 33, 61000000),
+        ];
+        let mut pit = vec![0u8; PIT_HEADER_SIZE + PIT_ENTRY_SIZE * entries.len()];
+        pit[0..4].copy_from_slice(&PIT_MAGIC.to_le_bytes());
+        pit[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, (name, id, blocks, offset)) in entries.iter().enumerate() {
+            let base = PIT_HEADER_SIZE + i * PIT_ENTRY_SIZE;
+            let entry = &mut pit[base..base + PIT_ENTRY_SIZE];
+            entry[0..4].copy_from_slice(&0u32.to_le_bytes());
+            entry[4..8].copy_from_slice(&2u32.to_le_bytes());
+            entry[8..12].copy_from_slice(&id.to_le_bytes());
+            entry[20..24].copy_from_slice(&offset.to_le_bytes());
+            entry[24..28].copy_from_slice(&blocks.to_le_bytes());
+            entry[36..36 + name.len()].copy_from_slice(name.as_bytes());
+        }
+        pit
+    }
+
+    #[test]
+    fn a505g_pit_parses_55_entries() {
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        assert_eq!(parsed.entries.len(), 55);
+        assert_eq!(parsed.entries[0].name, "bootloader");
+        assert_eq!(parsed.entries[54].name, "sgpt");
+        let userdata = parsed.find_entry("userdata").unwrap();
+        assert_eq!(userdata.partition_id, 50);
+        assert_eq!(userdata.block_count, 0);
+        assert_eq!(userdata.block_size, 14817280);
+        // blocks=0: sin capacidad inferida (no es un tamaño).
+        assert_eq!(partition_capacity(userdata).unwrap(), None);
+        let super_entry = parsed.find_entry("super").unwrap();
+        assert_eq!(super_entry.block_count, 11878400);
+        assert_eq!(
+            partition_capacity(super_entry).unwrap(),
+            Some(11878400u64 * 512)
+        );
+    }
+
+    #[test]
+    fn erasable_partitions_excludes_userdata_a505g() {
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let erasable = erasable_partitions(&parsed);
+        assert_eq!(erasable.len(), 54);
+        assert!(erasable.iter().all(|e| e.name != "userdata"));
+        assert!(erasable.iter().any(|e| e.name == "frp"));
+        assert!(erasable.iter().any(|e| e.name == "cache"));
+    }
+
+    #[test]
+    fn parse_partition_selection_a505g_numbers() {
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        // boot es la 40ª entrada y recovery la 41ª en el
+        // orden del PIT real.
+        let selected = parse_partition_selection("40,41", &parsed).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].name, "boot");
+        assert_eq!(selected[1].name, "recovery");
+        // Duplicados se eliminan, el orden se conserva.
+        let selected = parse_partition_selection("41, 40, 40", &parsed).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].name, "recovery");
+        assert_eq!(selected[1].name, "boot");
+    }
+
+    #[test]
+    fn parse_partition_selection_rejects_userdata_and_bad_input() {
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        // userdata es la 54ª entrada del PIT real.
+        match parse_partition_selection("54", &parsed) {
+            Ok(_) => assert!(false, "userdata must not be selectable here"),
+            Err(error) => assert!(
+                error.to_string().contains("userdata"),
+                "unexpected error: {error}"
+            ),
+        }
+        for bad in ["", "0", "56", "x", "40,,"] {
+            // "40,," tiene tokens vacíos que se saltan y deja
+            // solo el 40, así que es válido: se excluye aquí
+            // y se comprueba aparte.
+            if bad == "40,," {
+                continue;
+            }
+            assert!(
+                parse_partition_selection(bad, &parsed).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let selected = parse_partition_selection("40,,", &parsed).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "boot");
+    }
+
+    #[test]
+    fn validate_selection_rejects_unknown_name_and_userdata() {
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        assert!(validate_partition_erase_selection(
+            &parsed,
+            &["nope".to_string()]
+        )
+        .is_err());
+        assert!(validate_partition_erase_selection(&parsed, &[]).is_err());
+        match validate_partition_erase_selection(&parsed, &["userdata".to_string()]) {
+            Ok(_) => assert!(false, "userdata must be rejected"),
+            Err(error) => assert!(
+                error.to_string().contains("erase userdata"),
+                "unexpected error: {error}"
+            ),
+        }
+        let ok = validate_partition_erase_selection(
+            &parsed,
+            &["cache".to_string(), "cache".to_string()],
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].name, "cache");
+    }
+
+    #[test]
+    fn erase_partitions_unsupported_sends_nothing() {
+        // El borrado por partición no existe en el protocolo
+        // verificado: error claro y ni una caja más por el
+        // transporte (solo el handshake de la sesión falsa).
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let boot = parsed.find_entry("boot").unwrap().clone();
+        let (mut session, written) = fake_session_with_replies(vec![]);
+        let before = written.borrow().len();
+        match session.erase_partitions(&[boot]) {
+            Ok(()) => assert!(false, "partition erase must fail as unsupported"),
+            Err(error) => assert!(
+                error.to_string().contains("not supported"),
+                "unexpected error: {error}"
+            ),
+        }
+        assert_eq!(written.borrow().len(), before);
+    }
+
+    #[test]
+    fn erase_partitions_rejects_userdata_sends_nothing() {
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let userdata = parsed.find_entry("userdata").unwrap().clone();
+        let (mut session, written) = fake_session_with_replies(vec![]);
+        let before = written.borrow().len();
+        match session.erase_partitions(&[userdata]) {
+            Ok(()) => assert!(false, "userdata must not go through partition erase"),
+            Err(error) => assert!(
+                error.to_string().contains("userdata"),
+                "unexpected error: {error}"
+            ),
+        }
+        assert_eq!(written.borrow().len(), before);
+        assert!(session.erase_partitions(&[]).is_err());
+    }
+
+    #[test]
+    fn erase_partitions_dry_run_records_plan_and_still_errors() {
+        // En dry-run se valida y se anota el plan, pero el
+        // error de "no soportado" sigue ahí: el plan muestra
+        // la intención, no una operación viable.
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let cache = parsed.find_entry("cache").unwrap().clone();
+        let (mut session, written) = fake_session_with_replies(vec![]);
+        session.set_dry_run(true);
+        let before = written.borrow().len();
+        match session.erase_partitions(&[cache]) {
+            Ok(()) => assert!(false, "dry-run partition erase must still fail"),
+            Err(error) => assert!(
+                error.to_string().contains("not supported"),
+                "unexpected error: {error}"
+            ),
+        }
+        assert_eq!(written.borrow().len(), before);
+        assert!(session.dry_run_plan().contains("NOT SUPPORTED"));
+        assert!(session.dry_run_plan().contains("cache"));
+    }
+
+    #[test]
+    fn open_with_retries_succeeds_on_third_attempt() {
+        // Dos aperturas fallidas (handshake inestable) y la
+        // tercera abre la sesión: el flujo no se rinde al
+        // primer LOKE vacío.
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let failures = Rc::new(Cell::new(0));
+        let session = OdinSession::open_with_retries(
+            || {
+                if failures.get() < 2 {
+                    failures.set(failures.get() + 1);
+                    return Err(ChannelError::Protocol(
+                        "Odin handshake mismatch: expected LOKE, got \"\"".to_string(),
+                    ));
+                }
+                let fake = FakeOdinTransport::new(
+                    vec![b"LOKE".to_vec()],
+                    vec![
+                        odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+                        odin_response(ODIN_CMD_SESSION, 0),
+                    ],
+                );
+                OdinSession::begin_with_transport(Box::new(fake))
+            },
+            3,
+        )
+        .unwrap();
+        assert_eq!(failures.get(), 2);
+        assert_eq!(session.protocol_version, 2);
+    }
+
+    #[test]
+    fn open_with_retries_gives_up_after_all_attempts() {
+        match OdinSession::open_with_retries(
+            || {
+                Err::<OdinSession, ChannelError>(ChannelError::Protocol(
+                    "Odin handshake mismatch: expected LOKE, got \"\"".to_string(),
+                ))
+            },
+            3,
+        ) {
+            Ok(_) => assert!(false, "all attempts fail, open must fail"),
+            Err(error) => assert!(
+                error.to_string().contains("after 3 attempts"),
+                "unexpected error: {error}"
+            ),
+        }
     }
 
     #[test]

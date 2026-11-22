@@ -70,9 +70,9 @@ if not "%PTCOUNT%"=="4" (
   exit /b 1
 )
 
-rem Directorio temporal único por ejecución (sufijo aleatorio):
+rem Directorio temporal unico por ejecucion (sufijo aleatorio):
 rem cada empaquetado usa su propio directorio y al final limpia
-rem solo lo que creó esta ejecución (nunca borra un directorio
+rem solo lo que creo esta ejecucion (nunca borra un directorio
 rem de otro empaquetado en curso ni datos previos).
 set "STAGE=%TEMP%\ALEJA-Tool-package-%RANDOM%%RANDOM%"
 echo Directorio temporal: %STAGE%

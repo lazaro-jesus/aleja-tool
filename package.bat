@@ -2,9 +2,8 @@
 rem package.bat - compila y empaqueta ALEJA Tool en un zip para distribuir.
 rem Uso (en Windows, desde la raiz del repo):
 rem   package.bat
-rem Compila primero (cargo build --release --target
-rem x86_64-pc-windows-gnu; build.rs descarga los assets la primera
-rem vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
+rem Compila primero (cargo build --release; build.rs descarga
+rem los assets la primera vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 rem   aleja-tool.exe
 rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (11 archivos: da\ + payloads\)
@@ -20,31 +19,21 @@ rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
 setlocal EnableDelayedExpansion
 
 rem Compila primero: el zip sale del build recien hecho.
-rem El build cruzado a GNU necesita el target instalado; si falta, se instala solo.
-rustup target list --installed 2>nul | findstr /C:"x86_64-pc-windows-gnu" >nul
-if errorlevel 1 (
-  echo Instalando el target x86_64-pc-windows-gnu con rustup target add ...
-  rustup target add x86_64-pc-windows-gnu
-  if errorlevel 1 (
-    echo No se pudo instalar el target x86_64-pc-windows-gnu
-    exit /b 1
-  )
-)
-echo Compilando: cargo build --release --target x86_64-pc-windows-gnu ...
-cargo build --release --target x86_64-pc-windows-gnu
+echo Compilando: cargo build --release ...
+cargo build --release
 if errorlevel 1 (
   echo La compilacion fallo
   exit /b 1
 )
 
 set "ROOT=%~dp0"
-set "EXE=%ROOT%target\x86_64-pc-windows-gnu\release\aleja-tool.exe"
+set "EXE=%ROOT%target\release\aleja-tool.exe"
 set "LIBUSB=%ROOT%assets\libusb\libusb-1.0.dll"
 set "MTKDIR=%ROOT%assets\mtk-da"
 set "PTDIR=%ROOT%assets\platform-tools"
 
 if not exist "%EXE%" (
-  echo No esta el ejecutable: %EXE% (compila primero: cargo build --release --target x86_64-pc-windows-gnu)
+  echo No esta el ejecutable: %EXE% (compila primero: cargo build --release)
   exit /b 1
 )
 if not exist "%LIBUSB%" (

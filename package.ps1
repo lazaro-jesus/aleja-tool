@@ -3,9 +3,8 @@
 # Uso (en Windows, desde la raíz del repo):
 #   .\package.ps1
 #
-# Compila primero (cargo build --release --target
-# x86_64-pc-windows-gnu; build.rs descarga los assets la primera
-# vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
+# Compila primero (cargo build --release; build.rs descarga
+# los assets la primera vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 #   aleja-tool.exe
 #   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 #   mtk-da\...         (11 archivos: da\ + payloads\)
@@ -25,31 +24,20 @@ param(
 $ErrorActionPreference = "Stop"
 
 # Compila primero: el zip sale del build recién hecho.
-# El build cruzado a GNU necesita el target instalado; si falta, se instala solo.
-if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-    throw "rustup no está en el PATH: no se puede compilar ni instalar el target"
-}
-if (-not (rustup target list --installed | Select-String -Quiet "x86_64-pc-windows-gnu")) {
-    Write-Host "Instalando el target x86_64-pc-windows-gnu con rustup target add ..."
-    rustup target add x86_64-pc-windows-gnu
-    if ($LASTEXITCODE -ne 0) {
-        throw "No se pudo instalar el target x86_64-pc-windows-gnu"
-    }
-}
-Write-Host "Compilando: cargo build --release --target x86_64-pc-windows-gnu ..."
-cargo build --release --target x86_64-pc-windows-gnu
+Write-Host "Compilando: cargo build --release ..."
+cargo build --release
 if ($LASTEXITCODE -ne 0) {
     throw "La compilación falló (cargo build terminó con $LASTEXITCODE)"
 }
 
 $root = $PSScriptRoot
-$exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\aleja-tool.exe"
+$exe = Join-Path $root "target\release\aleja-tool.exe"
 $libusbDll = Join-Path $root "assets\libusb\libusb-1.0.dll"
 $mtkDir = Join-Path $root "assets\mtk-da"
 $ptDir = Join-Path $root "assets\platform-tools"
 
 if (-not (Test-Path $exe)) {
-    throw "No está el ejecutable: $exe (compila primero: cargo build --release --target x86_64-pc-windows-gnu)"
+    throw "No está el ejecutable: $exe (compila primero: cargo build --release)"
 }
 if (-not (Test-Path $libusbDll)) {
     throw "No está libusb-1.0.dll: $libusbDll (bájala de https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z, MinGW64/dll/libusb-1.0.dll)"

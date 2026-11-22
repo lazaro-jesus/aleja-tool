@@ -1,4 +1,9 @@
 //! Read-only catalog of devices verified in the lab.
+//!
+//! Rule (2026-11-22, Lachi): the Tested Devices list only ever shows
+//! satisfactory tests. A record whose outcome is not `Passed` is
+//! dropped when a catalog is loaded, so a failed, partial or
+//! inconclusive test can never appear in the list.
 
 use std::fmt;
 use std::fs;
@@ -211,7 +216,7 @@ fn parse_store(bytes: &[u8]) -> Result<Vec<TestedDevice>, String> {
             "tested devices file exceeds the {MAX_STORE_BYTES}-byte limit"
         ));
     }
-    let store: Store = serde_json::from_slice(bytes)
+    let mut store: Store = serde_json::from_slice(bytes)
         .map_err(|error| format!("cannot parse tested devices file: {error}"))?;
     if store.version != STORE_VERSION {
         return Err(format!(
@@ -219,6 +224,11 @@ fn parse_store(bytes: &[u8]) -> Result<Vec<TestedDevice>, String> {
             store.version
         ));
     }
+    // Only satisfactory tests are listed: drop any record whose
+    // outcome is not Passed.
+    store
+        .devices
+        .retain(|device| device.outcome == TestOutcome::Passed);
     if store.devices.len() > MAX_RECORDS {
         return Err(format!(
             "tested devices file exceeds the {MAX_RECORDS}-record limit"
@@ -369,6 +379,30 @@ mod tests {
             .any(|device| device.model_code == "EXTERNAL-1"));
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn only_passed_records_are_listed() {
+        // Rule (2026-11-22): the Tested Devices list only shows
+        // satisfactory tests. Any other outcome is dropped on load.
+        let mut passed = sample_device();
+        passed.model_code = "PASSED-1".to_string();
+        let mut failed = sample_device();
+        failed.model_code = "FAILED-1".to_string();
+        failed.outcome = TestOutcome::Failed;
+        let mut partial = sample_device();
+        partial.model_code = "PARTIAL-1".to_string();
+        partial.outcome = TestOutcome::Partial;
+        let mut inconclusive = sample_device();
+        inconclusive.model_code = "INCONCLUSIVE-1".to_string();
+        inconclusive.outcome = TestOutcome::Inconclusive;
+        let store = Store {
+            version: STORE_VERSION,
+            devices: vec![failed, partial, inconclusive, passed],
+        };
+        let devices = parse_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].model_code, "PASSED-1");
     }
 
     #[test]

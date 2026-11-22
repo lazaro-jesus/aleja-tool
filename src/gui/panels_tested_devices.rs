@@ -43,7 +43,7 @@ impl Default for TestedDevicesState {
 
 pub fn show_tested_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Tested Devices");
-    ui.label("Read-only lab catalog. Search and inspect verified device records.");
+    ui.label("Read-only lab catalog of tests that passed. Search and inspect verified device records.");
     ui.label("Method is a stable procedure id: its visible name may change, the procedure stays the same.");
     ui.label("To add or update entries, edit the JSON file manually and restart ALEJA Tool.");
     ui.small("Bundled catalog: assets/tested-devices.json");

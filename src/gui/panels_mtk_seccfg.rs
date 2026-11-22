@@ -34,8 +34,8 @@ use super::panels_devices::{
     parse_u64, selected_device_in_modes, selected_device_line, show_output,
 };
 use super::panels_mtk::{
-    run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest, MtkState, SeccfgBackupRecord,
-    SeccfgCurrentInfo,
+    resolve_mtk_device, run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest, MtkState,
+    SeccfgBackupRecord, SeccfgCurrentInfo,
 };
 
 /// Centinela del job al log: copia de seccfg guardada en
@@ -557,9 +557,11 @@ fn seccfg_restore_clicked(app: &mut GuiApp) {
 
 /// Valida en el hilo de UI los campos comunes de seccfg
 /// (equipo en BROM/Preloader, fichero DA, dirección explícita)
-/// y devuelve el equipo y la petición.
-fn seccfg_request(app: &mut GuiApp) -> Result<(UsbDevice, MtkSeccfgRequest), String> {
-    let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom])?;
+/// y devuelve el equipo y la petición. Sin equipo seleccionado
+/// no falla: el job espera a que aparezca el puerto MTK (ver
+/// resolve_mtk_device); el equipo va como Option.
+fn seccfg_request(app: &mut GuiApp) -> Result<(Option<UsbDevice>, MtkSeccfgRequest), String> {
+    let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
     let da_path = app.mtk_state.da_path.trim().to_string();
     if da_path.is_empty() {
         return Err("DA file path is empty.".to_string());
@@ -652,16 +654,15 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.mtk_state.confirm_seccfg_write = false;
     }
     if confirmed {
-        match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
-            Ok(device) => launch_seccfg_write_job(app, device, request),
-            Err(message) => app.log_line(message),
-        }
+        let device =
+            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+        launch_seccfg_write_job(app, device, request);
     }
 }
 
 /// Lanza el job de escritura de seccfg (hilo de trabajo,
 /// nunca UI).
-fn launch_seccfg_write_job(app: &mut GuiApp, device: UsbDevice, request: MtkSeccfgRequest) {
+fn launch_seccfg_write_job(app: &mut GuiApp, device: Option<UsbDevice>, request: MtkSeccfgRequest) {
     app.mtk_state.seccfg_write_pending = None;
     let dry_run = app.dry_run;
     app.spawn_job("MTK write seccfg", JobOutput::MtkSeccfgWrite, move |tx| {
@@ -734,10 +735,9 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.mtk_state.confirm_seccfg_restore = false;
     }
     if confirmed {
-        match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
-            Ok(device) => launch_seccfg_restore_job(app, device, request),
-            Err(message) => app.log_line(message),
-        }
+        let device =
+            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+        launch_seccfg_restore_job(app, device, request);
     }
 }
 
@@ -746,7 +746,7 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// como en la escritura.
 fn launch_seccfg_restore_job(
     app: &mut GuiApp,
-    device: UsbDevice,
+    device: Option<UsbDevice>,
     request: MtkSeccfgRestoreRequest,
 ) {
     app.mtk_state.seccfg_restore_pending = None;
@@ -763,7 +763,10 @@ fn launch_seccfg_restore_job(
 /// Trabajo del job de lectura de seccfg (hilo de trabajo,
 /// nunca UI): cadena DA, detección de formato y lectura con
 /// verificación. Solo lectura: no escribe nada en el equipo.
-fn seccfg_read_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgRequest) {
+fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
+    let Some(device) = resolve_mtk_device(tx, selected) else {
+        return;
+    };
     let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
@@ -844,7 +847,10 @@ fn seccfg_read_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgReq
 /// UI): cadena DA, detección de formato y copia a disco. Solo
 /// lectura del equipo + escritura en disco: no escribe nada
 /// en el equipo.
-fn seccfg_backup_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgRequest) {
+fn seccfg_backup_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
+    let Some(device) = resolve_mtk_device(tx, selected) else {
+        return;
+    };
     let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
@@ -883,10 +889,13 @@ fn seccfg_backup_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgR
 /// anotan el plan.
 fn seccfg_restore_job(
     tx: &Sender<String>,
-    device: UsbDevice,
+    selected: Option<UsbDevice>,
     request: MtkSeccfgRestoreRequest,
     dry_run: bool,
 ) {
+    let Some(device) = resolve_mtk_device(tx, selected) else {
+        return;
+    };
     let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
@@ -952,10 +961,13 @@ fn seccfg_restore_job(
 /// no se escribe nada y se sigue con el plan avisando).
 fn seccfg_write_job(
     tx: &Sender<String>,
-    device: UsbDevice,
+    selected: Option<UsbDevice>,
     request: MtkSeccfgRequest,
     dry_run: bool,
 ) {
+    let Some(device) = resolve_mtk_device(tx, selected) else {
+        return;
+    };
     let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;

@@ -5,21 +5,30 @@ rem   cargo build --release --target x86_64-pc-windows-gnu
 rem   package.bat
 rem Produce ALEJA-Tool.zip junto al script, con:
 rem   aleja-tool.exe
+rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (11 archivos: da\ + payloads\)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
 rem El .exe busca esas carpetas junto a el; sin ellas no arrancan
 rem los flujos que las necesitan (el error dice que fichero y
 rem donde se busco). Los .ok de build.rs no van en el zip.
+rem La DLL es libusb 1.0.30 (LGPL 2.1), de
+rem https://github.com/libusb/libusb/releases/tag/v1.0.30
+rem (MinGW64/dll/libusb-1.0.dll del 7z oficial).
 rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
 
 setlocal EnableDelayedExpansion
 set "ROOT=%~dp0"
 set "EXE=%ROOT%target\x86_64-pc-windows-gnu\release\aleja-tool.exe"
+set "LIBUSB=%ROOT%assets\libusb\libusb-1.0.dll"
 set "MTKDIR=%ROOT%assets\mtk-da"
 set "PTDIR=%ROOT%assets\platform-tools"
 
 if not exist "%EXE%" (
   echo No esta el ejecutable: %EXE% (compila primero: cargo build --release --target x86_64-pc-windows-gnu)
+  exit /b 1
+)
+if not exist "%LIBUSB%" (
+  echo No esta libusb-1.0.dll: %LIBUSB% (bajala de https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z, MinGW64/dll/libusb-1.0.dll)
   exit /b 1
 )
 if not exist "%MTKDIR%" (
@@ -52,6 +61,7 @@ set "STAGE=%TEMP%\ALEJA-Tool-package"
 if exist "%STAGE%" rmdir /S /Q "%STAGE%"
 mkdir "%STAGE%"
 copy /Y "%EXE%" "%STAGE%\aleja-tool.exe" >nul
+copy /Y "%LIBUSB%" "%STAGE%\libusb-1.0.dll" >nul
 xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul
 xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul
 if exist "%STAGE%\mtk-da\.ok" del "%STAGE%\mtk-da\.ok"
@@ -68,4 +78,4 @@ rmdir /S /Q "%STAGE%"
 
 for %%F in ("%OUTZIP%") do set ZSIZE=%%~zF
 echo Listo: %OUTZIP% (%ZSIZE% bytes)
-echo Contenido: aleja-tool.exe + mtk-da/ (11 archivos) + platform-tools/ (4 archivos)
+echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (11 archivos) + platform-tools/ (4 archivos)

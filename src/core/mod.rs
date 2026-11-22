@@ -15,5 +15,6 @@ pub mod dry_run;
 pub mod file_log;
 pub mod gpt;
 pub mod pmt;
+pub mod port_wait;
 pub mod tested_devices;
 pub mod usb_monitor;

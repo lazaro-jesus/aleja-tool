@@ -98,15 +98,29 @@ cargo build --release --target x86_64-pc-windows-gnu
 .\package.ps1
 ```
 
-Produce `ALEJA-Tool.zip` con `aleja-tool.exe` + `mtk-da/` (11
-archivos: 4 DA + 7 payloads) + `platform-tools/` (`adb.exe`,
-`fastboot.exe` + 2 DLLs). Al arrancar, el programa busca esas
-carpetas junto al `.exe` (y, si corres el `.exe` compilado sin
-empaquetar, en `assets/` del repo, que `build.rs` descarga en la
-primera compilación). Cada fichero se verifica por tamaño y
-SHA-256: si falta o está cambiado, el error dice qué fichero y
-dónde se buscó. Sin las carpetas, los flujos que las necesitan
-no arrancan; el resto de la herramienta sigue funcionando.
+Produce `ALEJA-Tool.zip` con `aleja-tool.exe` + `libusb-1.0.dll` +
+`mtk-da/` (11 archivos: 4 DA + 7 payloads) + `platform-tools/`
+(`adb.exe`, `fastboot.exe` + 2 DLLs). Hay también `package.bat`
+(equivalente en cmd de `package.ps1`); mantener ambos
+sincronizados. Al arrancar, el programa busca esas carpetas junto
+al `.exe` (y, si corres el `.exe` compilado sin empaquetar, en
+`assets/` del repo, que `build.rs` descarga en la primera
+compilación). Cada fichero se verifica por tamaño y SHA-256: si
+falta o está cambiado, el error dice qué fichero y dónde se buscó.
+Sin las carpetas, los flujos que las necesitan no arrancan; el
+resto de la herramienta sigue funcionando.
+
+`libusb-1.0.dll` es la libusb 1.0.30 (LGPL 2.1) para el transporte
+MTK por rusb: la necesitan los equipos cuyo driver es el filtro
+libusb-win32 (nusb exige WinUSB y no los abre). Viene del 7z
+oficial (https://github.com/libusb/libusb/releases/tag/v1.0.30,
+`MinGW64/dll/libusb-1.0.dll`; SHA-256
+`5bd409849825009b6fe25861a6147f76d256aab248f07049d78387e3bff12d94`,
+243.444 bytes). La herramienta reconoce el driver antes de abrir
+(WinUSB → nusb, filtro libusb-win32 → rusb, puerto COM → serie);
+si el build no encuentra libusb por pkg-config, libusb1-sys la
+compila estática desde sus fuentes (vendored) y la DLL queda sin
+uso en runtime — el zip la lleva igual para el caso dinámico.
 
 ## Estructura (src/)
 

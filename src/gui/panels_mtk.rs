@@ -34,6 +34,7 @@ use eframe::egui;
 use crate::core::device_info::read_mtk_info;
 use crate::core::gpt::{parse_gpt, GptTable};
 use crate::core::pmt::PmtTable;
+use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
@@ -43,7 +44,10 @@ use crate::mtk::da::{
     extract_emi, parse_da_file, BackupInspection, DaSession, FlashKind, LegacyFlashType,
     SecCfgFormat, SeccfgLockState, XmlSession,
 };
-use crate::mtk::{da_file_kind, BromSerialSession, BromSession, DaKind};
+use crate::mtk::{
+    da_file_kind, find_mtk_serial_port, wait_for_mtk_port, BromSerialSession, BromSession,
+    DaKind, MTK_PORT_WAIT_TIMEOUT,
+};
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
@@ -404,20 +408,79 @@ pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("BROM handshake + chip info"))
         .clicked()
     {
-        match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
-            Ok(device) => {
-                app.spawn_job("MTK BROM info", JobOutput::MtkBrom, move |tx| {
-                    mtk_brom_job(&tx, device);
-                });
-            }
-            Err(message) => app.log_line(message),
-        }
+        // Sin equipo seleccionado no se falla: el job espera a
+        // que aparezca el puerto MTK (ver resolve_mtk_device).
+        let selected =
+            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+        app.spawn_job("MTK BROM info", JobOutput::MtkBrom, move |tx| {
+            mtk_brom_job(&tx, selected);
+        });
     }
     show_output(ui, &app.mtk_state.brom_output, app.is_busy());
 }
 
+/// Resuelve el equipo MTK de un job USB (hilo de trabajo, nunca
+/// UI). Si el panel tenía uno seleccionado y sigue presente, es
+/// ese; si no, NO falla con "No device selected": espera a que
+/// aparezca el puerto MTK (el usuario conecta o enciende el
+/// teléfono en modo BROM/Preloader; botón Stop para cancelar) y
+/// solo entonces sigue. Si el puerto aparece como COM (driver
+/// VCOM), lo dice y devuelve None: ese equipo va por el panel
+/// BROM por COM, no por USB. La comparten los jobs de BROM, DA,
+/// borrado, restauración y seccfg.
+pub(crate) fn resolve_mtk_device(
+    tx: &Sender<String>,
+    selected: Option<UsbDevice>,
+) -> Option<UsbDevice> {
+    if let Some(device) = selected {
+        if find_device_info(device.id).is_some() {
+            return Some(device);
+        }
+        send_line(
+            tx,
+            "The selected device disconnected; waiting for the MTK port to appear...",
+        );
+    } else {
+        send_line(
+            tx,
+            "No MTK device in BROM/Preloader is selected. Waiting for the MTK port to appear (connect or power on the phone in BROM/Preloader mode; press Stop to cancel)...",
+        );
+    }
+    match wait_for_mtk_port(MTK_PORT_WAIT_TIMEOUT) {
+        Some(PortAppearance::Usb(device)) => {
+            send_line(tx, &format!("MTK port appeared: {}", device.display()));
+            Some(device)
+        }
+        Some(PortAppearance::Serial(port)) => {
+            send_line(
+                tx,
+                &format!(
+                    "The MTK port appeared as {port} (VCOM driver): use the 'MTK BROM over COM' panel for this device."
+                ),
+            );
+            None
+        }
+        None => {
+            if let Some(port) = find_mtk_serial_port() {
+                send_line(
+                    tx,
+                    &format!(
+                        "No MTK port appeared within 120 s. There is an MTK serial port ({port}): use the 'MTK BROM over COM' panel."
+                    ),
+                );
+            } else {
+                send_line(tx, "No MTK port appeared within 120 s.");
+            }
+            None
+        }
+    }
+}
+
 /// Trabajo del job del BROM por USB (hilo de trabajo, nunca UI).
-fn mtk_brom_job(tx: &Sender<String>, device: UsbDevice) {
+fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
+    let Some(device) = resolve_mtk_device(tx, selected) else {
+        return;
+    };
     send_line(tx, &format!("MTK: BROM handshake on {}", device.display()));
     let Some(info) = find_device_info(device.id) else {
         send_line(tx, "The device disconnected.");
@@ -930,14 +993,10 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("Upload DA + read flash info"))
         .clicked()
     {
-        let device = match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom])
-        {
-            Ok(device) => device,
-            Err(message) => {
-                app.log_line(message);
-                return;
-            }
-        };
+        // Sin equipo seleccionado no se falla: el job espera a
+        // que aparezca el puerto MTK (ver resolve_mtk_device).
+        let selected =
+            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
         let da_path = app.mtk_state.da_path.trim().to_string();
         if da_path.is_empty() {
             app.log_line("DA file path is empty.".to_string());
@@ -947,6 +1006,9 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         let da_x_path = app.mtk_state.da_x_path.trim().to_string();
         let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
         app.spawn_job("MTK upload DA", JobOutput::MtkDa, move |tx| {
+            let Some(device) = resolve_mtk_device(&tx, selected) else {
+                return;
+            };
             let Some(mut chain) = run_da_chain(
                 &tx,
                 &device,

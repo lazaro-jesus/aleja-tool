@@ -45,8 +45,11 @@ use crate::mtk::da::{
 };
 use crate::mtk::da::assets::default_da_path;
 use crate::mtk::da::parse_da_file;
-use crate::mtk::{da_file_kind, BromSerialSession, DaKind};
-use crate::mtk::BromSession;
+use crate::core::port_wait::PortAppearance;
+use crate::mtk::{
+    da_file_kind, find_mediatek_devices, find_mtk_serial_port, BromSerialSession, BromSession,
+    DaKind, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
+};
 use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
@@ -309,19 +312,6 @@ fn pick_device_by_mode(mode: DeviceMode) -> Option<UsbDevice> {
         .collect();
     if devices.is_empty() {
         clog!("No hay ningún dispositivo en modo {}.", mode.label());
-        return None;
-    }
-    pick_device(&devices)
-}
-
-/// Elige un dispositivo de cualquiera de los modos dados.
-fn pick_device_by_modes(modes: &[DeviceMode]) -> Option<UsbDevice> {
-    let devices: Vec<UsbDevice> = list_devices()
-        .into_iter()
-        .filter(|device| modes.contains(&device.mode))
-        .collect();
-    if devices.is_empty() {
-        clog!("No hay ningún dispositivo en esos modos.");
         return None;
     }
     pick_device(&devices)
@@ -1472,10 +1462,43 @@ fn spd_erase(dry_run: bool) {
     }
 }
 
+/// Elige un MTK en BROM/Preloader para los procedimientos MTK de
+/// consola. Si no hay ninguno conectado, NO falla con "No device
+/// selected": espera a que aparezca el puerto MTK (el usuario
+/// conecta o enciende el teléfono en ese modo; Ctrl+C para
+/// cancelar) y solo entonces sigue. Si el puerto aparece como COM
+/// (driver VCOM), lo dice y devuelve None: ese equipo va por el
+/// flujo BROM por serie, no por USB.
+fn pick_mtk_device_or_wait() -> Option<UsbDevice> {
+    let devices = find_mediatek_devices();
+    if !devices.is_empty() {
+        return pick_device(&devices);
+    }
+    clog!("No hay ningún MTK en BROM/Preloader conectado. Esperando a que aparezca el puerto MTK (conecta o enciende el teléfono en modo BROM/Preloader; Ctrl+C para cancelar)...");
+    match wait_for_mtk_port(MTK_PORT_WAIT_TIMEOUT) {
+        Some(PortAppearance::Usb(device)) => {
+            clog!("Puerto MTK aparecido: {}", device.display());
+            Some(device)
+        }
+        Some(PortAppearance::Serial(port)) => {
+            clog!("El puerto MTK apareció como {port} (driver VCOM): usa la acción MTK BROM por serie (COM) para este equipo.");
+            None
+        }
+        None => {
+            if let Some(port) = find_mtk_serial_port() {
+                clog!("No apareció ningún puerto MTK en 120 s. Hay un puerto serie MTK ({port}): usa la acción MTK BROM por serie (COM).");
+            } else {
+                clog!("No apareció ningún puerto MTK en 120 s.");
+            }
+            None
+        }
+    }
+}
+
 /// 10. MTK: handshake BROM, chip info, target config, ME ID e
 /// información del equipo.
 fn mtk_brom_info() {
-    let Some(device) = pick_device_by_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) else {
+    let Some(device) = pick_mtk_device_or_wait() else {
         return;
     };
     let Some(info) = find_device_info(device.id) else {
@@ -1575,7 +1598,7 @@ fn mtk_brom_serial_info() {
 /// información del flash con la DA2 (el flujo completo vive en
 /// `crate::probe_da`).
 fn mtk_da_flash_info() {
-    let Some(device) = pick_device_by_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) else {
+    let Some(device) = pick_mtk_device_or_wait() else {
         return;
     };
     let Some(info) = find_device_info(device.id) else {
@@ -1630,7 +1653,7 @@ struct ConsoleDaChain {
 /// se escribe ni se borra nada. Solo cubre la DA legacy
 /// (como probe_da): la XML solo hace wait_start + runtime.
 fn mtk_da_chain() -> Option<ConsoleDaChain> {
-    let Some(device) = pick_device_by_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) else {
+    let Some(device) = pick_mtk_device_or_wait() else {
         return None;
     };
     let Some(info) = find_device_info(device.id) else {

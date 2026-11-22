@@ -6,12 +6,16 @@
 #
 # Produce ALEJA-Tool.zip junto al script, con:
 #   aleja-tool.exe
+#   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 #   mtk-da\...         (11 archivos: da\ + payloads\)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
 #
 # El .exe busca esas carpetas junto a él; sin ellas no arrancan
 # los flujos que las necesitan (el error dice qué fichero y
 # dónde se buscó). Los .ok de build.rs no van en el zip.
+# La DLL es libusb 1.0.30 (LGPL 2.1), de
+# https://github.com/libusb/libusb/releases/tag/v1.0.30
+# (MinGW64/dll/libusb-1.0.dll del 7z oficial).
 
 param(
     [string]$OutZip = "ALEJA-Tool.zip"
@@ -21,11 +25,15 @@ $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
 $exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\aleja-tool.exe"
+$libusbDll = Join-Path $root "assets\libusb\libusb-1.0.dll"
 $mtkDir = Join-Path $root "assets\mtk-da"
 $ptDir = Join-Path $root "assets\platform-tools"
 
 if (-not (Test-Path $exe)) {
     throw "No está el ejecutable: $exe (compila primero: cargo build --release --target x86_64-pc-windows-gnu)"
+}
+if (-not (Test-Path $libusbDll)) {
+    throw "No está libusb-1.0.dll: $libusbDll (bájala de https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z, MinGW64/dll/libusb-1.0.dll)"
 }
 if (-not (Test-Path $mtkDir)) {
     throw "No está la carpeta MTK: $mtkDir (la descarga build.rs en la primera compilación)"
@@ -47,6 +55,7 @@ $stage = Join-Path $env:TEMP "ALEJA-Tool-package"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item -Path $exe -Destination (Join-Path $stage "aleja-tool.exe")
+Copy-Item -Path $libusbDll -Destination (Join-Path $stage "libusb-1.0.dll")
 Copy-Item -Recurse -Path $mtkDir -Destination (Join-Path $stage "mtk-da")
 Copy-Item -Recurse -Path $ptDir -Destination (Join-Path $stage "platform-tools")
 Remove-Item -Path (Join-Path $stage "mtk-da\.ok") -ErrorAction SilentlyContinue
@@ -59,4 +68,4 @@ Remove-Item -Recurse -Force $stage
 
 $zip = Get-Item $outPath
 Write-Host "Listo: $outPath ($([math]::Round($zip.Length / 1MB, 1)) MB)"
-Write-Host "Contenido: aleja-tool.exe + mtk-da/ (11 archivos) + platform-tools/ (4 archivos)"
+Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (11 archivos) + platform-tools/ (4 archivos)"

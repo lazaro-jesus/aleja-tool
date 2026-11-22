@@ -65,15 +65,22 @@
 // - Compila: `cargo check` y `cargo build` pasan (cargo 1.100.0,
 //   verificado 2026-11-17); la prueba con un equipo real sigue
 //   pendiente en Windows.
-// - La capa del DA (mtk/da) sigue tomando BulkChannel: la
+// - La capa del DA (mtk/da) toma MtkChannel (nusb o rusb): la
 //   sesión serie entrega un SerialChannel con into_channel(), así
 //   que send_da()/jump_da() funcionan por serie, pero continuar
 //   dentro del DA por serie necesita generalizar esa capa (futuro).
 
 pub mod brom_serial;
 pub mod da;
+pub mod rusb_channel;
+pub mod transport_detect;
 
 pub use brom_serial::{BromSerialCandidate, BromSerialSession, SerialChannel};
+pub use rusb_channel::RusbChannel;
+pub use transport_detect::{
+    detect_mtk_transport, find_mtk_serial_port, wait_for_mtk_port, MtkTransport,
+    MTK_PORT_WAIT_TIMEOUT,
+};
 
 use std::time::Duration;
 
@@ -340,11 +347,126 @@ pub fn find_mediatek_devices() -> Vec<UsbDevice> {
         .collect()
 }
 
+/// Canal MTK (BROM/DA): nusb o rusb según el driver que la
+/// detección reconoció antes de abrir (ver transport_detect.rs).
+/// El protocolo (BromProto, DA legacy/XFlash/XML) solo ve el
+/// trait BromTransport; el transporte concreto no se filtra a
+/// los paneles ni al menú, así que el rediseño MTK por
+/// procedimientos podrá usar esta misma sesión sin tocar el
+/// transporte. Los métodos inherentes existen para que la capa
+/// del DA siga llamando channel.write/read_exact/... como antes
+/// (igual que BulkChannel); el trait delega en ellos.
+pub enum MtkChannel {
+    Nusb(BulkChannel),
+    Rusb(RusbChannel),
+}
+
+impl MtkChannel {
+    /// Qué transporte lleva (para el log: se ve qué se eligió).
+    pub fn transport(&self) -> MtkTransport {
+        match self {
+            MtkChannel::Nusb(_) => MtkTransport::Nusb,
+            MtkChannel::Rusb(_) => MtkTransport::Rusb,
+        }
+    }
+
+    /// Nombre legible del transporte (para display()).
+    pub fn transport_name(&self) -> &'static str {
+        self.transport().label()
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+        match self {
+            MtkChannel::Nusb(channel) => BulkChannel::write(channel, data),
+            MtkChannel::Rusb(channel) => BromTransport::write(channel, data),
+        }
+    }
+
+    fn write_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), ChannelError> {
+        match self {
+            MtkChannel::Nusb(channel) => BulkChannel::write_timeout(channel, data, timeout),
+            MtkChannel::Rusb(channel) => BromTransport::write_timeout(channel, data, timeout),
+        }
+    }
+
+    fn write_zlp(&mut self) -> Result<(), ChannelError> {
+        match self {
+            MtkChannel::Nusb(channel) => BulkChannel::write_empty_timeout(channel, DEFAULT_TIMEOUT),
+            MtkChannel::Rusb(channel) => BromTransport::write_zlp(channel),
+        }
+    }
+
+    fn read_exact(&mut self, needed: usize) -> Result<Vec<u8>, ChannelError> {
+        match self {
+            MtkChannel::Nusb(channel) => BulkChannel::read_exact(channel, needed),
+            MtkChannel::Rusb(channel) => BromTransport::read_exact(channel, needed),
+        }
+    }
+
+    fn read_exact_timeout(
+        &mut self,
+        needed: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError> {
+        match self {
+            MtkChannel::Nusb(channel) => {
+                BulkChannel::read_exact_timeout(channel, needed, timeout)
+            }
+            MtkChannel::Rusb(channel) => {
+                BromTransport::read_exact_timeout(channel, needed, timeout)
+            }
+        }
+    }
+
+    fn max_packet_size(&self) -> usize {
+        match self {
+            // BulkChannel lo guarda como campo público, no como
+            // método (ver el trait impl de abajo).
+            MtkChannel::Nusb(channel) => channel.max_packet_size,
+            MtkChannel::Rusb(channel) => BromTransport::max_packet_size(channel),
+        }
+    }
+}
+
+impl BromTransport for MtkChannel {
+    // OJO: estas llamadas usan la ruta cualificada al método
+    // inherente de MtkChannel, no al del trait: si se llamasen
+    // como self.write(...) resolverían igual al inherente por
+    // precedencia, pero aquí queda explícito y no hay recursión.
+    fn write(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+        MtkChannel::write(self, data)
+    }
+
+    fn write_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), ChannelError> {
+        MtkChannel::write_timeout(self, data, timeout)
+    }
+
+    fn write_zlp(&mut self) -> Result<(), ChannelError> {
+        MtkChannel::write_zlp(self)
+    }
+
+    fn read_exact(&mut self, needed: usize) -> Result<Vec<u8>, ChannelError> {
+        MtkChannel::read_exact(self, needed)
+    }
+
+    fn read_exact_timeout(
+        &mut self,
+        needed: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ChannelError> {
+        MtkChannel::read_exact_timeout(self, needed, timeout)
+    }
+
+    fn max_packet_size(&self) -> usize {
+        MtkChannel::max_packet_size(self)
+    }
+}
+
 /// Sesión con un equipo MediaTek en BROM o Preloader.
 /// Guarda el canal bulk y el modo; el canal se presta solo a esta
 /// sesión.
 pub struct BromSession {
-    channel: BulkChannel,
+    channel: MtkChannel,
     device: UsbDevice,
     mode: BromMode,
     /// Si el equipo ecoa cada opcode (Preloader sí, BROM no, según
@@ -744,6 +866,13 @@ impl BromSession {
     /// Abre el transporte bulk del equipo. No hace el handshake:
     /// llama a handshake() después. Falla con WrongMode si el
     /// equipo no es BROM/Preloader.
+    ///
+    /// El transporte se RECONOCE antes de abrir (decisión del
+    /// usuario, 2026-11-22): WinUSB -> nusb, filtro libusb-win32
+    /// -> rusb, puerto COM (VCOM) -> serie. Nada de probar nusb
+    /// y reintentar con rusb si falla. Si el equipo va por COM,
+    /// esta sesión USB no lo abre: el error dice qué puerto COM
+    /// es y que toca el flujo BROM por serie.
     pub fn open(info: &DeviceInfo) -> Result<Self, ChannelError> {
         let device = UsbDevice::from_info(info);
         let mode = BromMode::from_pid(device.product_id).ok_or_else(|| {
@@ -756,12 +885,38 @@ impl BromSession {
         // (0x0A, 0x00, 0x00); si el BROM expone una interfaz
         // vendor-specific sin clase fija, vale cualquier interfaz
         // con un par bulk IN + OUT (ver open_interface_matching
-        // en core/bulk_channel.rs).
-        let channel = BulkChannel::open_interface_matching_any_bulk(
-            info,
-            "no CDC data interface found",
-            |class, subclass, protocol| (class, subclass, protocol) == (0x0a, 0x00, 0x00),
-        )?;
+        // en core/bulk_channel.rs; el canal rusb aplica el mismo
+        // criterio sobre los descriptores de libusb).
+        let channel = match detect_mtk_transport(device.vendor_id, device.product_id)? {
+            MtkTransport::Nusb => MtkChannel::Nusb(BulkChannel::open_interface_matching_any_bulk(
+                info,
+                "no CDC data interface found",
+                |class, subclass, protocol| (class, subclass, protocol) == (0x0a, 0x00, 0x00),
+            )?),
+            MtkTransport::Rusb => MtkChannel::Rusb(RusbChannel::open(
+                device.vendor_id,
+                device.product_id,
+                // nusb no expone el número de bus como u8 (solo
+                // bus_id() como texto y device_address()): si el
+                // texto es un número se usa como filtro de bus;
+                // si no, solo VID/PID + dirección (suficiente en
+                // la práctica: dos MTK iguales a la vez es raro).
+                info.bus_id().parse::<u8>().ok(),
+                Some(info.device_address()),
+            )?),
+            MtkTransport::Serial => {
+                let facts =
+                    transport_detect::gather_driver_facts(device.vendor_id, device.product_id);
+                let com = facts
+                    .com_port
+                    .map(|port| format!(" ({port})"))
+                    .unwrap_or_default();
+                return Err(ChannelError::WrongMode(format!(
+                    "MTK device [{:04x}:{:04x}] is on the VCOM serial driver{com}: use the MTK BROM over COM flow (serial), not USB",
+                    device.vendor_id, device.product_id
+                )));
+            }
+        };
         // El Preloader ecoa cada comando (download.c); el BROM no
         // (verificado en MT6789 y en da-boot). Se puede cambiar a
         // mano si un chip se comporta distinto.
@@ -793,10 +948,11 @@ impl BromSession {
         &self.device
     }
 
-    /// Entrega el canal bulk de esta sesión, para seguir hablando
-    /// con el equipo tras jump_da(): el DA corre en el equipo y
-    /// habla por el mismo canal. Consume la sesión.
-    pub fn into_channel(self) -> BulkChannel {
+    /// Entrega el canal de esta sesión, para seguir hablando con
+    /// el equipo tras jump_da(): el DA corre en el equipo y habla
+    /// por el mismo canal (nusb o rusb, el que se reconoció al
+    /// abrir). Consume la sesión.
+    pub fn into_channel(self) -> MtkChannel {
         self.channel
     }
 
@@ -808,7 +964,12 @@ impl BromSession {
     }
 
     pub fn display(&self) -> String {
-        format!("MediaTek {} {}", self.mode, self.device.display())
+        format!(
+            "MediaTek {} {} [{}]",
+            self.mode,
+            self.device.display(),
+            self.channel.transport_name()
+        )
     }
 
     /// Handshake de sincronización con los reintentos habituales
@@ -989,16 +1150,20 @@ impl BromTransport for BulkChannel {
     }
 }
 
-/// El canal bulk USB de BROM/Preloader es BulkChannel
-/// (core/bulk_channel.rs): se abre con
+/// El canal bulk USB de BROM/Preloader es MtkChannel: nusb
+/// (BulkChannel) o rusb (RusbChannel) según el driver reconocido
+/// antes de abrir (ver transport_detect.rs). Se abre con
 /// open_interface_matching_any_bulk() para la interfaz de datos
 /// CDC (0x0A, 0x00, 0x00), con el respaldo de cualquier interfaz
 /// con un par bulk IN + OUT (algunos BROM exponen una interfaz
-/// vendor-specific). El MtkChannel que había aquí era la misma
-/// apertura y las mismas lecturas/escrituras duplicadas, y se
-/// borró en la consolidación de transportes (2026-11-17). La
-/// lógica de protocolo vive en BromProto, no aquí; la capa del
-/// DA toma el mismo BulkChannel con into_channel().
+/// vendor-specific); el canal rusb aplica el mismo criterio sobre
+/// los descriptores de libusb. El MtkChannel que había aquí se
+/// borró en la consolidación de transportes (2026-11-17) porque
+/// duplicaba la apertura y las lecturas/escrituras de BulkChannel;
+/// el de ahora no duplica nada: es el enum sobre los dos
+/// transportes reales. La lógica de protocolo vive en BromProto,
+/// no aquí; la capa del DA toma el mismo MtkChannel con
+/// into_channel().
 
 /// Busca el DeviceInfo del primer MediaTek en ese modo.
 pub fn find_first_device_info(mode: BromMode) -> Option<DeviceInfo> {

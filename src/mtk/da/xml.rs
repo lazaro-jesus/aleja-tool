@@ -5,7 +5,8 @@
 use std::io::Write;
 use std::time::Duration;
 
-use crate::core::bulk_channel::{BulkChannel, ChannelError};
+use crate::core::bulk_channel::ChannelError;
+use crate::mtk::MtkChannel;
 use crate::core::dry_run::DryRun;
 
 use super::extensions::{DaExtError, XmlExtension};
@@ -238,7 +239,7 @@ fn parse_hw_info_xml(xml: &str) -> Result<FlashInfo, ChannelError> {
 /// Los paquetes de tipo mensaje (logs de la DA) se descartan al
 /// leer, como en XFlash.
 pub struct XmlSession {
-    channel: BulkChannel,
+    channel: MtkChannel,
     /// Cabecera de flujo (12 bytes) que quedó aparcada por
     /// flush_usb_logs(): la siguiente lectura la usa en vez de
     /// leer una cabecera nueva del canal (Penumbra pierde ese
@@ -267,7 +268,7 @@ pub struct XmlSession {
 
 impl XmlSession {
     /// Envuelve el canal: la DA1 XML ya está escuchando.
-    pub fn start(channel: BulkChannel) -> Self {
+    pub fn start(channel: MtkChannel) -> Self {
         Self {
             channel,
             pending_header: None,
@@ -278,7 +279,7 @@ impl XmlSession {
     }
 
     /// Devuelve el canal bulk, para seguir con otra sesión.
-    pub fn into_channel(self) -> BulkChannel {
+    pub fn into_channel(self) -> MtkChannel {
         self.channel
     }
 
@@ -399,7 +400,7 @@ impl XmlSession {
     /// cabecera de flujo, se aparca en pending_header para que
     /// la siguiente lectura la use (Penumbra pierde ese header:
     /// su único call site lo ignora). Devuelve cuántos mensajes
-    /// se drenaron. No hay timeout que restaurar: BulkChannel
+    /// se drenaron. No hay timeout que restaurar: MtkChannel
     /// recibe el timeout por llamada, no guarda ninguno
     /// persistente, así que no hay estado que devolver.
     pub fn flush_usb_logs(&mut self) -> usize {

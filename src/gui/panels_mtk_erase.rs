@@ -39,7 +39,7 @@ use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
     selected_device_in_modes, selected_device_line, show_output,
 };
-use super::panels_mtk::{run_da_chain, MtkEraseRequest, MtkRestoreRequest};
+use super::panels_mtk::{resolve_mtk_device, run_da_chain, MtkEraseRequest, MtkRestoreRequest};
 
 /// Primeros bytes que se releen tras el borrado para
 /// comprobar que la partición quedó a cero (spot-check: una
@@ -186,13 +186,9 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// confirmación si escribe de verdad).
 fn mtk_restore_clicked(app: &mut GuiApp) {
     app.mtk_state.restore_error.clear();
-    let device = match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
-        Ok(device) => device,
-        Err(message) => {
-            app.mtk_state.restore_error = message;
-            return;
-        }
-    };
+    // Sin equipo seleccionado no se falla: el job espera a que
+    // aparezca el puerto MTK (ver resolve_mtk_device).
+    let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
     let da_path = app.mtk_state.da_path.trim().to_string();
     if da_path.is_empty() {
         app.mtk_state.restore_error = "DA file path is empty.".to_string();
@@ -288,15 +284,14 @@ fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.mtk_state.confirm_mtk_restore = false;
     }
     if confirmed {
-        match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
-            Ok(device) => launch_mtk_restore_job(app, device, request),
-            Err(message) => app.log_line(message),
-        }
+        let device =
+            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+        launch_mtk_restore_job(app, device, request);
     }
 }
 
 /// Lanza el job de restauración MTK (hilo de trabajo, nunca UI).
-fn launch_mtk_restore_job(app: &mut GuiApp, device: UsbDevice, request: MtkRestoreRequest) {
+fn launch_mtk_restore_job(app: &mut GuiApp, device: Option<UsbDevice>, request: MtkRestoreRequest) {
     app.mtk_state.restore_pending = None;
     let dry_run = app.dry_run;
     app.spawn_job(
@@ -315,10 +310,13 @@ fn launch_mtk_restore_job(app: &mut GuiApp, device: UsbDevice, request: MtkResto
 /// solo se valida y se anota el plan: no se escribe nada.
 fn mtk_restore_job(
     tx: &Sender<String>,
-    device: UsbDevice,
+    selected: Option<UsbDevice>,
     request: MtkRestoreRequest,
     dry_run: bool,
 ) {
+    let Some(device) = resolve_mtk_device(tx, selected) else {
+        return;
+    };
     let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
@@ -378,13 +376,9 @@ fn mtk_erase_clicked(app: &mut GuiApp, preset: Option<&str>) {
         app.mtk_state.erase_error = "Partition name is empty.".to_string();
         return;
     }
-    let device = match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
-        Ok(device) => device,
-        Err(message) => {
-            app.mtk_state.erase_error = message;
-            return;
-        }
-    };
+    // Sin equipo seleccionado no se falla: el job espera a que
+    // aparezca el puerto MTK (ver resolve_mtk_device).
+    let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
     let da_path = app.mtk_state.da_path.trim().to_string();
     if da_path.is_empty() {
         app.mtk_state.erase_error = "DA file path is empty.".to_string();
@@ -467,15 +461,14 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.mtk_state.confirm_mtk_erase = false;
     }
     if confirmed {
-        match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
-            Ok(device) => launch_mtk_erase_job(app, device, request),
-            Err(message) => app.log_line(message),
-        }
+        let device =
+            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+        launch_mtk_erase_job(app, device, request);
     }
 }
 
 /// Lanza el job de borrado MTK (hilo de trabajo, nunca UI).
-fn launch_mtk_erase_job(app: &mut GuiApp, device: UsbDevice, request: MtkEraseRequest) {
+fn launch_mtk_erase_job(app: &mut GuiApp, device: Option<UsbDevice>, request: MtkEraseRequest) {
     app.mtk_state.erase_pending = None;
     let dry_run = app.dry_run;
     app.spawn_job("MTK erase partition", JobOutput::MtkErase, move |tx| {
@@ -510,7 +503,10 @@ fn erase_range(
 /// sin copia si no), borrado por erase_partition_any y
 /// comprobación puntual tras el borrado. En dry-run no se
 /// copia ni se borra nada: solo se valida y se anota el plan.
-fn mtk_erase_job(tx: &Sender<String>, device: UsbDevice, request: MtkEraseRequest, dry_run: bool) {
+fn mtk_erase_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkEraseRequest, dry_run: bool) {
+    let Some(device) = resolve_mtk_device(tx, selected) else {
+        return;
+    };
     let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;

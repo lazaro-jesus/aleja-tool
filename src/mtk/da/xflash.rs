@@ -5,7 +5,8 @@
 use std::io::Write;
 use std::time::Duration;
 
-use crate::core::bulk_channel::{BulkChannel, ChannelError};
+use crate::core::bulk_channel::ChannelError;
+use crate::mtk::MtkChannel;
 use crate::core::dry_run::DryRun;
 
 use super::extensions::{DaExtError, XFlashExtension};
@@ -461,7 +462,7 @@ pub struct XFlashNorInfo {
 }
 
 pub struct XFlashSession {
-    channel: BulkChannel,
+    channel: MtkChannel,
     /// Longitud de paquete de escritura que acepta la DA (1 MiB
     /// por defecto; se ajusta con get_packet_length()).
     pub write_packet_length: usize,
@@ -508,7 +509,7 @@ pub struct XFlashSession {
 
 impl XFlashSession {
     /// Envuelve el canal: la DA1 XFlash ya está escuchando.
-    pub fn start(channel: BulkChannel) -> Self {
+    pub fn start(channel: MtkChannel) -> Self {
         Self {
             channel,
             write_packet_length: LEGACY_PACKET_SIZE,
@@ -523,7 +524,7 @@ impl XFlashSession {
     }
 
     /// Devuelve el canal bulk, para seguir con otra sesión.
-    pub fn into_channel(self) -> BulkChannel {
+    pub fn into_channel(self) -> MtkChannel {
         self.channel
     }
 

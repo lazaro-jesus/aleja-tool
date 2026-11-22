@@ -10,6 +10,18 @@ path = "src/main.rs"
 
 [dependencies]
 nusb = "0.2.9"
+# Transporte USB MTK por libusb (rusb 0.9.4, última estable
+# 2026-11-22 en crates.io; trae libusb1-sys 0.7.0): para los
+# equipos cuyo driver es el filtro libusb-win32 (nusb exige
+# WinUSB y falla con "incompatible driver"). La herramienta
+# reconoce el driver antes de abrir (src/mtk/transport_detect.rs)
+# y usa rusb solo en ese caso; nusb sigue para WinUSB. En
+# Windows rusb necesita libusb-1.0.dll junto al .exe (va en el
+# zip, ver assets/libusb/ y package.ps1/package.bat); libusb es
+# LGPL 2.1. Si el build no encuentra libusb por pkg-config,
+# libusb1-sys lo compila estático desde sus fuentes (vendored) y
+# la DLL queda sin uso en runtime — ver el README.
+rusb = "0.9.4"
 futures-lite = "2.6.1"
 # SHA-256 para el hash de seccfg y para verificar la copia caché
 # de platform-tools embebida.

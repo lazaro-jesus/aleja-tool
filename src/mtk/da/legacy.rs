@@ -6,7 +6,8 @@
 use std::io::Write;
 use std::time::Duration;
 
-use crate::core::bulk_channel::{BulkChannel, ChannelError};
+use crate::core::bulk_channel::ChannelError;
+use crate::mtk::MtkChannel;
 use crate::core::dry_run::DryRun;
 use crate::core::gpt::{resolve_partition, GptTable};
 use crate::core::pmt::{parse_pmt, resolve_pmt_partition, PmtTable};
@@ -334,7 +335,7 @@ impl Da1FlashInfo {
 /// llaman contra la DA1, el equipo contestará NACK o se quedará
 /// callado y el comando fallará con un timeout claro.
 pub struct DaSession {
-    channel: BulkChannel,
+    channel: MtkChannel,
     /// Info de la DA1 (versión y BBID): la DA la manda tras
     /// el ACK del host a la fase de info (start()). Si start()
     /// tuvo éxito, siempre está presente: la tolerancia vieja
@@ -650,7 +651,7 @@ impl DaSession {
     /// desalineado). Es el flujo de mtkclient upload_da1
     /// (dalegacy_lib.py), sin el `read_flash_info` de structs
     /// grandes: ese es de la DA2 y va tras boot_to_da2.
-    pub fn start(channel: BulkChannel) -> Result<Self, ChannelError> {
+    pub fn start(channel: MtkChannel) -> Result<Self, ChannelError> {
         let mut session = Self {
             channel,
             info: None,
@@ -803,7 +804,7 @@ impl DaSession {
     }
 
     /// Devuelve el canal bulk, para seguir con otra sesión.
-    pub fn into_channel(self) -> BulkChannel {
+    pub fn into_channel(self) -> MtkChannel {
         self.channel
     }
 

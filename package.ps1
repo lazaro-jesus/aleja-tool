@@ -9,6 +9,8 @@
 #   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 #   mtk-da\...         (11 archivos: da\ + payloads\)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
+# El zip se crea con 7z si está instalado (se busca en PATH y en
+# C:\Program Files\7-Zip\7z.exe); si no hay 7z, con Compress-Archive.
 #
 # El .exe busca esas carpetas junto a él; sin ellas no arrancan
 # los flujos que las necesitan (el error dice qué fichero y
@@ -75,7 +77,26 @@ Remove-Item -Path (Join-Path $stage "platform-tools\.ok") -ErrorAction SilentlyC
 
 $outPath = Join-Path $root $OutZip
 if (Test-Path $outPath) { Remove-Item -Force $outPath }
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $outPath
+# Zip con 7z si está instalado (más fiable que Compress-Archive);
+# se busca en PATH y en la ruta por defecto de instalación.
+# Si no hay 7z, Compress-Archive como antes.
+$sevenZipPath = $null
+$sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+if ($sevenZipCmd) { $sevenZipPath = $sevenZipCmd.Source }
+if (-not $sevenZipPath) {
+    $sevenZipDefault = "C:\Program Files\7-Zip\7z.exe"
+    if (Test-Path $sevenZipDefault) { $sevenZipPath = $sevenZipDefault }
+}
+if ($sevenZipPath) {
+    Write-Host "Empaquetando con 7z ..."
+    & $sevenZipPath a -tzip $outPath (Join-Path $stage "*") | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "7z terminó con $LASTEXITCODE y no creó el zip"
+    }
+} else {
+    Write-Host "7z no encontrado; empaquetando con Compress-Archive ..."
+    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $outPath
+}
 Remove-Item -Recurse -Force $stage
 
 $zip = Get-Item $outPath

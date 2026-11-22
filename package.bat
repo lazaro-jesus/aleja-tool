@@ -8,6 +8,8 @@ rem   aleja-tool.exe
 rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (11 archivos: da\ + payloads\)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
+rem El zip se crea con 7z si esta instalado (se busca en PATH y en
+rem C:\Program Files\7-Zip\7z.exe); si no hay 7z, con Compress-Archive.
 rem El .exe busca esas carpetas junto a el; sin ellas no arrancan
 rem los flujos que las necesitan (el error dice que fichero y
 rem donde se busco). Los .ok de build.rs no van en el zip.
@@ -81,10 +83,26 @@ if exist "%STAGE%\platform-tools\.ok" del "%STAGE%\platform-tools\.ok"
 
 set "OUTZIP=%ROOT%ALEJA-Tool.zip"
 if exist "%OUTZIP%" del "%OUTZIP%"
-powershell -NoProfile -Command "Compress-Archive -Path '%STAGE%\*' -DestinationPath '%OUTZIP%'"
-if errorlevel 1 (
-  echo No se pudo crear el zip con Compress-Archive
-  exit /b 1
+rem Zip con 7z si esta instalado (mas fiable que Compress-Archive);
+rem se busca en PATH y en la ruta por defecto de instalacion.
+rem Si no hay 7z, Compress-Archive como antes.
+set "SEVENZIP="
+for /f "delims=" %%Z in ('where 7z 2^>nul') do set "SEVENZIP=%%Z"
+if not defined SEVENZIP if exist "C:\Program Files\7-Zip\7z.exe" set "SEVENZIP=C:\Program Files\7-Zip\7z.exe"
+if defined SEVENZIP (
+  echo Empaquetando con 7z ...
+  "%SEVENZIP%" a -tzip "%OUTZIP%" "%STAGE%\*" >nul
+  if errorlevel 1 (
+    echo 7z no pudo crear el zip
+    exit /b 1
+  )
+) else (
+  echo 7z no encontrado; empaquetando con Compress-Archive ...
+  powershell -NoProfile -Command "Compress-Archive -Path '%STAGE%\*' -DestinationPath '%OUTZIP%'"
+  if errorlevel 1 (
+    echo No se pudo crear el zip con Compress-Archive
+    exit /b 1
+  )
 )
 rmdir /S /Q "%STAGE%"
 

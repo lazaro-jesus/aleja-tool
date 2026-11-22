@@ -66,13 +66,16 @@ if not "%PTCOUNT%"=="4" (
   exit /b 1
 )
 
-set "STAGE=%TEMP%\ALEJA-Tool-package"
-if exist "%STAGE%" rmdir /S /Q "%STAGE%"
-mkdir "%STAGE%"
-copy /Y "%EXE%" "%STAGE%\aleja-tool.exe" >nul
-copy /Y "%LIBUSB%" "%STAGE%\libusb-1.0.dll" >nul
-xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul
-xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul
+rem Directorio temporal único por ejecución (sufijo aleatorio):
+rem cada empaquetado usa su propio directorio y al final limpia
+rem solo lo que creó esta ejecución (nunca borra un directorio
+rem de otro empaquetado en curso ni datos previos).
+set "STAGE=%TEMP%\ALEJA-Tool-package-%RANDOM%%RANDOM%"
+mkdir "%STAGE%" || exit /b 1
+copy /Y "%EXE%" "%STAGE%\aleja-tool.exe" >nul || exit /b 1
+copy /Y "%LIBUSB%" "%STAGE%\libusb-1.0.dll" >nul || exit /b 1
+xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul || exit /b 1
+xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul || exit /b 1
 if exist "%STAGE%\mtk-da\.ok" del "%STAGE%\mtk-da\.ok"
 if exist "%STAGE%\platform-tools\.ok" del "%STAGE%\platform-tools\.ok"
 

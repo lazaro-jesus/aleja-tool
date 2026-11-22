@@ -43,7 +43,7 @@ use crate::mtk::da::{
     LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState, FRP_PARTITION_NAME,
     SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME,
 };
-use crate::mtk::da::assets::default_da_path;
+use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::mtk::da::parse_da_file;
 use crate::core::port_wait::PortAppearance;
 use crate::mtk::{
@@ -1642,6 +1642,9 @@ fn mtk_da_flash_info() {
     // La DA en disco (zip) como sugerencia inicial (el usuario puede
     // poner otra ruta: Enter vacío acepta la sugerencia).
     let default_da = default_da_path();
+    if let DefaultAssetPath::Missing(name) = default_da_status() {
+        clog!("Aviso: el DA por defecto no está en disco ({name}): pon la ruta a mano.");
+    }
     let Some(path) = ask_or_cancel("Ruta del fichero DA", &default_da) else {
         return;
     };
@@ -1697,6 +1700,9 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
     // La DA en disco (zip) como sugerencia inicial (el usuario puede
     // poner otra ruta: Enter vacío acepta la sugerencia).
     let default_da = default_da_path();
+    if let DefaultAssetPath::Missing(name) = default_da_status() {
+        clog!("Aviso: el DA por defecto no está en disco ({name}): pon la ruta a mano.");
+    }
     let Some(path) = ask_or_cancel("Ruta del fichero DA", &default_da) else {
         return None;
     };

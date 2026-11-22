@@ -58,13 +58,18 @@ if ($ptFiles.Count -ne 4) {
     throw "platform-tools/ trae $($ptFiles.Count) ficheros, se esperaban 4 — borra assets\platform-tools y recompila"
 }
 
-$stage = Join-Path $env:TEMP "ALEJA-Tool-package"
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+# Directorio temporal único por ejecución (sufijo aleatorio):
+# cada empaquetado usa su propio directorio y al final limpia
+# solo lo que creó esta ejecución (nunca borra un directorio
+# de otro empaquetado en curso ni datos previos).
+$stage = Join-Path $env:TEMP ("ALEJA-Tool-package-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force $stage | Out-Null
-Copy-Item -Path $exe -Destination (Join-Path $stage "aleja-tool.exe")
-Copy-Item -Path $libusbDll -Destination (Join-Path $stage "libusb-1.0.dll")
-Copy-Item -Recurse -Path $mtkDir -Destination (Join-Path $stage "mtk-da")
-Copy-Item -Recurse -Path $ptDir -Destination (Join-Path $stage "platform-tools")
+# Copiar el .exe y los assets al staging (con error si falla
+# alguna copia: un zip sin ficheros no sirve).
+Copy-Item -Path $exe -Destination (Join-Path $stage "aleja-tool.exe") -ErrorAction Stop
+Copy-Item -Path $libusbDll -Destination (Join-Path $stage "libusb-1.0.dll") -ErrorAction Stop
+Copy-Item -Recurse -Path $mtkDir -Destination (Join-Path $stage "mtk-da") -ErrorAction Stop
+Copy-Item -Recurse -Path $ptDir -Destination (Join-Path $stage "platform-tools") -ErrorAction Stop
 Remove-Item -Path (Join-Path $stage "mtk-da\.ok") -ErrorAction SilentlyContinue
 Remove-Item -Path (Join-Path $stage "platform-tools\.ok") -ErrorAction SilentlyContinue
 

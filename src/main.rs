@@ -433,6 +433,11 @@ fn probe_mediatek(device: &UsbDevice) {
             // La DA en disco (zip) como fichero por defecto (o el
             // nombre histórico si no se encuentra).
             let da_file = crate::mtk::da::assets::default_da_path();
+            if let crate::mtk::da::assets::DefaultAssetPath::Missing(name) =
+                crate::mtk::da::assets::default_da_status()
+            {
+                clog!("Aviso: el DA por defecto no está en disco ({name}).");
+            }
             probe_da(session, hw_code, &da_file);
         }
         Err(error) => clog!("    MTK failed: {error}"),

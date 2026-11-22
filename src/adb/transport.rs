@@ -50,8 +50,11 @@ fn try_cli(serial_hint: &str, log: &mut dyn FnMut(&str)) -> Result<OpenedAdbShel
         location.source.label()
     ));
     let devices = cli::devices(&location.adb)?;
-    let serial = cli::pick_device_serial(&devices, serial_hint).ok_or_else(|| {
-        ChannelError::NotFound(format!(
+    let serial = cli::pick_device_serial(&devices, serial_hint).map_err(|error| match error {
+        cli::DevicePickError::Ambiguous { count } => ChannelError::NotFound(format!(
+            "hay {count} equipos ADB autorizados y no se indicó serie: selecciona el equipo antes de continuar"
+        )),
+        cli::DevicePickError::NotFound => ChannelError::NotFound(format!(
             "adb devices no lista '{}' en estado device ({} equipo(s) listado(s))",
             if serial_hint.is_empty() {
                 "(sin serie)"
@@ -59,7 +62,7 @@ fn try_cli(serial_hint: &str, log: &mut dyn FnMut(&str)) -> Result<OpenedAdbShel
                 serial_hint
             },
             devices.len()
-        ))
+        )),
     })?;
     let mut shell = CliShell::new(location.adb, serial.clone());
     let probe = shell.shell("echo aleja-ok")?;

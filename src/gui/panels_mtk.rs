@@ -38,7 +38,10 @@ use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
-use crate::mtk::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
+use crate::mtk::da::assets::{
+    DefaultAssetPath, default_da_path, default_da_status, default_da_x_path,
+    default_da_x_status, default_da_xml_path, default_da_xml_status,
+};
 use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
 use crate::mtk::da::{
     extract_emi, parse_da_file, BackupInspection, DaSession, FlashKind, LegacyFlashType,
@@ -977,6 +980,11 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Uploads the DA1 for this hw_code, runs the DA1 setup (with DRAM/EMI if the DA asks for it), boots DA2 and reads the flash info, GPT and PMT. Read-only.");
     ui.label("DA file:");
     pickers::da_file_field(ui, &mut app.mtk_state.da_path);
+    if let DefaultAssetPath::Missing(name) = default_da_status() {
+        ui.label(format!(
+            "DA por defecto no encontrado en disco ({name}): pon la ruta con Browse…"
+        ));
+    }
     ui.label("Preloader file (optional, for the EMI blob if the DA needs DRAM config):");
     pickers::open_file_field(
         ui,
@@ -986,8 +994,18 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     ui.label("DA extension for XFlash (da_x.bin, optional — checked on the host when the job runs; no job uses it yet):");
     pickers::da_x_file_field(ui, &mut app.mtk_state.da_x_path);
+    if let DefaultAssetPath::Missing(name) = default_da_x_status() {
+        ui.label(format!(
+            "Extensión XFlash por defecto no encontrada en disco ({name}): pon la ruta con Browse…"
+        ));
+    }
     ui.label("DA extension for XML (da_xml.bin, optional — checked on the host when the job runs; no job uses it yet):");
     pickers::da_xml_file_field(ui, &mut app.mtk_state.da_xml_path);
+    if let DefaultAssetPath::Missing(name) = default_da_xml_status() {
+        ui.label(format!(
+            "Extensión XML por defecto no encontrada en disco ({name}): pon la ruta con Browse…"
+        ));
+    }
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Upload DA + read flash info"))

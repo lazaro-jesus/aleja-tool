@@ -231,20 +231,56 @@ pub fn parse_devices_output(text: &str) -> Vec<CliDevice> {
     devices
 }
 
+/// Error al elegir el equipo ADB: sin pista y con más de un
+/// equipo autorizado, no se elige ninguno en silencio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevicePickError {
+    /// Ningún equipo autorizado (o la serie pedida no está entre ellos).
+    NotFound,
+    /// Más de un equipo autorizado y sin serie explícita.
+    Ambiguous { count: usize },
+}
+
+impl std::fmt::Display for DevicePickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DevicePickError::NotFound => write!(f, "no authorized ADB device found"),
+            DevicePickError::Ambiguous { count } => write!(
+                f,
+                "{count} authorized ADB devices and no serial given: select one"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DevicePickError {}
+
 /// Elige la serie indicada si está autorizada; sin pista, usa la
-/// primera serie autorizada. Estados `unauthorized` y `offline` no
+/// primera serie autorizada SOLO si hay una: con más de un
+/// equipo autorizado y sin serie, error (Ambiguous) en vez de
+/// elegir el primero en silencio — un reinicio podría caer en
+/// el equipo equivocado. Estados `unauthorized` y `offline` no
 /// se consideran utilizables.
-pub fn pick_device_serial(devices: &[CliDevice], serial_hint: &str) -> Option<String> {
+pub fn pick_device_serial(
+    devices: &[CliDevice],
+    serial_hint: &str,
+) -> Result<String, DevicePickError> {
     if !serial_hint.is_empty() {
         return devices
             .iter()
             .find(|device| device.serial == serial_hint && device.state == CliDeviceState::Device)
-            .map(|device| device.serial.clone());
+            .map(|device| device.serial.clone())
+            .ok_or(DevicePickError::NotFound);
     }
-    devices
+    let authorized: Vec<&CliDevice> = devices
         .iter()
-        .find(|device| device.state == CliDeviceState::Device)
-        .map(|device| device.serial.clone())
+        .filter(|device| device.state == CliDeviceState::Device)
+        .collect();
+    match authorized.len() {
+        0 => Err(DevicePickError::NotFound),
+        1 => Ok(authorized[0].serial.clone()),
+        count => Err(DevicePickError::Ambiguous { count }),
+    }
 }
 
 /// `adb devices` con el adb localizado. Devuelve la lista
@@ -257,8 +293,15 @@ pub fn devices(adb: &Path) -> Result<Vec<CliDevice>, ChannelError> {
     )))
 }
 
-/// `adb reboot` con el adb localizado.
+/// `adb reboot` con el adb localizado. Sin serie no se manda
+/// nada: un reinicio sin equipo elegido no debe caer en otro
+/// equipo (ver `pick_device_serial`).
 pub fn reboot(adb: &Path, serial: &str, mode: AdbRebootMode) -> Result<(), ChannelError> {
+    if serial.is_empty() {
+        return Err(ChannelError::NotFound(
+            "reboot sin serie: selecciona el equipo antes de reiniciar".to_string(),
+        ));
+    }
     // `adb reboot` sin argumento reinicia al sistema; con
     // argumento, al modo pedido (bootloader, recovery,
     // download, sideload, fastboot). El reinicio corta la
@@ -753,9 +796,30 @@ mod tests {
     fn pick_device_serial_requires_authorized_state() {
         let devices =
             parse_devices_output("List of devices attached\nAAA unauthorized\nBBB device\n");
-        assert_eq!(pick_device_serial(&devices, "AAA"), None);
-        assert_eq!(pick_device_serial(&devices, "BBB").as_deref(), Some("BBB"));
-        assert_eq!(pick_device_serial(&devices, "").as_deref(), Some("BBB"));
+        assert_eq!(
+            pick_device_serial(&devices, "AAA"),
+            Err(DevicePickError::NotFound)
+        );
+        assert_eq!(pick_device_serial(&devices, "BBB").as_deref(), Ok("BBB"));
+        assert_eq!(pick_device_serial(&devices, "").as_deref(), Ok("BBB"));
+    }
+
+    #[test]
+    fn pick_device_serial_refuses_ambiguity_without_hint() {
+        let devices = parse_devices_output("List of devices attached\nAAA device\nBBB device\n");
+        // Dos autorizados y sin pista: no se elige ninguno en silencio.
+        assert_eq!(
+            pick_device_serial(&devices, ""),
+            Err(DevicePickError::Ambiguous { count: 2 })
+        );
+        // Con pista explícita sí se elige.
+        assert_eq!(pick_device_serial(&devices, "BBB").as_deref(), Ok("BBB"));
+        // Sin ningún autorizado: NotFound.
+        let none = parse_devices_output("List of devices attached\nAAA unauthorized\n");
+        assert_eq!(
+            pick_device_serial(&none, ""),
+            Err(DevicePickError::NotFound)
+        );
     }
 
     #[test]

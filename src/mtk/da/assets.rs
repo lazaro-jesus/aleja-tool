@@ -186,15 +186,60 @@ pub fn asset_path(asset: MtkAsset) -> Option<PathBuf> {
     resolve_asset(asset).ok()
 }
 
+/// Estado de una ruta por defecto: fichero real en disco, o
+/// solo el nombre de fallback (que no existe en disco). La
+/// GUI y la consola deben mostrar el fallback con aviso, no
+/// presentarlo como un fichero seleccionado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultAssetPath {
+    /// El asset resolvió en disco: ruta real del fichero.
+    Found(PathBuf),
+    /// No resolvió: queda el nombre histórico, que no existe
+    /// en disco.
+    Missing(&'static str),
+}
+
+/// Clasifica una ruta por defecto a partir de lo resuelto en
+/// disco. Pura, para poder probarla sin los assets reales.
+pub fn classify_default_path(
+    resolved: Option<PathBuf>,
+    fallback: &'static str,
+) -> DefaultAssetPath {
+    match resolved {
+        Some(path) => DefaultAssetPath::Found(path),
+        None => DefaultAssetPath::Missing(fallback),
+    }
+}
+
+/// Estado de la ruta por defecto del fichero DA.
+pub fn default_da_status() -> DefaultAssetPath {
+    classify_default_path(
+        asset_path(MtkAsset::OppoAllInOneDa),
+        LEGACY_DEFAULT_DA_FILE,
+    )
+}
+
+/// Estado de la ruta por defecto de la extensión XFlash.
+pub fn default_da_x_status() -> DefaultAssetPath {
+    classify_default_path(asset_path(MtkAsset::DaX), EXT_BINARY_XFLASH_FILE)
+}
+
+/// Estado de la ruta por defecto de la extensión XML.
+pub fn default_da_xml_status() -> DefaultAssetPath {
+    classify_default_path(asset_path(MtkAsset::DaXml), EXT_BINARY_XML_FILE)
+}
+
 /// Ruta por defecto del fichero DA para los paneles y el menú
 /// de consola: la AllInOne de Oppo en disco (mtk-da/ junto al
 /// .exe o assets/mtk-da/ del repo). Si no se encuentra, el
 /// nombre histórico ("MTK_AllInOne_DA.bin"), para que el
 /// usuario pueda poner su propio fichero a mano como antes.
+/// Ese nombre NO existe en disco: quien lo muestre debe
+/// avisar (ver `default_da_status()`).
 pub fn default_da_path() -> String {
-    match asset_path(MtkAsset::OppoAllInOneDa) {
-        Some(path) => path.to_string_lossy().into_owned(),
-        None => LEGACY_DEFAULT_DA_FILE.to_string(),
+    match default_da_status() {
+        DefaultAssetPath::Found(path) => path.to_string_lossy().into_owned(),
+        DefaultAssetPath::Missing(name) => name.to_string(),
     }
 }
 
@@ -202,11 +247,13 @@ pub fn default_da_path() -> String {
 /// panel DA: payloads/da_x.bin en disco (mtk-da/ junto al
 /// .exe o assets/mtk-da/ del repo). Si no se encuentra, el
 /// nombre del fichero, para que el usuario pueda poner su
-/// propio fichero a mano como antes.
+/// propio fichero a mano como antes. Ese nombre NO existe en
+/// disco: quien lo muestre debe avisar (ver
+/// `default_da_x_status()`).
 pub fn default_da_x_path() -> String {
-    match asset_path(MtkAsset::DaX) {
-        Some(path) => path.to_string_lossy().into_owned(),
-        None => EXT_BINARY_XFLASH_FILE.to_string(),
+    match default_da_x_status() {
+        DefaultAssetPath::Found(path) => path.to_string_lossy().into_owned(),
+        DefaultAssetPath::Missing(name) => name.to_string(),
     }
 }
 
@@ -214,11 +261,13 @@ pub fn default_da_x_path() -> String {
 /// panel DA: payloads/da_xml.bin en disco (mtk-da/ junto al
 /// .exe o assets/mtk-da/ del repo). Si no se encuentra, el
 /// nombre del fichero, para que el usuario pueda poner su
-/// propio fichero a mano como antes.
+/// propio fichero a mano como antes. Ese nombre NO existe en
+/// disco: quien lo muestre debe avisar (ver
+/// `default_da_xml_status()`).
 pub fn default_da_xml_path() -> String {
-    match asset_path(MtkAsset::DaXml) {
-        Some(path) => path.to_string_lossy().into_owned(),
-        None => EXT_BINARY_XML_FILE.to_string(),
+    match default_da_xml_status() {
+        DefaultAssetPath::Found(path) => path.to_string_lossy().into_owned(),
+        DefaultAssetPath::Missing(name) => name.to_string(),
     }
 }
 
@@ -312,5 +361,29 @@ mod tests {
             "la extensión XML por defecto no es da_xml.bin: {path}"
         );
         assert!(std::path::Path::new(&path).is_file());
+    }
+
+    #[test]
+    fn classify_default_path_found_and_missing() {
+        // Resuelto: la ruta real, tal cual.
+        let dir = std::env::temp_dir().join(format!(
+            "aleja-tool-test-default-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("da_x.bin");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            classify_default_path(Some(file.clone()), "da_x.bin"),
+            DefaultAssetPath::Found(file)
+        );
+        // Sin resolver: el nombre de fallback, marcado como
+        // inexistente (no se presenta como fichero).
+        assert_eq!(
+            classify_default_path(None, "da_x.bin"),
+            DefaultAssetPath::Missing("da_x.bin")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

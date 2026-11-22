@@ -4,8 +4,11 @@
 // ficheros (adb.exe + fastboot.exe + AdbWinApi.dll +
 // AdbWinUsbApi.dll) ya NO van embebidos en el .exe: en runtime se
 // resuelven desde disco — `platform-tools/` junto al .exe (el zip
-// de distribución) o `assets/platform-tools/` en el repo — con
-// verificación de tamaño + SHA-256 (ver src/adb/assets.rs).
+// de distribución) o `assets/platform-tools/` en el repo — por
+// presencia (ver src/adb/assets.rs): existen y no están vacíos,
+// sin verificar tamaño ni SHA-256 — la fuente es siempre el
+// sitio oficial y el zip "latest" cambia de versión; un zip
+// corrupto lo caza su propio CRC al descomprimir.
 //
 // Este build.rs descarga el zip OFICIAL de Google solo si los 4
 // ficheros no están ya en assets/platform-tools/ (con marcador
@@ -28,9 +31,11 @@
 // source a su propia licencia.
 //
 // Además descarga los assets MTK (Download Agents y payloads
-// Penumbra) desde el repo público mtk-assets, con el mismo
-// patrón: solo si faltan o si el SHA-256 no coincide, una vez
-// por fichero, en assets/mtk-da/ (también en .gitignore).
+// Penumbra) desde el repo público mtk-assets, con verificación
+// de tamaño + SHA-256 por fichero (esa sí se mantiene: son
+// binarios propios con hash fijado): solo si faltan o si el
+// SHA-256 no coincide, una vez por fichero, en assets/mtk-da/
+// (también en .gitignore).
 // Cada fichero tiene su SHA-256 fijado aquí: si un fichero
 // cambia en el repo, el build falla con un mensaje claro en
 // vez de usar un binario distinto sin avisar. Para actualizar

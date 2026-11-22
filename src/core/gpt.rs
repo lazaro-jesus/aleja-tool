@@ -311,6 +311,20 @@ pub fn resolve_partition(name: &str, table: &GptTable) -> Result<(u64, u64), Gpt
     }
 }
 
+/// ¿Es seguro usar `name` como componente de un nombre de
+/// fichero de backup? Rechaza nombres vacíos, separadores
+/// (`/` y `\`), los componentes `.` y `..` y caracteres de
+/// control o NUL: un nombre de partición GPT viene del equipo
+/// (o lo teclea el usuario) y nunca debe salirse de la carpeta
+/// de backup con `dir.join(...)`.
+pub fn is_safe_backup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && !name.chars().any(|c| c.is_control())
+}
+
 fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
     let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
@@ -635,3 +649,29 @@ fn parse_header_at(
 // alternativa a la GPT en equipos sin ella (típico en NAND).
 // La re-validación tras escribir es igual que en GPT: releer
 // el PMT del equipo y volver a parsearlo (PmtTable::revalidate).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_backup_name_accepts_plain_partition_names() {
+        for name in ["frp", "boot_a", "persist", "userdata", "PERSISTENT", "modem-1"] {
+            assert!(is_safe_backup_name(name), "{name:?} debe aceptarse");
+        }
+    }
+
+    #[test]
+    fn safe_backup_name_rejects_separators_and_dot_components() {
+        for name in ["", ".", "..", "../evil", "a/b", "a\\b", "..\\evil", "a/../b"] {
+            assert!(!is_safe_backup_name(name), "{name:?} debe rechazarse");
+        }
+    }
+
+    #[test]
+    fn safe_backup_name_rejects_control_chars_and_nul() {
+        assert!(!is_safe_backup_name("a\0b"));
+        assert!(!is_safe_backup_name("a\tb"));
+        assert!(!is_safe_backup_name("a\nb"));
+    }
+}

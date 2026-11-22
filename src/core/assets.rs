@@ -133,6 +133,43 @@ pub fn resolve_in(
     ))
 }
 
+/// Verifica que el fichero existe y no está vacío, sin mirar
+/// su contenido: para assets cuya fuente es siempre el sitio
+/// oficial (platform-tools de Google), donde fijar tamaño y
+/// SHA-256 rompería la resolución con cada versión nueva del
+/// zip. Un fichero a medias o corrupto lo caza el CRC del zip
+/// al descargar (build.rs), no esta comprobación.
+pub fn verify_present(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|error| format!("{}: no se pudo leer ({error})", path.display()))?;
+    if meta.len() == 0 {
+        return Err(format!("{}: fichero vacío", path.display()));
+    }
+    Ok(())
+}
+
+/// Resuelve un fichero en las carpetas base, en orden: la
+/// primera donde exista y no esté vacío. Como `resolve_in`
+/// pero sin verificar tamaño ni SHA-256 (ver
+/// `verify_present`).
+pub fn resolve_present(bases: &[PathBuf], rel: &str) -> Result<PathBuf, String> {
+    let mut tried: Vec<String> = Vec::new();
+    for base in bases {
+        let path = base.join(rel);
+        match verify_present(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) => tried.push(error),
+        }
+    }
+    if tried.is_empty() {
+        return Err(format!("no se encontró {rel}: sin carpetas base donde buscar"));
+    }
+    Err(format!(
+        "no se encontró {rel} presente en: {}",
+        tried.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +305,39 @@ mod tests {
         let error = resolve_in(&bases, "a.bin", 3, ABC_SHA256).unwrap_err();
         assert!(error.contains("SHA-256"), "{error}");
         let _ = fs::remove_dir_all(&first);
+    }
+
+    #[test]
+    fn verify_present_accepts_non_empty_and_rejects_empty_or_missing() {
+        let dir = test_dir("present");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let present = write_file(&dir, "a.bin", b"abc");
+        assert!(verify_present(&present).is_ok());
+        let empty = write_file(&dir, "b.bin", b"");
+        assert!(verify_present(&empty).is_err());
+        assert!(verify_present(&dir.join("nope.bin")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_present_finds_first_base_with_a_non_empty_file() {
+        let first = test_dir("present-first-a");
+        let second = test_dir("present-first-b");
+        for dir in [&first, &second] {
+            let _ = fs::remove_dir_all(dir);
+            fs::create_dir_all(dir).unwrap();
+        }
+        // En la primera base el fichero está vacío: se sigue
+        // con la segunda, donde está con contenido.
+        write_file(&first, "a.bin", b"");
+        write_file(&second, "a.bin", b"abc");
+        let bases = vec![first.clone(), second.clone()];
+        assert_eq!(
+            resolve_present(&bases, "a.bin").unwrap(),
+            second.join("a.bin")
+        );
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
     }
 }

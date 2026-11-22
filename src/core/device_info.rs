@@ -239,6 +239,17 @@ fn note_error(
     }
 }
 
+/// Añade el fallo de cierre de la sesión Odin como aviso a la
+/// info leída (si la hubo): un cierre que falla no debe dejar
+/// un resultado aparentemente limpio.
+fn warn_on_close_error(mut info: DeviceInfo, close: Result<(), ChannelError>) -> DeviceInfo {
+    if let Err(error) = close {
+        info.warnings
+            .push(format!("Odin end_session: {error}"));
+    }
+    info
+}
+
 /// Cierre común de los lectores: si no se leyó nada y hay un error
 /// de transporte guardado, la lectura entera falla con ese error;
 /// en cualquier otro caso se devuelve lo leído, con sus avisos.
@@ -994,9 +1005,11 @@ pub fn read_samsung_download_info(device: &UsbDevice) -> Result<DeviceInfo, Chan
             // termina la sesión, sin reboot (antes se llamaba
             // a finish_to_download() y el equipo se reiniciaba
             // tras cada lectura). El equipo sigue en Download.
-            let _ = session.end_session();
+            // Si el cierre falla, queda como aviso en la info
+            // (no se devuelve un resultado aparentemente limpio).
+            let close = session.end_session();
             match info {
-                Ok(info) => (Some(info), None),
+                Ok(info) => (Some(warn_on_close_error(info, close)), None),
                 Err(error) => (None, Some(error)),
             }
         }
@@ -1643,6 +1656,30 @@ mod tests {
             sent.push((id, sub));
         }
         assert_eq!(sent, vec![(0x64, 0x00), (0x64, 0x05), (0x64, 0x01)]);
+    }
+
+    /// El fallo de cierre de la sesión Odin queda como aviso
+    /// en la info leída, no se traga en silencio: un cierre
+    /// que falla no debe dejar un resultado aparentemente
+    /// limpio.
+    #[test]
+    fn close_error_is_a_warning_not_a_silent_success() {
+        let info = DeviceInfo::new(DeviceMode::DownloadMode);
+        let warned = super::warn_on_close_error(
+            info,
+            Err(ChannelError::Protocol("close failed".to_string())),
+        );
+        assert!(
+            warned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("end_session")),
+            "warnings: {:?}",
+            warned.warnings
+        );
+        let clean = DeviceInfo::new(DeviceMode::DownloadMode);
+        let ok = super::warn_on_close_error(clean, Ok(()));
+        assert!(ok.warnings.is_empty(), "warnings: {:?}", ok.warnings);
     }
 
     /// Respuesta Odin de 8 bytes (id + valor, little-endian).

@@ -243,8 +243,27 @@ where
             format!("cannot create backup directory {}: {error}", dir.display()),
         ))
     })?;
+    // El nombre de la partición termina en el nombre del
+    // fichero (`{name}-{timestamp}.bin`): viene de la GPT del
+    // equipo o lo teclea el usuario, así que se valida antes
+    // del join — un `..` o un separador no debe salirse de la
+    // carpeta de backup.
+    if !crate::core::gpt::is_safe_backup_name(name) {
+        return Err(BackupError::InvalidPartition(format!(
+            "unsafe partition name for a backup file: {name:?}"
+        )));
+    }
     let timestamp = timestamp_now()?;
     let path = dir.join(format!("{name}-{timestamp}.bin"));
+    // La ruta final debe quedarse dentro de `dir`: el nombre
+    // ya se validó como un solo componente, así que el padre
+    // de la ruta tiene que ser `dir`.
+    if path.parent() != Some(dir) {
+        return Err(BackupError::InvalidPartition(format!(
+            "backup path escapes the backup directory: {}",
+            path.display()
+        )));
+    }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1629,5 +1648,31 @@ mod tests {
         assert_eq!(erase_backup_plan("frp", false), EraseBackupPlan::Raw);
         assert_eq!(erase_backup_plan("frp", true), EraseBackupPlan::Raw);
         assert_eq!(erase_backup_plan("persistent", false), EraseBackupPlan::Raw);
+    }
+
+    #[test]
+    fn malicious_partition_name_is_rejected_before_any_write() {
+        let dir = test_dir("malicious-name");
+        // Nombres que intentarían salirse de la carpeta de
+        // backup: todos se rechazan sin crear ningún fichero.
+        for bad in ["../evil", "..", ".", "a/b", "a\\b", "", "a\0b"] {
+            let result = write_partition_backup_bytes(&dir, bad, 0, None, b"abc");
+            assert!(result.is_err(), "{bad:?} debe rechazarse: {result:?}");
+        }
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "ningún nombre malicioso debe dejar ficheros"
+        );
+        // Un nombre normal sí se respalda, dentro de la carpeta.
+        let info = write_partition_backup_bytes(&dir, "frp", 0, None, b"abc")
+            .expect("un nombre normal debe respaldarse");
+        assert!(
+            info.path.starts_with(&dir),
+            "el backup debe quedar en la carpeta: {}",
+            info.path.display()
+        );
+        assert!(info.path.is_file());
+        remove_test_dir(&dir);
     }
 }

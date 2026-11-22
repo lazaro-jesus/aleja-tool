@@ -195,6 +195,7 @@ fn run_section_action(
         (Section::Samsung, 4) => odin_zero_partitions(dry_run),
         (Section::Samsung, 5) => crate::probe_samsung_frp(),
         (Section::Samsung, 6) => frp14_guide(frp14_attempts),
+        (Section::Samsung, 7) => wpd_read_info(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -407,7 +408,22 @@ fn show_device_info() {
             // El listado de archivos sigue aparte.
             match read_samsung_device_info(&device) {
                 Ok(info) => clog!("{}", info.display()),
-                Err(error) => clog!("No se pudo leer la información: {error}"),
+                Err(error) => {
+                    clog!("No se pudo leer la información: {error}");
+                    // Rescate WPD: el MTP por USB falla sin
+                    // WinUSB; WPD usa el driver de Windows.
+                    // Solo corre si AT+MTP ya fallaron.
+                    if let Some(mtp_info) =
+                        crate::samsung::wpd::read_wpd_info_for_usb_device(
+                            device.vendor_id,
+                            device.product_id,
+                            device.serial_number.as_deref(),
+                        )
+                    {
+                        clog!("--- Información por WPD (MTP sin WinUSB) ---");
+                        clog!("{}", mtp_info.display());
+                    }
+                }
             }
         }
         DeviceMode::DownloadMode => match read_samsung_download_info(&device) {
@@ -564,6 +580,43 @@ fn mtp_list_root() {
         Err(error) => clog!("No se pudo leer los almacenamientos: {error}"),
     }
     let _ = session.close();
+}
+
+/// MTP (WPD): enumera los dispositivos WPD y lee la información
+/// de cada uno (fabricante, modelo, serie, firmware) por el
+/// transporte Windows, sin WinUSB. Solo lectura de información:
+/// no lista ni toca archivos del teléfono. En Linux (o sin WPD)
+/// avisa y vuelve al menú.
+fn wpd_read_info() {
+    let devices = match crate::samsung::wpd::list_wpd_devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            clog!("No se pudo enumerar por WPD: {error}");
+            return;
+        }
+    };
+    if devices.is_empty() {
+        clog!("No hay dispositivos WPD conectados.");
+        return;
+    }
+    for pnp_id in &devices {
+        match crate::samsung::wpd::read_wpd_device_info(pnp_id) {
+            Ok(info) => {
+                clog!("{}", info.display());
+                if let Some(pnp) = crate::samsung::wpd::parse_pnp_device_id(pnp_id) {
+                    clog!(
+                        "  PnP: VID {:04x} PID {:04x} ({})",
+                        pnp.vendor_id,
+                        pnp.product_id,
+                        pnp.instance
+                    );
+                }
+            }
+            Err(error) => {
+                clog!("{pnp_id}: no se pudo leer la información: {error}")
+            }
+        }
+    }
 }
 
 /// 7. Download/Odin: descarga y respalda exclusivamente el archivo PIT.

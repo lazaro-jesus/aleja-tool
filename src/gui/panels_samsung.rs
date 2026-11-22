@@ -205,6 +205,15 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             Err(message) => app.log_line(message),
         }
     }
+    ui.label("WPD reads the same device information through the Windows driver (no WinUSB needed). It never lists or touches files.");
+    if ui
+        .add_enabled(!busy, egui::Button::new("Read info via WPD"))
+        .clicked()
+    {
+        app.spawn_job("WPD read info", JobOutput::Mtp, move |tx| {
+            wpd_read_info_job(&tx);
+        });
+    }
     show_output(ui, &app.samsung_state.mtp_output, app.is_busy());
 }
 
@@ -242,6 +251,42 @@ fn mtp_list_root_job(tx: &Sender<String>, device: UsbDevice) {
         Err(error) => send_line(tx, &format!("Could not read storages: {error}")),
     }
     let _ = session.close();
+}
+
+/// Trabajo del job WPD (hilo de trabajo, nunca UI): enumera los
+/// dispositivos WPD y lee la información de cada uno. Solo
+/// lectura de información: no lista ni toca archivos del equipo.
+fn wpd_read_info_job(tx: &Sender<String>) {
+    let devices = match crate::samsung::wpd::list_wpd_devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            send_line(tx, &format!("Could not enumerate via WPD: {error}"));
+            return;
+        }
+    };
+    if devices.is_empty() {
+        send_line(tx, "No WPD devices connected.");
+        return;
+    }
+    for pnp_id in &devices {
+        match crate::samsung::wpd::read_wpd_device_info(pnp_id) {
+            Ok(info) => {
+                send_block(tx, &info.display());
+                if let Some(pnp) = crate::samsung::wpd::parse_pnp_device_id(pnp_id) {
+                    send_line(
+                        tx,
+                        &format!(
+                            "  PnP: VID {:04x} PID {:04x} ({})",
+                            pnp.vendor_id, pnp.product_id, pnp.instance
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                send_line(tx, &format!("{pnp_id}: could not read info: {error}"))
+            }
+        }
+    }
 }
 
 /// Download/Odin: descarga y respalda exclusivamente el archivo PIT

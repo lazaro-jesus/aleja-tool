@@ -23,6 +23,9 @@ pub mod frp;
 pub mod mtp;
 pub mod odin;
 mod transport;
+pub mod wpd;
+#[cfg(windows)]
+mod wpd_com;
 
 pub use self::frp::frp14::{
     probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AdbReport,

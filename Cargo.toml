@@ -87,8 +87,14 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] 
 # (generado desde los metadatos de Windows, en mantenimiento
 # activo), winapi está abandonado desde 2022; además las
 # features granulares compilan solo las APIs pedidas.
+# Win32_System_Com + Win32_Devices_PortableDevices: MTP por WPD
+# (src/samsung/wpd.rs + wpd_com.rs): CoInitializeEx,
+# CoCreateInstance, CoTaskMemFree y las constantes WPD_*.
+# Ojo: windows-sys 0.61 NO expone las interfaces
+# IPortableDevice* (solo las constantes), así que wpd_com.rs
+# define sus vtables a mano (ver su cabecera).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Com", "Win32_Devices_PortableDevices"] }
 
 # La optimización también acelera el procesamiento de protocolos en debug.
 [profile.dev]

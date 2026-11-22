@@ -343,7 +343,20 @@ fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
             match read_samsung_device_info(device) {
                 Ok(info) => send_block(tx, &info.display()),
                 Err(error) => {
-                    send_line(tx, &format!("No se pudo leer la información: {error}"))
+                    send_line(tx, &format!("No se pudo leer la información: {error}"));
+                    // Rescate WPD: el MTP por USB falla sin
+                    // WinUSB; WPD usa el driver de Windows.
+                    // Solo corre si AT+MTP ya fallaron.
+                    if let Some(mtp_info) =
+                        crate::samsung::wpd::read_wpd_info_for_usb_device(
+                            device.vendor_id,
+                            device.product_id,
+                            device.serial_number.as_deref(),
+                        )
+                    {
+                        send_line(tx, "--- Información por WPD (MTP sin WinUSB) ---");
+                        send_block(tx, &mtp_info.display());
+                    }
                 }
             }
         }

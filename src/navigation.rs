@@ -110,6 +110,7 @@ impl Section {
                 "Download/Odin: leer PIT y limpiar particiones con ceros",
                 "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
+                "MTP (WPD): leer información del equipo",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
             Section::Spreadtrum => &[
@@ -154,14 +155,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_28() {
+    fn console_action_count_is_29() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB/Fastboot + 7 Samsung + 1 EDL +
-        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 28.
-        assert_eq!(total, 28);
+        // 3 general + 2 ADB/Fastboot + 8 Samsung + 1 EDL +
+        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 29.
+        assert_eq!(total, 29);
     }
 
     #[test]
@@ -203,8 +204,9 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 8);
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
+        assert!(items.iter().any(|item| item.contains("WPD")));
         assert!(items.iter().any(|item| item.contains("PIT")));
         assert!(items.iter().any(|item| item.contains(".lz4")));
         assert!(items

@@ -1,10 +1,10 @@
 // cli.rs — operaciones ADB/Fastboot mediante platform-tools.
 //
-// Detección de adb.exe (en orden): copia embebida extraída
-// (embedded.rs) primero; si la extracción falla, platform-tools
-// instalado (PATH, ANDROID_HOME / ANDROID_SDK_ROOT,
-// %USERPROFILE%\platform-tools, junto al .exe). Si no hay
-// ninguno, error claro.
+// Detección de adb.exe (en orden): carpeta platform-tools
+// del zip (assets.rs) primero; si falta o no coincide,
+// platform-tools instalado (PATH, ANDROID_HOME /
+// ANDROID_SDK_ROOT, %USERPROFILE%\platform-tools, junto al
+// .exe). Si no hay ninguno, error claro.
 //
 // Cada llamada es un proceso adb.exe corto (sin servidor
 // persistente propio: `adb devices` levanta el servidor solo
@@ -24,8 +24,9 @@ use crate::core::cancel::cancel_requested;
 /// registro: el usuario ve qué camino funcionó).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdbSource {
-    /// Copia embebida extraída a la caché (embedded.rs).
-    Embedded,
+    /// Copia incluida en el zip (platform-tools/ junto al
+    /// .exe, o assets/platform-tools/ del repo).
+    Bundled,
     /// platform-tools instalado en el PC.
     Installed,
 }
@@ -33,7 +34,7 @@ pub enum AdbSource {
 impl AdbSource {
     pub fn label(self) -> &'static str {
         match self {
-            AdbSource::Embedded => "embebido",
+            AdbSource::Bundled => "incluido",
             AdbSource::Installed => "instalado",
         }
     }
@@ -65,27 +66,27 @@ fn fastboot_exe_name() -> &'static str {
     }
 }
 
-/// Localiza adb.exe: copia embebida primero, instalación
-/// existente después. None si no hay ninguna de las dos.
-/// La copia embebida siempre lleva nombres Windows (adb.exe),
-/// también en Linux: es la que se empaqueta en el binario.
+/// Localiza adb.exe: carpeta platform-tools del zip primero
+/// (con los 4 ficheros verificados, DLLs incluidas, porque
+/// adb.exe no arranca sin ellas), instalación existente
+/// después. None si no hay ninguna de las dos.
 pub fn find_adb() -> Option<AdbLocation> {
-    if let Ok(dir) = crate::adb::embedded::ensure_extracted() {
+    if let Ok(dir) = crate::adb::assets::bundled_dir() {
         let adb = dir.join("adb.exe");
         if adb.is_file() {
             return Some(AdbLocation {
                 adb,
-                source: AdbSource::Embedded,
+                source: AdbSource::Bundled,
             });
         }
     }
     find_installed_adb()
 }
 
-/// Localiza `fastboot.exe` embebido o una instalación existente.
+/// Localiza `fastboot.exe` incluido en el zip o una
+/// instalación existente.
 pub fn find_fastboot() -> Option<PathBuf> {
-    if let Ok(dir) = crate::adb::embedded::ensure_extracted() {
-        let fastboot = dir.join("fastboot.exe");
+    if let Ok(fastboot) = crate::adb::assets::tool_path("fastboot.exe") {
         if fastboot.is_file() {
             return Some(fastboot);
         }
@@ -95,7 +96,7 @@ pub fn find_fastboot() -> Option<PathBuf> {
 
 /// Busca platform-tools instalado: PATH, ANDROID_HOME /
 /// ANDROID_SDK_ROOT, %USERPROFILE%\platform-tools y junto al
-/// .exe. No toca la copia embebida (eso lo hace find_adb).
+/// .exe. No toca la carpeta del zip (eso lo hace find_adb).
 /// Público para elegir explícitamente una instalación de adb.
 pub fn find_installed_adb() -> Option<AdbLocation> {
     let adb = find_installed_tool(adb_exe_name())?;
@@ -838,11 +839,13 @@ mod tests {
     }
 
     #[test]
-    fn find_adb_returns_embedded_here() {
-        // En esta máquina la copia embebida se extrae a la
-        // caché: find_adb la encuentra y es la primera opción.
-        let location = find_adb().expect("la copia embebida debe existir");
-        assert_eq!(location.source, AdbSource::Embedded);
+    fn find_adb_returns_bundled_here() {
+        // En esta máquina la carpeta platform-tools del repo
+        // (assets/platform-tools/, descargada por build.rs)
+        // se resuelve por el fallback: find_adb la encuentra
+        // y es la primera opción.
+        let location = find_adb().expect("la copia incluida debe existir");
+        assert_eq!(location.source, AdbSource::Bundled);
         assert!(location.adb.is_file());
     }
 }

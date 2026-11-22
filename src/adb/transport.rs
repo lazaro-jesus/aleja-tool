@@ -31,7 +31,7 @@ pub fn open_adb_shell(
     }
 
     let location = cli::find_adb().ok_or_else(|| {
-        ChannelError::NotFound("no hay adb.exe embebido ni instalado".to_string())
+        ChannelError::NotFound("no hay adb.exe incluido ni instalado".to_string())
     })?;
     log("recuperación automática de ADB: adb kill-server + start-server y reintento...");
     if let Err(error) = cli::kill_server(&location.adb) {
@@ -43,7 +43,7 @@ pub fn open_adb_shell(
 
 fn try_cli(serial_hint: &str, log: &mut dyn FnMut(&str)) -> Result<OpenedAdbShell, ChannelError> {
     let location = cli::find_adb().ok_or_else(|| {
-        ChannelError::NotFound("no hay adb.exe embebido ni instalado".to_string())
+        ChannelError::NotFound("no hay adb.exe incluido ni instalado".to_string())
     })?;
     log(&format!(
         "ADB por adb.exe ({}) ...",

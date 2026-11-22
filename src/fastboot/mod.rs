@@ -17,7 +17,7 @@ impl FastbootCli {
     /// Localiza el binario externo y valida que el serial esté conectado.
     pub fn connect(serial: &str) -> Result<Self, ChannelError> {
         let executable = cli::find_fastboot().ok_or_else(|| {
-            ChannelError::NotFound("no hay fastboot.exe embebido ni instalado".to_string())
+            ChannelError::NotFound("no hay fastboot.exe incluido ni instalado".to_string())
         })?;
         let devices = cli::fastboot_devices(&executable)?;
         let serial = if serial.is_empty() {

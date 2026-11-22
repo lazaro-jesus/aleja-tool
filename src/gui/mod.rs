@@ -24,11 +24,17 @@
 //                      DRAM (run_da_chain compartido).
 //   panels_mtk_seccfg.rs (este lote) MTK: seccfg (lectura y
 //                      escritura con sus guardas).
+//   panels_mtk_erase.rs (este lote) MTK: borrado de partición
+//                      por nombre, con copia antes y spot-check
+//                      después.
 //   panels_frp.rs      (workers B/C) FRP por AT, FRP 14/15 y
 //                      vigilancia.
 //   panels_xiaomi.rs   Xiaomi: estado del bootloader,
 //                      anti-rollback y entrada a EDL.
 //   panels_tested_devices.rs catálogo local persistente de equipos probados.
+//   pickers.rs         campo de ruta + botón "Browse…" con el
+//                      diálogo nativo (rfd) y "Reset to
+//                      embedded DA" para el campo DA.
 //
 // Dependencia (Cargo.toml): eframe 0.37.0 con
 // default-features = false y features ["glow",
@@ -46,10 +52,12 @@ pub mod panels_edl;
 pub mod panels_edl_firehose;
 pub mod panels_frp;
 pub mod panels_mtk;
+pub mod panels_mtk_erase;
 pub mod panels_mtk_seccfg;
 pub mod panels_samsung;
 pub mod panels_spd;
 pub mod panels_tested_devices;
 pub mod panels_xiaomi;
+pub mod pickers;
 
 pub use app::run_gui;

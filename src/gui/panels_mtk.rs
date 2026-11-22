@@ -36,8 +36,11 @@ use crate::core::gpt::{parse_gpt, GptTable};
 use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::pickers;
+use crate::mtk::da::assets::default_da_path;
 use crate::mtk::da::{
-    extract_emi, parse_da_file, DaSession, FlashKind, LegacyFlashType, SeccfgLockState, XmlSession,
+    extract_emi, parse_da_file, DaSession, FlashKind, LegacyFlashType, SecCfgFormat,
+    SeccfgLockState, XmlSession,
 };
 use crate::mtk::{da_file_kind, BromSerialSession, BromSession, DaKind};
 
@@ -80,12 +83,57 @@ pub struct MtkState {
     /// Petición de escritura de seccfg ya validada, esperando
     /// confirmación.
     pub seccfg_write_pending: Option<MtkSeccfgRequest>,
+    /// Última copia de seguridad de seccfg tomada en esta
+    /// sesión de la GUI (ruta, SHA-256, formato, estado y
+    /// dirección): la escritura exige una copia, salvo
+    /// anulación explícita.
+    pub seccfg_backup: Option<SeccfgBackupRecord>,
+    /// Último estado actual leído del seccfg (para la ventana
+    /// de confirmación: muestra el estado actual junto al
+    /// objetivo).
+    pub seccfg_current: Option<SeccfgCurrentInfo>,
+    /// Salida propia del último job de copia de seccfg.
+    pub seccfg_backup_output: Vec<String>,
+    /// Anulación explícita: escribir sin copia de seguridad
+    /// tomada en esta sesión. Por defecto false.
+    pub seccfg_backup_override: bool,
+    /// Ruta del fichero de backup de seccfg para restaurar.
+    pub seccfg_restore_path: String,
+    /// Petición de restauración de seccfg ya validada (con el
+    /// backup cargado y verificado en el host), esperando
+    /// confirmación.
+    pub seccfg_restore_pending: Option<MtkSeccfgRestoreRequest>,
+    /// True mientras la ventana de confirmación de restauración
+    /// de seccfg está abierta.
+    pub confirm_seccfg_restore: bool,
+    /// Nombre de la partición a borrar en el panel de borrado
+    /// MTK (por defecto "frp"; la lista GPT del panel de DA lo
+    /// rellena con los nombres del equipo).
+    pub erase_partition_name: String,
+    /// Salida propia del último job de borrado MTK.
+    pub erase_output: Vec<String>,
+    /// Error de validación del formulario de borrado MTK.
+    pub erase_error: String,
+    /// True mientras la ventana de confirmación de borrado MTK
+    /// está abierta.
+    pub confirm_mtk_erase: bool,
+    /// Petición de borrado MTK ya validada, esperando
+    /// confirmación.
+    pub erase_pending: Option<MtkEraseRequest>,
+    /// Nombres de partición de la última GPT/PMT leída por la
+    /// cadena DA (centinelas MTK-GPT/MTK-PMT del log): el
+    /// desplegable del panel de borrado los ofrece para no
+    /// tener que escribir el nombre a mano.
+    pub gpt_partition_names: Vec<String>,
 }
 
 impl Default for MtkState {
     fn default() -> Self {
         Self {
-            da_path: "MTK_AllInOne_DA.bin".to_string(),
+            // DA por defecto: la AllInOne de Oppo en disco
+            // (mtk-da/ junto al .exe o assets/mtk-da/ del
+            // repo; o el nombre histórico si no se encuentra).
+            da_path: default_da_path(),
             preloader_path: String::new(),
             serial_port: String::new(),
             brom_output: Vec::new(),
@@ -99,10 +147,127 @@ impl Default for MtkState {
             seccfg_error: String::new(),
             confirm_seccfg_write: false,
             seccfg_write_pending: None,
+            seccfg_backup: None,
+            seccfg_current: None,
+            seccfg_backup_output: Vec::new(),
+            seccfg_backup_override: false,
+            seccfg_restore_path: String::new(),
+            seccfg_restore_pending: None,
+            confirm_seccfg_restore: false,
+            erase_partition_name: "frp".to_string(),
+            erase_output: Vec::new(),
+            erase_error: String::new(),
+            confirm_mtk_erase: false,
+            erase_pending: None,
+            gpt_partition_names: Vec::new(),
         }
     }
 }
 
+/// Una copia de seguridad de seccfg guardada en disco: lo que
+/// la ventana de confirmación y el botón Write necesitan saber
+/// de ella. La rellenan los centinelas SECCFG-BACKUP del log
+/// (véase panels_mtk_seccfg::note_seccfg_line).
+#[derive(Debug, Clone)]
+pub struct SeccfgBackupRecord {
+    /// Ruta completa del .bin guardado.
+    pub path: String,
+    /// SHA-256 de los bytes guardados (hex).
+    pub sha256: String,
+    /// Formato del backup ("V3" / "V4").
+    pub format: String,
+    /// Estado de bloqueo leído (p. ej. "default (locked)").
+    pub lock: String,
+    /// Dirección en flash donde estaba el seccfg.
+    pub address: u64,
+}
+
+impl SeccfgBackupRecord {
+    /// Resumen en una línea (para el panel y el log).
+    pub fn display(&self) -> String {
+        format!(
+            "{} ({} sha256={}..., lock {}, at 0x{:x})",
+            self.path,
+            self.format,
+            &self.sha256[..self.sha256.len().min(12)],
+            self.lock,
+            self.address
+        )
+    }
+}
+
+/// Estado actual del seccfg leído del equipo: lo que la
+/// ventana de confirmación muestra junto al estado objetivo.
+/// Lo rellenan los centinelas SECCFG-CURRENT del log (véase
+/// panels_mtk_seccfg::note_seccfg_line).
+#[derive(Debug, Clone)]
+pub struct SeccfgCurrentInfo {
+    /// Formato leído ("V3" / "V4").
+    pub format: String,
+    /// Estado de bloqueo actual (p. ej. "unlock").
+    pub lock: String,
+    /// Algoritmo con el que verificó el hash (Sha, SW, Hw...).
+    pub algo: String,
+    /// Dirección en flash donde está el seccfg.
+    pub address: u64,
+}
+
+impl SeccfgCurrentInfo {
+    /// Resumen en una línea (para el panel y la ventana de
+    /// confirmación).
+    pub fn display(&self) -> String {
+        format!(
+            "{} lock={} algo={} at 0x{:x}",
+            self.format, self.lock, self.algo, self.address
+        )
+    }
+}
+
+/// Una petición de borrado MTK ya validada en el hilo de UI:
+/// lo que necesita el job de borrado además de la cadena DA
+/// (que se repite dentro de cada job).
+#[derive(Debug, Clone)]
+pub struct MtkEraseRequest {
+    /// Ruta del fichero DA.
+    pub da_path: String,
+    /// Ruta del preloader (opcional, para el EMI/DRAM).
+    pub preloader_path: String,
+    /// Nombre de la partición a borrar ("frp", "userdata", ...).
+    pub partition_name: String,
+}
+
+/// Centinela del job al log: nombres de la GPT leída.
+/// Formato: `MTK-GPT: <nombre>, <nombre>, ...`. Lo parsea
+/// note_mtk_da_line (llamada desde GuiApp::log_job_line) para
+/// guardar la lista en MtkState::gpt_partition_names: el
+/// desplegable del panel de borrado la ofrece para no tener
+/// que escribir el nombre a mano.
+pub(crate) const MTK_GPT_SENTINEL: &str = "MTK-GPT:";
+/// Centinela del job al log: nombres de la PMT leída (NAND).
+/// Formato: `MTK-PMT: <nombre>, <nombre>, ...`. Igual que
+/// MTK-GPT, pero para la tabla PMT.
+pub(crate) const MTK_PMT_SENTINEL: &str = "MTK-PMT:";
+
+/// Registra una línea de un job MTK con cadena DA: si es un
+/// centinela de tabla de particiones, actualiza la lista de
+/// nombres del panel de borrado. La llama GuiApp al recibir la
+/// línea por el canal, antes de cualquier truncado. Las líneas
+/// que no son centinelas se ignoran.
+pub(crate) fn note_mtk_da_line(state: &mut MtkState, line: &str) {
+    for sentinel in [MTK_GPT_SENTINEL, MTK_PMT_SENTINEL] {
+        if let Some(rest) = line.strip_prefix(sentinel) {
+            let names: Vec<String> = rest
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            if !names.is_empty() {
+                state.gpt_partition_names = names;
+            }
+            return;
+        }
+    }
+}
 /// Una petición de seccfg ya validada en el hilo de UI: lo que
 /// necesitan los jobs de lectura y escritura además de la
 /// cadena DA (que se repite dentro de cada job).
@@ -118,6 +283,41 @@ pub struct MtkSeccfgRequest {
     pub desired: SeccfgLockState,
     /// Cambiar también dm-verity (solo V4).
     pub critical: bool,
+    /// true si el operador anuló explícitamente la copia de
+    /// seguridad: el job de escritura escribe sin tomar copia
+    /// antes. Por defecto false: el job toma una copia fresca
+    /// y cancela la escritura si la copia falla.
+    pub skip_backup: bool,
+}
+
+/// Una petición de restauración de seccfg ya validada en el
+/// hilo de UI: el backup se carga y se verifica en el host
+/// antes de abrir la ventana de confirmación, así que el job
+/// solo tiene que correr la cadena DA y restaurar (que
+/// vuelve a verificar con la sesión, por si el hash es HW).
+#[derive(Debug, Clone)]
+pub struct MtkSeccfgRestoreRequest {
+    /// Ruta del fichero DA.
+    pub da_path: String,
+    /// Ruta del preloader (opcional, para el EMI/DRAM).
+    pub preloader_path: String,
+    /// Dirección explícita del seccfg, si se dio.
+    pub explicit_address: Option<u64>,
+    /// Ruta del fichero .bin del backup (para el log).
+    pub backup_path: String,
+    /// SHA-256 de los bytes del backup (del load, para la
+    /// ventana de confirmación).
+    pub backup_sha256: String,
+    /// Bytes del backup, ya verificados en el host.
+    pub backup_bytes: Vec<u8>,
+    /// Formato del backup (V3 o V4).
+    pub format: SecCfgFormat,
+    /// Estado de bloqueo del backup (del sidecar).
+    pub target_lock: String,
+    /// Algoritmo del backup (del sidecar).
+    pub target_algo: String,
+    /// Dirección del backup (del sidecar), si la había.
+    pub target_address: Option<u64>,
 }
 
 /// El resultado de la cadena DA: la sesión DA2 en marcha con
@@ -300,6 +500,14 @@ fn read_gpt_table(
                     for partition in &table.partitions {
                         send_line(tx, &format!("  {}", partition.display()));
                     }
+                    // Centinela con los nombres, para el
+                    // desplegable del panel de borrado.
+                    let names: Vec<String> = table
+                        .partitions
+                        .iter()
+                        .map(|partition| partition.name.clone())
+                        .collect();
+                    send_line(tx, &format!("MTK-GPT: {}", names.join(", ")));
                     return Some(table);
                 }
                 Err(error) => {
@@ -540,6 +748,15 @@ pub(crate) fn run_da_chain(
                                     for partition in &table.partitions {
                                         send_line(tx, &format!("  {}", partition.display()));
                                     }
+                                    // Centinela con los nombres,
+                                    // para el desplegable del panel
+                                    // de borrado (igual que la GPT).
+                                    let names: Vec<String> = table
+                                        .partitions
+                                        .iter()
+                                        .map(|partition| partition.name.clone())
+                                        .collect();
+                                    send_line(tx, &format!("MTK-PMT: {}", names.join(", ")));
                                     pmt = Some(table);
                                 }
                                 Err(error) => send_line(tx, &format!("PMT read failed: {error}")),
@@ -605,9 +822,14 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label(selected_device_line(app));
     ui.label("Uploads the DA1 for this hw_code, runs the DA1 setup (with DRAM/EMI if the DA asks for it), boots DA2 and reads the flash info, GPT and PMT. Read-only.");
     ui.label("DA file:");
-    ui.text_edit_singleline(&mut app.mtk_state.da_path);
+    pickers::da_file_field(ui, &mut app.mtk_state.da_path);
     ui.label("Preloader file (optional, for the EMI blob if the DA needs DRAM config):");
-    ui.text_edit_singleline(&mut app.mtk_state.preloader_path);
+    pickers::open_file_field(
+        ui,
+        &mut app.mtk_state.preloader_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Upload DA + read flash info"))

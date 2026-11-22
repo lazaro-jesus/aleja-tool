@@ -76,9 +76,10 @@ use std::fmt;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
 
+use super::partition_names::SECCFG_PARTITION_NAME;
 use super::seccfg::{
     build_seccfg_bytes_with_transport, parse_seccfg_with_transport, Seccfg, SeccfgAlgo,
-    SeccfgError, SeccfgLockState, SeccfgWriteReport, SECCFG_PARTITION_NAME, SECCFG_READ_LEN,
+    SeccfgError, SeccfgLockState, SeccfgWriteReport, SECCFG_READ_LEN,
 };
 use super::seccfg_v3::{
     build_seccfg_v3_bytes_with_transport, parse_seccfg_v3_with_transport, SeccfgV3, SeccfgV3Error,
@@ -388,6 +389,23 @@ pub fn read_seccfg_xml(session: &mut XmlSession) -> Result<Seccfg, SeccfgError> 
     parse_seccfg_with_transport(data, session)
 }
 
+/// ¿Coincide el readback con lo escrito? Igualdad completa
+/// (longitud Y contenido), como los escritores legacy: una
+/// relectura truncada que sea prefijo de los bytes nuevos NO es
+/// un readback válido. Antes se comparaba solo el prefijo
+/// (`back.raw != &new_bytes[..min(len)]`), así que un readback
+/// corto que coincidiera en el prefijo pasaba como bueno.
+/// Función pura para poder probarla sin sesión. La usan los
+/// cuatro escritores XFlash/XML de seccfg; esa familia todavía
+/// no tiene llamador en vivo (la GUI y la consola escriben
+/// seccfg por la DA legacy), así que se marca
+/// #[allow(dead_code)] hasta que la cadena XFlash/XML se
+/// conecte: se prueba con tests y no es código para borrar.
+#[allow(dead_code)]
+pub(crate) fn readback_matches(back: &[u8], expected: &[u8]) -> bool {
+    back.len() == expected.len() && back == expected
+}
+
 /// Escribe el seccfg V4 por XFlash con las mismas defensas
 /// que `write_seccfg` en legacy (verificar antes de escribir,
 /// no-op si es idéntico, dry-run, readback y restauración).
@@ -441,8 +459,7 @@ pub fn write_seccfg_xflash(
             });
         }
     };
-    let expected_len = back.raw.len().min(new_bytes.len());
-    if back.raw.as_slice() != &new_bytes[..expected_len] {
+    if !readback_matches(back.raw.as_slice(), &new_bytes) {
         let restore = session.write_partition(SECCFG_PARTITION_NAME, &current.raw);
         return Err(match restore {
             Ok(()) => SeccfgError::ReadbackMismatch(format!(
@@ -515,8 +532,7 @@ pub fn write_seccfg_xml(
             });
         }
     };
-    let expected_len = back.raw.len().min(new_bytes.len());
-    if back.raw.as_slice() != &new_bytes[..expected_len] {
+    if !readback_matches(back.raw.as_slice(), &new_bytes) {
         let restore = session.write_partition(SECCFG_PARTITION_NAME, &current.raw);
         return Err(match restore {
             Ok(()) => SeccfgError::ReadbackMismatch(format!(
@@ -621,8 +637,7 @@ pub fn write_seccfg_v3_xflash(
             });
         }
     };
-    let expected_len = back.raw.len().min(new_bytes.len());
-    if back.raw.as_slice() != &new_bytes[..expected_len] {
+    if !readback_matches(back.raw.as_slice(), &new_bytes) {
         let restore = session.write_partition(SECCFG_PARTITION_NAME, &current.raw);
         return Err(match restore {
             Ok(()) => SeccfgV3Error::ReadbackMismatch(format!(
@@ -694,8 +709,7 @@ pub fn write_seccfg_v3_xml(
             });
         }
     };
-    let expected_len = back.raw.len().min(new_bytes.len());
-    if back.raw.as_slice() != &new_bytes[..expected_len] {
+    if !readback_matches(back.raw.as_slice(), &new_bytes) {
         let restore = session.write_partition(SECCFG_PARTITION_NAME, &current.raw);
         return Err(match restore {
             Ok(()) => SeccfgV3Error::ReadbackMismatch(format!(
@@ -784,5 +798,29 @@ mod tests {
         assert_eq!(SejKeyId::HwWrappedKey.to_string(), "HW_WRAPPED_KEY");
         assert_eq!(SejKeySize::Key128.to_string(), "KEY_128");
         assert_eq!(SejKeySize::Key256.to_string(), "KEY_256");
+    }
+
+    #[test]
+    fn readback_matches_requires_full_equality() {
+        let expected = [0xABu8; 0x200];
+        // Igual: vale.
+        assert!(readback_matches(&expected, &expected));
+        // Prefijo truncado que coincide: NO vale (este era el
+        // bug: la comparación vieja por prefijo lo aceptaba y
+        // el escritor daba la escritura por buena).
+        assert!(!readback_matches(&expected[..0x100], &expected));
+        assert!(!readback_matches(&expected[..0x1FF], &expected));
+        // Más largo: tampoco vale.
+        let mut longer = expected.to_vec();
+        longer.push(0);
+        assert!(!readback_matches(&longer, &expected));
+        // Misma longitud, un byte distinto: no vale.
+        let mut different = expected;
+        different[0x100] ^= 0xFF;
+        assert!(!readback_matches(&different, &expected));
+        // Vacío contra vacío: vale (no es un caso real, pero
+        // la igualdad es total).
+        assert!(readback_matches(&[], &[]));
+        assert!(!readback_matches(&[], &expected));
     }
 }

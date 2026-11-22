@@ -344,6 +344,21 @@ fn pit_ascii(data: &[u8]) -> String {
     String::from_utf8_lossy(&data[..end]).into_owned()
 }
 
+/// Lee un u32 little-endian de un slice de 4 bytes exactos. El
+/// llamador ya comprobó la longitud (parse_pit valida el tamaño
+/// antes; OdinResponse::parse exige 8 bytes), así que un fallo es
+/// un error interno del llamador, nunca del equipo: se devuelve
+/// como error de protocolo en vez de entrar en pánico.
+fn le_u32(bytes: &[u8], what: &str) -> Result<u32, ChannelError> {
+    let array: [u8; 4] = bytes.try_into().map_err(|_| {
+        ChannelError::Protocol(format!(
+            "short Odin field {what}: need 4 bytes, got {}",
+            bytes.len()
+        ))
+    })?;
+    Ok(u32::from_le_bytes(array))
+}
+
 /// Parsea y valida un archivo PIT. Valida: magic, nº de entradas
 /// entre 1 y 512, tamaño suficiente, partition id no cero y único,
 /// y nombres ASCII imprimibles sin '/' ni '\\'.
@@ -354,13 +369,13 @@ pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
             bytes.len()
         )));
     }
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let magic = le_u32(&bytes[0..4], "PIT magic")?;
     if magic != PIT_MAGIC {
         return Err(ChannelError::Protocol(format!(
             "bad PIT magic: 0x{magic:08x} (expected 0x{PIT_MAGIC:08x})"
         )));
     }
-    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let count = le_u32(&bytes[4..8], "PIT entry count")?;
     if count == 0 || count > PIT_MAX_ENTRIES {
         return Err(ChannelError::Protocol(format!(
             "bad PIT entry count: {count}"
@@ -380,13 +395,13 @@ pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
         let base = PIT_HEADER_SIZE + i * PIT_ENTRY_SIZE;
         let e = &bytes[base..base + PIT_ENTRY_SIZE];
         let entry = PitEntry {
-            binary_type: u32::from_le_bytes(e[0..4].try_into().unwrap()),
-            device_type: u32::from_le_bytes(e[4..8].try_into().unwrap()),
-            partition_id: u32::from_le_bytes(e[8..12].try_into().unwrap()),
-            attributes: u32::from_le_bytes(e[12..16].try_into().unwrap()),
-            update_attributes: u32::from_le_bytes(e[16..20].try_into().unwrap()),
-            block_size: u32::from_le_bytes(e[20..24].try_into().unwrap()),
-            block_count: u32::from_le_bytes(e[24..28].try_into().unwrap()),
+            binary_type: le_u32(&e[0..4], "PIT binary_type")?,
+            device_type: le_u32(&e[4..8], "PIT device_type")?,
+            partition_id: le_u32(&e[8..12], "PIT partition_id")?,
+            attributes: le_u32(&e[12..16], "PIT attributes")?,
+            update_attributes: le_u32(&e[16..20], "PIT update_attributes")?,
+            block_size: le_u32(&e[20..24], "PIT block_size")?,
+            block_count: le_u32(&e[24..28], "PIT block_count")?,
             name: pit_ascii(&e[36..68]),
             flash_filename: pit_ascii(&e[68..100]),
             fota_filename: pit_ascii(&e[100..132]),
@@ -511,8 +526,8 @@ impl OdinResponse {
             )));
         }
         Ok(Self {
-            response_type: u32::from_le_bytes(buffer[0..4].try_into().unwrap()),
-            value: u32::from_le_bytes(buffer[4..8].try_into().unwrap()),
+            response_type: le_u32(&buffer[0..4], "Odin response type")?,
+            value: le_u32(&buffer[4..8], "Odin response value")?,
         })
     }
 
@@ -2880,6 +2895,35 @@ mod tests {
             Some(capacity)
         );
         assert!(check_flash_bounds(&parsed.entries[0], capacity).is_ok());
+    }
+
+    #[test]
+    fn parse_pit_rejects_short_and_truncated_buffers() {
+        // Vacío, cabecera a medias y cabecera sin entradas: error,
+        // no pánico (los datos vienen del equipo).
+        assert!(parse_pit(&[]).is_err());
+        assert!(parse_pit(&[0x76, 0x98, 0x34, 0x12]).is_err());
+        let mut header_only = vec![0; PIT_HEADER_SIZE];
+        header_only[0..4].copy_from_slice(&PIT_MAGIC.to_le_bytes());
+        header_only[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse_pit(&header_only).is_err());
+        // Una entrada truncada a la mitad también es error.
+        let full = pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 0, 8);
+        assert!(parse_pit(&full[..PIT_HEADER_SIZE + PIT_ENTRY_SIZE / 2]).is_err());
+        // Y el PIT completo sigue valiendo.
+        assert!(parse_pit(&full).is_ok());
+    }
+
+    #[test]
+    fn odin_response_parse_rejects_wrong_size() {
+        // 8 bytes exactos o error, no pánico.
+        assert!(OdinResponse::parse(&[]).is_err());
+        assert!(OdinResponse::parse(&[0; 7]).is_err());
+        assert!(OdinResponse::parse(&[0; 9]).is_err());
+        let parsed =
+            OdinResponse::parse(&[0x01, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]).unwrap();
+        assert_eq!(parsed.response_type, 1);
+        assert_eq!(parsed.value, 0xffff_ffff);
     }
 
     #[test]

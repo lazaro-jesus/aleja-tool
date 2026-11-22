@@ -28,6 +28,7 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::pickers;
 use crate::spreadtrum::{SpdSession, SpdStage};
 
 use super::panels_adb::send_line;
@@ -191,11 +192,21 @@ pub fn show_spd_fdl(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     ui.label("Upload FDL1 first: after it runs, the device re-enumerates and stays in FDL1. Then upload FDL2.");
     ui.label("FDL1 file:");
-    ui.text_edit_singleline(&mut app.spd_state.fdl1_path);
+    pickers::open_file_field(
+        ui,
+        &mut app.spd_state.fdl1_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     ui.label("FDL1 load address (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.fdl1_address);
     ui.label("FDL2 file:");
-    ui.text_edit_singleline(&mut app.spd_state.fdl2_path);
+    pickers::open_file_field(
+        ui,
+        &mut app.spd_state.fdl2_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     ui.label("FDL2 load address (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.fdl2_address);
     let busy = app.is_busy();
@@ -372,7 +383,12 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Length in bytes (hex 0x... or decimal, max 64 MiB):");
     ui.text_edit_singleline(&mut app.spd_state.read_length);
     ui.label("Save to file:");
-    ui.text_edit_singleline(&mut app.spd_state.read_out_path);
+    pickers::save_file_field(
+        ui,
+        &mut app.spd_state.read_out_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     if !app.spd_state.read_error.is_empty() {
         ui.colored_label(egui::Color32::LIGHT_RED, app.spd_state.read_error.clone());
     }
@@ -549,6 +565,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Window::new("Confirm Spreadtrum erase")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)

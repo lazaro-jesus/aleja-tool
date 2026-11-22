@@ -19,6 +19,7 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::pickers;
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
@@ -42,7 +43,12 @@ pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.read_partition);
     ui.label("Save to file:");
-    ui.text_edit_singleline(&mut app.edl_state.read_out_path);
+    pickers::save_file_field(
+        ui,
+        &mut app.edl_state.read_out_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Read partition"))
@@ -156,7 +162,12 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.program_partition);
     ui.label("Image file:");
-    ui.text_edit_singleline(&mut app.edl_state.program_path);
+    pickers::open_file_field(
+        ui,
+        &mut app.edl_state.program_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     if !app.edl_state.program_error.is_empty() {
         ui.colored_label(
             egui::Color32::LIGHT_RED,
@@ -220,6 +231,7 @@ fn show_program_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Window::new("Confirm Firehose program")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
@@ -390,6 +402,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Window::new("Confirm Firehose erase")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)

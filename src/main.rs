@@ -3,7 +3,7 @@
 // ([[bin]] path = "src/main.rs") y los módulos viven en src/,
 // en carpetas por funcionalidad:
 //   core/ (usb_monitor, bulk_channel, device_info, gpt),
-//   adb/ (CLI + recursos embebidos), fastboot/ (CLI), samsung/ (mod, mtp, odin,
+//   adb/ (CLI + assets en disco), fastboot/ (CLI), samsung/ (mod, mtp, odin,
 //   frp, transport), qualcomm/ (mod, sahara, firehose, transport),
 //   spreadtrum/ (mod, protocol, transport, commands), mtk/ (mod, da/), xiaomi/ (mod, bootloader), menu.rs.
 //
@@ -430,8 +430,10 @@ fn probe_mediatek(device: &UsbDevice) {
                 Ok(info) => clog!("    device info:\n{}", info.display()),
                 Err(error) => clog!("    device info failed: {error}"),
             }
-            const DA_FILE: &str = "MTK_AllInOne_DA.bin";
-            probe_da(session, hw_code, DA_FILE);
+            // La DA en disco (zip) como fichero por defecto (o el
+            // nombre histórico si no se encuentra).
+            let da_file = crate::mtk::da::assets::default_da_path();
+            probe_da(session, hw_code, &da_file);
         }
         Err(error) => clog!("    MTK failed: {error}"),
     }

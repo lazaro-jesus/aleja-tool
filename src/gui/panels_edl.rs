@@ -29,6 +29,7 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::pickers;
 use crate::qualcomm::{FirehoseConfig, FirehoseSession, SaharaMode, SaharaSession};
 
 use super::panels_adb::{send_block, send_line};
@@ -294,7 +295,12 @@ fn edl_sahara_job(tx: &Sender<String>, device: UsbDevice) {
 /// el atajo del programmer ya corriendo.
 pub(crate) fn firehose_fields(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Loader (Firehose programmer, .mbn/.elf, SoC-specific):");
-    ui.text_edit_singleline(&mut app.edl_state.loader_path);
+    pickers::open_file_field(
+        ui,
+        &mut app.edl_state.loader_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     ui.label("Memory name for <configure> (emmc, ufs, ...):");
     ui.text_edit_singleline(&mut app.edl_state.memory_name);
     ui.checkbox(

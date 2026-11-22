@@ -15,3 +15,7 @@
 # AdbWinApi.dll, AdbWinUsbApi.dll. No se suben al repo; el
 # build los descarga y el .exe los lleva embebidos.
 assets/platform-tools/
+
+# Assets MTK descargados por build.rs desde el repo público
+# mtk-assets (DA y payloads Penumbra): no se suben al repo.
+assets/mtk-da/

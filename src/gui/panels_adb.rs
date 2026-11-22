@@ -9,7 +9,7 @@
 // global no puede desplazarla.
 //
 // ADB y Fastboot se ejecutan mediante los binarios de
-// platform-tools (embebidos primero, instalación existente después).
+// platform-tools (incluidos primero, instalación existente después).
 //
 use std::sync::mpsc::Sender;
 
@@ -51,7 +51,7 @@ pub(crate) fn send_block(tx: &Sender<String>, block: &str) {
 }
 
 /// Abre una shell ADB para el equipo elegido con `adb.exe`
-/// (embebido primero, instalación existente como respaldo).
+/// (incluido primero, instalación existente como respaldo).
 /// La usan también panels_devices, panels_frp y panels_xiaomi.
 pub(crate) fn open_adb_shell_for(
     device: &UsbDevice,
@@ -69,7 +69,7 @@ pub(crate) fn open_adb_shell_for(
 /// y un botón para leer la información del equipo por ADB.
 ///
 /// Los reboot van por `adb reboot <modo>` con adb.exe
-/// (embebido primero, instalado después: cli::find_adb),
+/// (incluido primero, instalado después: cli::find_adb),
 /// NUNCA por USB propio: el comando es del CLI, no del
 /// protocolo. El reinicio corta la conexión ADB: es el efecto
 /// buscado, no un fallo — el panel lo dice antes de mandar
@@ -88,7 +88,7 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     };
     ui.label(
-        "Reboot (por adb.exe, embebido o instalado): el equipo entra al modo elegido o se apaga.",
+        "Reboot (por adb.exe, incluido o instalado): el equipo entra al modo elegido o se apaga.",
     );
     let busy = app.is_busy();
     ui.horizontal(|ui| {
@@ -134,12 +134,12 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Trabajo del job de reboot (hilo de trabajo, nunca UI):
-/// localiza adb.exe (embebido primero) y manda
+/// localiza adb.exe (incluido primero) y manda
 /// `adb reboot <modo>` para la serie del equipo. No abre
 /// shell ni toca el USB propio.
 fn adb_reboot_job(tx: &Sender<String>, display: &str, serial: &str, mode: AdbRebootMode) {
     let Some(location) = cli::find_adb() else {
-        send_line(tx, "No hay adb.exe (ni embebido ni instalado).");
+        send_line(tx, "No hay adb.exe (ni incluido ni instalado).");
         return;
     };
     send_line(

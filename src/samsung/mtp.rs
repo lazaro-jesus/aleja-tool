@@ -100,6 +100,19 @@ fn mtp_response_name(code: u16) -> &'static str {
     }
 }
 
+/// Convierte un slice en un array de N bytes. El llamador ya comprobó
+/// la longitud (read_bytes/read_exact), así que un fallo aquí es un
+/// error interno del llamador, nunca del equipo: se devuelve como
+/// error de protocolo en vez de entrar en pánico.
+fn exact_array<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], ChannelError> {
+    bytes.try_into().map_err(|_| {
+        ChannelError::Protocol(format!(
+            "short MTP field {what}: need {N} bytes, got {}",
+            bytes.len()
+        ))
+    })
+}
+
 /// Lector de datasets MTP: lee enteros little-endian, cadenas UTF-16LE
 /// y arrays de un buffer, con comprobación de límites.
 struct MtpReader<'a> {
@@ -130,21 +143,21 @@ impl<'a> MtpReader<'a> {
     }
 
     fn read_u16(&mut self) -> Result<u16, ChannelError> {
-        Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(exact_array(self.read_bytes(2)?, "u16")?))
     }
 
     fn read_u32(&mut self) -> Result<u32, ChannelError> {
-        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(exact_array(self.read_bytes(4)?, "u32")?))
     }
 
     fn read_u64(&mut self) -> Result<u64, ChannelError> {
-        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(exact_array(self.read_bytes(8)?, "u64")?))
     }
 
     /// Cadena MTP: byte de longitud (nº de unidades UTF-16 INCLUIDO
     /// el NUL final; 0 = vacía) y luego las unidades en UTF-16LE.
     fn read_string(&mut self) -> Result<String, ChannelError> {
-        let len = *self.read_bytes(1)?.first().unwrap() as usize;
+        let len = u8::from_le_bytes(exact_array(self.read_bytes(1)?, "string length")?) as usize;
         if len == 0 {
             return Ok(String::new());
         }
@@ -674,10 +687,16 @@ impl MtpSession {
 
         // Fase de respuesta.
         let header = transport.read_exact(12, DEFAULT_TIMEOUT)?;
-        let length = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
-        let container_type = u16::from_le_bytes(header[4..6].try_into().unwrap());
-        let code = u16::from_le_bytes(header[6..8].try_into().unwrap());
-        let response_tid = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if header.len() < 12 {
+            return Err(ChannelError::Protocol(format!(
+                "short MTP response header: {} bytes",
+                header.len()
+            )));
+        }
+        let length = u32::from_le_bytes(exact_array(&header[0..4], "response length")?) as usize;
+        let container_type = u16::from_le_bytes(exact_array(&header[4..6], "response type")?);
+        let code = u16::from_le_bytes(exact_array(&header[6..8], "response code")?);
+        let response_tid = u32::from_le_bytes(exact_array(&header[8..12], "response tid")?);
         if container_type != MTP_CONTAINER_RESPONSE {
             return Err(ChannelError::Protocol(format!(
                 "expected MTP response container, got type {container_type}"
@@ -697,7 +716,7 @@ impl MtpSession {
         if length > 12 {
             let rest = transport.read_exact(length - 12, DEFAULT_TIMEOUT)?;
             for chunk in rest.chunks_exact(4) {
-                response_params.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+                response_params.push(u32::from_le_bytes(exact_array(chunk, "response parameter")?));
             }
         }
         if code != MTP_RC_OK {
@@ -721,10 +740,16 @@ impl MtpSession {
         tid: u32,
     ) -> Result<Vec<u8>, ChannelError> {
         let header = transport.read_exact(12, DEFAULT_TIMEOUT)?;
-        let length = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
-        let container_type = u16::from_le_bytes(header[4..6].try_into().unwrap());
-        let code = u16::from_le_bytes(header[6..8].try_into().unwrap());
-        let data_tid = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if header.len() < 12 {
+            return Err(ChannelError::Protocol(format!(
+                "short MTP data header: {} bytes",
+                header.len()
+            )));
+        }
+        let length = u32::from_le_bytes(exact_array(&header[0..4], "data length")?) as usize;
+        let container_type = u16::from_le_bytes(exact_array(&header[4..6], "data type")?);
+        let code = u16::from_le_bytes(exact_array(&header[6..8], "data code")?);
+        let data_tid = u32::from_le_bytes(exact_array(&header[8..12], "data tid")?);
         if container_type != MTP_CONTAINER_DATA {
             return Err(ChannelError::Protocol(format!(
                 "expected MTP data container, got type {container_type}"
@@ -759,5 +784,55 @@ impl fmt::Display for MtpStorage {
 impl fmt::Display for MtpObjectInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.display())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_returns_error_on_short_integers() {
+        // Un buffer corto no basta para el entero: error, no pánico.
+        assert!(MtpReader::new(&[0x01]).read_u16().is_err());
+        assert!(MtpReader::new(&[0x01, 0x02, 0x03]).read_u32().is_err());
+        assert!(MtpReader::new(&[0x01, 0x02, 0x03, 0x04]).read_u64().is_err());
+        // Y con la longitud exacta sí lee, little-endian.
+        assert_eq!(MtpReader::new(&[0x34, 0x12]).read_u16().unwrap(), 0x1234);
+        assert_eq!(
+            MtpReader::new(&[0x78, 0x56, 0x34, 0x12])
+                .read_u32()
+                .unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(
+            MtpReader::new(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01])
+                .read_u64()
+                .unwrap(),
+            0x0102_0304_0506_0708
+        );
+    }
+
+    #[test]
+    fn reader_returns_error_on_empty_string() {
+        // Sin ni un byte para la longitud: error, no pánico.
+        assert!(MtpReader::new(&[]).read_string().is_err());
+        // Longitud 0 = cadena vacía.
+        assert_eq!(MtpReader::new(&[0x00]).read_string().unwrap(), "");
+        // Cadena de un carácter ("A" + NUL).
+        assert_eq!(
+            MtpReader::new(&[0x02, 0x41, 0x00, 0x00, 0x00])
+                .read_string()
+                .unwrap(),
+            "A"
+        );
+    }
+
+    #[test]
+    fn device_info_parse_rejects_truncated_data() {
+        // El parse de GetDeviceInfo usa los mismos lectores: un
+        // dataset truncado es error, no pánico.
+        assert!(MtpDeviceInfo::parse(&[]).is_err());
+        assert!(MtpDeviceInfo::parse(&[0x01]).is_err());
     }
 }

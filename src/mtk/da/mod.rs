@@ -176,11 +176,14 @@
 
 // mtk::da — Protocolo del Download Agent (DA) de MediaTek.
 
+pub mod assets;
+pub mod backup;
 pub mod emi;
 pub mod extensions;
 pub mod flash_info;
 pub mod legacy;
 pub mod parser;
+pub mod partition_names;
 pub mod seccfg;
 pub mod seccfg_v3;
 pub mod sej;
@@ -188,6 +191,12 @@ pub mod sej_ext;
 pub mod xflash;
 pub mod xml;
 
+pub use self::backup::{
+    backup_partition_to_file, default_backup_dir, load_seccfg_backup, save_seccfg_backup,
+    seccfg_backup_filename, sha256_hex, timestamp_now, verify_seccfg_backup_bytes,
+    write_partition_backup_bytes, write_partition_backup_stream, BackupError,
+    LoadedSeccfgBackup, PartitionBackupInfo, SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
+};
 pub use self::emi::{
     dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, EmiBlob,
 };
@@ -200,19 +209,25 @@ pub use self::parser::{
     parse_da_file, DaEntry, DaFile, DaFileHeader, DaRegion, DA_ENTRY_MAGIC, DA_ENTRY_SIZE_LEGACY,
     DA_ENTRY_SIZE_XFLASH, DA_FILE_MAGIC, DA_MAX_REGIONS, DA_MAX_SOC_ENTRIES, DA_REGION_SIZE,
 };
+pub use self::partition_names::{
+    FRP_PARTITION_NAME, PRELOADER_PARTITION_NAME, SECCFG_PARTITION_NAME,
+    USERDATA_PARTITION_NAME,
+};
 pub use self::seccfg::{
     build_seccfg_bytes, build_seccfg_bytes_with_session, build_seccfg_bytes_with_transport,
     parse_seccfg, parse_seccfg_with_session, parse_seccfg_with_transport, read_seccfg,
-    seccfg_header_hash, verify_hash_with_session, verify_hash_with_transport, write_seccfg, Seccfg,
-    SeccfgAlgo, SeccfgError, SeccfgLock, SeccfgLockState, SeccfgVerity, SeccfgWriteReport,
-    SECCFG_END_MAGIC, SECCFG_HASH_LEN, SECCFG_HEADER_LEN, SECCFG_LOCK_LOCKED, SECCFG_LOCK_UNLOCKED,
-    SECCFG_PARTITION_NAME, SECCFG_READ_LEN, SECCFG_SIZE, SECCFG_START_MAGIC, SECCFG_VERSION,
+    restore_seccfg, seccfg_header_hash, verify_hash_with_session, verify_hash_with_transport,
+    write_seccfg, Seccfg, SeccfgAlgo, SeccfgError, SeccfgLock, SeccfgLockState,
+    SeccfgRestoreReport, SeccfgVerity, SeccfgWriteReport, SECCFG_END_MAGIC, SECCFG_HASH_LEN,
+    SECCFG_HEADER_LEN, SECCFG_LOCK_LOCKED, SECCFG_LOCK_UNLOCKED, SECCFG_READ_LEN, SECCFG_SIZE,
+    SECCFG_START_MAGIC, SECCFG_VERSION,
 };
 pub use self::seccfg_v3::{
     build_seccfg_v3_bytes, build_seccfg_v3_bytes_with_session,
     build_seccfg_v3_bytes_with_transport, detect_seccfg_format, parse_seccfg_v3,
-    parse_seccfg_v3_with_session, parse_seccfg_v3_with_transport, read_seccfg_v3, write_seccfg_v3,
-    SecCfgFormat, SeccfgV3, SeccfgV3Attr, SeccfgV3Error, SeccfgV3Status, SeccfgV3WriteReport,
+    parse_seccfg_v3_with_session, parse_seccfg_v3_with_transport, read_seccfg_v3,
+    restore_seccfg_v3, write_seccfg_v3, SecCfgFormat, SeccfgV3, SeccfgV3Attr, SeccfgV3Error,
+    SeccfgV3RestoreReport, SeccfgV3Status, SeccfgV3WriteReport,
     SECCFG_V3_ATTR_CUSTOM, SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ATTR_LOCK, SECCFG_V3_ATTR_MP_DEFAULT,
     SECCFG_V3_ATTR_UNLOCK, SECCFG_V3_ATTR_VERIFIED, SECCFG_V3_DATA_LEN, SECCFG_V3_ENC_LEN_LOCKED,
     SECCFG_V3_ENC_LEN_UNLOCKED, SECCFG_V3_END_MAGIC, SECCFG_V3_INFO_HEADER, SECCFG_V3_INFO_PREFIX,

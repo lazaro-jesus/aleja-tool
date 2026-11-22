@@ -147,9 +147,9 @@
 use std::fmt;
 
 use super::legacy::DaSession;
+use super::partition_names::SECCFG_PARTITION_NAME;
 use super::seccfg::{
     aes256_cbc_decrypt_sw, aes256_cbc_encrypt_sw, SeccfgAlgo, SeccfgError, SeccfgLockState,
-    SECCFG_PARTITION_NAME,
 };
 use super::sej::{Sej, SejError, SejVariant};
 use super::sej_ext::{SejAesTransport, SejExtError};
@@ -500,6 +500,9 @@ pub enum SeccfgV3Error {
     /// estado desconocido; hay que revisarlo a mano antes de
     /// tocar nada más.
     RestoreFailed(String),
+    /// Un backup de seccfg que se quiso restaurar no verifica
+    /// (longitud, formato o interior): no se escribe nada.
+    InvalidBackup(String),
     /// Error del canal / del DA (lectura, escritura, timeout...).
     Channel(ChannelError),
 }
@@ -570,6 +573,9 @@ impl fmt::Display for SeccfgV3Error {
                 f,
                 "seccfg V3 readback mismatch AND restore of the original bytes failed: {message}"
             ),
+            Self::InvalidBackup(message) => {
+                write!(f, "seccfg V3 backup invalid, refusing to restore: {message}")
+            }
             Self::Channel(error) => write!(f, "seccfg V3 channel error: {error:?}"),
         }
     }
@@ -1421,6 +1427,160 @@ pub fn write_seccfg_v3(
         algo: current.algo,
         previous_attr: current.attr,
         desired,
+        address: location.address,
+    })
+}
+
+/// Resultado de `restore_seccfg_v3`.
+#[derive(Clone, Debug)]
+pub struct SeccfgV3RestoreReport {
+    /// true si los bytes del backup ya eran los del equipo:
+    /// no se escribió nada.
+    pub already_in_state: bool,
+    /// true si el dry-run estaba activado: se validó y se
+    /// anotó en el plan, sin escribir nada.
+    pub dry_run: bool,
+    /// Algoritmo con el que verificó el interior restaurado.
+    pub algo: SeccfgAlgo,
+    /// Estado de bloqueo que tenía el equipo antes de
+    /// restaurar.
+    pub previous_attr: SeccfgV3Attr,
+    /// Estado de bloqueo del backup restaurado.
+    pub restored_attr: SeccfgV3Attr,
+    /// Dirección en flash donde está el seccfg.
+    pub address: u64,
+}
+
+impl SeccfgV3RestoreReport {
+    /// Resumen en texto plano (para el log y el plan).
+    pub fn display(&self) -> String {
+        if self.already_in_state {
+            return format!(
+                "seccfg V3 backup already matches the device (attr {}, algo {}, at 0x{:x}): nothing written",
+                self.restored_attr.display(),
+                self.algo.display(),
+                self.address
+            );
+        }
+        if self.dry_run {
+            return format!(
+                "seccfg V3 restore planned (dry-run, not written): {} -> {} (algo {}, at 0x{:x})",
+                self.previous_attr.display(),
+                self.restored_attr.display(),
+                self.algo.display(),
+                self.address
+            );
+        }
+        format!(
+            "seccfg V3 restored from backup and verified: {} -> {} (algo {}, at 0x{:x})",
+            self.previous_attr.display(),
+            self.restored_attr.display(),
+            self.algo.display(),
+            self.address
+        )
+    }
+}
+
+/// Restaura un seccfg V3 desde unos bytes de backup
+/// (guardados con save_seccfg_backup): los bytes del backup
+/// son autoritativos, NO se re-cifra el interior — se
+/// escriben tal cual. Mismas defensas que restore_seccfg
+/// (V4): el backup tiene que ser un V3 de 0x1A00 bytes y
+/// verificar con la sesión (host + motor SEJ si el interior
+/// es HW); no-op si ya coincide; dry-run solo valida y anota;
+/// tras escribir, readback + restauración de los bytes
+/// originales si difiere.
+pub fn restore_seccfg_v3(
+    session: &mut DaSession,
+    table: Option<&GptTable>,
+    explicit_address: Option<u64>,
+    backup_bytes: &[u8],
+) -> Result<SeccfgV3RestoreReport, SeccfgV3Error> {
+    // 1. Longitud y verificación del backup (con la sesión:
+    //    un interior HW también verifica por el motor SEJ).
+    if backup_bytes.len() != SECCFG_V3_READ_LEN {
+        return Err(SeccfgV3Error::InvalidBackup(format!(
+            "seccfg V3 backup must be {SECCFG_V3_READ_LEN:#x} bytes, got {:#x}",
+            backup_bytes.len()
+        )));
+    }
+    let backup = parse_seccfg_v3_with_session(session, backup_bytes).map_err(|error| {
+        match error {
+            SeccfgV3Error::InnerUnverified => SeccfgV3Error::InvalidBackup(
+                "seccfg V3 backup inner data does not verify (it may be corrupt or use an unsupported encryption variant); refusing to restore".to_string(),
+            ),
+            other => other,
+        }
+    })?;
+    // 2. Leer y verificar el seccfg actual.
+    let location = locate_seccfg_v3(table, explicit_address)?;
+    let current = read_seccfg_v3(session, table, explicit_address)?;
+    // 3. Guarda de no-op: bytes idénticos, no se escribe nada.
+    if backup_bytes == current.raw.as_slice() {
+        return Ok(SeccfgV3RestoreReport {
+            already_in_state: true,
+            dry_run: false,
+            algo: backup.algo,
+            previous_attr: current.attr,
+            restored_attr: backup.attr,
+            address: location.address,
+        });
+    }
+    // 4. Dry-run: la escritura anota el plan y vuelve sin
+    //    escribir (y sin readback).
+    if session.dry_run().is_enabled() {
+        write_seccfg_v3_bytes(session, table, &location, backup_bytes)?;
+        return Ok(SeccfgV3RestoreReport {
+            already_in_state: false,
+            dry_run: true,
+            algo: backup.algo,
+            previous_attr: current.attr,
+            restored_attr: backup.attr,
+            address: location.address,
+        });
+    }
+    // 5. Escritura real (bytes del backup, sin re-cifrar: son
+    //    autoritativos).
+    write_seccfg_v3_bytes(session, table, &location, backup_bytes)?;
+    // 6. Relectura + re-verificación (interior y bytes). Si la
+    //    relectura misma falla, también se intenta restaurar.
+    let back = match read_seccfg_v3(session, table, explicit_address) {
+        Ok(back) => back,
+        Err(error) => {
+            let restore = write_seccfg_v3_bytes(session, table, &location, &current.raw);
+            return Err(match restore {
+                Ok(()) => SeccfgV3Error::ReadbackMismatch(format!(
+                    "readback after restore could not be verified ({error}); original bytes restored",
+                )),
+                Err(restore_error) => SeccfgV3Error::RestoreFailed(format!(
+                    "readback after restore could not be verified ({error}); restore also failed: {restore_error}",
+                )),
+            });
+        }
+    };
+    // Igualdad completa: una relectura corta que sea prefijo
+    // de los bytes del backup NO es un readback válido.
+    if back.raw.as_slice() != backup_bytes {
+        let restore = write_seccfg_v3_bytes(session, table, &location, &current.raw);
+        return Err(match restore {
+            Ok(()) => SeccfgV3Error::ReadbackMismatch(format!(
+                "readback of {} bytes at 0x{:x} differs from backup bytes; original bytes restored",
+                back.raw.len(),
+                location.address
+            )),
+            Err(error) => SeccfgV3Error::RestoreFailed(format!(
+                "readback of {} bytes at 0x{:x} differs from backup bytes; restore also failed: {error}",
+                back.raw.len(),
+                location.address
+            )),
+        });
+    }
+    Ok(SeccfgV3RestoreReport {
+        already_in_state: false,
+        dry_run: false,
+        algo: backup.algo,
+        previous_attr: current.attr,
+        restored_attr: backup.attr,
         address: location.address,
     })
 }

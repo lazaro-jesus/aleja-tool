@@ -14,6 +14,7 @@ use crate::mtk::{RSP_ACK, RSP_CONT, RSP_NACK};
 
 use super::emi::{format_dram_id, DramConfig, EmiBlob};
 use super::flash_info::{FlashInfo, FlashKind};
+use super::partition_names::{PRELOADER_PARTITION_NAME, USERDATA_PARTITION_NAME};
 use super::{
     DA_CMD_TIMEOUT, DA_FORMAT_TIMEOUT, DA_INFO_TIMEOUT, DA_PACKET_TIMEOUT, DA_SYNC_CHAR,
     DA_SYNC_TIMEOUT, LEGACY_PACKET_SIZE,
@@ -59,6 +60,15 @@ pub const LEGACY_STORAGE_EMMC: u8 = 0x02;
 /// Verificado en mtkclient (dalegacy_lib.py sdmmc_switch_part,
 /// partición por defecto 0x8, comentario "EMMC_Part_User = 0x8").
 pub const LEGACY_PART_USER: u8 = 0x08;
+
+/// Cabecera de un preloader eMMC: los 9 bytes ASCII
+/// "EMMC_BOOT" al inicio del fichero (mtkclient
+/// Library/partition.py: `data[:9] == b"EMMC_BOOT"`).
+pub const PRELOADER_EMMC_BOOT_MAGIC: &[u8; 9] = b"EMMC_BOOT";
+/// Cabecera de un preloader UFS: los 8 bytes ASCII
+/// "UFS_BOOT" al inicio del fichero (mtkclient
+/// Library/partition.py: `data[:8] == b"UFS_BOOT"`).
+pub const PRELOADER_UFS_BOOT_MAGIC: &[u8; 8] = b"UFS_BOOT";
 
 /// Tamaño de chunk de brom_send (subida de la DA2): 4 KiB
 /// (mtkclient dalegacy_lib.py brom_send, packetsize=0x1000).
@@ -365,6 +375,13 @@ pub struct DaSession {
     /// write_reg32 / write_flash / erase validan todo y anotan
     /// la acción en el plan, sin mandar nada al equipo.
     dry_run: DryRun,
+    /// Opt-in explícito para escrituras/borrados por dirección
+    /// cruda sin tamaño de flash conocido (ver
+    /// check_write_bounds): false por defecto; solo lo pone a
+    /// true quien llama a conciencia (set_allow_unbounded).
+    /// Las vías por nombre de partición no lo necesitan: la
+    /// partición ya limita la operación.
+    allow_unbounded: bool,
 }
 
 /// Tabla BMT del setup legacy: (bmtflag, bmtpartsize) por hw_code
@@ -472,6 +489,156 @@ pub fn build_stage2_setup(
     setup
 }
 
+/// Cómo se aplica el límite de tamaño conocido a una
+/// escritura o borrado (punto 7, endurecido): las vías por
+/// dirección cruda no escriben sin límite conocido; las vías
+/// por nombre de partición ya vienen limitadas por la
+/// partición que resuelven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundsMode {
+    /// Dirección cruda: sin tamaño total conocido se RECHAZA
+    /// (salvo opt-in explícito con set_allow_unbounded).
+    Strict,
+    /// Resuelto por GPT/PMT: si el tamaño total se conoce se
+    /// exige que el rango quepa en él; si no se conoce, la
+    /// partición misma es el límite y la operación sigue.
+    PartitionResolved,
+}
+
+/// Límite de escritura/borrado contra un tamaño total
+/// conocido (función pura, para poder probarla sin sesión):
+/// solo se aplica al área de usuario (part 0x08); boot1/
+/// boot2/rpmb tienen su propio espacio de direcciones y su
+/// tamaño no está en FlashInfo. El final del rango se calcula
+/// con aritmética comprobada y se RECHAZA si pasa del total,
+/// nunca se trunca en silencio. Con total None (tamaño
+/// desconocido) y sin opt-in, también se rechaza: escribir
+/// por dirección cruda sin saber dónde acaba el flash es
+/// escribir a ciegas.
+fn check_bounds_against_total(
+    part: u8,
+    address: u32,
+    length: usize,
+    total: Option<u64>,
+    allow_unbounded: bool,
+) -> Result<(), ChannelError> {
+    if part != LEGACY_PART_USER {
+        return Ok(());
+    }
+    let Some(total) = total else {
+        if allow_unbounded {
+            return Ok(());
+        }
+        return Err(ChannelError::Protocol(
+            "write/erase address has no known flash size: call read_flash_info() first (or opt in explicitly with set_allow_unbounded(true))".to_string(),
+        ));
+    };
+    let end = (address as u64).checked_add(length as u64).ok_or_else(|| {
+        ChannelError::Protocol("write address + length overflows".to_string())
+    })?;
+    if end > total {
+        return Err(ChannelError::Protocol(format!(
+            "write of {length} bytes at 0x{address:08x} exceeds known flash size {total} bytes (ends at {end})"
+        )));
+    }
+    Ok(())
+}
+
+/// Resuelve el rango (dirección u32, tamaño u32) de una
+/// partición por nombre para borrarla: GPT primero y, si no
+/// hay GPT o el nombre no está en ella, PMT. Función pura
+/// (sin sesión) para poder probarla sin hardware; los métodos
+/// erase_partition* la usan con el total conocido de la
+/// sesión. Se rechaza: nombre no encontrado en ninguna tabla
+/// (el error dice en qué tablas se buscó), tamaño 0, offset
+/// o tamaño que no caben en u32, y rango que pasa del total
+/// conocido del flash.
+fn resolve_erase_range(
+    name: &str,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    flash_total: Option<u64>,
+) -> Result<(u32, u32), ChannelError> {
+    let (offset, size) = if let Some(table) = gpt {
+        match resolve_partition(name, table) {
+            Ok(found) => found,
+            Err(_) => match pmt {
+                Some(table) => resolve_pmt_partition(name, table).map_err(|_| {
+                    ChannelError::Protocol(format!(
+                        "partition {name} not found in the GPT table or the PMT table"
+                    ))
+                })?,
+                None => {
+                    return Err(ChannelError::Protocol(format!(
+                        "partition {name} not found in the GPT table"
+                    )))
+                }
+            },
+        }
+    } else if let Some(table) = pmt {
+        resolve_pmt_partition(name, table).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "partition {name} not found in the PMT table"
+            ))
+        })?
+    } else {
+        return Err(ChannelError::Protocol(
+            "erase_partition_any needs a GPT table, a PMT table, or both".to_string(),
+        ));
+    };
+    if size == 0 {
+        return Err(ChannelError::Protocol(format!(
+            "partition {name} has size 0: nothing to erase"
+        )));
+    }
+    let address = u32::try_from(offset).map_err(|_| {
+        ChannelError::Protocol(format!(
+            "partition {name} offset 0x{offset:x} does not fit in a 32-bit legacy address"
+        ))
+    })?;
+    let size32 = u32::try_from(size).map_err(|_| {
+        ChannelError::Protocol(format!(
+            "partition {name} size 0x{size:x} does not fit in a 32-bit legacy erase length"
+        ))
+    })?;
+    if let Some(total) = flash_total {
+        let end = offset.checked_add(size).ok_or_else(|| {
+            ChannelError::Protocol(format!(
+                "partition {name} offset + size overflows"
+            ))
+        })?;
+        if end > total {
+            return Err(ChannelError::Protocol(format!(
+                "partition {name} (0x{offset:x} + 0x{size:x}) exceeds known flash size {total} bytes (ends at {end})"
+            )));
+        }
+    }
+    Ok((address, size32))
+}
+
+/// Comprueba la cabecera del preloader antes de escribir la
+/// partición "preloader" (Antumbra CLI avisa de que escribir
+/// el preloader por otro camino es un brick): los datos tienen
+/// que empezar por "EMMC_BOOT" (9 bytes) o "UFS_BOOT"
+/// (8 bytes), como comprueba mtkclient (partition.py) para
+/// decidir que un blob es un preloader. Cualquier otro nombre
+/// de partición no se comprueba. Sin cabecera válida no se
+/// escribe nada: el error es claro y no se inventa ninguna
+/// magia.
+fn check_preloader_header(name: &str, data: &[u8]) -> Result<(), ChannelError> {
+    if !name.eq_ignore_ascii_case(PRELOADER_PARTITION_NAME) {
+        return Ok(());
+    }
+    if data.starts_with(PRELOADER_EMMC_BOOT_MAGIC)
+        || data.starts_with(PRELOADER_UFS_BOOT_MAGIC)
+    {
+        return Ok(());
+    }
+    Err(ChannelError::Protocol(
+        "refusing to write partition \"preloader\": data does not start with the EMMC_BOOT (9 bytes) or UFS_BOOT (8 bytes) header (mtkclient partition.py); writing a preloader by the wrong path bricks the device".to_string(),
+    ))
+}
+
 impl DaSession {
     /// Sincroniza con la DA1: lee el sync 0xC0, la fase corta
     /// de info de flash (read_da1_flash_info), manda el ACK
@@ -495,6 +662,7 @@ impl DaSession {
             hw_code: None,
             flash_info: None,
             dry_run: DryRun::new(),
+            allow_unbounded: false,
         };
         // Paso 1: la DA manda 0xC0 al arrancar (verificado en
         // da-boot DA1Setup y en el log del MT6261).
@@ -655,6 +823,27 @@ impl DaSession {
     /// read_flash_info() hace lo mismo desde el equipo.
     pub fn set_flash_info(&mut self, info: FlashInfo) {
         self.flash_info = Some(info);
+    }
+
+    /// Tamaño total conocido del flash (área de usuario), si
+    /// read_flash_info() o set_flash_info() ya lo dejaron.
+    /// None = sin límite conocido: las escrituras/borrados por
+    /// dirección cruda se rechazan (ver check_write_bounds).
+    fn flash_total(&self) -> Option<u64> {
+        self.flash_info
+            .as_ref()
+            .and_then(|info| info.total_size_bytes)
+    }
+
+    /// Opt-in explícito para escrituras/borrados por dirección
+    /// cruda sin tamaño de flash conocido. Por defecto false:
+    /// sin read_flash_info() (o set_flash_info) no se escribe
+    /// ni se borra por dirección cruda. Solo lo pone a true
+    /// quien llama a conciencia y asume el riesgo; la GUI y
+    /// la consola no lo activan nunca. Las vías por nombre de
+    /// partición no lo necesitan (la partición ya limita).
+    pub fn set_allow_unbounded(&mut self, allow: bool) {
+        self.allow_unbounded = allow;
     }
 
     /// Activa o desactiva el dry-run (§13.6 punto 9): con el
@@ -1224,6 +1413,22 @@ impl DaSession {
         storage: u8,
         part: u8,
     ) -> Result<(), ChannelError> {
+        self.write_flash_in_checked(address, data, storage, part, BoundsMode::Strict)
+    }
+
+    /// Como write_flash_in, pero con el modo de límites que se
+    /// pase: las vías por nombre de partición usan
+    /// PartitionResolved (la partición ya limita la operación
+    /// y sin tamaño total conocido no se puede exigir más);
+    /// las vías por dirección cruda usan Strict.
+    fn write_flash_in_checked(
+        &mut self,
+        address: u32,
+        data: &[u8],
+        storage: u8,
+        part: u8,
+        bounds: BoundsMode,
+    ) -> Result<(), ChannelError> {
         if data.is_empty() {
             return Err(ChannelError::Protocol("empty write".to_string()));
         }
@@ -1237,7 +1442,12 @@ impl DaSession {
         let padded_len = data.len().div_ceil(512) * 512;
         // Límite de tamaño conocido (punto 7): se comprueba
         // antes de mandar nada al equipo.
-        self.check_write_bounds(part, address, padded_len)?;
+        match bounds {
+            BoundsMode::Strict => self.check_write_bounds(part, address, padded_len)?,
+            BoundsMode::PartitionResolved => {
+                self.check_partition_bounds(part, address, padded_len)?
+            }
+        }
         // Dry-run (punto 9): la validación ya pasó (tamaño,
         // límites); se anota lo que se habría escrito y se
         // vuelve sin mandar nada al equipo (tampoco el
@@ -1313,9 +1523,29 @@ impl DaSession {
         size: u32,
         progress: &mut dyn FnMut(u32),
     ) -> Result<(), ChannelError> {
+        self.erase_with_progress_checked(address, size, progress, BoundsMode::Strict)
+    }
+
+    /// Como erase_with_progress, pero con el modo de límites
+    /// que se pase (ver write_flash_in_checked): las vías por
+    /// nombre de partición usan PartitionResolved.
+    fn erase_with_progress_checked(
+        &mut self,
+        address: u32,
+        size: u32,
+        progress: &mut dyn FnMut(u32),
+        bounds: BoundsMode,
+    ) -> Result<(), ChannelError> {
         // Límite de tamaño conocido (punto 7): se comprueba
         // antes de mandar nada al equipo.
-        self.check_write_bounds(self.part, address, size as usize)?;
+        match bounds {
+            BoundsMode::Strict => {
+                self.check_write_bounds(self.part, address, size as usize)?
+            }
+            BoundsMode::PartitionResolved => {
+                self.check_partition_bounds(self.part, address, size as usize)?
+            }
+        }
         // Dry-run (punto 9): la validación ya pasó; se anota
         // lo que se habría borrado y se vuelve sin mandar nada
         // al equipo (ni siquiera el check_status previo).
@@ -1588,41 +1818,51 @@ impl DaSession {
         parse_pmt(&partdata).map_err(|e| ChannelError::Protocol(e.to_string()))
     }
 
-    /// Límite de escritura (punto 7): si la sesión conoce el
-    /// tamaño del flash (read_flash_info o set_flash_info), la
-    /// escritura no puede pasar del final del área de usuario.
-    /// Se RECHAZA con error claro, nunca se trunca en silencio:
-    /// un flasheo parcial que se reporta como éxito es peor que
-    /// un error. Solo se aplica al área de usuario (part 0x08):
-    /// boot1/boot2/rpmb tienen su propio espacio de
-    /// direcciones y su tamaño no está en FlashInfo. Cuando el
-    /// tamaño NO se conoce, la escritura sigue como antes (con
-    /// su readback) y este límite no se puede aplicar: queda
-    /// documentado aquí y en el módulo, no se inventa un total.
+    /// Límite de escritura (punto 7, endurecido): si la sesión
+    /// conoce el tamaño del flash (read_flash_info o
+    /// set_flash_info), la escritura no puede pasar del final del
+    /// área de usuario. Se RECHAZA con error claro, nunca se
+    /// trunca en silencio: un flasheo parcial que se reporta como
+    /// éxito es peor que un error. Solo se aplica al área de
+    /// usuario (part 0x08): boot1/boot2/rpmb tienen su propio
+    /// espacio de direcciones y su tamaño no está en FlashInfo.
+    /// Cuando el tamaño NO se conoce, la escritura por dirección
+    /// cruda se RECHAZA (antes seguía sin límite): hay que llamar
+    /// a read_flash_info() primero, o activar el opt-in explícito
+    /// con set_allow_unbounded(true). Las vías por nombre de
+    /// partición no pasan por aquí (ver check_partition_bounds).
     fn check_write_bounds(
         &self,
         part: u8,
         address: u32,
         length: usize,
     ) -> Result<(), ChannelError> {
-        let Some(info) = &self.flash_info else {
-            return Ok(());
-        };
-        let Some(total) = info.total_size_bytes else {
-            return Ok(());
-        };
-        if part != LEGACY_PART_USER {
-            return Ok(());
+        check_bounds_against_total(
+            part,
+            address,
+            length,
+            self.flash_total(),
+            self.allow_unbounded,
+        )
+    }
+
+    /// Límite para las vías por nombre de partición
+    /// (write_partition / erase_partition y familia): si el
+    /// tamaño total se conoce, el rango tiene que caber en él;
+    /// si no se conoce, la partición misma (resuelta por GPT/PMT)
+    /// ya limita la operación y no se exige más.
+    fn check_partition_bounds(
+        &self,
+        part: u8,
+        address: u32,
+        length: usize,
+    ) -> Result<(), ChannelError> {
+        match self.flash_total() {
+            Some(total) => {
+                check_bounds_against_total(part, address, length, Some(total), true)
+            }
+            None => Ok(()),
         }
-        let end = (address as u64).checked_add(length as u64).ok_or_else(|| {
-            ChannelError::Protocol("write address + length overflows".to_string())
-        })?;
-        if end > total {
-            return Err(ChannelError::Protocol(format!(
-                "write of {length} bytes at 0x{address:08x} exceeds known flash size {total} bytes (ends at {end})"
-            )));
-        }
-        Ok(())
     }
 
     /// Resuelve una partición por nombre a dirección legacy
@@ -1654,39 +1894,41 @@ impl DaSession {
     /// que los datos quepan en la partición y escribe por
     /// dirección, con el readback de write_flash_in. Nunca se
     /// escribe por dirección cruda sin resolver antes.
-    /// TODO (§13.3): antes de escribir la partición
-    /// "preloader", hay que comprobar la cabecera
-    /// UFS_BOOT/EMMC_BOOT del preloader (Antumbra CLI avisa de
-    /// que escribir el preloader por otro camino es un brick):
-    /// esa comprobación NO está implementada aquí, solo
-    /// documentada.
+    /// Antes de escribir la partición "preloader", se
+    /// comprueba la cabecera UFS_BOOT/EMMC_BOOT de los datos
+    /// (check_preloader_header; Antumbra CLI avisa de que
+    /// escribir el preloader por otro camino es un brick): sin
+    /// cabecera válida no se escribe nada.
     pub fn write_partition(
         &mut self,
         name: &str,
         table: &GptTable,
         data: &[u8],
     ) -> Result<(), ChannelError> {
+        check_preloader_header(name, data)?;
         let (offset, size) =
             resolve_partition(name, table).map_err(|e| ChannelError::Protocol(e.to_string()))?;
         let address = Self::partition_address(name, offset, size, data.len() as u64)?;
-        self.write_flash_in(address, data, self.storage, self.part)
+        self.write_flash_in_checked(address, data, self.storage, self.part, BoundsMode::PartitionResolved)
     }
 
     /// Como write_partition, pero resuelve el nombre en una
     /// tabla PMT (read_pmt) en vez de en una GPT: para equipos
     /// sin GPT (típico en NAND). Las comprobaciones son las
     /// mismas (cabe en la partición, dirección u32, readback
-    /// de write_flash_in); solo cambia la tabla.
+    /// de write_flash_in, cabecera del preloader); solo cambia
+    /// la tabla.
     pub fn write_partition_pmt(
         &mut self,
         name: &str,
         table: &PmtTable,
         data: &[u8],
     ) -> Result<(), ChannelError> {
+        check_preloader_header(name, data)?;
         let (offset, size) = resolve_pmt_partition(name, table)
             .map_err(|e| ChannelError::Protocol(e.to_string()))?;
         let address = Self::partition_address(name, offset, size, data.len() as u64)?;
-        self.write_flash_in(address, data, self.storage, self.part)
+        self.write_flash_in_checked(address, data, self.storage, self.part, BoundsMode::PartitionResolved)
     }
 
     /// Escribe datos en una partición por nombre, probando
@@ -1793,5 +2035,325 @@ impl DaSession {
         Err(ChannelError::Protocol(format!(
             "partition {name} not found in the GPT table or the PMT table"
         )))
+    }
+
+    /// Lee una partición entera volcando los datos en el
+    /// writer que se pase (para particiones grandes sin cargar
+    /// todo en RAM): resuelve el nombre en la GPT y vuelca
+    /// por read_flash_to_writer. La partición entera tiene que
+    /// caber en un u32 legacy (límite del protocolo); para
+    /// particiones mayores, leer por tramos con
+    /// read_flash_to_writer y el offset resuelto.
+    pub fn read_partition_to_writer(
+        &mut self,
+        name: &str,
+        table: &GptTable,
+        writer: &mut dyn Write,
+    ) -> Result<u64, ChannelError> {
+        let (offset, size) =
+            resolve_partition(name, table).map_err(|e| ChannelError::Protocol(e.to_string()))?;
+        let address = Self::partition_address(name, offset, size, size)?;
+        let length = u32::try_from(size).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "partition {name} size 0x{size:x} does not fit in a 32-bit legacy read length"
+            ))
+        })?;
+        self.read_flash_to_writer(address, length, self.storage, self.part, writer)
+    }
+
+    /// Borra / formatea una partición por nombre, resuelta en
+    /// la GPT (FORMAT_CMD 0xD4, como erase): el rango es el de
+    /// la partición entera, con las mismas comprobaciones que
+    /// resolve_erase_range (nombre, tamaño 0, u32, total
+    /// conocido). En dry-run valida y anota el plan, sin mandar
+    /// nada al equipo.
+    pub fn erase_partition(
+        &mut self,
+        name: &str,
+        table: &GptTable,
+    ) -> Result<(), ChannelError> {
+        let (address, size) =
+            resolve_erase_range(name, Some(table), None, self.flash_total())?;
+        self.erase_with_progress_checked(
+            address,
+            size,
+            &mut |_| {},
+            BoundsMode::PartitionResolved,
+        )
+    }
+
+    /// Como erase_partition, pero resuelve el nombre en una
+    /// tabla PMT (read_pmt) en vez de en una GPT: para equipos
+    /// sin GPT (típico en NAND). Las comprobaciones son las
+    /// mismas; solo cambia la tabla.
+    pub fn erase_partition_pmt(
+        &mut self,
+        name: &str,
+        table: &PmtTable,
+    ) -> Result<(), ChannelError> {
+        let (address, size) =
+            resolve_erase_range(name, None, Some(table), self.flash_total())?;
+        self.erase_with_progress_checked(
+            address,
+            size,
+            &mut |_| {},
+            BoundsMode::PartitionResolved,
+        )
+    }
+
+    /// Borra / formatea una partición por nombre, probando
+    /// primero la GPT y, si no hay GPT o el nombre no está en
+    /// ella, la PMT. Misma regla que write_partition_any: con
+    /// GPT el comportamiento no cambia, y si el nombre no está
+    /// en ninguna tabla el error dice en cuál se buscó.
+    pub fn erase_partition_any(
+        &mut self,
+        name: &str,
+        gpt: Option<&GptTable>,
+        pmt: Option<&PmtTable>,
+    ) -> Result<(), ChannelError> {
+        let (address, size) =
+            resolve_erase_range(name, gpt, pmt, self.flash_total())?;
+        self.erase_with_progress_checked(
+            address,
+            size,
+            &mut |_| {},
+            BoundsMode::PartitionResolved,
+        )
+    }
+
+    /// Borra la partición userdata por nombre (FORMAT_CMD 0xD4
+    /// sobre su rango entero). Es un borrado por rango, NO el
+    /// NandErase dedicado 0x64/0x07 de Samsung Odin: ese es
+    /// otro comando, de otro protocolo (OdinSession::
+    /// erase_userdata), y no existe equivalente en el DA
+    /// legacy. Borrar userdata es un factory reset: todos los
+    /// datos de usuario se pierden.
+    pub fn erase_userdata(
+        &mut self,
+        gpt: Option<&GptTable>,
+        pmt: Option<&PmtTable>,
+    ) -> Result<(), ChannelError> {
+        self.erase_partition_any(USERDATA_PARTITION_NAME, gpt, pmt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::gpt::GptPartition;
+    use crate::core::pmt::{PmtPartition, PmtVariant};
+
+    /// Tabla GPT sintética con las particiones dadas
+    /// (nombre, offset, tamaño).
+    fn gpt_table(parts: &[(&str, u64, u64)]) -> GptTable {
+        GptTable {
+            sector_size: 512,
+            partitions: parts
+                .iter()
+                .map(|(name, offset, size)| GptPartition {
+                    name: name.to_string(),
+                    type_guid: [0u8; 16],
+                    unique_guid: [0u8; 16],
+                    first_lba: offset / 512,
+                    last_lba: (offset + size) / 512 - 1,
+                    size_bytes: *size,
+                    offset_bytes: *offset,
+                })
+                .collect(),
+            disk_guid: [0u8; 16],
+            first_usable_lba: 34,
+            last_usable_lba: 0,
+            header_lba: 1,
+            alternate_lba: 0,
+            backup: false,
+        }
+    }
+
+    /// Tabla PMT sintética con las particiones dadas
+    /// (nombre, offset, tamaño).
+    fn pmt_table(parts: &[(&str, u64, u64)]) -> PmtTable {
+        PmtTable {
+            variant: PmtVariant::Entry60,
+            partitions: parts
+                .iter()
+                .map(|(name, offset, size)| PmtPartition {
+                    name: name.to_string(),
+                    offset_bytes: *offset,
+                    size_bytes: *size,
+                    flags: 0,
+                    extra: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn erase_resolution_finds_frp_and_userdata_in_gpt() {
+        let gpt = gpt_table(&[
+            ("frp", 0x100000, 0x100000),
+            ("userdata", 0x1000000, 0x10000000),
+        ]);
+        assert_eq!(
+            resolve_erase_range("frp", Some(&gpt), None, None).ok(),
+            Some((0x100000, 0x100000))
+        );
+        assert_eq!(
+            resolve_erase_range("userdata", Some(&gpt), None, None).ok(),
+            Some((0x1000000, 0x10000000))
+        );
+        // La búsqueda no distingue mayúsculas.
+        assert_eq!(
+            resolve_erase_range("FRP", Some(&gpt), None, None).ok(),
+            Some((0x100000, 0x100000))
+        );
+    }
+
+    #[test]
+    fn erase_resolution_falls_back_to_pmt() {
+        let gpt = gpt_table(&[("boot", 0x0, 0x100000)]);
+        let pmt = pmt_table(&[("frp", 0x200000, 0x80000)]);
+        assert_eq!(
+            resolve_erase_range("frp", Some(&gpt), Some(&pmt), None).ok(),
+            Some((0x200000, 0x80000))
+        );
+        assert_eq!(
+            resolve_erase_range("frp", None, Some(&pmt), None).ok(),
+            Some((0x200000, 0x80000))
+        );
+    }
+
+    #[test]
+    fn erase_resolution_missing_name_names_tables_searched() {
+        let gpt = gpt_table(&[("boot", 0x0, 0x100000)]);
+        let pmt = pmt_table(&[("boot", 0x0, 0x100000)]);
+        let error = resolve_erase_range("frp", Some(&gpt), Some(&pmt), None)
+            .expect_err("missing partition must error");
+        let message = error.to_string();
+        assert!(
+            message.contains("GPT table") && message.contains("PMT table"),
+            "error must name the tables searched: {message}"
+        );
+        let error = resolve_erase_range("frp", Some(&gpt), None, None)
+            .expect_err("missing partition must error");
+        assert!(
+            error.to_string().contains("GPT table"),
+            "error must name the GPT table: {error}"
+        );
+        let error = resolve_erase_range("frp", None, None, None)
+            .expect_err("no tables at all must error");
+        assert!(
+            error.to_string().contains("GPT table"),
+            "error must ask for a table: {error}"
+        );
+    }
+
+    #[test]
+    fn erase_resolution_rejects_size_zero() {
+        let gpt = gpt_table(&[("frp", 0x100000, 0)]);
+        let error = resolve_erase_range("frp", Some(&gpt), None, None)
+            .expect_err("size-0 partition must error");
+        assert!(
+            error.to_string().contains("size 0"),
+            "error must say size 0: {error}"
+        );
+    }
+
+    #[test]
+    fn erase_resolution_rejects_u32_overflow() {
+        // Offset fuera de u32.
+        let gpt = gpt_table(&[("frp", 0x1_0000_0000, 0x100000)]);
+        assert!(
+            resolve_erase_range("frp", Some(&gpt), None, None).is_err(),
+            "offset beyond u32 must error"
+        );
+        // Tamaño fuera de u32.
+        let gpt = gpt_table(&[("userdata", 0x1000000, 0x1_0000_0000)]);
+        assert!(
+            resolve_erase_range("userdata", Some(&gpt), None, None).is_err(),
+            "size beyond u32 must error"
+        );
+    }
+
+    #[test]
+    fn erase_resolution_rejects_range_beyond_known_total() {
+        let gpt = gpt_table(&[("userdata", 0x1000000, 0x10000000)]);
+        // Total conocido menor que el final de la partición.
+        assert!(
+            resolve_erase_range("userdata", Some(&gpt), None, Some(0x2000000)).is_err(),
+            "range beyond known flash size must error"
+        );
+        // Total conocido justo al final: vale.
+        assert!(
+            resolve_erase_range("userdata", Some(&gpt), None, Some(0x11000000)).is_ok(),
+            "range ending exactly at the known total must pass"
+        );
+    }
+
+    #[test]
+    fn bounds_refuse_unknown_total_for_raw_writes() {
+        // Sin tamaño conocido y sin opt-in: error claro.
+        let error = check_bounds_against_total(LEGACY_PART_USER, 0x1000, 0x1000, None, false)
+            .expect_err("unknown flash size must refuse a raw write");
+        assert!(
+            error.to_string().contains("read_flash_info"),
+            "error must say how to get a known size: {error}"
+        );
+        // Con el opt-in explícito: pasa.
+        assert!(
+            check_bounds_against_total(LEGACY_PART_USER, 0x1000, 0x1000, None, true).is_ok(),
+            "explicit opt-in must allow the raw write"
+        );
+    }
+
+    #[test]
+    fn bounds_enforce_known_total_and_never_truncate() {
+        // Dentro del total: vale.
+        assert!(
+            check_bounds_against_total(LEGACY_PART_USER, 0x1000, 0x1000, Some(0x10000), false)
+                .is_ok()
+        );
+        // Justo al final: vale.
+        assert!(
+            check_bounds_against_total(LEGACY_PART_USER, 0xF000, 0x1000, Some(0x10000), false)
+                .is_ok()
+        );
+        // Un byte más allá: error, nunca truncado.
+        assert!(
+            check_bounds_against_total(LEGACY_PART_USER, 0xF000, 0x1001, Some(0x10000), false)
+                .is_err()
+        );
+        // Dirección al final del espacio u32 + longitud que
+        // pasa del total: error, aunque la suma quepa en u64.
+        assert!(
+            check_bounds_against_total(LEGACY_PART_USER, u32::MAX, 2, Some(0xFFFF_FFFF), false)
+                .is_err()
+        );
+        // Otras particiones hardware (boot1/rpmb) no se
+        // limitan con el total del área de usuario.
+        assert!(
+            check_bounds_against_total(0x01, 0x0, 0x1000, Some(0x1000), false).is_ok(),
+            "non-user partitions are not bounded by the user-area total"
+        );
+    }
+
+    #[test]
+    fn preloader_header_check_accepts_both_magics() {
+        let emmc = b"EMMC_BOOT rest of the preloader".to_vec();
+        assert!(check_preloader_header("preloader", &emmc).is_ok());
+        let ufs = b"UFS_BOOT rest of the preloader".to_vec();
+        assert!(check_preloader_header("preloader", &ufs).is_ok());
+        // El nombre no distingue mayúsculas.
+        assert!(check_preloader_header("PRELOADER", &emmc).is_ok());
+    }
+
+    #[test]
+    fn preloader_header_check_refuses_bad_data() {
+        assert!(check_preloader_header("preloader", b"NOT_A_PRELOADER").is_err());
+        assert!(check_preloader_header("preloader", b"").is_err());
+        assert!(check_preloader_header("preloader", b"EMMC_BO").is_err());
+        // Otras particiones no se comprueban.
+        assert!(check_preloader_header("boot", b"NOT_A_PRELOADER").is_ok());
+        assert!(check_preloader_header("frp", b"").is_ok());
     }
 }

@@ -15,7 +15,7 @@
 // `boot_extensions`):
 //   XFlash:
 //     1. Parchear el binario `da_x.bin` con la tabla de punteros
-//        (ExtPointerTable, magic "PRTT"): las direcciones de
+//        (ExtPointerTable, magic "PTRT"): las direcciones de
 //        free, register_device_ctrl, malloc y mmc_get_card se
 //        sacan de la DA2 por análisis binario (strings + BL),
 //        no van hardcodeadas.
@@ -69,7 +69,7 @@
 // Este host habla el framing de Penumbra (ExtAck = 0x0F0000,
 // ExtSetupDaCtx = 0x0F0001, ExtSej = 0x0F0007): el binario de
 // mtkclient NO vale aquí y se rechaza en `from_binary` porque
-// no trae la tabla PRTT al final.
+// no trae la tabla PTRT al final.
 //
 // Sin verificar en el cable (comprobar en la primera prueba con
 // hardware, en este orden):
@@ -107,7 +107,7 @@ pub const EXT_LOAD_ADDRESS: u32 = 0x68000000;
 /// (mtkclient XFlash, `extensions_address = 0x4FFF0000`).
 pub const EXT_LOAD_ADDRESS_LOW_MEM: u32 = 0x4FFF0000;
 /// Magic de la tabla de punteros al final del binario de la
-/// extensión: "PRTT" (0x54525450), Penumbra.
+/// extensión: "PTRT" (0x54525450), Penumbra.
 pub const EXT_POINTER_TABLE_MAGIC: u32 = 0x54525450;
 /// Fichero que se espera para las extensiones XFlash
 /// (payload de Penumbra, no incluido en esta herramienta).
@@ -191,7 +191,7 @@ pub enum DaExtError {
         min: usize,
     },
     /// El binario no trae la tabla de punteros al final
-    /// (magic "PRTT" ausente): no está parcheado con las
+    /// (magic "PTRT" ausente): no está parcheado con las
     /// direcciones de la DA2, o no es un binario de la
     /// familia Penumbra (el de mtkclient usa otro protocolo
     /// de extensiones y no vale para este host).
@@ -237,7 +237,7 @@ impl fmt::Display for DaExtError {
             ),
             DaExtError::PointerTableMissing { kind } => write!(
                 f,
-                "DA extension binary for {kind} has no pointer table (magic \"PRTT\" not found \
+                "DA extension binary for {kind} has no pointer table (magic \"PTRT\" not found \
                 at the end): patch it with the DA2 function addresses first \
                 (patch_xflash_pointer_table / patch_xml_pointer_table); \
                 mtkclient's da_x.bin uses a different extension protocol and is not \
@@ -328,7 +328,7 @@ pub fn storage_name(kind: FlashKind) -> &'static str {
 // ---------------------------------------------------------------------
 
 /// Tabla de punteros XFlash (Penumbra `ExtPointerTable`, 24
-/// bytes): magic "PRTT" + uart_base, reg_devc
+/// bytes): magic "PTRT" + uart_base, reg_devc
 /// (register_device_ctrl), malloc, free y mmc_get_card. Las
 /// direcciones son VAs de la DA2 (bit 0 a 1 en Thumb) y se
 /// resuelven por análisis binario de la DA2:
@@ -368,7 +368,7 @@ impl XFlashPointerTable {
     }
 
     /// Lee la tabla de `data` (mínimo SIZE bytes): None si es
-    /// más corta o el magic no es "PRTT".
+    /// más corta o el magic no es "PTRT".
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < Self::SIZE {
             return None;
@@ -387,7 +387,7 @@ impl XFlashPointerTable {
 }
 
 /// Tabla de punteros XML (Penumbra `ExtPointerTable`, 32
-/// bytes): magic "PRTT" + uart_base, reg_cmd (register_xml_
+/// bytes): magic "PTRT" + uart_base, reg_cmd (register_xml_
 /// command), clear_err_msg, set_err_msg, malloc, free y
 /// mmc_get_card. Las direcciones se resuelven por análisis
 /// binario de la DA2 (ARM/AArch64):
@@ -430,7 +430,7 @@ impl XmlPointerTable {
     }
 
     /// Lee la tabla de `data` (mínimo SIZE bytes): None si es
-    /// más corta o el magic no es "PRTT".
+    /// más corta o el magic no es "PTRT".
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < Self::SIZE {
             return None;
@@ -451,7 +451,7 @@ impl XmlPointerTable {
 }
 
 /// ¿Trae `binary` la tabla de punteros al final? (magic
-/// "PRTT" en len − `table_size`). Falso si es más corto.
+/// "PTRT" en len − `table_size`). Falso si es más corto.
 pub fn has_pointer_table(binary: &[u8], table_size: usize) -> bool {
     if binary.len() < table_size {
         return false;

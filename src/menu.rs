@@ -27,11 +27,22 @@ use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
+use crate::core::gpt::{parse_gpt, resolve_partition, GptTable};
+use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
 };
 use crate::fastboot::FastbootCli;
-use crate::mtk::BromSerialSession;
+use crate::mtk::da::{
+    backup_partition_to_file, default_backup_dir, detect_seccfg_format, read_seccfg,
+    read_seccfg_v3, save_seccfg_backup, seccfg_backup_filename, sha256_hex, timestamp_now,
+    write_seccfg, write_seccfg_v3, DaSession, FlashKind, LegacyFlashType, SecCfgFormat,
+    SeccfgBackupMeta, SeccfgLockState, FRP_PARTITION_NAME, SECCFG_PARTITION_NAME,
+    USERDATA_PARTITION_NAME,
+};
+use crate::mtk::da::assets::default_da_path;
+use crate::mtk::da::parse_da_file;
+use crate::mtk::{da_file_kind, BromSerialSession, DaKind};
 use crate::mtk::BromSession;
 use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
@@ -190,6 +201,11 @@ fn run_section_action(
         (Section::Mtk, 0) => mtk_brom_info(),
         (Section::Mtk, 1) => mtk_brom_serial_info(),
         (Section::Mtk, 2) => mtk_da_flash_info(),
+        (Section::Mtk, 3) => mtk_list_partitions(),
+        (Section::Mtk, 4) => mtk_erase_partition(FRP_PARTITION_NAME, dry_run),
+        (Section::Mtk, 5) => mtk_erase_partition(USERDATA_PARTITION_NAME, dry_run),
+        (Section::Mtk, 6) => mtk_read_seccfg(),
+        (Section::Mtk, 7) => mtk_write_seccfg(dry_run),
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
@@ -322,7 +338,7 @@ fn pick_device_with_mtp() -> Option<UsbDevice> {
 }
 
 /// Abre una shell ADB para el equipo elegido mediante `adb.exe`
-/// (embebido primero o instalación existente) con reintento del
+/// (incluido primero o instalación existente) con reintento del
 /// servidor CLI. Los intentos quedan en el log.
 fn open_adb_shell_console(device: &UsbDevice) -> Result<OpenedAdbShell, ChannelError> {
     let serial = device.serial_number.clone().unwrap_or_default();
@@ -457,7 +473,7 @@ fn show_device_info() {
 
 /// ADB reboot: reinicia el equipo en el modo elegido
 /// (system, bootloader, recovery, download, sideload,
-/// fastboot) con `adb reboot <modo>` por adb.exe embebido o
+/// fastboot) con `adb reboot <modo>` por adb.exe incluido o
 /// instalado. El reinicio corta la
 /// conexión ADB: es el efecto buscado, no un fallo.
 fn adb_reboot() {
@@ -477,7 +493,7 @@ fn adb_reboot() {
         _ => return,
     };
     let Some(location) = cli::find_adb() else {
-        clog!("No hay adb.exe (ni embebido ni instalado).");
+        clog!("No hay adb.exe (ni incluido ni instalado).");
         return;
     };
     clog!(
@@ -1275,7 +1291,10 @@ fn mtk_da_flash_info() {
         clog!("El dispositivo se desconectó.");
         return;
     };
-    let Some(path) = ask_or_cancel("Ruta del fichero DA", "MTK_AllInOne_DA.bin") else {
+    // La DA en disco (zip) como sugerencia inicial (el usuario puede
+    // poner otra ruta: Enter vacío acepta la sugerencia).
+    let default_da = default_da_path();
+    let Some(path) = ask_or_cancel("Ruta del fichero DA", &default_da) else {
         return;
     };
     let mut session = match BromSession::open(&info) {
@@ -1300,6 +1319,626 @@ fn mtk_da_flash_info() {
         }
     };
     crate::probe_da(session, hw_code, &path);
+}
+
+/// Cadena DA de consola, con sus tablas: la sesión DA2 en
+/// marcha con la GPT/PMT leída, lista para operar. Quien la
+/// recibe hace su operación y luego llama a finish().
+struct ConsoleDaChain {
+    session: DaSession,
+    gpt: Option<GptTable>,
+    pmt: Option<PmtTable>,
+}
+
+/// Cadena DA de consola (espejo de main.rs::probe_da y de
+/// panels_mtk.rs::run_da_chain): elige el equipo en
+/// BROM/Preloader, abre el BROM, lee el chip info, sube la
+/// DA1, arranca la DA2 y lee la flash info + GPT/PMT. None
+/// si algo falló (el motivo ya quedó en el log). Sin DA2
+/// corriendo y sin flash info no hay cadena: sin límites no
+/// se escribe ni se borra nada. Solo cubre la DA legacy
+/// (como probe_da): la XML solo hace wait_start + runtime.
+fn mtk_da_chain() -> Option<ConsoleDaChain> {
+    let Some(device) = pick_device_by_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) else {
+        return None;
+    };
+    let Some(info) = find_device_info(device.id) else {
+        clog!("El dispositivo se desconectó.");
+        return None;
+    };
+    // La DA en disco (zip) como sugerencia inicial (el usuario puede
+    // poner otra ruta: Enter vacío acepta la sugerencia).
+    let default_da = default_da_path();
+    let Some(path) = ask_or_cancel("Ruta del fichero DA", &default_da) else {
+        return None;
+    };
+    let mut session = match BromSession::open(&info) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir BROM: {error}");
+            return None;
+        }
+    };
+    if let Err(error) = session.handshake() {
+        clog!("Handshake BROM falló: {error}");
+        return None;
+    }
+    let hw_code = match session.chip_info() {
+        Ok(info) => {
+            clog!("{}", info.display());
+            info.hw_code
+        }
+        Err(error) => {
+            clog!("chip info falló: {error}");
+            return None;
+        }
+    };
+    let brom_ver = match session.brom_version() {
+        Ok(version) => version,
+        Err(error) => {
+            clog!("BROM version falló: {error} (usando 0)");
+            0
+        }
+    };
+    let bl_ver = match session.preloader_version() {
+        Ok(version) => version,
+        Err(error) => {
+            clog!("preloader version falló: {error} (usando 0)");
+            0
+        }
+    };
+    let da_file = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            clog!("no hay fichero DA ({path})");
+            return None;
+        }
+    };
+    let da = match parse_da_file(&da_file) {
+        Ok(da) => da,
+        Err(error) => {
+            clog!("DA file parse falló: {error}");
+            return None;
+        }
+    };
+    let Some(entry) = da.find_entry(hw_code) else {
+        clog!("no hay entrada DA para hw_code 0x{hw_code:04x}");
+        return None;
+    };
+    let Some(region) = entry.regions.get(entry.da1_index()) else {
+        clog!("La entrada DA no tiene región DA1");
+        return None;
+    };
+    let Some(da1) = da.da1_bytes(&da_file, entry) else {
+        clog!("La entrada DA no tiene bytes DA1");
+        return None;
+    };
+    let da2 = da.da2_bytes(&da_file, entry);
+    let da2_region = entry.regions.get(entry.da2_index());
+    if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
+        clog!("send_da falló: {error}");
+        return None;
+    }
+    if let Err(error) = session.jump_da(region.load_address) {
+        clog!("jump_da falló: {error}");
+        return None;
+    }
+    clog!("DA subida, saltando a 0x{:08x}", region.load_address);
+    let channel = session.into_channel();
+    match da_file_kind(&da_file) {
+        DaKind::Legacy => match DaSession::start(channel) {
+            Ok(mut da_session) => {
+                if let Some(info) = &da_session.info {
+                    clog!("    {}", info.display());
+                }
+                if let Some(da1_info) = &da_session.da1_info {
+                    clog!("    {}", da1_info.display());
+                }
+                da_session.hw_code = Some(hw_code);
+                let flash_type = da_session
+                    .da1_info
+                    .as_ref()
+                    .map_or(LegacyFlashType::Unknown, |info| info.flash_type);
+                let mut da2_running = false;
+                if let (Some(da2), Some(da2_region)) = (da2, da2_region) {
+                    if let Err(error) =
+                        da_session.send_setup(hw_code, brom_ver, bl_ver, flash_type)
+                    {
+                        clog!("DA setup falló: {error}");
+                    } else if let Err(error) = da_session.expect_soc_ok() {
+                        clog!("DA setup no aceptado (SOC_OK): {error}");
+                    } else if let Err(error) =
+                        da_session.boot_to_da2(da2, da2_region.load_address)
+                    {
+                        clog!("DA2 boot falló: {error}");
+                    } else {
+                        da2_running = true;
+                        clog!("DA2 corriendo");
+                    }
+                } else {
+                    clog!("La entrada DA no tiene bytes DA2");
+                }
+                let mut gpt = None;
+                let mut pmt = None;
+                if da2_running {
+                    match da_session.read_flash_info() {
+                        Ok(flash_info) => {
+                            clog!("    {}", flash_info.display());
+                            if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
+                                if let Some(total) = flash_info.total_size_bytes {
+                                    gpt = console_read_gpt(&mut da_session, total);
+                                }
+                            }
+                            if matches!(flash_info.kind, FlashKind::Nand) {
+                                pmt = console_read_pmt(&mut da_session);
+                            }
+                        }
+                        Err(error) => {
+                            clog!("read_flash_info falló: {error}");
+                        }
+                    }
+                }
+                if da2_running && da_session.flash_info.is_some() {
+                    return Some(ConsoleDaChain {
+                        session: da_session,
+                        gpt,
+                        pmt,
+                    });
+                }
+                match da_session.finish() {
+                    Ok(()) => clog!("DA finished"),
+                    Err(error) => clog!("DA finish falló: {error}"),
+                }
+                None
+            }
+            Err(error) => {
+                clog!("DA start falló: {error}");
+                None
+            }
+        },
+        DaKind::V6 => {
+            clog!("DA XML (V6): esta cadena de consola solo cubre la DA legacy.");
+            None
+        }
+        DaKind::Unknown => {
+            clog!("Tipo de DA desconocido (XFlash V5 no se elige solo).");
+            None
+        }
+    }
+}
+
+/// Lee la GPT del equipo por la DA (espejo de
+/// main.rs::probe_gpt, pero devuelve la tabla): primeros 34
+/// sectores, con sector de 512 bytes primero y 4096 si no hay
+/// GPT. Solo se llama con el tamaño del flash ya conocido.
+fn console_read_gpt(da: &mut DaSession, total_size_bytes: u64) -> Option<GptTable> {
+    for sector_size in [512usize, 4096usize] {
+        let bytes_needed = 34 * sector_size;
+        if bytes_needed as u64 > total_size_bytes {
+            continue;
+        }
+        match da.read_flash(0, bytes_needed as u32) {
+            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
+                Ok(table) => {
+                    clog!(
+                        "    GPT ({} particiones, sector {}):",
+                        table.partitions.len(),
+                        sector_size
+                    );
+                    for partition in &table.partitions {
+                        clog!("      {}", partition.display());
+                    }
+                    return Some(table);
+                }
+                Err(error) => {
+                    clog!("    GPT parse falló (sector {sector_size}): {error}");
+                }
+            },
+            Err(error) => {
+                clog!("    GPT read falló (sector {sector_size}): {error}");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Lee la PMT del equipo por la DA (espejo de
+/// main.rs::probe_pmt, pero devuelve la tabla): solo tiene
+/// sentido en NAND, donde no hay GPT.
+fn console_read_pmt(da: &mut DaSession) -> Option<PmtTable> {
+    match da.read_pmt() {
+        Ok(table) => {
+            clog!("    PMT ({} particiones):", table.partitions.len());
+            for partition in &table.partitions {
+                clog!("      {}", partition.display());
+            }
+            Some(table)
+        }
+        Err(error) => {
+            clog!("    PMT read falló: {error}");
+            None
+        }
+    }
+}
+
+/// (dirección, tamaño) de una partición por nombre: por GPT
+/// primero y por PMT si no está en la GPT. None si no está
+/// en ninguna tabla.
+fn mtk_partition_range(
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    name: &str,
+) -> Option<(u64, u64)> {
+    if let Some(table) = gpt {
+        if let Ok(found) = resolve_partition(name, table) {
+            return Some(found);
+        }
+    }
+    if let Some(table) = pmt {
+        if let Some(partition) = table.find(name) {
+            return Some((partition.offset_bytes, partition.size_bytes));
+        }
+    }
+    None
+}
+
+/// MTK: listar particiones (GPT/PMT) del equipo por la DA.
+/// Solo lectura: la cadena ya imprime las tablas al leerlas.
+fn mtk_list_partitions() {
+    let Some(mut chain) = mtk_da_chain() else {
+        return;
+    };
+    if chain.gpt.is_none() && chain.pmt.is_none() {
+        clog!("No se leyó ninguna tabla de particiones (ni GPT ni PMT).");
+    }
+    match chain.session.finish() {
+        Ok(()) => clog!("DA finished"),
+        Err(error) => clog!("DA finish falló: {error}"),
+    }
+}
+
+/// MTK: borrar una partición por nombre (frp o userdata) por
+/// la DA legacy. DESTRUCTIVO: copia de seguridad en disco
+/// antes de borrar (si falla, se cancela) y confirmación
+/// explícita (por defecto NO). Tras el borrado se releen los
+/// primeros 4 KiB y se verifica que están a cero
+/// (spot-check: una relectura completa de userdata, de
+/// varios GB, no es viable). En dry-run solo valida y anota
+/// el plan, sin copiar ni borrar nada. El borrado es crudo
+/// por rango (FORMAT_CMD 0xD4), NO el NandErase dedicado de
+/// Odin (que solo existe para userdata en Samsung Download).
+fn mtk_erase_partition(name: &str, dry_run: bool) {
+    let Some(mut chain) = mtk_da_chain() else {
+        return;
+    };
+    chain.session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se borra nada en el equipo ni se copia nada a disco.");
+    }
+    if name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME) {
+        clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");
+    } else {
+        clog!("ATENCIÓN: esto borra la partición {name} del equipo. No hay vuelta atrás.");
+    }
+    if !crate::ask_yes_no(&format!("¿Borrar la partición {name}?")) {
+        clog!("Cancelado.");
+        let _ = chain.session.finish();
+        return;
+    }
+    if !dry_run {
+        let dir = match default_backup_dir("partition-backups") {
+            Ok(dir) => dir,
+            Err(error) => {
+                clog!("Borrado cancelado: no se pudo localizar el directorio de backup: {error}");
+                let _ = chain.session.finish();
+                return;
+            }
+        };
+        match backup_partition_to_file(
+            &mut chain.session,
+            name,
+            chain.gpt.as_ref(),
+            chain.pmt.as_ref(),
+            &dir,
+        ) {
+            Ok(info) => clog!("Copia guardada: {}", info.display()),
+            Err(error) => {
+                clog!("Borrado cancelado: la copia falló: {error}. No se borró nada.");
+                let _ = chain.session.finish();
+                return;
+            }
+        }
+    }
+    match chain
+        .session
+        .erase_partition_any(name, chain.gpt.as_ref(), chain.pmt.as_ref())
+    {
+        Ok(()) => {
+            if dry_run {
+                clog!("Dry-run OK (nada borrado):");
+                clog!("{}", chain.session.dry_run_plan());
+            } else {
+                clog!("Partición {name} borrada.");
+                // Comprobación puntual: primeros 4 KiB a cero.
+                match mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) {
+                    Some((address, _size)) => match u32::try_from(address) {
+                        Ok(address32) => {
+                            match chain.session.read_flash(address32, 4096) {
+                                Ok(bytes) => {
+                                    if bytes.iter().all(|byte| *byte == 0) {
+                                        clog!("Spot-check OK: los primeros 4 KiB se leen como cero.");
+                                    } else {
+                                        clog!("AVISO: spot-check FALLÓ: los primeros 4 KiB no son todo ceros tras el borrado.");
+                                    }
+                                }
+                                Err(error) => {
+                                    clog!("Spot-check falló al leer: {error}");
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            clog!("Spot-check omitido: la dirección no cabe en u32.");
+                        }
+                    },
+                    None => {
+                        clog!("Spot-check omitido: partición no encontrada en las tablas.");
+                    }
+                }
+            }
+        }
+        Err(error) => clog!("Borrado falló: {error}"),
+    }
+    match chain.session.finish() {
+        Ok(()) => clog!("DA finished"),
+        Err(error) => clog!("DA finish falló: {error}"),
+    }
+}
+
+/// Copia de seguridad del seccfg actual en disco (consola):
+/// lee y verifica el actual, lo guarda en `seccfg-backups`
+/// con sidecar JSON y deja la ruta en el log. Devuelve true
+/// si la copia quedó guardada; false (con el motivo en el
+/// log) si algo falló.
+fn console_backup_seccfg(chain: &mut ConsoleDaChain, format: SecCfgFormat) -> bool {
+    let Some((address, _size)) =
+        mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), SECCFG_PARTITION_NAME)
+    else {
+        clog!("Copia falló: partición seccfg no encontrada en las tablas.");
+        return false;
+    };
+    let (raw, algo, lock) = match format {
+        SecCfgFormat::V3 => match read_seccfg_v3(
+            &mut chain.session,
+            chain.gpt.as_ref(),
+            None,
+        ) {
+            Ok(current) => (
+                current.raw,
+                current.algo.display().to_string(),
+                current.attr.display().to_string(),
+            ),
+            Err(error) => {
+                clog!("Copia falló: no se pudo leer el seccfg V3: {error}");
+                return false;
+            }
+        },
+        SecCfgFormat::V4 => match read_seccfg(&mut chain.session, chain.gpt.as_ref(), None) {
+            Ok(current) => (
+                current.raw,
+                current.algo.display().to_string(),
+                current.lock.display().to_string(),
+            ),
+            Err(error) => {
+                clog!("Copia falló: no se pudo leer el seccfg: {error}");
+                return false;
+            }
+        },
+        SecCfgFormat::Unknown => {
+            clog!("Copia falló: formato de seccfg desconocido.");
+            return false;
+        }
+    };
+    let timestamp = match timestamp_now() {
+        Ok(timestamp) => timestamp,
+        Err(error) => {
+            clog!("Copia falló: {error}");
+            return false;
+        }
+    };
+    let dir = match default_backup_dir("seccfg-backups") {
+        Ok(dir) => dir,
+        Err(error) => {
+            clog!("Copia falló: {error}");
+            return false;
+        }
+    };
+    let path = dir.join(seccfg_backup_filename(format, &timestamp));
+    let meta = SeccfgBackupMeta {
+        algo,
+        lock,
+        hw_code: chain.session.hw_code,
+    };
+    match save_seccfg_backup(&path, format, address, &raw, &meta) {
+        Ok(path) => {
+            clog!(
+                "Copia de seccfg guardada: {} (SHA-256 {})",
+                path.display(),
+                sha256_hex(&raw)
+            );
+            true
+        }
+        Err(error) => {
+            clog!("Copia falló: {error}");
+            false
+        }
+    }
+}
+
+/// MTK: leer el seccfg (V3 o V4) con verificación del hash.
+/// Solo lectura.
+fn mtk_read_seccfg() {
+    let Some(mut chain) = mtk_da_chain() else {
+        return;
+    };
+    let bytes = match chain.session.read_partition_any(
+        SECCFG_PARTITION_NAME,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        16,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            clog!("No se pudo leer el seccfg: {error}");
+            let _ = chain.session.finish();
+            return;
+        }
+    };
+    match detect_seccfg_format(&bytes) {
+        SecCfgFormat::V3 => match read_seccfg_v3(&mut chain.session, chain.gpt.as_ref(), None) {
+            Ok(seccfg) => clog!("{}", seccfg.display()),
+            Err(error) => clog!("No se pudo leer el seccfg V3: {error}"),
+        },
+        SecCfgFormat::V4 => match read_seccfg(&mut chain.session, chain.gpt.as_ref(), None) {
+            Ok(seccfg) => clog!("{}", seccfg.display()),
+            Err(error) => clog!("No se pudo leer el seccfg: {error}"),
+        },
+        SecCfgFormat::Unknown => clog!("Formato de seccfg desconocido (ni V3 ni V4)."),
+    }
+    match chain.session.finish() {
+        Ok(()) => clog!("DA finished"),
+        Err(error) => clog!("DA finish falló: {error}"),
+    }
+}
+
+/// MTK: escribir el seccfg (bloquear/desbloquear) con sus
+/// guardas (verificar antes, no-op, dry-run, readback +
+/// restauración). Muestra el estado actual junto al objetivo
+/// antes de confirmar. DESTRUCTIVO: primero se toma una
+/// copia de seguridad en disco; si la copia falla, solo se
+/// escribe con una segunda confirmación explícita (por
+/// defecto NO). En dry-run solo se valida y se anota el plan,
+/// sin copiar ni escribir nada.
+fn mtk_write_seccfg(dry_run: bool) {
+    let Some(mut chain) = mtk_da_chain() else {
+        return;
+    };
+    chain.session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se escribe nada en el equipo ni se copia nada a disco.");
+    }
+    let bytes = match chain.session.read_partition_any(
+        SECCFG_PARTITION_NAME,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        16,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            clog!("No se pudo leer el seccfg: {error}");
+            let _ = chain.session.finish();
+            return;
+        }
+    };
+    let format = detect_seccfg_format(&bytes);
+    // Estado actual, para mostrarlo junto al objetivo.
+    match format {
+        SecCfgFormat::V3 => match read_seccfg_v3(&mut chain.session, chain.gpt.as_ref(), None) {
+            Ok(seccfg) => clog!("Estado actual: {}", seccfg.display()),
+            Err(error) => {
+                clog!("No se pudo leer el seccfg V3: {error}");
+                let _ = chain.session.finish();
+                return;
+            }
+        },
+        SecCfgFormat::V4 => match read_seccfg(&mut chain.session, chain.gpt.as_ref(), None) {
+            Ok(seccfg) => clog!("Estado actual: {}", seccfg.display()),
+            Err(error) => {
+                clog!("No se pudo leer el seccfg: {error}");
+                let _ = chain.session.finish();
+                return;
+            }
+        },
+        SecCfgFormat::Unknown => {
+            clog!("Formato de seccfg desconocido (ni V3 ni V4).");
+            let _ = chain.session.finish();
+            return;
+        }
+    }
+    let options = ["Locked", "Unlocked"];
+    let selection = Select::new()
+        .with_prompt("Estado de bloqueo que se quiere escribir")
+        .items(&options)
+        .default(0)
+        .interact_opt();
+    let desired = match selection {
+        Ok(Some(0)) => SeccfgLockState::Locked,
+        Ok(Some(_)) => SeccfgLockState::Unlocked,
+        Ok(None) | Err(_) => {
+            clog!("Cancelado.");
+            let _ = chain.session.finish();
+            return;
+        }
+    };
+    let mut critical = false;
+    if matches!(format, SecCfgFormat::V4) {
+        critical = crate::ask_yes_no("¿Cambiar también dm-verity (solo V4)?");
+    }
+    clog!("ATENCIÓN: esto cambia el estado de bloqueo del equipo ({}) de verdad.", desired.display());
+    if !crate::ask_yes_no(&format!("¿Escribir seccfg ({})?", desired.display())) {
+        clog!("Cancelado.");
+        let _ = chain.session.finish();
+        return;
+    }
+    if !dry_run && !console_backup_seccfg(&mut chain, format) {
+        // Sin copia: solo con anulación explícita (segunda
+        // confirmación, por defecto NO).
+        clog!("ATENCIÓN: la copia de seguridad falló; sin copia no hay vuelta atrás si algo sale mal.");
+        if !crate::ask_yes_no("¿Escribir el seccfg SIN copia de seguridad?") {
+            clog!("Cancelado: sin copia no se escribe nada.");
+            let _ = chain.session.finish();
+            return;
+        }
+        clog!("AVISO: se escribe el seccfg SIN copia de seguridad (anulación del operador).");
+    }
+    match format {
+        SecCfgFormat::V3 => match write_seccfg_v3(
+            &mut chain.session,
+            desired,
+            chain.gpt.as_ref(),
+            None,
+        ) {
+            Ok(report) => {
+                clog!("{}", report.display());
+                if dry_run {
+                    clog!("Dry-run plan:");
+                    clog!("{}", chain.session.dry_run_plan());
+                }
+            }
+            Err(error) => clog!("No se pudo escribir el seccfg V3: {error}"),
+        },
+        SecCfgFormat::V4 => match write_seccfg(
+            &mut chain.session,
+            desired,
+            critical,
+            chain.gpt.as_ref(),
+            None,
+        ) {
+            Ok(report) => {
+                clog!("{}", report.display());
+                if dry_run {
+                    clog!("Dry-run plan:");
+                    clog!("{}", chain.session.dry_run_plan());
+                }
+            }
+            Err(error) => clog!("No se pudo escribir el seccfg: {error}"),
+        },
+        SecCfgFormat::Unknown => clog!("Formato de seccfg desconocido (ni V3 ni V4)."),
+    }
+    match chain.session.finish() {
+        Ok(()) => clog!("DA finished"),
+        Err(error) => clog!("DA finish falló: {error}"),
+    }
 }
 
 /// Xiaomi: estado del bootloader con `fastboot oem

@@ -1,14 +1,15 @@
 # ALEJA Tool — herramienta de desbloqueo y gestión de móviles
 
 Rust, solo Windows. Detección y vigilancia USB, ADB y Fastboot mediante
-`adb.exe` y `fastboot.exe` embebidos de platform-tools, Samsung MTP y Download
+`adb.exe` y `fastboot.exe` de platform-tools (en el zip junto al `.exe`), Samsung MTP y Download
 (Odin), bypass FRP Samsung por comandos AT, Qualcomm EDL (Sahara +
 Firehose), Spreadtrum (FDL) y MediaTek BROM/Preloader, con lectura
 de información del equipo por modo.
 
-Código en inglés, comentarios en español. La compilación embebe los
-ejecutables platform-tools que usan las rutas ADB y Fastboot; el resto
-de protocolos USB sigue usando las capas compartidas del proyecto.
+Código en inglés, comentarios en español. Los binarios que usan las rutas
+ADB, Fastboot y MTK (platform-tools y DA/payloads) viajan en el zip junto
+al `.exe` (ver Empaquetar); el resto de protocolos USB sigue usando las
+capas compartidas del proyecto.
 La compatibilidad final de ADB/Fastboot no se ha verificado con hardware.
 
 ## Requisitos
@@ -18,11 +19,11 @@ La compatibilidad final de ADB/Fastboot no se ha verificado con hardware.
   un driver WinUSB compatible con el dispositivo.
 - ADB/Fastboot se ejecutan mediante platform-tools: `build.rs` descarga
   el zip oficial
-  de platform-tools de Google y embebe `adb.exe`, `fastboot.exe`,
-  `AdbWinApi.dll` y `AdbWinUsbApi.dll` (nunca van al repositorio); en
-  ejecución se extraen junto al `.exe` o a `%LOCALAPPDATA%\ALEJA Tool\platform-tools`.
-  La copia embebida es la primera opción; se busca una instalación
-  existente como respaldo. No hay transporte ADB/Fastboot propio por USB.
+  de platform-tools de Google (nunca van al repositorio); en ejecución
+  se usan de la carpeta `platform-tools/` junto al `.exe` (ver
+  Empaquetar). Esa carpeta es la primera opción; se busca una
+  instalación existente como respaldo. No hay transporte ADB/Fastboot
+  propio por USB.
   Licencia: `adb`/`fastboot` son componentes Apache 2.0
   de AOSP, pero los términos del SDK (§3.4) prohíben redistribuir el
   SDK mientras §3.5 remite a la licencia de cada componente — zona
@@ -62,9 +63,10 @@ cargo run
 de consola (`src/menu.rs`, selección con flechas y Enter con
 `dialoguer`, Esc para cancelar o salir). Opciones: listar
 dispositivos, información del equipo, shell/reboot ADB mediante
-`adb.exe`, Fastboot `getvar` mediante `fastboot.exe`, MTP (almacenamientos y
-raíz), volcar el PIT, flashear `.lz4` (passthrough LZ4 si el
-equipo lo anuncia, si no descompresión en el host), handshake
+`adb.exe`, info Fastboot mediante `fastboot.exe` (el `getvar` es
+interno, no una acción del menú), MTP (almacenamientos y raíz),
+volcar el PIT, flashear `.lz4` (passthrough LZ4 si el equipo lo
+anuncia, si no descompresión en el host), handshake
 Sahara, versión Spreadtrum, listar particiones y borrar zona
 Spreadtrum, BROM (handshake + chip info + ME ID, por USB o por
 puerto serie COM), subir DA y leer flash info (con GPT o PMT),
@@ -79,12 +81,32 @@ puerto AT expuesto; entra `*#0*#` en el marcador de emergencia
 cuando se pida), `cargo run -- --gui` abre la interfaz gráfica y
 `cargo run -- --watch` salta directo al modo automático: vigila y
 prueba cada equipo al conectar (ADB con shell y sync, MTP,
-Download, EDL, Spreadtrum y MTK con DA si hay un fichero
-`MTK_AllInOne_DA.bin` en el directorio actual). En Windows,
+Download, EDL, Spreadtrum y MTK con DA (la AllInOne de Oppo de
+`mtk-da/`, o `MTK_AllInOne_DA.bin` si no está). En Windows,
 `--frp` y `--watch` crean una consola nueva si no se lanzaron
 desde una terminal (ver Arranque).
 Cada sonda imprime además la información del equipo leída en
 ese modo (modelo, serie, versiones).
+
+## Empaquetar (zip)
+
+El `.exe` no lleva los binarios dentro: viajan en el zip junto a
+él. Para armarlo (en Windows, tras compilar en release):
+
+```powershell
+cargo build --release --target x86_64-pc-windows-gnu
+.\package.ps1
+```
+
+Produce `ALEJA-Tool.zip` con `aleja-tool.exe` + `mtk-da/` (11
+archivos: 4 DA + 7 payloads) + `platform-tools/` (`adb.exe`,
+`fastboot.exe` + 2 DLLs). Al arrancar, el programa busca esas
+carpetas junto al `.exe` (y, si corres el `.exe` compilado sin
+empaquetar, en `assets/` del repo, que `build.rs` descarga en la
+primera compilación). Cada fichero se verifica por tamaño y
+SHA-256: si falta o está cambiado, el error dice qué fichero y
+dónde se buscó. Sin las carpetas, los flujos que las necesitan
+no arrancan; el resto de la herramienta sigue funcionando.
 
 ## Estructura (src/)
 
@@ -93,12 +115,12 @@ src/
 ├── main.rs            # binario: lista lo conectado, menú / --frp / --watch
 ├── menu.rs            # menú de consola (dialoguer)
 ├── core/              # compartido: usb_monitor, bulk_channel, device_info, gpt, pmt, dry_run
-├── adb/               # cli.rs y embedded.rs; comandos por adb.exe
+├── adb/               # cli.rs y assets.rs; comandos por adb.exe
 ├── fastboot/          # cliente CLI por fastboot.exe
 ├── samsung/           # mod.rs (re-exports), mtp.rs, odin.rs, frp/ (mod.rs = AT, frp14.rs = TalkBack/Chrome 14/15), transport.rs
 ├── qualcomm/          # mod.rs (re-exports + consts EDL), sahara.rs, firehose.rs, transport.rs
 ├── spreadtrum/        # mod.rs (re-exports), protocol.rs (HDLC, checksums, BSL, SpdError), transport.rs (apertura bulk + CDC), commands.rs (SpdSession)
-├── mtk/               # mod.rs (BROM + BromTransport/BromProto), brom_serial.rs (BROM por COM), da/ (mod.rs, parser.rs, legacy.rs, xflash.rs, xml.rs, flash_info.rs, seccfg.rs, seccfg_v3.rs, sej.rs, emi.rs, sej_ext.rs, extensions.rs)
+├── mtk/               # mod.rs (BROM + BromTransport/BromProto), brom_serial.rs (BROM por COM), da/ (mod.rs, assets.rs, parser.rs, legacy.rs, xflash.rs, xml.rs, flash_info.rs, seccfg.rs, seccfg_v3.rs, sej.rs, emi.rs, sej_ext.rs, extensions.rs)
 ├── xiaomi/            # mod.rs (detección VID 0x2717), bootloader.rs (oem device-info, getvar anti, entrada a EDL)
 └── gui/               # mod.rs, app.rs, panels_*.rs
 ```
@@ -113,7 +135,7 @@ propio, nunca duplicado.
 |---|---|---|
 | `core/usb_monitor.rs` | Detección USB, listado VID/PID, detección de modo (`DeviceMode`), watcher general, `open_with_retry()`. | Listo. Detección por VID/PID ampliada: EDL (0x05c6:0x9006/0x9008/0x900e/0x901d/0x90db), BROM y Preloader MTK (varios PIDs de mtkclient), Download Samsung (7 PIDs de odin4), Spreadtrum (0x1782:0x4d00). |
 | `core/bulk_channel.rs` | Transporte bulk USB compartido por los protocolos que permanecen implementados en Rust: `open_interface()`, `open_interface_matching()` / `open_interface_matching_any_bulk()`, `write_empty()`, `read_exact_skip_empty()` y `out_max_packet_size`. | Listo. |
-| `adb/` | ADB mediante `adb.exe`: localización de la copia embebida o instalada, ejecución de comandos con timeout/cancelación, parseo de `adb devices`, shell CLI y reinicio del servidor con reintento. Los recursos y DLLs se incluyen en el ejecutable. | Listo, sin probar en hardware. |
+| `adb/` | ADB mediante `adb.exe`: localización de la copia incluida en el zip o instalada, ejecución de comandos con timeout/cancelación, parseo de `adb devices`, shell CLI y reinicio del servidor con reintento. Los binarios y DLLs van en la carpeta `platform-tools/` del zip. | Listo, sin probar en hardware. |
 | `core/device_info.rs` | Información del equipo (solo lectura), un lector por modo: ADB (`getprop`), Fastboot (`getvar`), MTP (device info), Download/Odin (PIT), EDL (HELLO Sahara), Spreadtrum (versión), MTK BROM (chip info, ME ID) y AT (`CGMI/CGMM/CGMR/CGSN`, único con IMEI). | Listo, sin probar en hardware: resultados parciales con avisos por campo. |
 | `fastboot/` | Fastboot mediante `fastboot.exe`: enumeración CLI, `getvar` y comandos Xiaomi ya expuestos (`oem device-info`, `oem edl`). No implementa transporte USB propio ni operaciones de flash/erase. | Listo, sin probar en hardware. |
 | `samsung/` | MTP completo (`MtpSession`: device info, storages, listar objetos, bajar/subir/borrar) y Download/Odin (`OdinSession`: handshake, PIT, flasheo por slices, flasheo LZ4 con `flash_lz4()` — descompresión en el host — y `flash_lz4_compressed()` — passthrough, LOKE descomprime, 2026-11-17: `Lz4Flash` 0x66/0x05, `Lz4Slice` 0x66/0x06, `Lz4End` 0x66/0x07, gate por el bit 0x8000 de la sesión, bloques de 1 MiB como máximo, límite 30 MiB sobre el tamaño descomprimido; `accepts_lz4_passthrough()` decide si el frame vale — content size presente, bloque máximo 1 MiB, bloques independientes, sin checksum de bloque ni dict id — y si no, se usa `flash_lz4()`; dry-run en `flash()`/`flash_lz4()`/`flash_lz4_compressed()`/`send_pit()`). | Listo, con huecos: sin `dump_device_info`, sin `GetPartialObject`; el passthrough LZ4 está verificado contra samloader-rs, no contra un LOKE real. |
@@ -144,7 +166,7 @@ propio, nunca duplicado.
 | futures-lite | 2.6.1 | `block_on` del watcher |
 | dialoguer | 0.12.0 | Menú de consola: selección con flechas (`Select`) y texto (`Input`) |
 | serialport | 4.10.1 | Puerto serie COM (`samsung/frp/mod.rs`; sin default-features: `libudev` es solo de Linux) |
-| sha2 | 0.11 | SHA-256 del hash de seccfg y de la caché de platform-tools |
+| sha2 | 0.11 | SHA-256 del hash de seccfg y de la verificación de los assets en disco |
 | aes | 0.9.4 | AES-256 por bloques para el algoritmo SW de seccfg (`mtk/da/seccfg.rs`; el CBC se hace a mano, sin padding; resuelto a 0.9.4 en `Cargo.lock` desde la compilación SEJ) |
 | lz4_flex | 0.14 | Descompresión de frames LZ4 para el flasheo Odin (`samsung/odin.rs`, feature `frame`; 0.14.0 es la última estable verificada en lib.rs/Vulert 2026-11-17 — no existe 0.14.2; ya está en `Cargo.lock`) |
 | windows-sys | 0.61 | APIs de consola de Windows (`AttachConsole` / `AllocConsole` / `SetStdHandle`, `src/main.rs`, solo `cfg(windows)`; 0.61.2 es la última estable, crates.io 2026-11-18; features `Win32_System_Console` + `Win32_Foundation`) |
@@ -152,8 +174,9 @@ propio, nunca duplicado.
 ## Notas por módulo
 
 - **ADB/Fastboot:** las operaciones disponibles se ejecutan con
-  `assets/platform-tools/adb.exe` y `fastboot.exe`, embebidos en
-  el binario; cuando no están disponibles se busca una instalación
+  `platform-tools/adb.exe` y `fastboot.exe` (carpeta junto al `.exe`,
+  ver Empaquetar; o `assets/platform-tools/` al correr el `.exe`
+  compilado); cuando no están disponibles se busca una instalación
   existente. No hay transporte USB propio para estos protocolos.
 - **Samsung:** la clave pública Odin y el PIT salen de samloader-rs;
   donde el doc de odin4 y el código discrepan, manda el código y

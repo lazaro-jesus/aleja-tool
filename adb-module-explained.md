@@ -1,3 +1,9 @@
+> **Nota (2026-11-21): este documento describe el módulo ADB por USB
+> eliminado (nusb + RSA propios: `adb.rs`, `fastboot.rs`,
+> `bulk_channel.rs`, `adb_auth.rs`). El ADB actual es solo por CLI:
+> `adb.exe`/`fastboot.exe` embebidos de platform-tools (ver `src/adb/`).
+> No lo uses como referencia del código actual.**
+
 # Módulo ADB — explicación detallada
 
 > Archivo: `adb.rs` (Rust, nusb 0.2.9, rsa 0.10.0, solo Windows como objetivo).

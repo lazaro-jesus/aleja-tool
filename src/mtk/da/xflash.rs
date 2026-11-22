@@ -194,6 +194,159 @@ pub fn pack_read_write_params(storage: u32, parttype: u32, address: u64, size: u
     params
 }
 
+// ---------------------------------------------------------------------
+// Storage / parttype (mtkclient Library/DA/storage.py).
+// ---------------------------------------------------------------------
+//
+// NOTA: esta tabla es una referencia de protocolo verificada
+// contra mtkclient, sin llamador en vivo todavía: la GUI y la
+// consola borran por la DA legacy, no por XFlash. Se marca
+// #[allow(dead_code)] a conciencia (no es código muerto para
+// borrar, es la tabla que usará el borrado XFlash cuando lo
+// haya) y se prueba con tests; sin el allow, cada constante
+// sumaría un aviso de código muerto en este binario. Se accede
+// por crate::mtk::da::xflash:: (no se re-exporta en mod.rs).
+
+/// Storage eMMC (mtkclient `DaStorage.MTK_DA_STORAGE_EMMC`).
+#[allow(dead_code)]
+pub const XF_STORAGE_EMMC: u32 = 0x1;
+/// Storage SDMMC (mtkclient `DaStorage.MTK_DA_STORAGE_SDMMC`
+/// = 0x2): en `partitiontype_and_size` se normaliza a 1, como
+/// EMMC, así que el valor que se manda es también 1.
+#[allow(dead_code)]
+pub const XF_STORAGE_SDMMC: u32 = 0x1;
+/// Storage UFS (mtkclient `DaStorage.MTK_DA_STORAGE_UFS`).
+#[allow(dead_code)]
+pub const XF_STORAGE_UFS: u32 = 0x30;
+/// Storage NAND (mtkclient `DaStorage.MTK_DA_STORAGE_NAND`).
+#[allow(dead_code)]
+pub const XF_STORAGE_NAND: u32 = 0x10;
+/// Storage NOR (mtkclient `DaStorage.MTK_DA_STORAGE_NOR`).
+#[allow(dead_code)]
+pub const XF_STORAGE_NOR: u32 = 0x20;
+
+/// Parttype eMMC (mtkclient `EmmcPartitionType`).
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_BOOT1: u32 = 1;
+/// Parttype eMMC: BOOT2.
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_BOOT2: u32 = 2;
+/// Parttype eMMC: RPMB.
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_RPMB: u32 = 3;
+/// Parttype eMMC: GP1.
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_GP1: u32 = 4;
+/// Parttype eMMC: GP2.
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_GP2: u32 = 5;
+/// Parttype eMMC: GP3.
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_GP3: u32 = 6;
+/// Parttype eMMC: GP4.
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_GP4: u32 = 7;
+/// Parttype eMMC: área de usuario (frp, userdata, ...).
+#[allow(dead_code)]
+pub const XF_EMMC_PARTTYPE_USER: u32 = 8;
+/// Parttype UFS: BOOT1 (mtkclient `UFSPartitionType`).
+#[allow(dead_code)]
+pub const XF_UFS_PARTTYPE_BOOT1: u32 = 1;
+/// Parttype UFS: BOOT2.
+#[allow(dead_code)]
+pub const XF_UFS_PARTTYPE_BOOT2: u32 = 2;
+/// Parttype UFS: área de usuario (frp, userdata, ...).
+#[allow(dead_code)]
+pub const XF_UFS_PARTTYPE_USER: u32 = 3;
+/// Parttype UFS: RPMB.
+#[allow(dead_code)]
+pub const XF_UFS_PARTTYPE_RPMB: u32 = 4;
+
+/// Storage XFlash para el tipo de flash que reporta
+/// get_storage_info() (mtkclient `Storage.get_storage` +
+/// `partitiontype_and_size`: EMMC/SDMMC se normalizan a 1).
+/// Error si el tipo es desconocido: sin tipo no se sabe qué
+/// storage mandar y no se inventa ninguno.
+#[allow(dead_code)]
+pub fn xf_storage_for_flash_kind(kind: FlashKind) -> Result<u32, ChannelError> {
+    match kind {
+        FlashKind::Emmc | FlashKind::Sdc => Ok(XF_STORAGE_EMMC),
+        FlashKind::Ufs => Ok(XF_STORAGE_UFS),
+        FlashKind::Nand => Ok(XF_STORAGE_NAND),
+        FlashKind::Nor => Ok(XF_STORAGE_NOR),
+        FlashKind::Unknown => Err(ChannelError::Protocol(
+            "cannot map unknown flash kind to an XFlash storage value: call get_storage_info() first".to_string(),
+        )),
+    }
+}
+
+/// Parttype del área de usuario para el tipo de flash
+/// (mtkclient `partitiontype_and_size` con parttype "user":
+/// eMMC 8, UFS 3; NAND y NOR usan también el 8 de eMMC).
+/// Error si el tipo es desconocido.
+#[allow(dead_code)]
+pub fn xf_user_parttype(kind: FlashKind) -> Result<u32, ChannelError> {
+    match kind {
+        FlashKind::Emmc | FlashKind::Sdc | FlashKind::Nand | FlashKind::Nor => {
+            Ok(XF_EMMC_PARTTYPE_USER)
+        }
+        FlashKind::Ufs => Ok(XF_UFS_PARTTYPE_USER),
+        FlashKind::Unknown => Err(ChannelError::Protocol(
+            "cannot map unknown flash kind to an XFlash user parttype: call get_storage_info() first".to_string(),
+        )),
+    }
+}
+
+/// (storage, parttype) del área de usuario para el tipo de
+/// flash: la pareja que hay que mandar a format()/write_data
+/// para borrar/escribir frp o userdata. Atajo de
+/// xf_storage_for_flash_kind + xf_user_parttype.
+#[allow(dead_code)]
+pub fn xf_user_area_params(kind: FlashKind) -> Result<(u32, u32), ChannelError> {
+    Ok((
+        xf_storage_for_flash_kind(kind)?,
+        xf_user_parttype(kind)?,
+    ))
+}
+
+/// Límite de escritura/borrado contra un tamaño total
+/// conocido (función pura, para poder probarla sin sesión):
+/// el final del rango se calcula con aritmética comprobada y
+/// se RECHAZA si pasa del total, nunca se trunca en silencio.
+/// Con total None (tamaño desconocido) y sin opt-in, también
+/// se rechaza: escribir/borrar por dirección cruda sin saber
+/// dónde acaba el flash es operar a ciegas. Su único llamador
+/// en vivo es XFlashSession::check_write_bounds; la sesión
+/// XFlash todavía no se construye en la GUI ni en la consola
+/// (solo existe la cadena legacy), así que se marca
+/// #[allow(dead_code)] hasta que haya un llamador en vivo:
+/// se prueba con tests y no es código para borrar.
+#[allow(dead_code)]
+fn xf_check_write_bounds(
+    address: u64,
+    length: u64,
+    total: Option<u64>,
+    allow_unbounded: bool,
+) -> Result<(), ChannelError> {
+    let Some(total) = total else {
+        if allow_unbounded {
+            return Ok(());
+        }
+        return Err(ChannelError::Protocol(
+            "XFlash write/erase address has no known flash size: call get_storage_info() first (or opt in explicitly with set_allow_unbounded(true))".to_string(),
+        ));
+    };
+    let end = address.checked_add(length).ok_or_else(|| {
+        ChannelError::Protocol("write address + length overflows".to_string())
+    })?;
+    if end > total {
+        return Err(ChannelError::Protocol(format!(
+            "write of {length} bytes at 0x{address:x} exceeds known flash size {total} bytes (ends at {end})"
+        )));
+    }
+    Ok(())
+}
+
 /// Descripción legible de un status XFlash (severidad, dominio,
 /// código). Los códigos de ejemplo: 0xc0070004 es DA hash
 /// mismatch (error | dominio DA 7 | código 4).
@@ -330,6 +483,13 @@ pub struct XFlashSession {
     /// límite: ninguna escritura puede pasar del tamaño total
     /// conocido.
     pub storage_info: Option<FlashInfo>,
+    /// Opt-in explícito para escrituras/borrados por dirección
+    /// cruda sin tamaño de flash conocido (ver
+    /// check_write_bounds): false por defecto; solo lo pone a
+    /// true quien llama a conciencia (set_allow_unbounded).
+    /// Las vías por nombre de partición (write_partition) no
+    /// lo necesitan: la DA resuelve el nombre por su cuenta.
+    allow_unbounded: bool,
     /// Guardia de dry-run (§13.6 punto 9): si está activada,
     /// write_data / format validan todo y anotan la acción
     /// en el plan, sin mandar nada al equipo.
@@ -356,6 +516,7 @@ impl XFlashSession {
             dacode: 0,
             single_write_ack: false,
             storage_info: None,
+            allow_unbounded: false,
             dry_run: DryRun::new(),
             extensions_booted: false,
         }
@@ -404,6 +565,17 @@ impl XFlashSession {
     /// para escribir de verdad (§13.4).
     pub fn set_dry_run(&mut self, enabled: bool) {
         self.dry_run.set_enabled(enabled);
+    }
+
+    /// Opt-in explícito para escrituras/borrados por dirección
+    /// cruda sin tamaño de flash conocido. Por defecto false:
+    /// sin get_storage_info() no se escribe ni se borra por
+    /// dirección cruda. Solo lo pone a true quien llama a
+    /// conciencia y asume el riesgo; la GUI y la consola no lo
+    /// activan nunca. Las vías por nombre de partición no lo
+    /// necesitan (la DA resuelve el nombre por su cuenta).
+    pub fn set_allow_unbounded(&mut self, allow: bool) {
+        self.allow_unbounded = allow;
     }
 
     /// La guardia de dry-run: su plan es lo que se habría
@@ -1180,30 +1352,29 @@ impl XFlashSession {
         ))
     }
 
-    /// Límite de escritura (punto 7, igual que en DaSession):
-    /// si get_storage_info() dejó un tamaño total conocido, la
-    /// escritura no puede pasar de él. Se rechaza con error
-    /// claro, nunca se trunca en silencio. Es un límite contra
-    /// el total del área de usuario, no contra la partición
-    /// concreta (para eso está la GPT): un borrado o una
-    /// escritura que pasara del final del flash entero siempre
-    /// es un error.
+    /// Límite de escritura/borrado (punto 7, endurecido, igual
+    /// que en DaSession): si get_storage_info() dejó un tamaño
+    /// total conocido, la escritura no puede pasar de él. Se
+    /// rechaza con error claro, nunca se trunca en silencio. Es
+    /// un límite contra el total del área de usuario, no contra
+    /// la partición concreta (para eso está la GPT): un borrado
+    /// o una escritura que pasara del final del flash entero
+    /// siempre es un error. Cuando el tamaño NO se conoce, la
+    /// escritura/borrado por dirección cruda se RECHAZA (antes
+    /// seguía sin límite): hay que llamar a get_storage_info()
+    /// primero, o activar el opt-in explícito con
+    /// set_allow_unbounded(true). Las vías por nombre de
+    /// partición (write_partition) no pasan por aquí: la DA
+    /// resuelve el nombre por su cuenta.
     fn check_write_bounds(&self, address: u64, length: u64) -> Result<(), ChannelError> {
-        let Some(info) = &self.storage_info else {
-            return Ok(());
-        };
-        let Some(total) = info.total_size_bytes else {
-            return Ok(());
-        };
-        let end = address.checked_add(length).ok_or_else(|| {
-            ChannelError::Protocol("write address + length overflows".to_string())
-        })?;
-        if end > total {
-            return Err(ChannelError::Protocol(format!(
-                "write of {length} bytes at 0x{address:x} exceeds known flash size {total} bytes (ends at {end})"
-            )));
-        }
-        Ok(())
+        xf_check_write_bounds(
+            address,
+            length,
+            self.storage_info
+                .as_ref()
+                .and_then(|info| info.total_size_bytes),
+            self.allow_unbounded,
+        )
     }
 
     /// Lee flash (READ_DATA 0x010005, verificado).
@@ -1370,6 +1541,28 @@ impl XFlashSession {
         self.format_with_progress(storage, parttype, address, size, &mut |_| {})
     }
 
+    /// Borra / formatea el área de usuario (frp, userdata, ...)
+    /// por dirección y tamaño ya resueltos: equivalente a
+    /// mtkclient `da_erase` (mtk_da_handler.py), que resuelve
+    /// la partición por GPT/PMT en el host
+    /// (`detect_partition`) y luego llama a `formatflash`
+    /// con parttype "user". La pareja (storage, parttype) sale
+    /// de xf_user_area_params() para el tipo de flash del
+    /// equipo. NO hay format_partition(name) aquí: XFlash no
+    /// tiene lector de GPT, así que el llamador resuelve la
+    /// dirección y el tamaño desde la GPT del host primero y
+    /// los pasa aquí. En dry-run valida y anota el plan, sin
+    /// mandar nada al equipo.
+    pub fn format_user_area(
+        &mut self,
+        address: u64,
+        size: u64,
+        storage: u32,
+        parttype: u32,
+    ) -> Result<(), ChannelError> {
+        self.format(storage, parttype, address, size)
+    }
+
     /// Borra / formatea un rango, con informe de progreso (0-100).
     pub fn format_with_progress(
         &mut self,
@@ -1530,5 +1723,92 @@ impl XFlashSession {
         // Paso 6: sin checksum (0 = NONE).
         self.device_control_action(XF_SET_CHECKSUM_LEVEL, Some(&0u32.to_le_bytes()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_read_write_params_matches_mtkclient_layout() {
+        // mtkclient xflash_lib.py formatflash / cmd_read_data:
+        // pack("<IIQQ", storage, parttype, addr, length) más
+        // pack("<IIIIIIII", NandExtension) con los 8 campos a
+        // cero por defecto (xflash_flash_param.py). 56 bytes en
+        // total, todo little-endian, los últimos 32 a cero.
+        let params = pack_read_write_params(1, 8, 0x100000, 0x100000);
+        assert_eq!(params.len(), 56);
+        assert_eq!(&params[0..4], &1u32.to_le_bytes());
+        assert_eq!(&params[4..8], &8u32.to_le_bytes());
+        assert_eq!(&params[8..16], &0x100000u64.to_le_bytes());
+        assert_eq!(&params[16..24], &0x100000u64.to_le_bytes());
+        assert_eq!(&params[24..56], &[0u8; 32]);
+        // Otro ejemplo (UFS, área de usuario).
+        let params = pack_read_write_params(0x30, 3, 0x200000, 0x80000);
+        assert_eq!(&params[0..4], &0x30u32.to_le_bytes());
+        assert_eq!(&params[4..8], &3u32.to_le_bytes());
+        assert_eq!(&params[24..56], &[0u8; 32]);
+    }
+
+    #[test]
+    fn user_area_params_match_mtkclient_storage() {
+        // mtkclient storage.py: DaStorage + EmmcPartitionType
+        // + UFSPartitionType + partitiontype_and_size (que
+        // normaliza EMMC/SDMMC a storage 1).
+        assert_eq!(
+            xf_user_area_params(FlashKind::Emmc).ok(),
+            Some((1, 8)),
+            "eMMC user area is storage 1, parttype 8"
+        );
+        assert_eq!(
+            xf_user_area_params(FlashKind::Sdc).ok(),
+            Some((1, 8)),
+            "SDMMC normalizes to storage 1, parttype 8"
+        );
+        assert_eq!(
+            xf_user_area_params(FlashKind::Ufs).ok(),
+            Some((0x30, 3)),
+            "UFS user area is storage 0x30, parttype 3"
+        );
+        assert_eq!(
+            xf_user_area_params(FlashKind::Nand).ok(),
+            Some((0x10, 8)),
+            "NAND user area is storage 0x10, parttype 8"
+        );
+        assert_eq!(
+            xf_user_area_params(FlashKind::Nor).ok(),
+            Some((0x20, 8)),
+            "NOR user area is storage 0x20, parttype 8"
+        );
+        assert!(
+            xf_user_area_params(FlashKind::Unknown).is_err(),
+            "unknown flash kind must error, never invent a storage value"
+        );
+        assert_eq!(xf_storage_for_flash_kind(FlashKind::Emmc).ok(), Some(1));
+        assert_eq!(xf_storage_for_flash_kind(FlashKind::Ufs).ok(), Some(0x30));
+        assert_eq!(xf_user_parttype(FlashKind::Emmc).ok(), Some(8));
+        assert_eq!(xf_user_parttype(FlashKind::Ufs).ok(), Some(3));
+    }
+
+    #[test]
+    fn xf_bounds_refuse_unknown_total_for_raw_writes() {
+        // Sin tamaño conocido y sin opt-in: error claro.
+        let error = xf_check_write_bounds(0x1000, 0x1000, None, false)
+            .expect_err("unknown flash size must refuse a raw XFlash write");
+        assert!(
+            error.to_string().contains("get_storage_info"),
+            "error must say how to get a known size: {error}"
+        );
+        // Con el opt-in explícito: pasa.
+        assert!(xf_check_write_bounds(0x1000, 0x1000, None, true).is_ok());
+    }
+
+    #[test]
+    fn xf_bounds_enforce_known_total_and_never_truncate() {
+        assert!(xf_check_write_bounds(0x1000, 0x1000, Some(0x10000), false).is_ok());
+        assert!(xf_check_write_bounds(0xF000, 0x1000, Some(0x10000), false).is_ok());
+        assert!(xf_check_write_bounds(0xF000, 0x1001, Some(0x10000), false).is_err());
+        assert!(xf_check_write_bounds(u64::MAX, 2, Some(u64::MAX), false).is_err());
     }
 }

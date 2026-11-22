@@ -1074,7 +1074,7 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
             "Check that `adb devices` lists this serial as `device`; accept the USB debugging authorization prompt if needed.",
         ),
         ChannelError::Usb(_) => Some(
-            "Check that the embedded platform-tools files can be extracted and that `adb.exe` can start its server.",
+            "Check that the platform-tools folder next to the exe has the 4 files and that `adb.exe` can start its server.",
         ),
         _ => None,
     }
@@ -1192,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn adb_hint_for_cli_launch_failure_checks_embedded_files() {
+    fn adb_hint_for_cli_launch_failure_checks_bundled_files() {
         let error = ChannelError::Usb("could not launch adb.exe".to_string());
         let hint = adb_connect_hint(&error).unwrap_or("");
         assert!(hint.contains("platform-tools"));

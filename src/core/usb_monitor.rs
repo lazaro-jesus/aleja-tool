@@ -716,17 +716,18 @@ fn run_watcher(tx: Sender<UsbEvent>) {
 /// Abre el dispositivo con reintentos, para el caso Windows descrito arriba.
 /// Úsalo solo cuando vayas a reclamar una interfaz justo tras Connected.
 pub fn open_with_retry(info: &DeviceInfo) -> Result<nusb::Device, nusb::Error> {
-    let mut last_err: Option<nusb::Error> = None;
-    for _ in 0..5 {
-        match info.open().wait() {
-            Ok(dev) => return Ok(dev),
-            Err(e) => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(200));
-            }
+    // Cinco intentos con 200 ms entre ellos; se devuelve el resultado
+    // del último intento, así que nunca hay que inventar un error ni
+    // esperar que haya uno guardado.
+    let mut result = info.open().wait();
+    for _ in 1..5 {
+        if result.is_ok() {
+            break;
         }
+        thread::sleep(Duration::from_millis(200));
+        result = info.open().wait();
     }
-    Err(last_err.expect("open_with_retry with no saved error"))
+    result
 }
 
 /// Versión sin hilo: para probar rápido en un main() sin canal.

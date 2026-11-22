@@ -4,7 +4,10 @@
 // tabla de particiones PMT de MediaTek (pmt), modo dry-run
 // (dry_run) para los caminos de escritura/borrado y registro
 // persistente en archivo (file_log, logs/ junto al exe).
+// `assets` resuelve y verifica los binarios en disco que viajan
+// en el zip junto al .exe (DA/payloads MTK, platform-tools).
 
+pub mod assets;
 pub mod bulk_channel;
 pub mod cancel;
 pub mod device_info;

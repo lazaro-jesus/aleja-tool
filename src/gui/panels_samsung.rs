@@ -22,6 +22,7 @@ use crate::samsung::{
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::pickers;
 
 /// Estado propio de los paneles Samsung. Vive en
 /// GuiApp::samsung_state.
@@ -366,6 +367,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Window::new("Confirm erase userdata")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
@@ -499,7 +501,12 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Partition (PIT name, e.g. BOOT):");
     ui.text_edit_singleline(&mut app.samsung_state.lz4_partition);
     ui.label("File (.lz4):");
-    ui.text_edit_singleline(&mut app.samsung_state.lz4_path);
+    pickers::open_file_field(
+        ui,
+        &mut app.samsung_state.lz4_path,
+        pickers::LZ4_FILTERS,
+        None,
+    );
     ui.label(
         "Expected decompressed size in bytes (empty if unknown; only needed without passthrough):",
     );
@@ -582,6 +589,7 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Window::new("Confirm Odin flash")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
@@ -931,6 +939,7 @@ fn show_zero_partitions_confirm_window(
     let mut confirmed = false;
     let mut cancelled = false;
     egui::Window::new("Confirm overwrite partitions with zeros")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)

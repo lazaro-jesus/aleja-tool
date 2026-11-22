@@ -114,13 +114,11 @@ use aes::Aes256;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
+use super::partition_names::SECCFG_PARTITION_NAME;
 use super::sej::{Sej, SejError, SejVariant};
 use super::sej_ext::{SejAesTransport, SejExtError};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
-
-/// Nombre de la partición seccfg en la GPT.
-pub const SECCFG_PARTITION_NAME: &str = "seccfg";
 
 /// Tamaño de la estructura SecCfg V4 (60 bytes).
 pub const SECCFG_SIZE: usize = 60;
@@ -476,6 +474,21 @@ pub enum SeccfgError {
     /// estado desconocido; hay que revisarlo a mano antes de
     /// tocar nada más.
     RestoreFailed(String),
+    /// La transición pedida no está permitida (como en V3,
+    /// `SeccfgV3Error::InvalidTransition`): bloquear solo
+    /// desde Unlock (desde Default/Lock es no-op por igualdad
+    /// de bytes; desde Verified/Custom/MpDefault/Unknown es
+    /// error); desbloquear no acepta un estado desconocido.
+    /// Bloquear escribe Default=1, nunca Lock=4.
+    InvalidTransition {
+        /// Estado actual.
+        lock: SeccfgLock,
+        /// Estado pedido.
+        desired: SeccfgLockState,
+    },
+    /// Un backup de seccfg que se quiso restaurar no verifica
+    /// (longitud, formato o hash): no se escribe nada.
+    InvalidBackup(String),
     /// Error del canal / del DA (lectura, escritura, timeout...).
     Channel(ChannelError),
 }
@@ -524,6 +537,15 @@ impl fmt::Display for SeccfgError {
                 f,
                 "seccfg readback mismatch AND restore of the original bytes failed: {message}"
             ),
+            Self::InvalidTransition { lock, desired } => write!(
+                f,
+                "seccfg V4 invalid transition: cannot go to {} from lock {} (locking only works from unlocked; relock writes Default=1, never Lock=4)",
+                desired.display(),
+                lock.display()
+            ),
+            Self::InvalidBackup(message) => {
+                write!(f, "seccfg backup invalid, refusing to restore: {message}")
+            }
             Self::Channel(error) => write!(f, "seccfg channel error: {error:?}"),
         }
     }
@@ -908,11 +930,43 @@ pub fn read_seccfg(
 /// mtkclient `create` (desbloquear + critical → 1, bloquear +
 /// critical → 0). Lo comparten las dos funciones de
 /// construcción; el hash lo pone cada una con su algoritmo.
+///
+/// Transiciones permitidas (espejo de V3, `SeccfgV3Error::
+/// InvalidTransition`): bloquear solo desde Unlock — desde
+/// Default (1) o Lock (4) los bytes nuevos son idénticos a los
+/// actuales y el escritor lo trata como no-op; desde Verified,
+/// Custom, MpDefault o Unknown es error. Desbloquear desde
+/// cualquier estado conocido; desde Unknown es error. Bloquear
+/// escribe Default=1, nunca Lock=4 (decisión consciente: el
+/// valor 4 es el valor por defecto del enum en hacc, no el
+/// estado de fábrica; mtkclient `create(lockflag=True)`
+/// escribe 1).
 fn prepare_seccfg_bytes(
     current: &Seccfg,
     desired: SeccfgLockState,
     critical: bool,
 ) -> Result<Vec<u8>, SeccfgError> {
+    match desired {
+        SeccfgLockState::Locked => {
+            if !matches!(
+                current.lock,
+                SeccfgLock::Unlock | SeccfgLock::Default | SeccfgLock::Lock
+            ) {
+                return Err(SeccfgError::InvalidTransition {
+                    lock: current.lock,
+                    desired,
+                });
+            }
+        }
+        SeccfgLockState::Unlocked => {
+            if matches!(current.lock, SeccfgLock::Unknown(_)) {
+                return Err(SeccfgError::InvalidTransition {
+                    lock: current.lock,
+                    desired,
+                });
+            }
+        }
+    }
     if current.raw.len() < SECCFG_SIZE {
         return Err(SeccfgError::TooShort(current.raw.len()));
     }
@@ -1228,6 +1282,167 @@ pub fn write_seccfg(
     })
 }
 
+/// Resultado de `restore_seccfg`.
+#[derive(Clone, Debug)]
+pub struct SeccfgRestoreReport {
+    /// true si los bytes del backup ya eran los del equipo:
+    /// no se escribió nada.
+    pub already_in_state: bool,
+    /// true si el dry-run estaba activado: se validó y se
+    /// anotó en el plan, sin escribir nada.
+    pub dry_run: bool,
+    /// Algoritmo con el que verificó el backup restaurado.
+    pub algo: SeccfgAlgo,
+    /// Estado de bloqueo que tenía el equipo antes de
+    /// restaurar.
+    pub previous_lock: SeccfgLock,
+    /// Estado de bloqueo del backup restaurado.
+    pub restored_lock: SeccfgLock,
+    /// Dirección en flash donde está el seccfg.
+    pub address: u64,
+}
+
+impl SeccfgRestoreReport {
+    /// Resumen en texto plano (para el log y el plan).
+    pub fn display(&self) -> String {
+        if self.already_in_state {
+            return format!(
+                "seccfg backup already matches the device (lock {}, algo {}, at 0x{:x}): nothing written",
+                self.restored_lock.display(),
+                self.algo.display(),
+                self.address
+            );
+        }
+        if self.dry_run {
+            return format!(
+                "seccfg restore planned (dry-run, not written): {} -> {} (algo {}, at 0x{:x})",
+                self.previous_lock.display(),
+                self.restored_lock.display(),
+                self.algo.display(),
+                self.address
+            );
+        }
+        format!(
+            "seccfg restored from backup and verified: {} -> {} (algo {}, at 0x{:x})",
+            self.previous_lock.display(),
+            self.restored_lock.display(),
+            self.algo.display(),
+            self.address
+        )
+    }
+}
+
+/// Restaura un seccfg V4 desde unos bytes de backup
+/// (guardados con save_seccfg_backup): los bytes del backup
+/// son autoritativos, NO se recalcula el hash — se escriben
+/// tal cual. Defensas, como write_seccfg:
+///   1. El backup tiene que ser un V4 de 0x200 bytes y
+///      verificar con la sesión (host + motor SEJ si el hash
+///      es HW): un backup que no verifica no se escribe.
+///   2. Se lee el seccfg actual (para restaurar si el
+///      readback falla).
+///   3. No-op: si los bytes del backup ya son los del equipo,
+///      no se escribe nada.
+///   4. Dry-run: solo se valida y se anota en el plan.
+///   5. Escritura por write_partition (GPT) o write_flash
+///      (dirección explícita), con límites y readback.
+///   6. Relectura y re-verificación: si el readback difiere
+///      de los bytes del backup, se intentan restaurar los
+///      bytes originales antes de devolver el error.
+pub fn restore_seccfg(
+    session: &mut DaSession,
+    table: Option<&GptTable>,
+    explicit_address: Option<u64>,
+    backup_bytes: &[u8],
+) -> Result<SeccfgRestoreReport, SeccfgError> {
+    // 1. Longitud y verificación del backup (con la sesión:
+    //    un hash HW también verifica por el motor SEJ).
+    if backup_bytes.len() != SECCFG_READ_LEN {
+        return Err(SeccfgError::InvalidBackup(format!(
+            "seccfg V4 backup must be {SECCFG_READ_LEN:#x} bytes, got {:#x}",
+            backup_bytes.len()
+        )));
+    }
+    let backup = parse_seccfg_with_session(session, backup_bytes).map_err(|error| match error {
+        SeccfgError::HashMismatch => SeccfgError::InvalidBackup(
+            "seccfg backup hash does not verify (it may be corrupt or use an unsupported encryption variant); refusing to restore".to_string(),
+        ),
+        other => other,
+    })?;
+    // 2. Leer y verificar el seccfg actual.
+    let location = locate_seccfg(table, explicit_address)?;
+    let current = read_seccfg(session, table, explicit_address)?;
+    // 3. Guarda de no-op: bytes idénticos, no se escribe nada.
+    if backup_bytes == current.raw.as_slice() {
+        return Ok(SeccfgRestoreReport {
+            already_in_state: true,
+            dry_run: false,
+            algo: backup.algo,
+            previous_lock: current.lock,
+            restored_lock: backup.lock,
+            address: location.address,
+        });
+    }
+    // 4. Dry-run: la escritura anota el plan y vuelve sin
+    //    escribir (y sin readback).
+    if session.dry_run().is_enabled() {
+        write_seccfg_bytes(session, table, &location, backup_bytes)?;
+        return Ok(SeccfgRestoreReport {
+            already_in_state: false,
+            dry_run: true,
+            algo: backup.algo,
+            previous_lock: current.lock,
+            restored_lock: backup.lock,
+            address: location.address,
+        });
+    }
+    // 5. Escritura real (bytes del backup, sin recalcular el
+    //    hash: son autoritativos).
+    write_seccfg_bytes(session, table, &location, backup_bytes)?;
+    // 6. Relectura + re-verificación. Si la relectura misma
+    //    falla, también se intenta restaurar: lo que hay en
+    //    flash puede no ser lo que se quería escribir.
+    let back = match read_seccfg(session, table, explicit_address) {
+        Ok(back) => back,
+        Err(error) => {
+            let restore = write_seccfg_bytes(session, table, &location, &current.raw);
+            return Err(match restore {
+                Ok(()) => SeccfgError::ReadbackMismatch(format!(
+                    "readback after restore could not be verified ({error}); original bytes restored",
+                )),
+                Err(restore_error) => SeccfgError::RestoreFailed(format!(
+                    "readback after restore could not be verified ({error}); restore also failed: {restore_error}",
+                )),
+            });
+        }
+    };
+    // Igualdad completa: una relectura corta que sea prefijo
+    // de los bytes del backup NO es un readback válido.
+    if back.raw.as_slice() != backup_bytes {
+        let restore = write_seccfg_bytes(session, table, &location, &current.raw);
+        return Err(match restore {
+            Ok(()) => SeccfgError::ReadbackMismatch(format!(
+                "readback of {} bytes at 0x{:x} differs from backup bytes; original bytes restored",
+                back.raw.len(),
+                location.address
+            )),
+            Err(error) => SeccfgError::RestoreFailed(format!(
+                "readback of {} bytes at 0x{:x} differs from backup bytes; restore also failed: {error}",
+                back.raw.len(),
+                location.address
+            )),
+        });
+    }
+    Ok(SeccfgRestoreReport {
+        already_in_state: false,
+        dry_run: false,
+        algo: backup.algo,
+        previous_lock: current.lock,
+        restored_lock: backup.lock,
+        address: location.address,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,5 +1671,66 @@ mod tests {
             result,
             Some(Err(SeccfgError::Sej(SejError::SessionRequired)))
         ));
+    }
+
+    #[test]
+    fn lock_rejected_from_verified_custom_and_mp_default() {
+        // Bloquear solo vale desde Unlock: desde Verified (5),
+        // Custom (6) y MpDefault (2) es error de transición.
+        for lock in [5u32, 6, 2] {
+            let current = parse_seccfg(&synthetic_sha_seccfg(lock))
+                .expect("synthetic Sha seccfg must parse");
+            let result = build_seccfg_bytes(&current, SeccfgLockState::Locked, false);
+            assert!(
+                matches!(
+                    result,
+                    Err(SeccfgError::InvalidTransition { desired: SeccfgLockState::Locked, .. })
+                ),
+                "lock from {lock} must be an invalid transition: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unlock_rejected_from_unknown_lock() {
+        // Desbloquear no acepta un estado desconocido.
+        let current = parse_seccfg(&synthetic_sha_seccfg(0x99))
+            .expect("synthetic Sha seccfg must parse");
+        assert_eq!(current.lock, SeccfgLock::Unknown(0x99));
+        let result = build_seccfg_bytes(&current, SeccfgLockState::Unlocked, false);
+        assert!(
+            matches!(
+                result,
+                Err(SeccfgError::InvalidTransition { desired: SeccfgLockState::Unlocked, .. })
+            ),
+            "unlock from Unknown must be an invalid transition: {result:?}"
+        );
+        // Bloquear desde Unknown también es error.
+        let result = build_seccfg_bytes(&current, SeccfgLockState::Locked, false);
+        assert!(
+            matches!(result, Err(SeccfgError::InvalidTransition { .. })),
+            "lock from Unknown must be an invalid transition: {result:?}"
+        );
+    }
+
+    #[test]
+    fn lock_from_lock_value_four_rewrites_to_default_one() {
+        // Decisión consciente, fijada en test: bloquear desde
+        // Lock (4) reescribe a Default (1), nunca deja el 4.
+        // El valor 4 es el valor por defecto del enum en hacc,
+        // no el estado de fábrica; mtkclient `create`
+        // (lockflag=True) escribe 1.
+        let current = parse_seccfg(&synthetic_sha_seccfg(4))
+            .expect("synthetic Sha seccfg must parse");
+        assert_eq!(current.lock, SeccfgLock::Lock);
+        let bytes = build_seccfg_bytes(&current, SeccfgLockState::Locked, false)
+            .expect("lock from Lock=4 must build");
+        let reparsed = parse_seccfg(&bytes).expect("rebuilt seccfg must parse");
+        assert_eq!(reparsed.lock, SeccfgLock::Default);
+        assert_eq!(
+            u32::from_le_bytes(bytes[12..16].try_into().expect("lock field")),
+            1,
+            "relock must write Default=1"
+        );
     }
 }

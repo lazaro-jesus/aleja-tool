@@ -121,6 +121,11 @@ impl Section {
                 "MTK: handshake BROM + chip info + ME ID",
                 "MTK: handshake BROM por puerto serie COM",
                 "MTK: subir DA y leer flash info",
+                "MTK: listar particiones",
+                "MTK: borrar partición FRP",
+                "MTK: borrar datos de usuario",
+                "MTK: leer seccfg",
+                "MTK: escribir seccfg (bloquear/desbloquear)",
             ],
             Section::Xiaomi => &[
                 "Xiaomi: estado del bootloader (oem device-info)",
@@ -148,14 +153,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_22() {
+    fn console_action_count_is_27() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 2 ADB/Fastboot + 7 Samsung + 1 EDL +
-        // 3 Spreadtrum + 3 MTK + 3 Xiaomi = 22.
-        assert_eq!(total, 22);
+        // 3 Spreadtrum + 8 MTK + 3 Xiaomi = 27.
+        assert_eq!(total, 27);
     }
 
     #[test]

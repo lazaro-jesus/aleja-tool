@@ -54,7 +54,8 @@ use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
 use crate::gui::{
     panels_adb, panels_devices, panels_edl, panels_edl_firehose, panels_frp, panels_mtk,
-    panels_mtk_seccfg, panels_samsung, panels_spd, panels_tested_devices, panels_xiaomi,
+    panels_mtk_erase, panels_mtk_seccfg, panels_samsung, panels_spd, panels_tested_devices,
+    panels_xiaomi,
 };
 use crate::navigation::Section;
 
@@ -86,6 +87,7 @@ pub enum Panel {
     MtkSerial,
     MtkDa,
     MtkSeccfg,
+    MtkErase,
     FrpAt,
     Frp14,
     Watch,
@@ -97,7 +99,7 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 30] = [
+    pub const ALL: [Panel; 31] = [
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
@@ -122,6 +124,7 @@ impl Panel {
         Panel::MtkSerial,
         Panel::MtkDa,
         Panel::MtkSeccfg,
+        Panel::MtkErase,
         Panel::FrpAt,
         Panel::Frp14,
         Panel::Watch,
@@ -156,7 +159,7 @@ impl Panel {
             | Panel::SpdPartitions
             | Panel::SpdRead
             | Panel::SpdErase => Section::Spreadtrum,
-            Panel::MtkBrom | Panel::MtkSerial | Panel::MtkDa | Panel::MtkSeccfg => Section::Mtk,
+            Panel::MtkBrom | Panel::MtkSerial | Panel::MtkDa | Panel::MtkSeccfg | Panel::MtkErase => Section::Mtk,
             Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl => Section::Xiaomi,
         }
     }
@@ -188,6 +191,7 @@ impl Panel {
             Panel::MtkSerial => "MTK: BROM por serie (COM)",
             Panel::MtkDa => "MTK: subir DA + flash info",
             Panel::MtkSeccfg => "MTK: seccfg",
+            Panel::MtkErase => "MTK: erase partition",
             Panel::FrpAt => "FRP",
             Panel::Frp14 => "FRP Samsung 14/15",
             Panel::Watch => "Vigilar conexiones",
@@ -247,6 +251,8 @@ pub enum JobOutput {
     MtkDa,
     MtkSeccfgRead,
     MtkSeccfgWrite,
+    MtkSeccfgBackup,
+    MtkErase,
     FrpAt,
     Frp14,
     XiaomiDeviceInfo,
@@ -504,6 +510,8 @@ impl GuiApp {
             JobOutput::MtkDa => &mut self.mtk_state.da_output,
             JobOutput::MtkSeccfgRead => &mut self.mtk_state.seccfg_read_output,
             JobOutput::MtkSeccfgWrite => &mut self.mtk_state.seccfg_write_output,
+            JobOutput::MtkSeccfgBackup => &mut self.mtk_state.seccfg_backup_output,
+            JobOutput::MtkErase => &mut self.mtk_state.erase_output,
             JobOutput::FrpAt => &mut self.frp_state.at_output,
             JobOutput::Frp14 => &mut self.frp_state.frp14_output,
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
@@ -525,6 +533,24 @@ impl GuiApp {
             }
             if target == JobOutput::OdinZeroPartitions {
                 panels_samsung::note_pit_partition_line(&mut self.samsung_state, &line);
+            }
+            if matches!(
+                target,
+                JobOutput::MtkSeccfgRead
+                    | JobOutput::MtkSeccfgWrite
+                    | JobOutput::MtkSeccfgBackup
+            ) {
+                panels_mtk_seccfg::note_seccfg_line(&mut self.mtk_state, &line);
+            }
+            if matches!(
+                target,
+                JobOutput::MtkDa
+                    | JobOutput::MtkSeccfgRead
+                    | JobOutput::MtkSeccfgWrite
+                    | JobOutput::MtkSeccfgBackup
+                    | JobOutput::MtkErase
+            ) {
+                panels_mtk::note_mtk_da_line(&mut self.mtk_state, &line);
             }
             push_panel_line(self.output_for_mut(target), line);
         }
@@ -596,6 +622,7 @@ impl GuiApp {
             Panel::MtkSerial => panels_mtk::show_mtk_serial(self, ui),
             Panel::MtkDa => panels_mtk::show_mtk_da(self, ui),
             Panel::MtkSeccfg => panels_mtk_seccfg::show_mtk_seccfg(self, ui),
+            Panel::MtkErase => panels_mtk_erase::show_mtk_erase(self, ui),
             Panel::FrpAt => panels_frp::show_frp_at(self, ui),
             Panel::Frp14 => panels_frp::show_frp14(self, ui),
             Panel::Watch => panels_frp::show_watch(self, ui),
@@ -909,7 +936,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 30);
+        assert_eq!(Panel::ALL.len(), 31);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -923,13 +950,13 @@ mod tests {
     #[test]
     fn panel_distribution_matches_sections() {
         // General 4, ADB/Fastboot 2, Samsung 7, Qualcomm 5,
-        // Spreadtrum 5, MTK 4, Xiaomi 3 = 30.
+        // Spreadtrum 5, MTK 5, Xiaomi 3 = 31.
         assert_eq!(panels_in(Section::General).len(), 4);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
         assert_eq!(panels_in(Section::Samsung).len(), 7);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
-        assert_eq!(panels_in(Section::Mtk).len(), 4);
+        assert_eq!(panels_in(Section::Mtk).len(), 5);
         assert_eq!(panels_in(Section::Xiaomi).len(), 3);
     }
 

@@ -334,6 +334,7 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
     // propio flag y se aplica fuera.
     let mut cancelled = false;
     egui::Window::new("Enable ADB (MTP) (Test Mode)")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
@@ -407,7 +408,7 @@ fn refresh_adb_scan(app: &mut GuiApp) {
 fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
     ui.heading("Manual FRP bypass over ADB");
-    ui.label("Runs the settings bypass on a device that already exposes ADB using the embedded or installed adb.exe.");
+    ui.label("Runs the settings bypass on a device that already exposes ADB using the bundled or installed adb.exe.");
     let adb_devices = app.frp_state.adb_devices.clone();
     if adb_devices.is_empty() {
         ui.colored_label(

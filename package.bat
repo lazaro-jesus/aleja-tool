@@ -37,19 +37,19 @@ set "MTKDIR=%ROOT%assets\mtk-da"
 set "PTDIR=%ROOT%assets\platform-tools"
 
 if not exist "%EXE%" (
-  echo No esta el ejecutable: %EXE% (compila primero: cargo build --release)
+  echo No esta el ejecutable: %EXE% - compila primero con cargo build --release
   exit /b 1
 )
 if not exist "%LIBUSB%" (
-  echo No esta libusb-1.0.dll: %LIBUSB% (bajala de https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z, MinGW64/dll/libusb-1.0.dll)
+  echo No esta libusb-1.0.dll: %LIBUSB% - bajala de https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.7z y extrae MinGW64/dll/libusb-1.0.dll
   exit /b 1
 )
 if not exist "%MTKDIR%" (
-  echo No esta la carpeta MTK: %MTKDIR% (la descarga build.rs en la primera compilacion)
+  echo No esta la carpeta MTK: %MTKDIR% - build.rs la descarga en la primera compilacion
   exit /b 1
 )
 if not exist "%PTDIR%" (
-  echo No esta la carpeta platform-tools: %PTDIR% (la descarga build.rs en la primera compilacion)
+  echo No esta la carpeta platform-tools: %PTDIR% - build.rs la descarga en la primera compilacion
   exit /b 1
 )
 

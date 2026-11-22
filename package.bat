@@ -1,0 +1,71 @@
+@echo off
+rem package.bat — empaqueta ALEJA Tool en un zip para distribuir.
+rem Uso (en Windows, desde la raiz del repo, tras compilar):
+rem   cargo build --release --target x86_64-pc-windows-gnu
+rem   package.bat
+rem Produce ALEJA-Tool.zip junto al script, con:
+rem   aleja-tool.exe
+rem   mtk-da\...         (11 archivos: da\ + payloads\)
+rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
+rem El .exe busca esas carpetas junto a el; sin ellas no arrancan
+rem los flujos que las necesitan (el error dice que fichero y
+rem donde se busco). Los .ok de build.rs no van en el zip.
+rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
+
+setlocal EnableDelayedExpansion
+set "ROOT=%~dp0"
+set "EXE=%ROOT%target\x86_64-pc-windows-gnu\release\aleja-tool.exe"
+set "MTKDIR=%ROOT%assets\mtk-da"
+set "PTDIR=%ROOT%assets\platform-tools"
+
+if not exist "%EXE%" (
+  echo No esta el ejecutable: %EXE% (compila primero: cargo build --release --target x86_64-pc-windows-gnu)
+  exit /b 1
+)
+if not exist "%MTKDIR%" (
+  echo No esta la carpeta MTK: %MTKDIR% (la descarga build.rs en la primera compilacion)
+  exit /b 1
+)
+if not exist "%PTDIR%" (
+  echo No esta la carpeta platform-tools: %PTDIR% (la descarga build.rs en la primera compilacion)
+  exit /b 1
+)
+
+set MTKCOUNT=0
+for /R "%MTKDIR%" %%F in (*) do (
+  if /I not "%%~nxF"==".ok" set /A MTKCOUNT+=1
+)
+if not "%MTKCOUNT%"=="11" (
+  echo mtk-da/ trae %MTKCOUNT% ficheros, se esperaban 11 - borra assets\mtk-da y recompila para que build.rs los vuelva a bajar
+  exit /b 1
+)
+set PTCOUNT=0
+for /R "%PTDIR%" %%F in (*) do (
+  if /I not "%%~nxF"==".ok" set /A PTCOUNT+=1
+)
+if not "%PTCOUNT%"=="4" (
+  echo platform-tools/ trae %PTCOUNT% ficheros, se esperaban 4 - borra assets\platform-tools y recompila
+  exit /b 1
+)
+
+set "STAGE=%TEMP%\ALEJA-Tool-package"
+if exist "%STAGE%" rmdir /S /Q "%STAGE%"
+mkdir "%STAGE%"
+copy /Y "%EXE%" "%STAGE%\aleja-tool.exe" >nul
+xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul
+xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul
+if exist "%STAGE%\mtk-da\.ok" del "%STAGE%\mtk-da\.ok"
+if exist "%STAGE%\platform-tools\.ok" del "%STAGE%\platform-tools\.ok"
+
+set "OUTZIP=%ROOT%ALEJA-Tool.zip"
+if exist "%OUTZIP%" del "%OUTZIP%"
+powershell -NoProfile -Command "Compress-Archive -Path '%STAGE%\*' -DestinationPath '%OUTZIP%'"
+if errorlevel 1 (
+  echo No se pudo crear el zip con Compress-Archive
+  exit /b 1
+)
+rmdir /S /Q "%STAGE%"
+
+for %%F in ("%OUTZIP%") do set ZSIZE=%%~zF
+echo Listo: %OUTZIP% (%ZSIZE% bytes)
+echo Contenido: aleja-tool.exe + mtk-da/ (11 archivos) + platform-tools/ (4 archivos)

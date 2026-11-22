@@ -39,8 +39,8 @@ use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use crate::mtk::da::assets::default_da_path;
 use crate::mtk::da::{
-    extract_emi, parse_da_file, DaSession, FlashKind, LegacyFlashType, SecCfgFormat,
-    SeccfgLockState, XmlSession,
+    extract_emi, parse_da_file, BackupInspection, DaSession, FlashKind, LegacyFlashType,
+    SecCfgFormat, SeccfgLockState, XmlSession,
 };
 use crate::mtk::{da_file_kind, BromSerialSession, BromSession, DaKind};
 
@@ -126,6 +126,23 @@ pub struct MtkState {
     /// Petición de borrado MTK ya validada, esperando
     /// confirmación.
     pub erase_pending: Option<MtkEraseRequest>,
+    /// Ruta del fichero de copia (.bin raw o sparse) para
+    /// restaurar una partición en el panel de borrado MTK.
+    pub restore_backup_path: String,
+    /// Salida propia del último job de restauración MTK.
+    pub restore_output: Vec<String>,
+    /// Error de validación del formulario de restauración MTK.
+    pub restore_error: String,
+    /// True mientras la ventana de confirmación de
+    /// restauración MTK está abierta.
+    pub confirm_mtk_restore: bool,
+    /// Petición de restauración MTK ya validada, esperando
+    /// confirmación.
+    pub restore_pending: Option<MtkRestoreRequest>,
+    /// Inspección de la copia a restaurar (sidecar + formato
+    /// + tamaño + SHA-256), leída al pulsar el botón: la
+    /// ventana de confirmación la muestra.
+    pub restore_inspection: Option<BackupInspection>,
     /// Nombres de partición de la última GPT/PMT leída por la
     /// cadena DA (centinelas MTK-GPT/MTK-PMT del log): el
     /// desplegable del panel de borrado los ofrece para no
@@ -166,6 +183,12 @@ impl Default for MtkState {
             erase_error: String::new(),
             confirm_mtk_erase: false,
             erase_pending: None,
+            restore_backup_path: String::new(),
+            restore_output: Vec::new(),
+            restore_error: String::new(),
+            confirm_mtk_restore: false,
+            restore_pending: None,
+            restore_inspection: None,
             gpt_partition_names: Vec::new(),
         }
     }
@@ -244,6 +267,22 @@ pub struct MtkEraseRequest {
     /// Backup sparse de userdata antes de borrar (solo
     /// aplica si la partición es userdata; opcional).
     pub backup_userdata_sparse: bool,
+}
+
+/// Petición de restauración de partición MTK (panel de
+/// borrado): copia .bin (raw o sparse) ya inspeccionada.
+/// La partición destino sale del sidecar de la copia; si la
+/// copia no tiene sidecar, se usa el nombre del panel.
+#[derive(Clone)]
+pub struct MtkRestoreRequest {
+    /// Ruta del fichero DA.
+    pub da_path: String,
+    /// Ruta del preloader (opcional, para el EMI/DRAM).
+    pub preloader_path: String,
+    /// Ruta de la copia .bin a restaurar.
+    pub backup_path: String,
+    /// Nombre de la partición destino (vacío = del sidecar).
+    pub partition_name: String,
 }
 
 /// Centinela del job al log: nombres de la GPT leída.

@@ -35,10 +35,11 @@ use crate::core::usb_monitor::{
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    detect_seccfg_format, erase_backup_plan, read_seccfg, read_seccfg_v3, save_seccfg_backup,
-    seccfg_backup_filename, sha256_hex, timestamp_now, write_seccfg, write_seccfg_v3,
-    DaSession, EraseBackupPlan, FlashKind, LegacyFlashType, SecCfgFormat, SeccfgBackupMeta,
-    SeccfgLockState, FRP_PARTITION_NAME, SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME,
+    detect_seccfg_format, erase_backup_plan, inspect_backup, read_seccfg, read_seccfg_v3,
+    restore_partition_backup, save_seccfg_backup, seccfg_backup_filename, sha256_hex,
+    timestamp_now, write_seccfg, write_seccfg_v3, DaSession, EraseBackupPlan, FlashKind,
+    LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState, FRP_PARTITION_NAME,
+    SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME,
 };
 use crate::mtk::da::assets::default_da_path;
 use crate::mtk::da::parse_da_file;
@@ -206,6 +207,7 @@ fn run_section_action(
         (Section::Mtk, 5) => mtk_erase_partition(USERDATA_PARTITION_NAME, dry_run),
         (Section::Mtk, 6) => mtk_read_seccfg(),
         (Section::Mtk, 7) => mtk_write_seccfg(dry_run),
+        (Section::Mtk, 8) => mtk_restore_partition_backup(dry_run),
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
@@ -1721,6 +1723,78 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
             }
         }
         Err(error) => clog!("Borrado falló: {error}"),
+    }
+    match chain.session.finish() {
+        Ok(()) => clog!("DA finished"),
+        Err(error) => clog!("DA finish falló: {error}"),
+    }
+}
+
+/// Restaurar una partición desde una copia .bin (raw o
+/// sparse) por consola: pide la ruta de la copia, la
+/// inspecciona (sidecar + formato + tamaño + SHA-256) y, si
+/// no trae partición en el sidecar, pide el nombre. La
+/// copia se verifica entera antes de escribir nada; el
+/// tamaño tiene que ser exactamente el de la partición.
+fn mtk_restore_partition_backup(dry_run: bool) {
+    let Some(path) = ask_or_cancel("Ruta de la copia (.bin)", "") else {
+        return;
+    };
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        clog!("Cancelado: ruta vacía.");
+        return;
+    }
+    let inspection = match inspect_backup(std::path::Path::new(&path)) {
+        Ok(inspection) => inspection,
+        Err(error) => {
+            clog!("No se pudo inspeccionar la copia: {error}");
+            return;
+        }
+    };
+    clog!("Copia: {}", inspection.display());
+    let mut partition_name = inspection.partition.clone().unwrap_or_default();
+    if partition_name.trim().is_empty() {
+        let Some(name) = ask_or_cancel("Partición destino (la copia no trae sidecar)", "") else {
+            return;
+        };
+        partition_name = name.trim().to_string();
+        if partition_name.is_empty() {
+            clog!("Cancelado: partición vacía.");
+            return;
+        }
+    }
+    let Some(mut chain) = mtk_da_chain() else {
+        return;
+    };
+    chain.session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: la copia solo se verifica y se planea, no se escribe nada en el equipo.");
+    }
+    clog!("ATENCIÓN: esto escribe la copia en la partición {partition_name} del equipo. No hay vuelta atrás.");
+    if !crate::ask_yes_no(&format!(
+        "¿Restaurar la copia en la partición {partition_name}?"
+    )) {
+        clog!("Cancelado.");
+        let _ = chain.session.finish();
+        return;
+    }
+    match restore_partition_backup(
+        &mut chain.session,
+        std::path::Path::new(&path),
+        Some(partition_name.as_str()),
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        dry_run,
+    ) {
+        Ok(report) => {
+            if dry_run {
+                clog!("Dry-run OK (nada escrito): {}", report.display());
+            } else {
+                clog!("{}", report.display());
+            }
+        }
+        Err(error) => clog!("Restauración falló: {error}. No se escribió nada."),
     }
     match chain.session.finish() {
         Ok(()) => clog!("DA finished"),

@@ -371,8 +371,9 @@ pub fn write_partition_backup_stream(
 
 /// (offset, tamaño) de una partición por nombre (GPT primero,
 /// PMT si no hay GPT o el nombre no está en ella). Una
-/// partición de tamaño 0 no se puede respaldar.
-fn resolve_partition_range(
+/// partición de tamaño 0 no se puede respaldar. Es pub(crate)
+/// porque la restauración (restore.rs) resuelve el mismo rango.
+pub(crate) fn resolve_partition_range(
     name: &str,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
@@ -525,13 +526,18 @@ impl<W: Write> Write for HashingWriter<'_, W> {
 /// que usan las imágenes del firmware: `simg2img` lo
 /// entiende y fastboot lo flashea directo).
 pub const SPARSE_BLOCK_SIZE: usize = 4096;
-const SPARSE_MAGIC: u32 = 0xED26FF3A;
-const SPARSE_MAJOR_VERSION: u16 = 1;
-const SPARSE_MINOR_VERSION: u16 = 0;
-const SPARSE_FILE_HEADER_SIZE: u16 = 28;
-const SPARSE_CHUNK_HEADER_SIZE: u16 = 12;
-const SPARSE_CHUNK_RAW: u16 = 0xCAC1;
-const SPARSE_CHUNK_DONT_CARE: u16 = 0xCAC3;
+// Formato sparse de Android (system/core/libsparse): las
+// constantes son pub(crate) porque el lector de imágenes
+// sparse de restore.rs las comparte.
+pub(crate) const SPARSE_MAGIC: u32 = 0xED26FF3A;
+pub(crate) const SPARSE_MAJOR_VERSION: u16 = 1;
+pub(crate) const SPARSE_MINOR_VERSION: u16 = 0;
+pub(crate) const SPARSE_FILE_HEADER_SIZE: u16 = 28;
+pub(crate) const SPARSE_CHUNK_HEADER_SIZE: u16 = 12;
+pub(crate) const SPARSE_CHUNK_RAW: u16 = 0xCAC1;
+pub(crate) const SPARSE_CHUNK_FILL: u16 = 0xCAC2;
+pub(crate) const SPARSE_CHUNK_DONT_CARE: u16 = 0xCAC3;
+pub(crate) const SPARSE_CHUNK_CRC32: u16 = 0xCAC4;
 /// Máximo de datos en un trozo RAW (1 MiB): una racha larga
 /// de bloques con datos se parte en varios trozos en vez de
 /// acumularla entera en RAM.

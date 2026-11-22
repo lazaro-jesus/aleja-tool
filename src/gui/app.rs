@@ -253,6 +253,7 @@ pub enum JobOutput {
     MtkSeccfgWrite,
     MtkSeccfgBackup,
     MtkErase,
+    MtkRestore,
     FrpAt,
     Frp14,
     XiaomiDeviceInfo,
@@ -512,6 +513,7 @@ impl GuiApp {
             JobOutput::MtkSeccfgWrite => &mut self.mtk_state.seccfg_write_output,
             JobOutput::MtkSeccfgBackup => &mut self.mtk_state.seccfg_backup_output,
             JobOutput::MtkErase => &mut self.mtk_state.erase_output,
+            JobOutput::MtkRestore => &mut self.mtk_state.restore_output,
             JobOutput::FrpAt => &mut self.frp_state.at_output,
             JobOutput::Frp14 => &mut self.frp_state.frp14_output,
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
@@ -549,6 +551,7 @@ impl GuiApp {
                     | JobOutput::MtkSeccfgWrite
                     | JobOutput::MtkSeccfgBackup
                     | JobOutput::MtkErase
+                    | JobOutput::MtkRestore
             ) {
                 panels_mtk::note_mtk_da_line(&mut self.mtk_state, &line);
             }

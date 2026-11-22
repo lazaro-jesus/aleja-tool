@@ -184,6 +184,7 @@ pub mod flash_info;
 pub mod legacy;
 pub mod parser;
 pub mod partition_names;
+pub mod restore;
 pub mod seccfg;
 pub mod seccfg_v3;
 pub mod sej;
@@ -214,6 +215,10 @@ pub use self::parser::{
 pub use self::partition_names::{
     FRP_PARTITION_NAME, PRELOADER_PARTITION_NAME, SECCFG_PARTITION_NAME,
     USERDATA_PARTITION_NAME,
+};
+pub use self::restore::{
+    inspect_backup, restore_partition_backup, BackupFormat, BackupInspection, RestoreReport,
+    SparseImageReader, RESTORE_CHUNK_BYTES,
 };
 pub use self::seccfg::{
     build_seccfg_bytes, build_seccfg_bytes_with_session, build_seccfg_bytes_with_transport,

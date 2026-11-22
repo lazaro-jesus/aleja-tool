@@ -126,6 +126,7 @@ impl Section {
                 "MTK: borrar datos de usuario",
                 "MTK: leer seccfg",
                 "MTK: escribir seccfg (bloquear/desbloquear)",
+                "MTK: restaurar copia de partición (.bin raw o sparse)",
             ],
             Section::Xiaomi => &[
                 "Xiaomi: estado del bootloader (oem device-info)",
@@ -153,14 +154,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_27() {
+    fn console_action_count_is_28() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 2 ADB/Fastboot + 7 Samsung + 1 EDL +
-        // 3 Spreadtrum + 8 MTK + 3 Xiaomi = 27.
-        assert_eq!(total, 27);
+        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 28.
+        assert_eq!(total, 28);
     }
 
     #[test]

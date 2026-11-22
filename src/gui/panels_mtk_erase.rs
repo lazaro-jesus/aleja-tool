@@ -31,14 +31,15 @@ use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use crate::mtk::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    erase_backup_plan, EraseBackupPlan, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME,
+    erase_backup_plan, inspect_backup, restore_partition_backup, EraseBackupPlan,
+    FRP_PARTITION_NAME, USERDATA_PARTITION_NAME,
 };
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
     selected_device_in_modes, selected_device_line, show_output,
 };
-use super::panels_mtk::{run_da_chain, MtkEraseRequest};
+use super::panels_mtk::{run_da_chain, MtkEraseRequest, MtkRestoreRequest};
 
 /// Primeros bytes que se releen tras el borrado para
 /// comprobar que la partición quedó a cero (spot-check: una
@@ -133,6 +134,233 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     });
     show_mtk_erase_confirm_window(app, ui);
     show_output(ui, &app.mtk_state.erase_output, app.is_busy());
+    show_mtk_restore_section(app, ui);
+}
+
+/// Restaura una partición desde una copia .bin (raw o sparse)
+/// en el mismo panel: la partición destino sale del sidecar
+/// de la copia; si la copia no tiene sidecar, se usa el
+/// nombre de partición de arriba. La copia se verifica
+/// entera (estructura + SHA-256) antes de escribir nada.
+fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.separator();
+    ui.heading("MTK: restore partition from backup");
+    if app.dry_run {
+        ui.colored_label(
+            egui::Color32::LIGHT_GREEN,
+            "DRY-RUN enabled: the backup is only verified and planned, nothing is written to the device.",
+        );
+    } else {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Dry-run is OFF: restoring writes the backup into the partition for real. The backup is verified (structure + SHA-256) before anything is written, and each 16 MiB chunk is read back and compared.",
+        );
+    }
+    ui.label("Backup file (.bin, raw or sparse):");
+    pickers::open_file_field(
+        ui,
+        &mut app.mtk_state.restore_backup_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
+    ui.label("Target partition: from the backup's sidecar (.json next to the .bin); without a sidecar, the partition name above is used.");
+    if !app.mtk_state.restore_error.is_empty() {
+        ui.colored_label(egui::Color32::LIGHT_RED, app.mtk_state.restore_error.clone());
+    }
+    let busy = app.is_busy();
+    if ui
+        .add_enabled(!busy, egui::Button::new("Restore backup"))
+        .clicked()
+    {
+        mtk_restore_clicked(app);
+    }
+    show_mtk_restore_confirm_window(app, ui);
+    show_output(ui, &app.mtk_state.restore_output, app.is_busy());
+}
+
+/// Valida en el hilo de UI la petición de restauración
+/// (equipo en BROM/Preloader, fichero DA, copia .bin) e
+/// inspecciona la copia (sidecar + formato + tamaño +
+/// SHA-256, sin leerla entera) para la ventana de
+/// confirmación. Lanza el job (directo en dry-run, con
+/// confirmación si escribe de verdad).
+fn mtk_restore_clicked(app: &mut GuiApp) {
+    app.mtk_state.restore_error.clear();
+    let device = match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
+        Ok(device) => device,
+        Err(message) => {
+            app.mtk_state.restore_error = message;
+            return;
+        }
+    };
+    let da_path = app.mtk_state.da_path.trim().to_string();
+    if da_path.is_empty() {
+        app.mtk_state.restore_error = "DA file path is empty.".to_string();
+        return;
+    }
+    let backup_path = app.mtk_state.restore_backup_path.trim().to_string();
+    if backup_path.is_empty() {
+        app.mtk_state.restore_error = "Backup file path is empty.".to_string();
+        return;
+    }
+    let inspection = match inspect_backup(std::path::Path::new(&backup_path)) {
+        Ok(inspection) => inspection,
+        Err(error) => {
+            app.mtk_state.restore_error = format!("Cannot inspect the backup: {error}");
+            return;
+        }
+    };
+    // La partición destino: del sidecar si lo hay, si no del
+    // campo de arriba (puede quedar vacío: el job lo rechaza
+    // con un error claro antes de escribir nada).
+    let partition_name = inspection
+        .partition
+        .clone()
+        .unwrap_or_else(|| app.mtk_state.erase_partition_name.trim().to_string());
+    let request = MtkRestoreRequest {
+        da_path,
+        preloader_path: app.mtk_state.preloader_path.trim().to_string(),
+        backup_path,
+        partition_name,
+    };
+    app.mtk_state.restore_inspection = Some(inspection);
+    if app.dry_run {
+        launch_mtk_restore_job(app, device, request);
+    } else {
+        app.mtk_state.restore_pending = Some(request);
+        app.mtk_state.confirm_mtk_restore = true;
+    }
+}
+
+/// Ventana de confirmación de la restauración real. La
+/// decisión se recoge en variables locales y el job se lanza
+/// fuera de la ventana, para no prestar `app` dentro de su
+/// propio cierre.
+fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.mtk_state.confirm_mtk_restore {
+        return;
+    }
+    let Some(request) = app.mtk_state.restore_pending.clone() else {
+        app.mtk_state.confirm_mtk_restore = false;
+        return;
+    };
+    let inspection = app.mtk_state.restore_inspection.clone();
+    let mut window_open = true;
+    let mut confirmed = false;
+    let mut cancelled = false;
+    egui::Window::new("Confirm MTK restore")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .open(&mut window_open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "This writes the backup into the partition for real.",
+            );
+            if request.partition_name.is_empty() {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "Target partition: unknown (the backup has no sidecar and no partition name was given).",
+                );
+            } else {
+                ui.label(format!("Partition: {}", request.partition_name));
+            }
+            match &inspection {
+                Some(inspection) => {
+                    ui.label(format!("Backup: {}", inspection.display()));
+                }
+                None => {
+                    ui.label("Backup: could not be inspected.");
+                }
+            }
+            ui.label("The backup is verified in full (structure + SHA-256 against the sidecar) before anything is written; the size must match the partition exactly. Each 16 MiB chunk is read back and compared after writing.");
+            ui.horizontal(|ui| {
+                if ui.button("Restore for real").clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if confirmed || cancelled || !window_open {
+        app.mtk_state.confirm_mtk_restore = false;
+    }
+    if confirmed {
+        match selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]) {
+            Ok(device) => launch_mtk_restore_job(app, device, request),
+            Err(message) => app.log_line(message),
+        }
+    }
+}
+
+/// Lanza el job de restauración MTK (hilo de trabajo, nunca UI).
+fn launch_mtk_restore_job(app: &mut GuiApp, device: UsbDevice, request: MtkRestoreRequest) {
+    app.mtk_state.restore_pending = None;
+    let dry_run = app.dry_run;
+    app.spawn_job(
+        "MTK restore partition",
+        JobOutput::MtkRestore,
+        move |tx| {
+            mtk_restore_job(&tx, device, request, dry_run);
+        },
+    );
+}
+
+/// Trabajo del job de restauración MTK (hilo de trabajo,
+/// nunca UI): cadena DA y restauración por
+/// restore_partition_backup (verificación previa en el host,
+/// escritura por tramos con readback por tramo). En dry-run
+/// solo se valida y se anota el plan: no se escribe nada.
+fn mtk_restore_job(
+    tx: &Sender<String>,
+    device: UsbDevice,
+    request: MtkRestoreRequest,
+    dry_run: bool,
+) {
+    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
+    else {
+        return;
+    };
+    chain.session.set_dry_run(dry_run);
+    if dry_run {
+        send_line(
+            tx,
+            "DRY-RUN enabled: the backup is only verified and planned, nothing is written.",
+        );
+    }
+    let name = if request.partition_name.trim().is_empty() {
+        None
+    } else {
+        Some(request.partition_name.as_str())
+    };
+    match restore_partition_backup(
+        &mut chain.session,
+        std::path::Path::new(&request.backup_path),
+        name,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        dry_run,
+    ) {
+        Ok(report) => {
+            if dry_run {
+                send_line(tx, &format!("Dry-run OK (nothing written): {}", report.display()));
+            } else {
+                send_line(tx, &report.display());
+            }
+        }
+        Err(error) => {
+            send_line(
+                tx,
+                &format!("Could not restore the backup: {error}. Nothing was written."),
+            );
+        }
+    }
+    match chain.session.finish() {
+        Ok(()) => send_line(tx, "DA finished"),
+        Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
+    }
 }
 
 /// Valida en el hilo de UI la petición de borrado (equipo en

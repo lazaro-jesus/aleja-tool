@@ -72,10 +72,14 @@
 
 pub mod brom_serial;
 pub mod da;
+pub mod devices;
+pub mod procedures;
 pub mod rusb_channel;
 pub mod transport_detect;
 
 pub use brom_serial::{BromSerialCandidate, BromSerialSession, SerialChannel};
+pub use devices::{embedded_devices, find_by_hw_code, find_by_model_code, MtkDevice};
+pub use procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 pub use rusb_channel::RusbChannel;
 pub use transport_detect::{
     detect_mtk_transport, find_mtk_serial_port, wait_for_mtk_port, MtkTransport,

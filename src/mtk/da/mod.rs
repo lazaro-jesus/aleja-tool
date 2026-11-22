@@ -214,7 +214,7 @@ pub use self::parser::{
 };
 pub use self::partition_names::{
     FRP_PARTITION_NAME, PRELOADER_PARTITION_NAME, SECCFG_PARTITION_NAME,
-    USERDATA_PARTITION_NAME,
+    USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
 };
 pub use self::restore::{
     inspect_backup, restore_partition_backup, BackupFormat, BackupInspection, RestoreReport,

@@ -36,7 +36,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
-use super::partition_names::USERDATA_PARTITION_NAME;
+use super::partition_names::{USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS};
 use super::seccfg::{parse_seccfg, SECCFG_READ_LEN};
 use super::seccfg_v3::{parse_seccfg_v3, SECCFG_V3_READ_LEN};
 use crate::core::bulk_channel::ChannelError;
@@ -923,7 +923,13 @@ pub enum EraseBackupPlan {
 /// userdata en sparse si `sparse_userdata` está pedido, sin
 /// copia si no; cualquier otra partición, en raw.
 pub fn erase_backup_plan(partition_name: &str, sparse_userdata: bool) -> EraseBackupPlan {
-    if partition_name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME) {
+    // userdata en sus dos ortografías: "userdata" (GPT) y
+    // "USRDATA" (PMT de MTK, abreviatura sin la 'e'). Sin el
+    // alias, una userdata resuelta por la PMT caería en Raw y
+    // el backup intentaría volcar la partición entera en raw.
+    if partition_name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
+        || partition_name.eq_ignore_ascii_case(USERDATA_PMT_ALIAS)
+    {
         if sparse_userdata {
             EraseBackupPlan::Sparse
         } else {
@@ -1645,6 +1651,10 @@ mod tests {
         assert_eq!(erase_backup_plan("userdata", false), EraseBackupPlan::Skip);
         assert_eq!(erase_backup_plan("userdata", true), EraseBackupPlan::Sparse);
         assert_eq!(erase_backup_plan("USERDATA", true), EraseBackupPlan::Sparse);
+        // "USRDATA" es userdata en la PMT (abreviatura, no
+        // solo mayúsculas): mismo plan que userdata, nunca Raw.
+        assert_eq!(erase_backup_plan("USRDATA", false), EraseBackupPlan::Skip);
+        assert_eq!(erase_backup_plan("USRDATA", true), EraseBackupPlan::Sparse);
         assert_eq!(erase_backup_plan("frp", false), EraseBackupPlan::Raw);
         assert_eq!(erase_backup_plan("frp", true), EraseBackupPlan::Raw);
         assert_eq!(erase_backup_plan("persistent", false), EraseBackupPlan::Raw);

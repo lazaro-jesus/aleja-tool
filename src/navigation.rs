@@ -22,7 +22,9 @@
 //                   Odin leer PIT y limpiar particiones con ceros, FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar
-//   MTK:            BROM, BROM por serie, DA + flash info
+//   MTK:            procedimientos (Read Info, Read
+//                   partitions, Partition manager, seccfg,
+//                   BROM por serie)
 //   Xiaomi:         device-info, anti-rollback, entrar a EDL
 //
 // El toggle de dry-run y la entrada a la GUI no son acciones
@@ -122,15 +124,12 @@ impl Section {
                 "Spreadtrum: borrar zona flash",
             ],
             Section::Mtk => &[
-                "MTK: handshake BROM + chip info + ME ID",
-                "MTK: handshake BROM por puerto serie COM",
-                "MTK: subir DA y leer flash info",
-                "MTK: listar particiones",
-                "MTK: borrar partición FRP",
-                "MTK: borrar datos de usuario",
+                "MTK: Read Info",
+                "MTK: Read partitions",
+                "MTK: Partition manager",
                 "MTK: leer seccfg",
                 "MTK: escribir seccfg (bloquear/desbloquear)",
-                "MTK: restaurar copia de partición (.bin raw o sparse)",
+                "MTK: BROM por serie COM",
             ],
             Section::Xiaomi => &[
                 "Xiaomi: estado del bootloader (oem device-info)",
@@ -158,14 +157,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_32() {
+    fn console_action_count_is_29() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 2 ADB/Fastboot + 11 Samsung + 1 EDL +
-        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 32.
-        assert_eq!(total, 32);
+        // 3 Spreadtrum + 6 MTK + 3 Xiaomi = 29.
+        assert_eq!(total, 29);
     }
 
     #[test]

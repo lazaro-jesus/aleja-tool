@@ -40,7 +40,8 @@
 //! - MediaTek BROM/Preloader (`BromSession::chip_info` y `me_id`,
 //!   con llamadas individuales de reserva si `chip_info` falla).
 //! - AT por serie (`FrpAtSession::send`: AT+CGMI, AT+CGMM, AT+CGMR,
-//!   AT+SWVER y AT+CGSN; es el único modo que da el IMEI).
+//!   AT+SWVER, AT+CGSN y las sondas AT+IMEINUM y AT+DEVCONINFO;
+//!   es el único modo que da el IMEI).
 //!
 //! Regla de resultados parciales: cada campo que no se puede leer
 //! queda en None y suma un aviso; la lectura entera solo falla
@@ -1314,7 +1315,10 @@ fn at_query(
                 return None;
             }
             match at_value(&result.reply, command) {
-                Some(value) if command == "AT+CGSN" && !is_valid_imei(&value) => {
+                Some(value)
+                    if (command == "AT+CGSN" || command == "AT+IMEINUM")
+                        && !is_valid_imei(&value) =>
+                {
                     warnings.push(format!(
                         "{command} returned an invalid IMEI/IMEISV value; discarded"
                     ));
@@ -1337,11 +1341,16 @@ fn at_query(
 /// Información por AT (puerto módem serie): comandos estándar 3GPP
 /// AT+CGMI (fabricante), AT+CGMM (modelo), AT+CGMR (revisión del
 /// firmware), AT+SWVER (versión de software, documentado en el
-/// repo Mobile-Diagnostics-Research de fsinnes) y AT+CGSN (IMEI).
-/// Cada comando es independiente: si uno falla queda en aviso y
-/// se sigue con el siguiente. Solo si los cinco fallan por
-/// transporte devuelve Err. El AT+CGSN devuelve el IMEI en la
-/// mayoría de módems; algunos devuelven el IMEISV (16 dígitos)
+/// repo Mobile-Diagnostics-Research de fsinnes) y AT+CGSN (IMEI),
+/// más dos sondas de solo lectura: AT+IMEINUM (IMEI alternativo,
+/// también de fsinnes; solo se usa si AT+CGSN no dio IMEI) y
+/// AT+DEVCONINFO (comando Samsung propietario en forma de consulta;
+/// puede dar CSC, product code y serie, pero su formato de
+/// respuesta no está verificado: el valor, si lo hay, queda en
+/// `extra` tal cual). Cada comando es independiente: si uno falla
+/// queda en aviso y se sigue con el siguiente. Solo si los siete
+/// fallan por transporte devuelve Err. El AT+CGSN devuelve el IMEI
+/// en la mayoría de módems; algunos devuelven el IMEISV (16 dígitos)
 /// y se guarda tal cual. AT+SWVER es un intento de solo lectura:
 /// si el módem no lo implementa, queda el aviso y se sigue.
 pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelError> {
@@ -1361,6 +1370,19 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
     }
     if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+CGSN") {
         info.imei = Some(value);
+    }
+    if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+IMEINUM") {
+        if info.imei.is_none() {
+            info.imei = Some(value);
+        }
+    }
+    if let Some(value) = at_query(
+        session,
+        &mut first_error,
+        &mut info.warnings,
+        "AT+DEVCONINFO",
+    ) {
+        info.extra.push(("device config info".to_string(), value));
     }
     finish(info, first_error)
 }
@@ -1791,6 +1813,31 @@ mod tests {
             at_value("AT+CGSN\r\n+CGSN: 354462102486010\r\nOK\r\n", "AT+CGSN").as_deref(),
             Some("354462102486010")
         );
+    }
+
+    #[test]
+    fn at_value_parses_probe_commands() {
+        // Sondas nuevas de read_at_info: AT+IMEINUM (IMEI
+        // alternativo, con prefijo) y AT+DEVCONINFO (línea plana;
+        // su formato real no está verificado, se toma la primera
+        // línea con valor como con los demás comandos).
+        assert_eq!(
+            at_value(
+                "AT+IMEINUM\r\n+IMEINUM: 354462102486010\r\nOK\r\n",
+                "AT+IMEINUM"
+            )
+            .as_deref(),
+            Some("354462102486010")
+        );
+        assert_eq!(
+            at_value("AT+IMEINUM\r\n354462102486010\r\nOK\r\n", "AT+IMEINUM").as_deref(),
+            Some("354462102486010")
+        );
+        assert_eq!(
+            at_value("AT+DEVCONINFO\r\nSM-A505G\r\nOK\r\n", "AT+DEVCONINFO").as_deref(),
+            Some("SM-A505G")
+        );
+        assert_eq!(at_value("AT+DEVCONINFO\r\nOK\r\n", "AT+DEVCONINFO"), None);
     }
 
     #[test]

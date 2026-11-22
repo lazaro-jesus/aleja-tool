@@ -17,7 +17,7 @@
 // de operación solo vuelven al menú (o salen limpio si no hay
 // terminal interactiva).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dialoguer::{Input, Select};
 
@@ -37,15 +37,17 @@ use crate::core::usb_monitor::{
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    detect_seccfg_format, erase_backup_plan, inspect_backup, read_seccfg, read_seccfg_v3,
-    restore_partition_backup, save_seccfg_backup, seccfg_backup_filename, sha256_hex,
-    timestamp_now, write_seccfg, write_seccfg_v3, DaSession, EraseBackupPlan, FlashKind,
-    LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState, FRP_PARTITION_NAME,
-    SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME,
+    detect_seccfg_format, erase_backup_plan, extract_emi, inspect_backup, read_seccfg,
+    read_seccfg_v3, restore_partition_backup, save_seccfg_backup, seccfg_backup_filename,
+    sha256_hex, timestamp_now, write_seccfg, write_seccfg_v3, DaSession, EraseBackupPlan,
+    FlashKind, LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState,
+    SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
 };
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::mtk::da::parse_da_file;
 use crate::core::port_wait::PortAppearance;
+use crate::mtk::devices::{embedded_devices, MtkDevice};
+use crate::mtk::procedures::MtkEraseMode;
 use crate::mtk::{
     da_file_kind, find_mediatek_devices, find_mtk_serial_port, BromSerialSession, BromSession,
     DaKind, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
@@ -210,14 +212,11 @@ fn run_section_action(
         (Section::Spreadtrum, 1) => spd_partitions(),
         (Section::Spreadtrum, 2) => spd_erase(dry_run),
         (Section::Mtk, 0) => mtk_brom_info(),
-        (Section::Mtk, 1) => mtk_brom_serial_info(),
-        (Section::Mtk, 2) => mtk_da_flash_info(),
-        (Section::Mtk, 3) => mtk_list_partitions(),
-        (Section::Mtk, 4) => mtk_erase_partition(FRP_PARTITION_NAME, dry_run),
-        (Section::Mtk, 5) => mtk_erase_partition(USERDATA_PARTITION_NAME, dry_run),
-        (Section::Mtk, 6) => mtk_read_seccfg(),
-        (Section::Mtk, 7) => mtk_write_seccfg(dry_run),
-        (Section::Mtk, 8) => mtk_restore_partition_backup(dry_run),
+        (Section::Mtk, 1) => mtk_list_partitions(),
+        (Section::Mtk, 2) => mtk_partition_manager(dry_run),
+        (Section::Mtk, 3) => mtk_read_seccfg(),
+        (Section::Mtk, 4) => mtk_write_seccfg(dry_run),
+        (Section::Mtk, 5) => mtk_brom_serial_info(),
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
@@ -1628,50 +1627,6 @@ fn mtk_brom_serial_info() {
     // hay lector de información todavía.
 }
 
-/// 11. MTK: sube la DA1 del fichero DA que indiques y lee la
-/// información del flash con la DA2 (el flujo completo vive en
-/// `crate::probe_da`).
-fn mtk_da_flash_info() {
-    let Some(device) = pick_mtk_device_or_wait() else {
-        return;
-    };
-    let Some(info) = find_device_info(device.id) else {
-        clog!("El dispositivo se desconectó.");
-        return;
-    };
-    // La DA en disco (zip) como sugerencia inicial (el usuario puede
-    // poner otra ruta: Enter vacío acepta la sugerencia).
-    let default_da = default_da_path();
-    if let DefaultAssetPath::Missing(name) = default_da_status() {
-        clog!("Aviso: el DA por defecto no está en disco ({name}): pon la ruta a mano.");
-    }
-    let Some(path) = ask_or_cancel("Ruta del fichero DA", &default_da) else {
-        return;
-    };
-    let mut session = match BromSession::open(&info) {
-        Ok(session) => session,
-        Err(error) => {
-            clog!("No se pudo abrir BROM: {error}");
-            return;
-        }
-    };
-    if let Err(error) = session.handshake() {
-        clog!("Handshake BROM falló: {error}");
-        return;
-    }
-    let hw_code = match session.chip_info() {
-        Ok(info) => {
-            clog!("{}", info.display());
-            info.hw_code
-        }
-        Err(error) => {
-            clog!("chip info falló: {error}");
-            return;
-        }
-    };
-    crate::probe_da(session, hw_code, &path);
-}
-
 /// Cadena DA de consola, con sus tablas: la sesión DA2 en
 /// marcha con la GPT/PMT leída, lista para operar. Quien la
 /// recibe hace su operación y luego llama a finish().
@@ -1679,16 +1634,45 @@ struct ConsoleDaChain {
     session: DaSession,
     gpt: Option<GptTable>,
     pmt: Option<PmtTable>,
+    /// Dispositivo del catálogo elegido para la cadena (None
+    /// = sin dispositivo: DA por defecto y conjunto "Wipe
+    /// data" por defecto). Lo usan los modos de borrado.
+    device: Option<MtkDevice>,
+}
+
+/// Elige un dispositivo del catálogo MTK para el
+/// procedimiento (su DA/preloader y su conjunto "Wipe
+/// data"). None exterior = cancelado (Esc/Ctrl+C): no se
+/// sigue; Some(None) = sin dispositivo (DA por defecto);
+/// Some(Some(device)) = ese dispositivo.
+fn pick_mtk_catalog_device() -> Option<Option<MtkDevice>> {
+    let devices = embedded_devices();
+    let mut items: Vec<String> =
+        vec!["(sin dispositivo: DA por defecto)".to_string()];
+    items.extend(devices.iter().map(|device| device.display()));
+    let selection = Select::new()
+        .with_prompt("Dispositivo del catálogo (flechas + Enter, Esc para cancelar)")
+        .items(&items)
+        .default(0)
+        .interact_opt();
+    match selection {
+        Ok(Some(0)) => Some(None),
+        Ok(Some(index)) => devices.get(index - 1).cloned().map(Some),
+        Ok(None) | Err(_) => None,
+    }
 }
 
 /// Cadena DA de consola (espejo de main.rs::probe_da y de
 /// panels_mtk.rs::run_da_chain): elige el equipo en
 /// BROM/Preloader, abre el BROM, lee el chip info, sube la
-/// DA1, arranca la DA2 y lee la flash info + GPT/PMT. None
-/// si algo falló (el motivo ya quedó en el log). Sin DA2
-/// corriendo y sin flash info no hay cadena: sin límites no
-/// se escribe ni se borra nada. Solo cubre la DA legacy
-/// (como probe_da): la XML solo hace wait_start + runtime.
+/// DA1, arranca la DA2 y lee la flash info + GPT/PMT. Antes
+/// pregunta el dispositivo del catálogo (su DA y su
+/// preloader son la sugerencia) y el preloader (para el EMI
+/// si la DA pide configuración DRAM). None si algo falló (el
+/// motivo ya quedó en el log). Sin DA2 corriendo y sin flash
+/// info no hay cadena: sin límites no se escribe ni se borra
+/// nada. Solo cubre la DA legacy (como probe_da): la XML
+/// solo hace wait_start + runtime.
 fn mtk_da_chain() -> Option<ConsoleDaChain> {
     let Some(device) = pick_mtk_device_or_wait() else {
         return None;
@@ -1697,15 +1681,41 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
         clog!("El dispositivo se desconectó.");
         return None;
     };
-    // La DA en disco (zip) como sugerencia inicial (el usuario puede
+    // Dispositivo del catálogo (opcional): su DA y su
+    // preloader son la sugerencia inicial (el usuario puede
     // poner otra ruta: Enter vacío acepta la sugerencia).
-    let default_da = default_da_path();
-    if let DefaultAssetPath::Missing(name) = default_da_status() {
-        clog!("Aviso: el DA por defecto no está en disco ({name}): pon la ruta a mano.");
+    let Some(catalog_device) = pick_mtk_catalog_device() else {
+        return None;
+    };
+    let (default_da, using_catalog_da) = match catalog_device
+        .as_ref()
+        .and_then(|device| device.da_path())
+    {
+        Some(path) => (path.to_string_lossy().into_owned(), true),
+        None => (default_da_path(), false),
+    };
+    if !using_catalog_da {
+        if let DefaultAssetPath::Missing(name) = default_da_status() {
+            clog!("Aviso: el DA por defecto no está en disco ({name}): pon la ruta a mano.");
+        }
+    }
+    if let Some(device) = &catalog_device {
+        clog!("Dispositivo del catálogo: {}", device.detail());
     }
     let Some(path) = ask_or_cancel("Ruta del fichero DA", &default_da) else {
         return None;
     };
+    let preloader_suggestion = catalog_device
+        .as_ref()
+        .and_then(|device| device.preloader.clone())
+        .unwrap_or_default();
+    let Some(preloader_path) = ask_or_cancel(
+        "Ruta del preloader (vacío = sin preloader, sin EMI)",
+        &preloader_suggestion,
+    ) else {
+        return None;
+    };
+    let preloader_path = preloader_path.trim().to_string();
     let mut session = match BromSession::open(&info) {
         Ok(session) => session,
         Err(error) => {
@@ -1795,19 +1805,66 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
                     .map_or(LegacyFlashType::Unknown, |info| info.flash_type);
                 let mut da2_running = false;
                 if let (Some(da2), Some(da2_region)) = (da2, da2_region) {
-                    if let Err(error) =
-                        da_session.send_setup(hw_code, brom_ver, bl_ver, flash_type)
-                    {
-                        clog!("DA setup falló: {error}");
-                    } else if let Err(error) = da_session.expect_soc_ok() {
-                        clog!("DA setup no aceptado (SOC_OK): {error}");
-                    } else if let Err(error) =
-                        da_session.boot_to_da2(da2, da2_region.load_address)
-                    {
-                        clog!("DA2 boot falló: {error}");
+                    // Blob EMI del preloader, solo si se dio
+                    // uno: sin él, el flujo 0xBC3 se para con
+                    // el id DRAM (como run_da_chain en la GUI).
+                    let emi = if preloader_path.is_empty() {
+                        None
                     } else {
-                        da2_running = true;
-                        clog!("DA2 corriendo");
+                        match std::fs::read(&preloader_path) {
+                            Ok(bytes) => match extract_emi(&bytes, false) {
+                                Some(blob) => {
+                                    clog!(
+                                        "EMI blob del preloader (versión 0x{:x}, {} bytes)",
+                                        blob.version,
+                                        blob.data.len()
+                                    );
+                                    Some(blob)
+                                }
+                                None => {
+                                    clog!("Sin blob EMI en el preloader; el setup DRAM fallará si la DA lo pide.");
+                                    None
+                                }
+                            },
+                            Err(error) => {
+                                clog!("No se pudo leer el preloader {preloader_path}: {error}");
+                                None
+                            }
+                        }
+                    };
+                    match da_session.send_setup_with_dram(
+                        hw_code,
+                        brom_ver,
+                        bl_ver,
+                        flash_type,
+                        emi.as_ref(),
+                    ) {
+                        Ok(dram) => {
+                            match dram {
+                                Some(dram) => clog!(
+                                    "DRAM configurada: ret {} tipo 0x{:02x} chip_select {} tamaño {} bytes (checksum 0x{:04x})",
+                                    dram.ret,
+                                    dram.ram_type,
+                                    dram.chip_select,
+                                    dram.size,
+                                    dram.checksum
+                                ),
+                                None => clog!("No hace falta configuración DRAM."),
+                            }
+                            if let Err(error) = da_session.expect_soc_ok() {
+                                clog!("DA setup no aceptado (SOC_OK): {error}");
+                            } else if let Err(error) =
+                                da_session.boot_to_da2(da2, da2_region.load_address)
+                            {
+                                clog!("DA2 boot falló: {error}");
+                            } else {
+                                da2_running = true;
+                                clog!("DA2 corriendo");
+                            }
+                        }
+                        Err(error) => {
+                            clog!("DA setup falló: {error}");
+                        }
                     }
                 } else {
                     clog!("La entrada DA no tiene bytes DA2");
@@ -1837,6 +1894,7 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
                         session: da_session,
                         gpt,
                         pmt,
+                        device: catalog_device,
                     });
                 }
                 match da_session.finish() {
@@ -1952,6 +2010,283 @@ fn mtk_list_partitions() {
     }
 }
 
+/// MTK: Partition manager (submenú): listar particiones,
+/// los tres modos de borrado (Wipe FRP / Wipe data / Wipe
+/// FRP and data), borrar una partición por nombre y
+/// restaurar una copia. Cada acción abre su propia cadena
+/// DA (con su dispositivo del catálogo).
+fn mtk_partition_manager(dry_run: bool) {
+    loop {
+        clog!();
+        clog!("--- MTK: Partition manager ---");
+        let items = [
+            "Listar particiones",
+            "Wipe FRP",
+            "Wipe data",
+            "Wipe FRP and data",
+            "Borrar una partición por nombre",
+            "Restaurar copia de partición (.bin raw o sparse)",
+            "Volver",
+        ];
+        let selection = Select::new()
+            .with_prompt("Elige una acción (flechas + Enter, Esc para volver)")
+            .items(&items)
+            .default(0)
+            .interact_opt();
+        let index = match selection {
+            Ok(Some(index)) => index,
+            Ok(None) => return,
+            Err(_) => return,
+        };
+        match index {
+            0 => mtk_list_partitions(),
+            1 => mtk_wipe_mode(MtkEraseMode::Frp, dry_run),
+            2 => mtk_wipe_mode(MtkEraseMode::Userdata, dry_run),
+            3 => mtk_wipe_mode(MtkEraseMode::FrpAndUserdata, dry_run),
+            4 => {
+                let Some(name) = ask_or_cancel("Partición a borrar", "frp") else {
+                    continue;
+                };
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    clog!("Cancelado: nombre vacío.");
+                    continue;
+                }
+                mtk_erase_partition(&name, dry_run);
+            }
+            5 => mtk_restore_partition_backup(dry_run),
+            _ => return,
+        }
+    }
+}
+
+/// True si el nombre es la partición de datos de usuario en
+/// cualquiera de sus ortografías: "userdata" (GPT) o
+/// "USRDATA" (PMT de MTK, abreviatura sin la 'e').
+fn console_is_userdata(name: &str) -> bool {
+    name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
+        || name.eq_ignore_ascii_case(USERDATA_PMT_ALIAS)
+}
+
+/// Copia de seguridad de una partición antes de borrarla
+/// (fase 1 del borrado en dos fases). Devuelve Ok(Some(resumen))
+/// si se guardó copia, Ok(None) si no tocaba copia (userdata
+/// sin sparse) o si solo se anotó el plan (dry-run), y
+/// Err(motivo) si la copia falló: el llamador cancela el
+/// borrado. `dir` es None en dry-run (no se copia nada).
+fn console_backup_partition(
+    chain: &mut ConsoleDaChain,
+    name: &str,
+    sparse_userdata: bool,
+    dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<Option<String>, String> {
+    match erase_backup_plan(name, sparse_userdata) {
+        EraseBackupPlan::Skip => {
+            if dry_run {
+                clog!("Plan de backup: sin copia de userdata (sparse no pedido).");
+            } else {
+                clog!("Copia de userdata omitida (sparse no pedido): se borra userdata sin copia.");
+            }
+            Ok(None)
+        }
+        EraseBackupPlan::Raw => {
+            if dry_run {
+                clog!("Plan de backup: copia raw completa de la partición.");
+                return Ok(None);
+            }
+            let Some(dir) = dir else {
+                return Err("sin directorio de backup".to_string());
+            };
+            backup_partition_to_file(
+                &mut chain.session,
+                name,
+                chain.gpt.as_ref(),
+                chain.pmt.as_ref(),
+                dir,
+            )
+            .map(|info| Some(info.display()))
+            .map_err(|error| error.to_string())
+        }
+        EraseBackupPlan::Sparse => {
+            if dry_run {
+                clog!("Plan de backup: imagen sparse de userdata (solo bloques con datos).");
+                return Ok(None);
+            }
+            let Some(dir) = dir else {
+                return Err("sin directorio de backup".to_string());
+            };
+            backup_partition_to_sparse_file(
+                &mut chain.session,
+                name,
+                chain.gpt.as_ref(),
+                chain.pmt.as_ref(),
+                dir,
+            )
+            .map(|info| Some(info.display()))
+            .map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Comprobación puntual tras el borrado: relee los primeros
+/// 4 KiB y verifica que están a cero (sin relectura
+/// completa: en particiones de varios GB no es viable).
+fn console_spot_check(chain: &mut ConsoleDaChain, name: &str) {
+    match mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) {
+        Some((address, _size)) => match u32::try_from(address) {
+            Ok(address32) => match chain.session.read_flash(address32, 4096) {
+                Ok(bytes) => {
+                    if bytes.iter().all(|byte| *byte == 0) {
+                        clog!("Spot-check OK ({name}): los primeros 4 KiB se leen como cero.");
+                    } else {
+                        clog!("AVISO: spot-check FALLÓ ({name}): los primeros 4 KiB no son todo ceros tras el borrado.");
+                    }
+                }
+                Err(error) => {
+                    clog!("Spot-check falló al leer ({name}): {error}");
+                }
+            },
+            Err(_) => {
+                clog!("Spot-check omitido ({name}): la dirección no cabe en u32.");
+            }
+        },
+        None => {
+            clog!("Spot-check omitido ({name}): partición no encontrada en las tablas.");
+        }
+    }
+}
+
+/// MTK: borrado por modos (Wipe FRP / Wipe data / Wipe FRP
+/// and data) por la DA legacy. DESTRUCTIVO, en dos fases en
+/// una sola sesión: primero la copia de seguridad de TODAS
+/// las particiones del plan (si una falla, no se borra
+/// nada) y luego el borrado en orden (FRP primero, userdata
+/// la última), con spot-check por partición. Si un borrado
+/// falla, se para el resto del plan. El plan sale del modo +
+/// el conjunto del modelo del catálogo (procedures.rs); la
+/// tabla leída del equipo solo confirma que existen. En
+/// dry-run solo valida y anota el plan.
+fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
+    let Some(mut chain) = mtk_da_chain() else {
+        return;
+    };
+    chain.session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se borra nada en el equipo ni se copia nada a disco.");
+    }
+    let catalog_set = chain
+        .device
+        .as_ref()
+        .and_then(|device| device.wipe_data_partitions.clone());
+    let (to_erase, missing, confirmed) = mode.erase_list(
+        catalog_set.as_deref(),
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+    );
+    clog!("Modo: {}", mode.label());
+    if let Some(device) = &chain.device {
+        clog!("Dispositivo del catálogo: {}", device.detail());
+    }
+    if confirmed {
+        clog!("Conjunto \"Wipe data\" confirmado por el catálogo del modelo (recovery).");
+    } else if matches!(
+        mode,
+        MtkEraseMode::Userdata | MtkEraseMode::FrpAndUserdata
+    ) {
+        clog!("Conjunto \"Wipe data\" por defecto (solo userdata): el modelo no tiene conjunto curado todavía.");
+    }
+    if !missing.is_empty() {
+        clog!(
+            "Particiones del conjunto no encontradas en la tabla del equipo (se saltan): {}.",
+            missing.join(", ")
+        );
+    }
+    if to_erase.is_empty() {
+        clog!("Nada que borrar: ninguna partición del plan está en la tabla del equipo.");
+        let _ = chain.session.finish();
+        return;
+    }
+    clog!("Particiones a borrar (en orden): {}.", to_erase.join(", "));
+    let has_userdata = to_erase.iter().any(|name| console_is_userdata(name));
+    if has_userdata {
+        clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");
+    } else {
+        clog!("ATENCIÓN: esto borra la partición frp del equipo. No hay vuelta atrás.");
+    }
+    if !crate::ask_yes_no(&format!("¿Borrar {}?", to_erase.join(", "))) {
+        clog!("Cancelado.");
+        let _ = chain.session.finish();
+        return;
+    }
+    let sparse_userdata = if has_userdata {
+        crate::ask_yes_no("¿Hacer backup sparse de userdata antes de borrar? (opcional: solo se guardan los bloques con datos)")
+    } else {
+        false
+    };
+    // Fase 1: copias de todas las particiones del plan. Si
+    // una falla, no se borra nada.
+    let backup_dir = if dry_run {
+        None
+    } else {
+        match default_backup_dir("partition-backups") {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                clog!("Borrado cancelado: no se pudo localizar el directorio de backup: {error}");
+                let _ = chain.session.finish();
+                return;
+            }
+        }
+    };
+    for name in &to_erase {
+        match console_backup_partition(
+            &mut chain,
+            name,
+            sparse_userdata,
+            backup_dir.as_deref(),
+            dry_run,
+        ) {
+            Ok(Some(info)) => clog!("Copia guardada: {info}"),
+            Ok(None) => {}
+            Err(error) => {
+                clog!("Borrado cancelado: la copia de {name} falló: {error}. No se borró nada.");
+                let _ = chain.session.finish();
+                return;
+            }
+        }
+    }
+    // Fase 2: borrado en orden, con spot-check por
+    // partición. Si uno falla, se para el resto del plan.
+    for name in &to_erase {
+        match chain
+            .session
+            .erase_partition_any(name, chain.gpt.as_ref(), chain.pmt.as_ref())
+        {
+            Ok(()) => {
+                if dry_run {
+                    clog!("Dry-run OK (nada borrado): {name} planeado.");
+                } else {
+                    clog!("Partición {name} borrada.");
+                    console_spot_check(&mut chain, name);
+                }
+            }
+            Err(error) => {
+                clog!("Borrado falló en {name}: {error}. Se para el resto del plan.");
+                let _ = chain.session.finish();
+                return;
+            }
+        }
+    }
+    if dry_run {
+        clog!("Dry-run OK (nada borrado):");
+        clog!("{}", chain.session.dry_run_plan());
+    }
+    match chain.session.finish() {
+        Ok(()) => clog!("DA finished"),
+        Err(error) => clog!("DA finish falló: {error}"),
+    }
+}
+
 /// MTK: borrar una partición por nombre (frp o userdata) por
 /// la DA legacy. DESTRUCTIVO: copia de seguridad en disco
 /// antes de borrar (si falla, se cancela) y confirmación
@@ -1972,7 +2307,7 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
     if dry_run {
         clog!("DRY-RUN activado: no se borra nada en el equipo ni se copia nada a disco.");
     }
-    if name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME) {
+    if console_is_userdata(name) {
         clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");
     } else {
         clog!("ATENCIÓN: esto borra la partición {name} del equipo. No hay vuelta atrás.");
@@ -1982,59 +2317,36 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
         let _ = chain.session.finish();
         return;
     }
-    let sparse_userdata = if name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME) {
+    let sparse_userdata = if console_is_userdata(name) {
         crate::ask_yes_no("¿Hacer backup sparse de userdata antes de borrar? (opcional: solo se guardan los bloques con datos)")
     } else {
         false
     };
-    if dry_run {
-        match erase_backup_plan(name, sparse_userdata) {
-            EraseBackupPlan::Raw => clog!("Plan de backup: copia raw completa de la partición."),
-            EraseBackupPlan::Sparse => {
-                clog!("Plan de backup: imagen sparse de userdata (solo bloques con datos).")
-            }
-            EraseBackupPlan::Skip => clog!("Plan de backup: sin copia de userdata (sparse no pedido)."),
-        }
-    }
-    if !dry_run {
-        let dir = match default_backup_dir("partition-backups") {
-            Ok(dir) => dir,
+    let backup_dir = if dry_run {
+        None
+    } else {
+        match default_backup_dir("partition-backups") {
+            Ok(dir) => Some(dir),
             Err(error) => {
                 clog!("Borrado cancelado: no se pudo localizar el directorio de backup: {error}");
                 let _ = chain.session.finish();
                 return;
             }
-        };
-        let backup_result = match erase_backup_plan(name, sparse_userdata) {
-            EraseBackupPlan::Skip => {
-                clog!("Copia de userdata omitida (sparse no pedido): se borra userdata sin copia.");
-                Ok(None)
-            }
-            EraseBackupPlan::Raw => backup_partition_to_file(
-                &mut chain.session,
-                name,
-                chain.gpt.as_ref(),
-                chain.pmt.as_ref(),
-                &dir,
-            )
-            .map(Some),
-            EraseBackupPlan::Sparse => backup_partition_to_sparse_file(
-                &mut chain.session,
-                name,
-                chain.gpt.as_ref(),
-                chain.pmt.as_ref(),
-                &dir,
-            )
-            .map(Some),
-        };
-        match backup_result {
-            Ok(Some(info)) => clog!("Copia guardada: {}", info.display()),
-            Ok(None) => {}
-            Err(error) => {
-                clog!("Borrado cancelado: la copia falló: {error}. No se borró nada.");
-                let _ = chain.session.finish();
-                return;
-            }
+        }
+    };
+    match console_backup_partition(
+        &mut chain,
+        name,
+        sparse_userdata,
+        backup_dir.as_deref(),
+        dry_run,
+    ) {
+        Ok(Some(info)) => clog!("Copia guardada: {info}"),
+        Ok(None) => {}
+        Err(error) => {
+            clog!("Borrado cancelado: la copia falló: {error}. No se borró nada.");
+            let _ = chain.session.finish();
+            return;
         }
     }
     match chain
@@ -2048,30 +2360,7 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
             } else {
                 clog!("Partición {name} borrada.");
                 // Comprobación puntual: primeros 4 KiB a cero.
-                match mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) {
-                    Some((address, _size)) => match u32::try_from(address) {
-                        Ok(address32) => {
-                            match chain.session.read_flash(address32, 4096) {
-                                Ok(bytes) => {
-                                    if bytes.iter().all(|byte| *byte == 0) {
-                                        clog!("Spot-check OK: los primeros 4 KiB se leen como cero.");
-                                    } else {
-                                        clog!("AVISO: spot-check FALLÓ: los primeros 4 KiB no son todo ceros tras el borrado.");
-                                    }
-                                }
-                                Err(error) => {
-                                    clog!("Spot-check falló al leer: {error}");
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            clog!("Spot-check omitido: la dirección no cabe en u32.");
-                        }
-                    },
-                    None => {
-                        clog!("Spot-check omitido: partición no encontrada en las tablas.");
-                    }
-                }
+                console_spot_check(&mut chain, name);
             }
         }
         Err(error) => clog!("Borrado falló: {error}"),

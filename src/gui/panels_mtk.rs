@@ -3,7 +3,7 @@
 // panels_mtk_seccfg.rs, que reutiliza run_da_chain de aquí.
 //
 // Espejo de menu.rs (mtk_brom_info, mtk_brom_serial_info,
-// mtk_da_flash_info) y de main.rs::probe_da: llaman a las
+// mtk_list_partitions) y de main.rs::probe_da: llaman a las
 // MISMAS APIs (BromSession, BromSerialSession, DaSession,
 // parse_da_file), pero todo el trabajo USB que bloquea va por
 // GuiApp::spawn_job, nunca en el hilo de UI. Los resultados
@@ -36,7 +36,7 @@ use crate::core::gpt::{parse_gpt, GptTable};
 use crate::core::pmt::PmtTable;
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobOutput, Panel};
 use crate::gui::pickers;
 use crate::mtk::da::assets::{
     DefaultAssetPath, default_da_path, default_da_status, default_da_x_path,
@@ -47,12 +47,15 @@ use crate::mtk::da::{
     extract_emi, parse_da_file, BackupInspection, DaSession, FlashKind, LegacyFlashType,
     SecCfgFormat, SeccfgLockState, XmlSession,
 };
+use crate::mtk::devices::{embedded_devices, MtkDevice};
+use crate::mtk::procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 use crate::mtk::{
     da_file_kind, find_mtk_serial_port, wait_for_mtk_port, BromSerialSession, BromSession,
     DaKind, MTK_PORT_WAIT_TIMEOUT,
 };
 
 use super::panels_adb::{send_block, send_line};
+use super::panels_mtk_erase::mtk_erase_modes_clicked;
 use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
 
 /// Estado propio de los paneles MTK. Vive en GuiApp::mtk_state.
@@ -74,6 +77,15 @@ pub struct MtkState {
     /// Puerto serie a mano para el BROM por COM (p. ej. COM3);
     /// vacío = solo auto-detección.
     pub serial_port: String,
+    /// Dispositivo del catálogo elegido en el panel de
+    /// procedimientos (None = sin dispositivo: DA por
+    /// defecto). Al elegirlo, sus ficheros (DA/preloader)
+    /// pre-rellenan los campos de abajo y su conjunto "Wipe
+    /// data" es el que usan los modos de borrado.
+    pub catalog_device: Option<MtkDevice>,
+    /// Salida propia del último job del panel de
+    /// procedimientos (vacía = aún no se ha corrido nada).
+    pub procedures_output: Vec<String>,
     /// Salida propia del último job de este panel (vacía = aún no se ha corrido nada).
     pub brom_output: Vec<String>,
     /// Salida propia del último job de este panel (vacía = aún no se ha corrido nada).
@@ -143,6 +155,13 @@ pub struct MtkState {
     /// Petición de borrado MTK ya validada, esperando
     /// confirmación.
     pub erase_pending: Option<MtkEraseRequest>,
+    /// Petición de borrado MTK por modos (Wipe FRP / Wipe
+    /// data / Wipe FRP and data) ya validada, esperando
+    /// confirmación. La ventana vive en el panel de borrado.
+    pub erase_modes_pending: Option<MtkEraseModesRequest>,
+    /// True mientras la ventana de confirmación de borrado
+    /// por modos está abierta.
+    pub confirm_mtk_erase_modes: bool,
     /// Ruta del fichero de copia (.bin raw o sparse) para
     /// restaurar una partición en el panel de borrado MTK.
     pub restore_backup_path: String,
@@ -178,6 +197,8 @@ impl Default for MtkState {
             da_xml_path: default_da_xml_path(),
             preloader_path: String::new(),
             serial_port: String::new(),
+            catalog_device: None,
+            procedures_output: Vec::new(),
             brom_output: Vec::new(),
             serial_output: Vec::new(),
             da_output: Vec::new(),
@@ -202,6 +223,8 @@ impl Default for MtkState {
             erase_error: String::new(),
             confirm_mtk_erase: false,
             erase_pending: None,
+            erase_modes_pending: None,
+            confirm_mtk_erase_modes: false,
             restore_backup_path: String::new(),
             restore_output: Vec::new(),
             restore_error: String::new(),
@@ -285,6 +308,31 @@ pub struct MtkEraseRequest {
     pub partition_name: String,
     /// Backup sparse de userdata antes de borrar (solo
     /// aplica si la partición es userdata; opcional).
+    pub backup_userdata_sparse: bool,
+}
+
+/// Una petición de borrado MTK por modos (Wipe FRP / Wipe
+/// data / Wipe FRP and data) ya validada en el hilo de UI:
+/// el job resuelve el plan (modo + conjunto del modelo +
+/// tabla del equipo) y borra en dos fases (copias primero,
+/// borrado después) en una sola sesión.
+#[derive(Debug, Clone)]
+pub struct MtkEraseModesRequest {
+    /// Ruta del fichero DA.
+    pub da_path: String,
+    /// Ruta del preloader (opcional, para el EMI/DRAM).
+    pub preloader_path: String,
+    /// Modo de borrado elegido.
+    pub mode: MtkEraseMode,
+    /// Conjunto "Wipe data" del modelo del catálogo (None =
+    /// valor por defecto: solo userdata). Solo aplica a los
+    /// modos con datos (Wipe data y Wipe FRP and data).
+    pub catalog_set: Option<Vec<String>>,
+    /// Etiqueta del dispositivo del catálogo (vacía = sin
+    /// dispositivo elegido).
+    pub device_label: String,
+    /// Backup sparse de userdata antes de borrar (solo
+    /// aplica si userdata está en el plan; opcional).
     pub backup_userdata_sparse: bool,
 }
 
@@ -400,6 +448,189 @@ pub(crate) struct DaChain {
 
 /// MTK: handshake BROM, chip info, target config, ME ID e
 /// información del equipo, como menu.rs::mtk_brom_info.
+/// MTK: procedimientos — el punto de entrada del módulo
+/// MTK. Selector de dispositivo del catálogo (sus ficheros
+/// pre-rellenan DA/preloader; su conjunto "Wipe data" es el
+/// que usan los modos de borrado), campos de DA/preloader/
+/// extensiones compartidos con el panel de DA, y la lista de
+/// procedimientos: Read Info y Read partitions corren su job
+/// aquí mismo (salida en este panel); Partition manager
+/// cambia al panel de borrado/restauración; los tres modos
+/// de borrado preparan su petición y cambian al panel de
+/// borrado, donde vive la ventana de confirmación y la
+/// salida del borrado.
+pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("MTK: procedimientos");
+    ui.label("Pick the device, then run a procedure. Read-only procedures run here; the erasing ones ask for confirmation in the Partition manager panel.");
+    let devices = embedded_devices();
+    let selected_label = match &app.mtk_state.catalog_device {
+        Some(device) => device.display(),
+        None => "(sin dispositivo: DA por defecto)".to_string(),
+    };
+    ui.label("Dispositivo del catálogo:");
+    egui::ComboBox::from_label("Model")
+        .selected_text(selected_label)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(
+                    app.mtk_state.catalog_device.is_none(),
+                    "(sin dispositivo: DA por defecto)",
+                )
+                .clicked()
+            {
+                app.mtk_state.catalog_device = None;
+            }
+            for device in &devices {
+                let selected = app.mtk_state.catalog_device.as_ref().is_some_and(
+                    |current| current.model_code == device.model_code,
+                );
+                if ui.selectable_label(selected, device.display()).clicked() {
+                    // Pre-rellenar los ficheros que el
+                    // catálogo sí conoce; lo que no conoce
+                    // (preloader) deja el campo como estaba.
+                    let files = ProcedureFiles::resolve(Some(device));
+                    if device.da_path().is_some() {
+                        app.mtk_state.da_path = files.da_path;
+                    }
+                    if device.preloader.is_some() {
+                        app.mtk_state.preloader_path = files.preloader_path;
+                    }
+                    app.mtk_state.catalog_device = Some(device.clone());
+                }
+            }
+        });
+    if let Some(device) = &app.mtk_state.catalog_device {
+        ui.label(device.detail());
+        match &device.wipe_data_partitions {
+            Some(set) => {
+                let source = device
+                    .wipe_data_source
+                    .as_deref()
+                    .unwrap_or("recovery del modelo");
+                ui.label(format!(
+                    "Wipe data: {} (confirmado por: {})",
+                    set.join(", "),
+                    source
+                ));
+            }
+            None => {
+                ui.label("Wipe data: userdata (valor por defecto; conjunto sin confirmar por el recovery de este modelo).");
+            }
+        }
+        if device.da.is_none() {
+            ui.label("DA: sin DA catalogado para este modelo (se usa el DA por defecto).");
+        }
+        if device.preloader.is_none() {
+            ui.label("Preloader/EMI: pendiente (sale del firmware del equipo).");
+        }
+    } else if devices.is_empty() {
+        ui.label("Catálogo vacío: no se pudo cargar assets/mtk-devices.json.");
+    }
+    ui.label("DA file:");
+    pickers::da_file_field(ui, &mut app.mtk_state.da_path);
+    if let DefaultAssetPath::Missing(name) = default_da_status() {
+        ui.label(format!(
+            "DA por defecto no encontrado en disco ({name}): pon la ruta con Browse…"
+        ));
+    }
+    ui.label("Preloader file (optional, for the EMI blob if the DA needs DRAM config):");
+    pickers::open_file_field(
+        ui,
+        &mut app.mtk_state.preloader_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
+    ui.label("EMI: se extrae del preloader cuando la DA pide configuración DRAM (errorcode 0xBC3); no es un fichero aparte.");
+    ui.label("DA extension for XFlash (da_x.bin, optional — checked on the host when the job runs; no job uses it yet):");
+    pickers::da_x_file_field(ui, &mut app.mtk_state.da_x_path);
+    ui.label("DA extension for XML (da_xml.bin, optional — checked on the host when the job runs; no job uses it yet):");
+    pickers::da_xml_file_field(ui, &mut app.mtk_state.da_xml_path);
+    ui.separator();
+    ui.label("Procedimientos:");
+    let busy = app.is_busy();
+    for procedure in MtkProcedure::ALL {
+        ui.horizontal(|ui| {
+            ui.label(procedure.label());
+            ui.label(procedure.description());
+            if ui
+                .add_enabled(!busy, egui::Button::new("Run"))
+                .clicked()
+            {
+                run_procedure_from_hub(app, procedure);
+            }
+        });
+    }
+    show_output(ui, &app.mtk_state.procedures_output, app.is_busy());
+}
+
+/// Lanza un procedimiento desde el panel de procedimientos
+/// (hilo de UI, nunca USB): los de solo lectura lanzan su
+/// job con salida en este panel; Partition manager cambia
+/// de panel; los modos de borrado validan, preparan la
+/// petición y cambian al panel de borrado (donde vive la
+/// ventana de confirmación y la salida del borrado).
+fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
+    match procedure {
+        MtkProcedure::ReadInfo => {
+            // Sin equipo seleccionado no se falla: el job
+            // espera a que aparezca el puerto MTK (ver
+            // resolve_mtk_device).
+            let selected =
+                selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+            app.spawn_job("MTK Read Info", JobOutput::MtkProcedures, move |tx| {
+                mtk_brom_job(&tx, selected);
+            });
+        }
+        MtkProcedure::ReadPartitions => {
+            let selected =
+                selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+            let da_path = app.mtk_state.da_path.trim().to_string();
+            if da_path.is_empty() {
+                app.log_line("DA file path is empty.".to_string());
+                return;
+            }
+            let preloader_path = app.mtk_state.preloader_path.trim().to_string();
+            let da_x_path = app.mtk_state.da_x_path.trim().to_string();
+            let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
+            app.spawn_job(
+                "MTK Read partitions",
+                JobOutput::MtkProcedures,
+                move |tx| {
+                    let Some(device) = resolve_mtk_device(&tx, selected) else {
+                        return;
+                    };
+                    let Some(mut chain) = run_da_chain(
+                        &tx,
+                        &device,
+                        &da_path,
+                        &preloader_path,
+                        &da_x_path,
+                        &da_xml_path,
+                    ) else {
+                        return;
+                    };
+                    match chain.session.finish() {
+                        Ok(()) => send_line(&tx, "DA finished"),
+                        Err(error) => send_line(&tx, &format!("DA finish failed: {error}")),
+                    }
+                },
+            );
+        }
+        MtkProcedure::PartitionManager => {
+            app.panel = Panel::MtkErase;
+        }
+        MtkProcedure::WipeFrp | MtkProcedure::WipeData | MtkProcedure::WipeFrpAndUserdata => {
+            let Some(mode) = procedure.erase_mode() else {
+                return;
+            };
+            mtk_erase_modes_clicked(app, mode);
+            // La salida del borrado (y su ventana de
+            // confirmación) vive en el panel de borrado.
+            app.panel = Panel::MtkErase;
+        }
+    }
+}
+
 pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("MTK: BROM handshake + chip info");
     ui.label(selected_device_line(app));
@@ -480,7 +711,9 @@ pub(crate) fn resolve_mtk_device(
 }
 
 /// Trabajo del job del BROM por USB (hilo de trabajo, nunca UI).
-fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
+/// pub(crate): lo comparte el panel de BROM y el panel de
+/// procedimientos (Read Info corre este mismo job).
+pub(crate) fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
     let Some(device) = resolve_mtk_device(tx, selected) else {
         return;
     };
@@ -973,7 +1206,7 @@ pub(crate) fn run_da_chain(
 }
 
 /// MTK: sube la DA y lee la flash info (con GPT/PMT), como
-/// menu.rs::mtk_da_flash_info. Solo lectura.
+/// menu.rs::mtk_list_partitions (Read partitions). Solo lectura.
 pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("MTK: upload DA + read flash info");
     ui.label(selected_device_line(app));

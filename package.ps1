@@ -27,10 +27,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 # Compila primero: el zip sale del build recién hecho.
-Write-Host "Compilando: cargo build --release ..."
-cargo build --release
+# --cap-lints allow quita los warnings del build (cargo --quiet no los
+# quita); los errores siguen saliendo. Solo afecta a este crate.
+Write-Host "Compilando: cargo rustc --release --bin aleja-tool -- --cap-lints allow ..."
+cargo rustc --release --bin aleja-tool -- --cap-lints allow
 if ($LASTEXITCODE -ne 0) {
-    throw "La compilación falló (cargo build terminó con $LASTEXITCODE)"
+    throw "La compilación falló (cargo rustc terminó con $LASTEXITCODE)"
 }
 
 $root = $PSScriptRoot

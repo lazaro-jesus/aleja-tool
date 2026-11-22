@@ -21,8 +21,10 @@ rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
 setlocal EnableDelayedExpansion
 
 rem Compila primero: el zip sale del build recien hecho.
-echo Compilando: cargo build --release ...
-cargo build --release
+rem --cap-lints allow quita los warnings del build (cargo --quiet no los
+rem quita); los errores siguen saliendo. Solo afecta a este crate.
+echo Compilando: cargo rustc --release --bin aleja-tool -- --cap-lints allow ...
+cargo rustc --release --bin aleja-tool -- --cap-lints allow
 if errorlevel 1 (
   echo La compilacion fallo
   exit /b 1

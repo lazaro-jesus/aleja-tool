@@ -1,10 +1,11 @@
-# package.ps1 — empaqueta ALEJA Tool en un zip para distribuir.
+# package.ps1 — compila y empaqueta ALEJA Tool en un zip para distribuir.
 #
-# Uso (en Windows, desde la raíz del repo, tras compilar):
-#   cargo build --release --target x86_64-pc-windows-gnu
+# Uso (en Windows, desde la raíz del repo):
 #   .\package.ps1
 #
-# Produce ALEJA-Tool.zip junto al script, con:
+# Compila primero (cargo build --release --target
+# x86_64-pc-windows-gnu; build.rs descarga los assets la primera
+# vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 #   aleja-tool.exe
 #   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 #   mtk-da\...         (11 archivos: da\ + payloads\)
@@ -22,6 +23,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Compila primero: el zip sale del build recién hecho.
+Write-Host "Compilando: cargo build --release --target x86_64-pc-windows-gnu ..."
+cargo build --release --target x86_64-pc-windows-gnu
+if ($LASTEXITCODE -ne 0) {
+    throw "La compilación falló (cargo build terminó con $LASTEXITCODE)"
+}
 
 $root = $PSScriptRoot
 $exe = Join-Path $root "target\x86_64-pc-windows-gnu\release\aleja-tool.exe"

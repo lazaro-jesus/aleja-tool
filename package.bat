@@ -1,9 +1,10 @@
 @echo off
-rem package.bat — empaqueta ALEJA Tool en un zip para distribuir.
-rem Uso (en Windows, desde la raiz del repo, tras compilar):
-rem   cargo build --release --target x86_64-pc-windows-gnu
+rem package.bat - compila y empaqueta ALEJA Tool en un zip para distribuir.
+rem Uso (en Windows, desde la raiz del repo):
 rem   package.bat
-rem Produce ALEJA-Tool.zip junto al script, con:
+rem Compila primero (cargo build --release --target
+rem x86_64-pc-windows-gnu; build.rs descarga los assets la primera
+rem vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 rem   aleja-tool.exe
 rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (11 archivos: da\ + payloads\)
@@ -17,6 +18,15 @@ rem (MinGW64/dll/libusb-1.0.dll del 7z oficial).
 rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
 
 setlocal EnableDelayedExpansion
+
+rem Compila primero: el zip sale del build recien hecho.
+echo Compilando: cargo build --release --target x86_64-pc-windows-gnu ...
+cargo build --release --target x86_64-pc-windows-gnu
+if errorlevel 1 (
+  echo La compilacion fallo (cargo build termino con error)
+  exit /b 1
+)
+
 set "ROOT=%~dp0"
 set "EXE=%ROOT%target\x86_64-pc-windows-gnu\release\aleja-tool.exe"
 set "LIBUSB=%ROOT%assets\libusb\libusb-1.0.dll"

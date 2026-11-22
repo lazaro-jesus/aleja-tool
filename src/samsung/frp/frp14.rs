@@ -381,7 +381,8 @@ pub fn talkback_chrome_steps() -> Vec<Frp14Step> {
             Frp14StepKind::Adb,
             "Lo hace la herramienta con ADB ya activo: marca el asistente como \
              completado y el equipo como aprovisionado (los mismos comandos \
-             `settings` del bypass manual de frp.rs), abre Ajustes y reinicia. \
+             `settings` del bypass manual de frp.rs), abre Ajustes, lee toda la \
+             informacion del equipo por ADB y la deja en el informe, y reinicia. \
              Al reiniciar se corta la conexion ADB: despues hay que reconectar y \
              verificar los flags con la lectura de `verify_setup_flags`.",
             None,

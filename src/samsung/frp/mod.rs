@@ -55,7 +55,8 @@
 //! 4. `enable_adb()` manda los seis comandos en orden y devuelve
 //!    el resultado de cada uno (comando, respuesta, éxito).
 //! 5. Con ADB activo, `run_manual_frp_bypass(conn)` ejecuta los
-//!    comandos de settings mediante `adb.exe shell`.
+//!    comandos de settings mediante `adb.exe shell`, lee toda la
+//!    información del equipo por ADB y pide el reinicio.
 //!
 //! # Lo que se corrigió respecto al original
 //!
@@ -83,6 +84,7 @@ use std::time::{Duration, Instant};
 
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::device_info::{read_adb_info, DeviceInfo};
 use crate::core::usb_monitor::{is_phone_serial_port, list_devices, InterfaceSummary, UsbDevice};
 
 /// VID USB de Samsung (el mismo que usa el resto del proyecto).
@@ -979,6 +981,16 @@ pub struct ManualFrpReport {
     /// Un resultado por comando de settings (6) más la apertura
     /// de Ajustes.
     pub steps: Vec<ShellStepResult>,
+    /// Información del equipo leída por ADB tras el bypass y
+    /// antes del reinicio (`read_adb_info`): modelo, build,
+    /// parche, IMEI si está disponible. None si la lectura
+    /// falló (el fallo queda en `device_info_error` y el
+    /// reinicio se intenta igual: la lectura es una captura
+    /// oportunista antes de perder el ADB, no una condición
+    /// del bypass).
+    pub device_info: Option<DeviceInfo>,
+    /// Error de la lectura de información, si falló.
+    pub device_info_error: Option<String>,
     /// True si se intentó enviar el comando de reinicio.
     pub reboot_requested: bool,
     /// Respuesta del shell al comando `reboot`, si la hubo.
@@ -1012,6 +1024,12 @@ impl ManualFrpReport {
         } else {
             "command sent; device reboot not confirmed (no response)".to_string()
         };
+        if let Some(info) = &self.device_info {
+            lines.push("device info (read before reboot):".to_string());
+            lines.push(info.display());
+        } else if let Some(error) = &self.device_info_error {
+            lines.push(format!("device info (before reboot) -> failed: {error}"));
+        }
         lines.push(format!("reboot -> {reboot_status}"));
         lines.push(
             "manual next step on the device: Backup and reset > Factory data reset".to_string(),
@@ -1082,8 +1100,10 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 
 /// Bypass manual de FRP por ADB, como `manualFRPBypass` del
 /// original: ejecuta los comandos de settings por
-/// `AdbShell::shell()`, espera 5 s, abre Ajustes, espera
-/// 5 s y pide el reinicio.
+/// `AdbShell::shell()`, espera 5 s, abre Ajustes, espera 5 s,
+/// lee toda la información del equipo por ADB y pide el reinicio.
+/// La lectura va antes del reinicio porque el `reboot` corta la
+/// conexión ADB: después ya no se puede leer nada.
 ///
 /// Genérico sobre la shell CLI: el llamador abre la shell con
 /// transport::open_adb_shell y aquí solo se corre el bypass.
@@ -1122,17 +1142,38 @@ pub fn run_manual_frp_bypass<S: AdbShell>(shell: &mut S) -> Result<ManualFrpRepo
     if crate::core::cancel::sleep_or_cancel(MANUAL_FRP_WAIT_AFTER_SETTINGS) {
         return Err(ChannelError::Protocol("stopped by user".to_string()));
     }
+    Ok(finish_manual_frp_bypass(shell, steps))
+}
+
+/// Cola del bypass manual: lee toda la información del equipo
+/// por ADB (`read_adb_info`) y después pide el reinicio. La
+/// lectura va ANTES del reinicio porque el `reboot` corta la
+/// conexión ADB: después ya no se puede leer nada. Si la lectura
+/// falla, el fallo queda en el informe y el reinicio se intenta
+/// igual (la lectura es una captura oportunista, no una condición
+/// del bypass). Separada del cuerpo principal para poder probarla
+/// sin las pausas de 5 s del bypass.
+fn finish_manual_frp_bypass<S: AdbShell>(
+    shell: &mut S,
+    steps: Vec<ShellStepResult>,
+) -> ManualFrpReport {
+    let (device_info, device_info_error) = match read_adb_info(shell) {
+        Ok(info) => (Some(info), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let (reboot_output, reboot_error) =
         match shell.shell_with_timeout(MANUAL_FRP_REBOOT_COMMAND, Duration::from_secs(10)) {
             Ok(output) => (Some(output), None),
             Err(error) => (None, Some(error.to_string())),
         };
-    Ok(ManualFrpReport {
+    ManualFrpReport {
         steps,
+        device_info,
+        device_info_error,
         reboot_requested: true,
         reboot_output,
         reboot_error,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1279,6 +1320,8 @@ mod tests {
     fn manual_report_preserves_reboot_error_and_does_not_claim_reboot() {
         let report = ManualFrpReport {
             steps: Vec::new(),
+            device_info: None,
+            device_info_error: None,
             reboot_requested: true,
             reboot_output: None,
             reboot_error: Some("ADB connection closed".to_string()),
@@ -1286,6 +1329,88 @@ mod tests {
         let display = report.display();
         assert!(display.contains("attempted; not confirmed: ADB connection closed"));
         assert!(!display.contains("device rebooted"));
+    }
+
+    /// Shell falsa que graba los comandos en orden y contesta
+    /// con un getprop mínimo. Sirve para comprobar que la
+    /// lectura de información va antes del reinicio sin
+    /// esperar las pausas de 5 s del bypass completo.
+    struct RecordingShell {
+        commands: std::cell::RefCell<Vec<String>>,
+        fail_getprop: bool,
+    }
+
+    impl RecordingShell {
+        fn new(fail_getprop: bool) -> Self {
+            Self {
+                commands: std::cell::RefCell::new(Vec::new()),
+                fail_getprop,
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.borrow().clone()
+        }
+    }
+
+    impl AdbShell for RecordingShell {
+        fn shell(&mut self, command: &str) -> Result<String, ChannelError> {
+            self.commands.borrow_mut().push(command.to_string());
+            if command == "getprop" {
+                if self.fail_getprop {
+                    return Err(ChannelError::Usb("getprop failed".to_string()));
+                }
+                return Ok("[ro.product.manufacturer]: [samsung]\n[ro.product.model]: [SM-A125F]\n[ro.serialno]: [R58TEST123]\n[ro.build.version.release]: [11]\n[ro.build.version.security_patch]: [2021-11-01]\n"
+                    .to_string());
+            }
+            Ok(String::new())
+        }
+
+        fn shell_with_timeout(
+            &mut self,
+            command: &str,
+            _timeout: Duration,
+        ) -> Result<String, ChannelError> {
+            self.commands.borrow_mut().push(command.to_string());
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn manual_bypass_reads_device_info_before_reboot() {
+        let mut shell = RecordingShell::new(false);
+        let report = finish_manual_frp_bypass(&mut shell, Vec::new());
+        let commands = shell.commands();
+        let info_pos = commands.iter().position(|c| c == "getprop").unwrap();
+        let reboot_pos = commands.iter().position(|c| c == "reboot").unwrap();
+        assert!(
+            info_pos < reboot_pos,
+            "device info must be read before reboot: {commands:?}"
+        );
+        let info = report.device_info.as_ref().unwrap();
+        assert_eq!(info.model.as_deref(), Some("SM-A125F"));
+        assert!(report.device_info_error.is_none());
+        assert!(report.reboot_requested);
+        let display = report.display();
+        assert!(display.contains("SM-A125F"));
+        assert!(
+            display.find("SM-A125F").unwrap() < display.find("reboot ->").unwrap(),
+            "device info must appear before the reboot line in the report"
+        );
+    }
+
+    #[test]
+    fn manual_bypass_still_reboots_when_device_info_read_fails() {
+        let mut shell = RecordingShell::new(true);
+        let report = finish_manual_frp_bypass(&mut shell, Vec::new());
+        let commands = shell.commands();
+        assert!(commands.iter().any(|c| c == "reboot"));
+        assert!(report.device_info.is_none());
+        assert!(report.device_info_error.is_some());
+        assert!(report.reboot_requested);
+        assert!(report
+            .display()
+            .contains("device info (before reboot) -> failed"));
     }
 
     // Modo rápido (run_enable_adb_rounds, sin hardware): la

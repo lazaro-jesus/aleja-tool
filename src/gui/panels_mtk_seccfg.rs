@@ -764,7 +764,7 @@ fn launch_seccfg_restore_job(
 /// nunca UI): cadena DA, detección de formato y lectura con
 /// verificación. Solo lectura: no escribe nada en el equipo.
 fn seccfg_read_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgRequest) {
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
+    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -845,7 +845,7 @@ fn seccfg_read_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgReq
 /// lectura del equipo + escritura en disco: no escribe nada
 /// en el equipo.
 fn seccfg_backup_job(tx: &Sender<String>, device: UsbDevice, request: MtkSeccfgRequest) {
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
+    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -887,7 +887,7 @@ fn seccfg_restore_job(
     request: MtkSeccfgRestoreRequest,
     dry_run: bool,
 ) {
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
+    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -956,7 +956,7 @@ fn seccfg_write_job(
     request: MtkSeccfgRequest,
     dry_run: bool,
 ) {
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
+    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };

@@ -299,6 +299,50 @@ fn read_extension_file(kind: ExtensionKind, path: &str) -> Result<Vec<u8>, DaExt
     }
 }
 
+/// Valida un fichero de extensión en el host, sin USB: lo
+/// lee y comprueba su estructura (la tabla de punteros PTRT
+/// al final de `da_x.bin`; el contenedor v6 con sus dos
+/// variantes en `da_xml.bin`). Ok con un resumen en una
+/// línea ("da_x.bin OK, PTRT presente"); Err con el motivo
+/// claro (ausente, ilegible, corto, sin tabla, contenedor
+/// inválido). Un fichero inválido no bloquea nada: quien lo
+/// llama solo lo reporta en el log; los flujos legacy no
+/// usan extensiones. No comprueba que la tabla esté
+/// parcheada con las direcciones de la DA2 (eso lo hace
+/// `from_binary` al arrancar la extensión).
+pub fn validate_extension_file(kind: ExtensionKind, path: &str) -> Result<String, DaExtError> {
+    let bytes = read_extension_file(kind, path)?;
+    match kind {
+        ExtensionKind::XFlash => {
+            if bytes.len() < XFlashPointerTable::SIZE {
+                return Err(DaExtError::BinaryTooShort {
+                    kind,
+                    len: bytes.len(),
+                    min: XFlashPointerTable::SIZE,
+                });
+            }
+            if !has_pointer_table(&bytes, XFlashPointerTable::SIZE) {
+                return Err(DaExtError::PointerTableMissing { kind });
+            }
+            Ok(format!(
+                "{} OK, PTRT presente ({} bytes)",
+                kind.file_name(),
+                bytes.len()
+            ))
+        }
+        ExtensionKind::Xml => {
+            let arm = select_v6_variant(&bytes, false)?;
+            let arm64 = select_v6_variant(&bytes, true)?;
+            Ok(format!(
+                "{} OK, variantes ARM ({} bytes) y ARM64 ({} bytes) presentes",
+                kind.file_name(),
+                arm.len(),
+                arm64.len()
+            ))
+        }
+    }
+}
+
 /// Código de tipo de storage para DaCtx (Penumbra
 /// `StorageType`): eMMC 0x1, NAND 0x10, UFS 0x30; el resto
 /// (NOR, SDC, desconocido) es 0 = Unknown.
@@ -1236,5 +1280,110 @@ mod tests {
             Err(DaExtError::PatchOutOfBounds { .. })
         ));
         assert_eq!(da2[60], 0);
+    }
+
+    fn write_temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aleja-tool-test-ext-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn v6_container() -> Vec<u8> {
+        // Contenedor sintético: magic + relleno, offsets y
+        // longitudes (campo = real ∓ 8), variante ARM en
+        // 40..56 y ARM64 en 64..72 (igual que en
+        // v6_variant_selection).
+        let mut container = vec![0u8; 72];
+        container[..11].copy_from_slice(V6_PAYLOAD_MAGIC);
+        put_u32_le(&mut container, 16, 32); // ARM7 off 40
+        put_u32_le(&mut container, 20, 24); // ARM7 len 16
+        put_u32_le(&mut container, 24, 56); // ARM64 off 64
+        put_u32_le(&mut container, 28, 16); // ARM64 len 8
+        container
+    }
+
+    #[test]
+    fn validate_extension_file_xflash() {
+        // Con tabla PTRT al final: Ok.
+        let mut patched = vec![0u8; 100];
+        assert!(patch_xflash_pointer_table(&mut patched, &xflash_table()).is_ok());
+        let path = write_temp_file("da-x-ok", &patched);
+        let result = validate_extension_file(ExtensionKind::XFlash, path.to_str().unwrap());
+        assert!(result.is_ok());
+        if let Ok(summary) = result {
+            assert!(summary.contains("da_x.bin OK, PTRT presente"));
+        }
+        let _ = std::fs::remove_file(&path);
+        // Sin tabla: PointerTableMissing (es el caso del
+        // da_x.bin estilo mtkclient, que usa otro protocolo
+        // de extensiones y no vale para este host).
+        let path = write_temp_file("da-x-plain", &[0u8; 100]);
+        assert!(matches!(
+            validate_extension_file(ExtensionKind::XFlash, path.to_str().unwrap()),
+            Err(DaExtError::PointerTableMissing { .. })
+        ));
+        let _ = std::fs::remove_file(&path);
+        // Más corto que la tabla: BinaryTooShort.
+        let path = write_temp_file("da-x-short", &[0u8; 10]);
+        assert!(matches!(
+            validate_extension_file(ExtensionKind::XFlash, path.to_str().unwrap()),
+            Err(DaExtError::BinaryTooShort { .. })
+        ));
+        let _ = std::fs::remove_file(&path);
+        // Ausente: BinaryMissing.
+        assert!(matches!(
+            validate_extension_file(ExtensionKind::XFlash, "/no/existe/da_x.bin"),
+            Err(DaExtError::BinaryMissing { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_extension_file_xml() {
+        // Contenedor v6 con las dos variantes: Ok.
+        let container = v6_container();
+        let path = write_temp_file("da-xml-ok", &container);
+        let result = validate_extension_file(ExtensionKind::Xml, path.to_str().unwrap());
+        assert!(result.is_ok());
+        if let Ok(summary) = result {
+            assert!(summary.contains("da_xml.bin OK"));
+            assert!(summary.contains("ARM (16 bytes)"));
+            assert!(summary.contains("ARM64 (8 bytes)"));
+        }
+        let _ = std::fs::remove_file(&path);
+        // Magic malo: InvalidContainer.
+        let mut bad = container.clone();
+        bad[0] = b'X';
+        let path = write_temp_file("da-xml-bad", &bad);
+        assert!(matches!(
+            validate_extension_file(ExtensionKind::Xml, path.to_str().unwrap()),
+            Err(DaExtError::InvalidContainer { .. })
+        ));
+        let _ = std::fs::remove_file(&path);
+        // Ausente: BinaryMissing.
+        assert!(matches!(
+            validate_extension_file(ExtensionKind::Xml, "/no/existe/da_xml.bin"),
+            Err(DaExtError::BinaryMissing { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_extension_file_real_shipped_files() {
+        // Los ficheros reales de assets/mtk-da/ (los que
+        // build.rs descarga) validan: da_x trae la tabla
+        // PTRT y da_xml es un contenedor v6 con las dos
+        // variantes. Es lo que el panel DA muestra por
+        // defecto, así que si esto falla el panel reporta
+        // error con los valores por defecto.
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let base = manifest.join("assets").join("mtk-da").join("payloads");
+        let da_x = base.join("da_x.bin");
+        let result = validate_extension_file(ExtensionKind::XFlash, da_x.to_str().unwrap());
+        assert!(result.is_ok(), "da_x.bin real no valida: {result:?}");
+        let da_xml = base.join("da_xml.bin");
+        let result = validate_extension_file(ExtensionKind::Xml, da_xml.to_str().unwrap());
+        assert!(result.is_ok(), "da_xml.bin real no valida: {result:?}");
     }
 }

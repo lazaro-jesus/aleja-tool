@@ -15,14 +15,14 @@
 // La DA por defecto es la AllInOne de Oppo
 // (oppo_2_MTK_AllInOne_DA.bin): es la que antes se pedía
 // como "MTK_AllInOne_DA.bin" en los paneles y en el menú
-// de consola. Las rutas de las extensiones (da_x.bin,
-// da_xml.bin, extloader_*.bin) aún no las pide ningún
-// panel: los accesos están aquí para cuando se cableen
-// (XFlash/XML solo arrancan sus extensiones con el binario
-// ya cargado por load_from_file).
+// de consola. Las rutas de las extensiones da_x.bin y
+// da_xml.bin las pide el panel DA (con validación en el
+// host, sin USB: la tabla PTRT en da_x y el contenedor v6
+// en da_xml); el extloader sigue sin pedirlo ningún panel.
 
 use std::path::PathBuf;
 
+use super::extensions::{EXT_BINARY_XFLASH_FILE, EXT_BINARY_XML_FILE};
 use crate::core::assets::{bundled_dirs, resolve_in};
 
 /// (ruta relativa en mtk-da/, tamaño en bytes, SHA-256 en
@@ -94,10 +94,12 @@ pub const ASSET_FILES: &[(&str, u64, &str)] = &[
 pub const LEGACY_DEFAULT_DA_FILE: &str = "MTK_AllInOne_DA.bin";
 
 /// Un asset MTK: la llave para pedir su ruta en disco con
-/// `asset_path` / `resolve_asset`. Hoy solo se construye
-/// OppoAllInOneDa (el DA por defecto); el resto es la API
-/// para cablear las rutas de las extensiones XFlash/XML en
-/// los paneles cuando se haga.
+/// `asset_path` / `resolve_asset`. El DA por defecto es
+/// OppoAllInOneDa; DaX y DaXml son los valores por defecto
+/// de los campos de extensión del panel DA; el resto es la
+/// API para cablear las demás rutas cuando se haga
+/// (XFlash/XML solo arrancan sus extensiones con el binario
+/// ya cargado por load_from_file).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MtkAsset {
@@ -196,6 +198,30 @@ pub fn default_da_path() -> String {
     }
 }
 
+/// Ruta por defecto de la extensión XFlash (da_x.bin) para el
+/// panel DA: payloads/da_x.bin en disco (mtk-da/ junto al
+/// .exe o assets/mtk-da/ del repo). Si no se encuentra, el
+/// nombre del fichero, para que el usuario pueda poner su
+/// propio fichero a mano como antes.
+pub fn default_da_x_path() -> String {
+    match asset_path(MtkAsset::DaX) {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => EXT_BINARY_XFLASH_FILE.to_string(),
+    }
+}
+
+/// Ruta por defecto de la extensión XML (da_xml.bin) para el
+/// panel DA: payloads/da_xml.bin en disco (mtk-da/ junto al
+/// .exe o assets/mtk-da/ del repo). Si no se encuentra, el
+/// nombre del fichero, para que el usuario pueda poner su
+/// propio fichero a mano como antes.
+pub fn default_da_xml_path() -> String {
+    match asset_path(MtkAsset::DaXml) {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => EXT_BINARY_XML_FILE.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +290,26 @@ mod tests {
         assert!(
             path.ends_with("oppo_2_MTK_AllInOne_DA.bin"),
             "el DA por defecto no es la AllInOne de Oppo: {path}"
+        );
+        assert!(std::path::Path::new(&path).is_file());
+    }
+
+    #[test]
+    fn default_da_x_path_is_da_x() {
+        let path = default_da_x_path();
+        assert!(
+            path.ends_with("da_x.bin"),
+            "la extensión XFlash por defecto no es da_x.bin: {path}"
+        );
+        assert!(std::path::Path::new(&path).is_file());
+    }
+
+    #[test]
+    fn default_da_xml_path_is_da_xml() {
+        let path = default_da_xml_path();
+        assert!(
+            path.ends_with("da_xml.bin"),
+            "la extensión XML por defecto no es da_xml.bin: {path}"
         );
         assert!(std::path::Path::new(&path).is_file());
     }

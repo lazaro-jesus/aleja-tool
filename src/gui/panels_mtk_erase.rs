@@ -319,7 +319,7 @@ fn mtk_restore_job(
     request: MtkRestoreRequest,
     dry_run: bool,
 ) {
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
+    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -511,7 +511,7 @@ fn erase_range(
 /// comprobación puntual tras el borrado. En dry-run no se
 /// copia ni se borra nada: solo se valida y se anota el plan.
 fn mtk_erase_job(tx: &Sender<String>, device: UsbDevice, request: MtkEraseRequest, dry_run: bool) {
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
+    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };

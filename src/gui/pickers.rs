@@ -86,24 +86,25 @@ fn pick(
     }
 }
 
-/// Fila campo de ruta + "Browse…" (+ "Reset to default DA"
-/// si `reset_da`). El campo se queda con el ancho que dejan
-/// los botones: sin ancho explícito el TextEdit se comería
-/// toda la fila y los botones no se verían.
+/// Fila campo de ruta + "Browse…" (+ botón de reset si
+/// `reset` trae (etiqueta, valor por defecto)). El campo se
+/// queda con el ancho que dejan los botones: sin ancho
+/// explícito el TextEdit se comería toda la fila y los
+/// botones no se verían.
 fn file_field_row(
     ui: &mut Ui,
     value: &mut String,
     filters: FileFilters<'_>,
     fallback_dir: Option<PathBuf>,
     save: bool,
-    reset_da: bool,
+    reset: Option<(&str, fn() -> String)>,
 ) {
     ui.horizontal(|ui| {
         // Anchos aproximados de los botones (fuente por
         // defecto de egui + relleno): "Browse…" ~100 px,
-        // "Reset to default DA" ~180 px.
+        // el botón de reset ~180 px.
         let mut reserved = 100.0;
-        if reset_da {
+        if reset.is_some() {
             reserved += 180.0;
         }
         let field_width = (ui.available_width() - reserved).max(80.0);
@@ -118,8 +119,10 @@ fn file_field_row(
                 *value = picked.to_string_lossy().into_owned();
             }
         }
-        if reset_da && ui.button("Reset to default DA").clicked() {
-            *value = crate::mtk::da::assets::default_da_path();
+        if let Some((label, default)) = reset {
+            if ui.button(label).clicked() {
+                *value = default();
+            }
         }
     });
 }
@@ -131,7 +134,7 @@ pub fn open_file_field(
     filters: FileFilters<'_>,
     fallback_dir: Option<PathBuf>,
 ) {
-    file_field_row(ui, value, filters, fallback_dir, false, false);
+    file_field_row(ui, value, filters, fallback_dir, false, None);
 }
 
 /// Campo de ruta para guardar un fichero + "Browse…"
@@ -143,7 +146,7 @@ pub fn save_file_field(
     filters: FileFilters<'_>,
     fallback_dir: Option<PathBuf>,
 ) {
-    file_field_row(ui, value, filters, fallback_dir, true, false);
+    file_field_row(ui, value, filters, fallback_dir, true, None);
 }
 
 /// Fila completa del campo DA: texto + "Browse…" + "Reset to
@@ -151,7 +154,57 @@ pub fn save_file_field(
 /// al .exe (o la del repo) cuando el campo está vacío.
 pub fn da_file_field(ui: &mut Ui, da_path: &mut String) {
     let fallback = crate::mtk::da::assets::asset_dirs().into_iter().next();
-    file_field_row(ui, da_path, BIN_FILTERS, fallback, false, true);
+    file_field_row(
+        ui,
+        da_path,
+        BIN_FILTERS,
+        fallback,
+        false,
+        Some((
+            "Reset to default DA",
+            crate::mtk::da::assets::default_da_path,
+        )),
+    );
+}
+
+/// Fila completa del campo de la extensión XFlash (da_x.bin):
+/// texto + "Browse…" + "Reset to default" (resuelve el valor
+/// por defecto en disco, mtk-da/ junto al .exe o assets/ del
+/// repo; nunca embebido). La carpeta inicial es la carpeta
+/// mtk-da cuando el campo está vacío.
+pub fn da_x_file_field(ui: &mut Ui, da_x_path: &mut String) {
+    let fallback = crate::mtk::da::assets::asset_dirs().into_iter().next();
+    file_field_row(
+        ui,
+        da_x_path,
+        BIN_FILTERS,
+        fallback,
+        false,
+        Some((
+            "Reset to default",
+            crate::mtk::da::assets::default_da_x_path,
+        )),
+    );
+}
+
+/// Fila completa del campo de la extensión XML (da_xml.bin):
+/// texto + "Browse…" + "Reset to default" (resuelve el valor
+/// por defecto en disco, mtk-da/ junto al .exe o assets/ del
+/// repo; nunca embebido). La carpeta inicial es la carpeta
+/// mtk-da cuando el campo está vacío.
+pub fn da_xml_file_field(ui: &mut Ui, da_xml_path: &mut String) {
+    let fallback = crate::mtk::da::assets::asset_dirs().into_iter().next();
+    file_field_row(
+        ui,
+        da_xml_path,
+        BIN_FILTERS,
+        fallback,
+        false,
+        Some((
+            "Reset to default",
+            crate::mtk::da::assets::default_da_xml_path,
+        )),
+    );
 }
 
 #[cfg(test)]

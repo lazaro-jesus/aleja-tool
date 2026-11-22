@@ -37,7 +37,8 @@ use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
-use crate::mtk::da::assets::default_da_path;
+use crate::mtk::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
+use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
 use crate::mtk::da::{
     extract_emi, parse_da_file, BackupInspection, DaSession, FlashKind, LegacyFlashType,
     SecCfgFormat, SeccfgLockState, XmlSession,
@@ -54,6 +55,15 @@ pub struct MtkState {
     /// Ruta del preloader (opcional): de él se extrae el blob
     /// EMI si la DA pide configuración DRAM (errorcode 0xBC3).
     pub preloader_path: String,
+    /// Ruta de la extensión XFlash (da_x.bin, opcional): solo
+    /// se valida en el host cuando corre el job del panel DA
+    /// (tabla PTRT al final); ningún job la usa todavía.
+    pub da_x_path: String,
+    /// Ruta de la extensión XML (da_xml.bin, opcional): solo
+    /// se valida en el host cuando corre el job del panel DA
+    /// (contenedor v6 con variantes ARM y ARM64); ningún job
+    /// la usa todavía.
+    pub da_xml_path: String,
     /// Puerto serie a mano para el BROM por COM (p. ej. COM3);
     /// vacío = solo auto-detección.
     pub serial_port: String,
@@ -157,6 +167,8 @@ impl Default for MtkState {
             // (mtk-da/ junto al .exe o assets/mtk-da/ del
             // repo; o el nombre histórico si no se encuentra).
             da_path: default_da_path(),
+            da_x_path: default_da_x_path(),
+            da_xml_path: default_da_xml_path(),
             preloader_path: String::new(),
             serial_port: String::new(),
             brom_output: Vec::new(),
@@ -578,6 +590,28 @@ fn read_gpt_table(
     None
 }
 
+/// Valida los ficheros de extensión (da_x.bin / da_xml.bin)
+/// en el host y deja el resultado en el log del job
+/// ("da_x.bin OK, PTRT presente" o el motivo claro del
+/// fallo). Nunca bloquea la cadena: un fichero inválido solo
+/// se reporta, y un campo vacío (extensión no configurada)
+/// no se valida.
+fn validate_extension_paths(tx: &Sender<String>, da_x_path: &str, da_xml_path: &str) {
+    for (kind, path) in [
+        (ExtensionKind::XFlash, da_x_path),
+        (ExtensionKind::Xml, da_xml_path),
+    ] {
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        match validate_extension_file(kind, path) {
+            Ok(summary) => send_line(tx, &summary),
+            Err(error) => send_line(tx, &format!("{error}")),
+        }
+    }
+}
+
 /// Cadena BROM -> DA1 -> setup -> DA2 (hilo de trabajo, nunca
 /// UI): espejo de main.rs::probe_da, con una diferencia: el
 /// setup va por send_setup_with_dram, que cubre el caso sin
@@ -586,12 +620,20 @@ fn read_gpt_table(
 /// con su GPT/PMT, o None si no hay sesión con la que seguir
 /// (el motivo ya quedó en el log). No llama a finish(): quien
 /// recibe la cadena hace su operación y luego la termina.
+/// `da_x_path` / `da_xml_path` solo se validan en el host al
+/// inicio (sin USB, sin bloquear); los jobs legacy pasan
+/// cadenas vacías (extensiones no configuradas).
 pub(crate) fn run_da_chain(
     tx: &Sender<String>,
     device: &UsbDevice,
     da_path: &str,
     preloader_path: &str,
+    da_x_path: &str,
+    da_xml_path: &str,
 ) -> Option<DaChain> {
+    // Validación de las extensiones en el host, sin USB y
+    // antes de tocar el equipo (véase validate_extension_paths).
+    validate_extension_paths(tx, da_x_path, da_xml_path);
     let Some(info) = find_device_info(device.id) else {
         send_line(tx, "The device disconnected.");
         return None;
@@ -879,6 +921,10 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         pickers::BIN_FILTERS,
         None,
     );
+    ui.label("DA extension for XFlash (da_x.bin, optional — checked on the host when the job runs; no job uses it yet):");
+    pickers::da_x_file_field(ui, &mut app.mtk_state.da_x_path);
+    ui.label("DA extension for XML (da_xml.bin, optional — checked on the host when the job runs; no job uses it yet):");
+    pickers::da_xml_file_field(ui, &mut app.mtk_state.da_xml_path);
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Upload DA + read flash info"))
@@ -898,8 +944,17 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
             return;
         }
         let preloader_path = app.mtk_state.preloader_path.trim().to_string();
+        let da_x_path = app.mtk_state.da_x_path.trim().to_string();
+        let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
         app.spawn_job("MTK upload DA", JobOutput::MtkDa, move |tx| {
-            let Some(mut chain) = run_da_chain(&tx, &device, &da_path, &preloader_path) else {
+            let Some(mut chain) = run_da_chain(
+                &tx,
+                &device,
+                &da_path,
+                &preloader_path,
+                &da_x_path,
+                &da_xml_path,
+            ) else {
                 return;
             };
             match chain.session.finish() {

@@ -214,6 +214,23 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             wpd_read_info_job(&tx);
         });
     }
+    ui.label("AT (experimental, unverified): reboot the phone from normal/MTP mode into Download mode with AT+SUDDLMOD=0,0 over the modem serial port (fsinnes/Mobile-Diagnostics-Research). The reply is shown as received; it does not confirm the reboot.");
+    if ui
+        .add_enabled(
+            !busy,
+            egui::Button::new("Reboot to Download (AT SUDDLMOD, experimental)"),
+        )
+        .clicked()
+    {
+        let port = app.selected_samsung_port();
+        app.spawn_job(
+            "AT SUDDLMOD reboot to Download",
+            JobOutput::Mtp,
+            move |tx| {
+                suddlemod_reboot_job(&tx, port);
+            },
+        );
+    }
     show_output(ui, &app.samsung_state.mtp_output, app.is_busy());
 }
 
@@ -286,6 +303,32 @@ fn wpd_read_info_job(tx: &Sender<String>) {
                 send_line(tx, &format!("{pnp_id}: could not read info: {error}"))
             }
         }
+    }
+}
+
+/// Trabajo del job SUDDLMOD (hilo de trabajo, nunca UI): abre el
+/// puerto módem elegido en la barra superior (o el único Samsung)
+/// y manda AT+SUDDLMOD=0,0. Solo muestra la respuesta tal cual:
+/// un OK no confirma el reinicio a Download (ver
+/// samsung::suddlemod). No toca la lectura de información ni el
+/// flujo FRP.
+fn suddlemod_reboot_job(tx: &Sender<String>, port: Option<String>) {
+    send_line(
+        tx,
+        "EXPERIMENTAL, UNVERIFIED: AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research). If the command works, the phone reboots into Download mode.",
+    );
+    if let Some(name) = &port {
+        send_line(tx, &format!("modem port chosen in the top bar: {name}"));
+    }
+    match crate::samsung::suddlemod::reboot_to_download_via_at(port.as_deref()) {
+        Ok((port_name, result)) => {
+            send_line(tx, &format!("modem port: {port_name}"));
+            send_block(
+                tx,
+                &crate::samsung::suddlemod::format_suddlemod_outcome(&result),
+            );
+        }
+        Err(error) => send_line(tx, &format!("Could not send the command: {error}")),
     }
 }
 

@@ -22,6 +22,7 @@
 pub mod frp;
 pub mod mtp;
 pub mod odin;
+pub mod suddlemod;
 mod transport;
 pub mod wpd;
 #[cfg(windows)]

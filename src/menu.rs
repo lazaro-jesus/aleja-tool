@@ -196,6 +196,7 @@ fn run_section_action(
         (Section::Samsung, 5) => crate::probe_samsung_frp(),
         (Section::Samsung, 6) => frp14_guide(frp14_attempts),
         (Section::Samsung, 7) => wpd_read_info(),
+        (Section::Samsung, 8) => samsung_reboot_download_suddlemod(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -616,6 +617,33 @@ fn wpd_read_info() {
                 clog!("{pnp_id}: no se pudo leer la información: {error}")
             }
         }
+    }
+}
+
+/// AT (experimental, sin verificar): manda `AT+SUDDLMOD=0,0` por
+/// el puerto módem para reiniciar un Samsung desde el modo
+/// normal/MTP al modo Download. El comando viene de la libreta
+/// fsinnes/Mobile-Diagnostics-Research y NO está verificado en
+/// hardware: la respuesta se muestra tal cual y un OK solo dice
+/// que el módem contestó, no que el equipo reiniciara. Pide
+/// confirmación antes de mandar nada: si funciona, el equipo se
+/// reinicia. No toca la lectura de información ni el flujo FRP.
+fn samsung_reboot_download_suddlemod() {
+    clog!("EXPERIMENTAL, SIN VERIFICAR: AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research).");
+    clog!("Si el comando funciona, el equipo se reinicia a Download Mode.");
+    if !crate::ask_yes_no("¿Enviar AT+SUDDLMOD=0,0 al puerto módem?") {
+        clog!("Cancelado.");
+        return;
+    }
+    match crate::samsung::suddlemod::reboot_to_download_via_at(None) {
+        Ok((port_name, result)) => {
+            clog!("modem port: {port_name}");
+            clog!(
+                "{}",
+                crate::samsung::suddlemod::format_suddlemod_outcome(&result)
+            );
+        }
+        Err(error) => clog!("No se pudo enviar el comando: {error}"),
     }
 }
 

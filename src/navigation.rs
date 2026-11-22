@@ -111,6 +111,7 @@ impl Section {
                 "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
                 "MTP (WPD): leer información del equipo",
+                "AT (experimental): reiniciar a Download con SUDDLMOD",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
             Section::Spreadtrum => &[
@@ -155,14 +156,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_29() {
+    fn console_action_count_is_30() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB/Fastboot + 8 Samsung + 1 EDL +
-        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 29.
-        assert_eq!(total, 29);
+        // 3 general + 2 ADB/Fastboot + 9 Samsung + 1 EDL +
+        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 30.
+        assert_eq!(total, 30);
     }
 
     #[test]
@@ -204,7 +205,7 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 9);
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
         assert!(items.iter().any(|item| item.contains("WPD")));
         assert!(items.iter().any(|item| item.contains("PIT")));
@@ -219,6 +220,9 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("FRP Samsung TalkBack")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("SUDDLMOD") && item.contains("experimental")));
     }
 
     #[test]

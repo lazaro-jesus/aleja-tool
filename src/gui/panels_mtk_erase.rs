@@ -5,7 +5,9 @@
 // mtk/da/backup.rs (backup_partition_to_file): el job repite
 // la cadena BROM -> DA1 -> DA2 de panels_mtk.rs
 // (run_da_chain) y luego, en este orden: copia de seguridad
-// de la partición en disco, borrado crudo por rango
+// de la partición en disco (raw; userdata solo en sparse y
+// solo si se pide la opción, si no se borra sin copia),
+// borrado crudo por rango
 // (FORMAT_CMD 0xD4 — NO es el NandErase dedicado 0x64/0x07
 // de Odin, que solo existe para userdata en Samsung
 // Download) y comprobación puntual tras el borrado (se
@@ -28,7 +30,8 @@ use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use crate::mtk::da::{
-    backup_partition_to_file, default_backup_dir, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME,
+    backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
+    erase_backup_plan, EraseBackupPlan, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME,
 };
 
 use super::panels_adb::{send_block, send_line};
@@ -60,7 +63,7 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     } else {
         ui.colored_label(
             egui::Color32::YELLOW,
-            "Dry-run is OFF: erasing deletes the partition for real. A backup is taken first; confirmation is required.",
+            "Dry-run is OFF: erasing deletes the partition for real. A backup is taken first (userdata: only the sparse image if its option is on, otherwise no backup); confirmation is required.",
         );
     }
     ui.label("DA file:");
@@ -91,6 +94,18 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
                     );
                 }
             });
+    }
+    if app
+        .mtk_state
+        .erase_partition_name
+        .trim()
+        .eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
+    {
+        ui.checkbox(
+            &mut app.mtk_state.erase_backup_userdata_sparse,
+            "Back up userdata as a sparse image first (optional: only blocks with data are stored)",
+        );
+        ui.label("Without it, userdata is erased with no backup. The sparse backup is small on disk, but the read still streams the whole partition.");
     }
     if !app.mtk_state.erase_error.is_empty() {
         ui.colored_label(egui::Color32::LIGHT_RED, app.mtk_state.erase_error.clone());
@@ -151,6 +166,7 @@ fn mtk_erase_clicked(app: &mut GuiApp, preset: Option<&str>) {
         da_path,
         preloader_path: app.mtk_state.preloader_path.trim().to_string(),
         partition_name: name,
+        backup_userdata_sparse: app.mtk_state.erase_backup_userdata_sparse,
     };
     if app.dry_run {
         launch_mtk_erase_job(app, device, request);
@@ -183,9 +199,23 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .show(ui.ctx(), |ui| {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                "This erases the partition for real. The backup is taken first.",
+                "This erases the partition for real.",
             );
             ui.label(format!("Partition: {}", request.partition_name));
+            match erase_backup_plan(&request.partition_name, request.backup_userdata_sparse) {
+                EraseBackupPlan::Raw => {
+                    ui.label("Backup: the full partition is saved first.");
+                }
+                EraseBackupPlan::Sparse => {
+                    ui.label("Backup: a sparse image of userdata is saved first (only blocks with data).");
+                }
+                EraseBackupPlan::Skip => {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Backup: none — userdata will be erased without a backup.",
+                    );
+                }
+            }
             if request
                 .partition_name
                 .eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
@@ -248,9 +278,10 @@ fn erase_range(
 
 /// Trabajo del job de borrado MTK (hilo de trabajo, nunca
 /// UI): cadena DA, copia de seguridad de la partición en
-/// disco, borrado por erase_partition_any y comprobación
-/// puntual tras el borrado. En dry-run no se copia ni se
-/// borra nada: solo se valida y se anota el plan.
+/// disco (raw; userdata en sparse si se pidió la opción y
+/// sin copia si no), borrado por erase_partition_any y
+/// comprobación puntual tras el borrado. En dry-run no se
+/// copia ni se borra nada: solo se valida y se anota el plan.
 fn mtk_erase_job(tx: &Sender<String>, device: UsbDevice, request: MtkEraseRequest, dry_run: bool) {
     let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path)
     else {
@@ -279,9 +310,25 @@ fn mtk_erase_job(tx: &Sender<String>, device: UsbDevice, request: MtkEraseReques
         tx,
         &format!("Erasing partition {name} at 0x{address:x} ({size} bytes)."),
     );
+    if dry_run {
+        match erase_backup_plan(name, request.backup_userdata_sparse) {
+            EraseBackupPlan::Raw => {
+                send_line(tx, "Backup plan: full raw backup of the partition.")
+            }
+            EraseBackupPlan::Sparse => send_line(
+                tx,
+                "Backup plan: sparse image of userdata (only blocks with data).",
+            ),
+            EraseBackupPlan::Skip => send_line(
+                tx,
+                "Backup plan: none for userdata (sparse backup not requested).",
+            ),
+        }
+    }
     if !dry_run {
         // Copia de seguridad antes de borrar (en vivo): si
-        // falla, el borrado se cancela.
+        // falla, el borrado se cancela. Userdata solo se
+        // copia en sparse y solo si se pidió la opción.
         let dir = match default_backup_dir("partition-backups") {
             Ok(dir) => dir,
             Err(error) => {
@@ -293,14 +340,34 @@ fn mtk_erase_job(tx: &Sender<String>, device: UsbDevice, request: MtkEraseReques
                 return;
             }
         };
-        match backup_partition_to_file(
-            &mut chain.session,
-            name,
-            chain.gpt.as_ref(),
-            chain.pmt.as_ref(),
-            &dir,
-        ) {
-            Ok(info) => send_line(tx, &format!("Partition backup saved: {}", info.display())),
+        let backup_result = match erase_backup_plan(name, request.backup_userdata_sparse) {
+            EraseBackupPlan::Skip => {
+                send_line(
+                    tx,
+                    "userdata backup skipped (sparse backup not requested): erasing userdata without a backup.",
+                );
+                Ok(None)
+            }
+            EraseBackupPlan::Raw => backup_partition_to_file(
+                &mut chain.session,
+                name,
+                chain.gpt.as_ref(),
+                chain.pmt.as_ref(),
+                &dir,
+            )
+            .map(Some),
+            EraseBackupPlan::Sparse => backup_partition_to_sparse_file(
+                &mut chain.session,
+                name,
+                chain.gpt.as_ref(),
+                chain.pmt.as_ref(),
+                &dir,
+            )
+            .map(Some),
+        };
+        match backup_result {
+            Ok(Some(info)) => send_line(tx, &format!("Partition backup saved: {}", info.display())),
+            Ok(None) => {}
             Err(error) => {
                 send_line(
                     tx,

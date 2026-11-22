@@ -34,11 +34,11 @@ use crate::core::usb_monitor::{
 };
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
-    backup_partition_to_file, default_backup_dir, detect_seccfg_format, read_seccfg,
-    read_seccfg_v3, save_seccfg_backup, seccfg_backup_filename, sha256_hex, timestamp_now,
-    write_seccfg, write_seccfg_v3, DaSession, FlashKind, LegacyFlashType, SecCfgFormat,
-    SeccfgBackupMeta, SeccfgLockState, FRP_PARTITION_NAME, SECCFG_PARTITION_NAME,
-    USERDATA_PARTITION_NAME,
+    backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
+    detect_seccfg_format, erase_backup_plan, read_seccfg, read_seccfg_v3, save_seccfg_backup,
+    seccfg_backup_filename, sha256_hex, timestamp_now, write_seccfg, write_seccfg_v3,
+    DaSession, EraseBackupPlan, FlashKind, LegacyFlashType, SecCfgFormat, SeccfgBackupMeta,
+    SeccfgLockState, FRP_PARTITION_NAME, SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME,
 };
 use crate::mtk::da::assets::default_da_path;
 use crate::mtk::da::parse_da_file;
@@ -1601,13 +1601,15 @@ fn mtk_list_partitions() {
 /// MTK: borrar una partición por nombre (frp o userdata) por
 /// la DA legacy. DESTRUCTIVO: copia de seguridad en disco
 /// antes de borrar (si falla, se cancela) y confirmación
-/// explícita (por defecto NO). Tras el borrado se releen los
-/// primeros 4 KiB y se verifica que están a cero
-/// (spot-check: una relectura completa de userdata, de
-/// varios GB, no es viable). En dry-run solo valida y anota
-/// el plan, sin copiar ni borrar nada. El borrado es crudo
-/// por rango (FORMAT_CMD 0xD4), NO el NandErase dedicado de
-/// Odin (que solo existe para userdata en Samsung Download).
+/// explícita (por defecto NO). Userdata solo se copia en
+/// sparse y solo si se pide (opcional); sin esa opción se
+/// borra sin copia. Tras el borrado se releen los primeros
+/// 4 KiB y se verifica que están a cero (spot-check: una
+/// relectura completa de userdata, de varios GB, no es
+/// viable). En dry-run solo valida y anota el plan, sin
+/// copiar ni borrar nada. El borrado es crudo por rango
+/// (FORMAT_CMD 0xD4), NO el NandErase dedicado de Odin (que
+/// solo existe para userdata en Samsung Download).
 fn mtk_erase_partition(name: &str, dry_run: bool) {
     let Some(mut chain) = mtk_da_chain() else {
         return;
@@ -1626,6 +1628,20 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
         let _ = chain.session.finish();
         return;
     }
+    let sparse_userdata = if name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME) {
+        crate::ask_yes_no("¿Hacer backup sparse de userdata antes de borrar? (opcional: solo se guardan los bloques con datos)")
+    } else {
+        false
+    };
+    if dry_run {
+        match erase_backup_plan(name, sparse_userdata) {
+            EraseBackupPlan::Raw => clog!("Plan de backup: copia raw completa de la partición."),
+            EraseBackupPlan::Sparse => {
+                clog!("Plan de backup: imagen sparse de userdata (solo bloques con datos).")
+            }
+            EraseBackupPlan::Skip => clog!("Plan de backup: sin copia de userdata (sparse no pedido)."),
+        }
+    }
     if !dry_run {
         let dir = match default_backup_dir("partition-backups") {
             Ok(dir) => dir,
@@ -1635,14 +1651,31 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
                 return;
             }
         };
-        match backup_partition_to_file(
-            &mut chain.session,
-            name,
-            chain.gpt.as_ref(),
-            chain.pmt.as_ref(),
-            &dir,
-        ) {
-            Ok(info) => clog!("Copia guardada: {}", info.display()),
+        let backup_result = match erase_backup_plan(name, sparse_userdata) {
+            EraseBackupPlan::Skip => {
+                clog!("Copia de userdata omitida (sparse no pedido): se borra userdata sin copia.");
+                Ok(None)
+            }
+            EraseBackupPlan::Raw => backup_partition_to_file(
+                &mut chain.session,
+                name,
+                chain.gpt.as_ref(),
+                chain.pmt.as_ref(),
+                &dir,
+            )
+            .map(Some),
+            EraseBackupPlan::Sparse => backup_partition_to_sparse_file(
+                &mut chain.session,
+                name,
+                chain.gpt.as_ref(),
+                chain.pmt.as_ref(),
+                &dir,
+            )
+            .map(Some),
+        };
+        match backup_result {
+            Ok(Some(info)) => clog!("Copia guardada: {}", info.display()),
+            Ok(None) => {}
             Err(error) => {
                 clog!("Borrado cancelado: la copia falló: {error}. No se borró nada.");
                 let _ = chain.session.finish();

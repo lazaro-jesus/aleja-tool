@@ -8,6 +8,15 @@
 // del mismo segundo llevarían el mismo nombre, así que el
 // segundo falla con AlreadyExists en vez de pisar el primero.
 //
+// Dos formatos: "raw" (volcado completo, byte por byte) y
+// "sparse" (formato sparse de Android: solo los bloques con
+// datos se guardan; los bloques todo ceros no ocupan nada en
+// el fichero). El sparse existe para userdata: una partición
+// de 64 GB casi vacía se respalda en el tamaño de sus datos
+// reales, no en 64 GB. El contenido reconstruido es idéntico
+// al original y el sidecar guarda el SHA-256 de los bytes
+// originales (no del fichero sparse).
+//
 // La marca temporal es UTC (SystemTime es UTC; no hay
 // dependencia de fecha/hora en el proyecto): el cálculo
 // civil (días -> año/mes/día) es el algoritmo de Howard
@@ -19,7 +28,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +36,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
+use super::partition_names::USERDATA_PARTITION_NAME;
 use super::seccfg::{parse_seccfg, SECCFG_READ_LEN};
 use super::seccfg_v3::{parse_seccfg_v3, SECCFG_V3_READ_LEN};
 use crate::core::bulk_channel::ChannelError;
@@ -166,24 +176,45 @@ pub fn default_backup_dir(subdir: &str) -> Result<PathBuf, BackupError> {
 pub struct PartitionBackupInfo {
     /// Ruta del .bin escrito.
     pub path: PathBuf,
-    /// SHA-256 del contenido volcado.
+    /// SHA-256 del contenido volcado (de los bytes originales
+    /// de la partición; en sparse, del contenido reconstruido,
+    /// no del fichero sparse).
     pub sha256: String,
     /// Byte offset de la partición en el área de usuario.
     pub address: u64,
-    /// Tamaño en bytes de la partición volcada.
+    /// Tamaño en bytes de la partición volcada (contenido
+    /// original, no tamaño del fichero).
     pub size: u64,
+    /// Formato del fichero: "raw" o "sparse".
+    pub format: String,
+    /// Bytes que ocupa el fichero en disco (en sparse, menos
+    /// que `size`; en raw, igual).
+    pub file_size: u64,
 }
 
 impl PartitionBackupInfo {
-    /// Resumen en texto plano (para el log).
+    /// Resumen en texto plano (para el log). En sparse se
+    /// ven los dos tamaños: el de la partición y el del
+    /// fichero en disco.
     pub fn display(&self) -> String {
-        format!(
-            "backup: {} ({} bytes at 0x{:x}, sha256 {})",
-            self.path.display(),
-            self.size,
-            self.address,
-            self.sha256
-        )
+        if self.format == "sparse" {
+            format!(
+                "backup: {} (sparse: {} bytes of partition data, {} bytes on disk, at 0x{:x}, sha256 {})",
+                self.path.display(),
+                self.size,
+                self.file_size,
+                self.address,
+                self.sha256
+            )
+        } else {
+            format!(
+                "backup: {} ({} bytes at 0x{:x}, sha256 {})",
+                self.path.display(),
+                self.size,
+                self.address,
+                self.sha256
+            )
+        }
     }
 }
 
@@ -200,6 +231,7 @@ fn write_backup_file<F>(
     address: u64,
     size: u64,
     hw_code: Option<u16>,
+    format: &str,
     write_body: F,
 ) -> Result<PartitionBackupInfo, BackupError>
 where
@@ -229,12 +261,14 @@ where
         })?;
     let sha256 = write_body(&mut file)?;
     file.flush()?;
+    let file_size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
     let sidecar_path = path.with_extension("json");
     let sidecar = json!({
         "partition": name,
-        "format": "raw",
+        "format": format,
         "address": address,
         "size": size,
+        "file_size": file_size,
         "sha256": sha256,
         "hw_code": hw_code,
         "timestamp": timestamp,
@@ -263,6 +297,8 @@ where
         sha256,
         address,
         size,
+        format: format.to_string(),
+        file_size,
     })
 }
 
@@ -278,7 +314,7 @@ pub fn write_partition_backup_bytes(
     data: &[u8],
 ) -> Result<PartitionBackupInfo, BackupError> {
     let size = data.len() as u64;
-    write_backup_file(dir, name, address, size, hw_code, |file| {
+    write_backup_file(dir, name, address, size, hw_code, "raw", |file| {
         file.write_all(data)?;
         Ok(sha256_hex(data))
     })
@@ -296,7 +332,7 @@ pub fn write_partition_backup_stream(
     reader: &mut dyn Read,
     size: u64,
 ) -> Result<PartitionBackupInfo, BackupError> {
-    write_backup_file(dir, name, address, size, hw_code, |file| {
+    write_backup_file(dir, name, address, size, hw_code, "raw", |file| {
         let mut hasher = Sha256::new();
         let mut remaining = size;
         let mut buf = vec![0u8; 1024 * 1024];
@@ -333,22 +369,14 @@ pub fn write_partition_backup_stream(
     })
 }
 
-/// Lee una partición por nombre (GPT primero, PMT si no hay
-/// GPT o el nombre no está en ella) y la vuelca a disco en
-/// `dir` como `<nombre>-<YYYYMMDD-HHMMSS>.bin` + sidecar
-/// `.json` (modelo/hw_code, dirección, tamaño, SHA-256).
-/// Particiones pequeñas se leen enteras; las grandes se
-/// vuelcan por tramos con read_partition_to_writer /
-/// read_flash_to_writer, sin cargarlas en RAM. No sobrescribe
-/// un backup existente. Devuelve la ruta y el SHA-256: el
-/// llamador lo muestra en el log antes de escribir nada.
-pub fn backup_partition_to_file(
-    session: &mut DaSession,
+/// (offset, tamaño) de una partición por nombre (GPT primero,
+/// PMT si no hay GPT o el nombre no está en ella). Una
+/// partición de tamaño 0 no se puede respaldar.
+fn resolve_partition_range(
     name: &str,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
-    dir: &Path,
-) -> Result<PartitionBackupInfo, BackupError> {
+) -> Result<(u64, u64), BackupError> {
     let (offset, size) = if let Some(table) = gpt {
         match resolve_partition(name, table) {
             Ok(found) => found,
@@ -373,7 +401,7 @@ pub fn backup_partition_to_file(
         })?
     } else {
         return Err(BackupError::InvalidPartition(
-            "backup_partition_to_file needs a GPT table, a PMT table, or both".to_string(),
+            "partition backup needs a GPT table, a PMT table, or both".to_string(),
         ));
     };
     if size == 0 {
@@ -381,6 +409,26 @@ pub fn backup_partition_to_file(
             "partition {name} has size 0: nothing to back up"
         )));
     }
+    Ok((offset, size))
+}
+
+/// Lee una partición por nombre (GPT primero, PMT si no hay
+/// GPT o el nombre no está en ella) y la vuelca a disco en
+/// `dir` como `<nombre>-<YYYYMMDD-HHMMSS>.bin` + sidecar
+/// `.json` (modelo/hw_code, dirección, tamaño, SHA-256).
+/// Particiones pequeñas se leen enteras; las grandes se
+/// vuelcan por tramos con read_partition_to_writer /
+/// read_flash_to_writer, sin cargarlas en RAM. No sobrescribe
+/// un backup existente. Devuelve la ruta y el SHA-256: el
+/// llamador lo muestra en el log antes de escribir nada.
+pub fn backup_partition_to_file(
+    session: &mut DaSession,
+    name: &str,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    dir: &Path,
+) -> Result<PartitionBackupInfo, BackupError> {
+    let (offset, size) = resolve_partition_range(name, gpt, pmt)?;
     let hw_code = session.hw_code;
     if size <= BACKUP_WHOLE_READ_LIMIT {
         let length = u32::try_from(size).map_err(|_| {
@@ -407,7 +455,7 @@ pub fn backup_partition_to_file(
     })?;
     let storage = session.storage;
     let part = session.part;
-    write_backup_file(dir, name, offset, size, hw_code, |file| {
+    write_backup_file(dir, name, offset, size, hw_code, "raw", |file| {
         let mut hasher = Sha256::new();
         let mut remaining = size;
         let mut chunk_offset: u64 = 0;
@@ -466,6 +514,398 @@ impl<W: Write> Write for HashingWriter<'_, W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Backup sparse (formato sparse de Android).
+// ---------------------------------------------------------------------
+
+/// Tamaño de bloque del formato sparse de Android (el mismo
+/// que usan las imágenes del firmware: `simg2img` lo
+/// entiende y fastboot lo flashea directo).
+pub const SPARSE_BLOCK_SIZE: usize = 4096;
+const SPARSE_MAGIC: u32 = 0xED26FF3A;
+const SPARSE_MAJOR_VERSION: u16 = 1;
+const SPARSE_MINOR_VERSION: u16 = 0;
+const SPARSE_FILE_HEADER_SIZE: u16 = 28;
+const SPARSE_CHUNK_HEADER_SIZE: u16 = 12;
+const SPARSE_CHUNK_RAW: u16 = 0xCAC1;
+const SPARSE_CHUNK_DONT_CARE: u16 = 0xCAC3;
+/// Máximo de datos en un trozo RAW (1 MiB): una racha larga
+/// de bloques con datos se parte en varios trozos en vez de
+/// acumularla entera en RAM.
+const SPARSE_MAX_RAW_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Codificador sparse por streaming: recibe los bytes
+/// originales en trozos de cualquier tamaño, hashea el
+/// original al vuelo y escribe la imagen sparse en `inner`.
+/// La cabecera se escribe con ceros al crear y se parchea al
+/// final (el total de bloques y de trozos solo se conoce
+/// cuando termina la lectura), así que `inner` tiene que
+/// permitir Seek.
+struct SparseEncoder<W: Write + Seek> {
+    inner: W,
+    hasher: Sha256,
+    expected_size: u64,
+    bytes_seen: u64,
+    written: u64,
+    total_blocks: u32,
+    total_chunks: u32,
+    staging: [u8; SPARSE_BLOCK_SIZE],
+    staging_len: usize,
+    run_is_zero: bool,
+    run_blocks: u32,
+    run_raw: Vec<u8>,
+}
+
+impl<W: Write + Seek> SparseEncoder<W> {
+    fn new(mut inner: W, expected_size: u64) -> Result<Self, BackupError> {
+        inner.write_all(&[0u8; SPARSE_FILE_HEADER_SIZE as usize])?;
+        Ok(Self {
+            inner,
+            hasher: Sha256::new(),
+            expected_size,
+            bytes_seen: 0,
+            written: SPARSE_FILE_HEADER_SIZE as u64,
+            total_blocks: 0,
+            total_chunks: 0,
+            staging: [0u8; SPARSE_BLOCK_SIZE],
+            staging_len: 0,
+            run_is_zero: true,
+            run_blocks: 0,
+            run_raw: Vec::new(),
+        })
+    }
+
+    /// Empuja bytes originales: se hashean tal cual llegan y
+    /// se van clasificando por bloques de 4 KiB (todo ceros
+    /// -> DONT_CARE; con datos -> RAW). Acepta trozos de
+    /// cualquier tamaño (el DA escribe como le llega).
+    fn push_bytes(&mut self, mut buf: &[u8]) -> Result<(), BackupError> {
+        self.hasher.update(buf);
+        self.bytes_seen += buf.len() as u64;
+        while !buf.is_empty() {
+            let take = (SPARSE_BLOCK_SIZE - self.staging_len).min(buf.len());
+            self.staging[self.staging_len..self.staging_len + take]
+                .copy_from_slice(&buf[..take]);
+            self.staging_len += take;
+            buf = &buf[take..];
+            if self.staging_len == SPARSE_BLOCK_SIZE {
+                let block = self.staging;
+                self.push_block(&block)?;
+                self.staging_len = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_block(&mut self, block: &[u8; SPARSE_BLOCK_SIZE]) -> Result<(), BackupError> {
+        self.total_blocks = self.total_blocks.checked_add(1).ok_or_else(|| {
+            BackupError::InvalidBackup("sparse image exceeds the 32-bit block count".to_string())
+        })?;
+        if block.iter().all(|byte| *byte == 0) {
+            if !self.run_is_zero && self.run_blocks > 0 {
+                self.flush_raw_run()?;
+            }
+            self.run_is_zero = true;
+            self.run_blocks += 1;
+        } else {
+            if self.run_is_zero && self.run_blocks > 0 {
+                self.flush_dont_care_run()?;
+            }
+            self.run_is_zero = false;
+            self.run_raw.extend_from_slice(block);
+            self.run_blocks += 1;
+            if self.run_raw.len() >= SPARSE_MAX_RAW_CHUNK_BYTES {
+                self.flush_raw_run()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_chunk_header(
+        &mut self,
+        chunk_type: u16,
+        chunk_blocks: u32,
+        total_size: u32,
+    ) -> Result<(), BackupError> {
+        let mut header = [0u8; SPARSE_CHUNK_HEADER_SIZE as usize];
+        header[0..2].copy_from_slice(&chunk_type.to_le_bytes());
+        header[2..4].copy_from_slice(&0u16.to_le_bytes());
+        header[4..8].copy_from_slice(&chunk_blocks.to_le_bytes());
+        header[8..12].copy_from_slice(&total_size.to_le_bytes());
+        self.inner.write_all(&header)?;
+        Ok(())
+    }
+
+    fn flush_raw_run(&mut self) -> Result<(), BackupError> {
+        if self.run_blocks == 0 || self.run_is_zero {
+            return Ok(());
+        }
+        let data_len = u32::try_from(self.run_raw.len())
+            .map_err(|_| BackupError::InvalidBackup("sparse RAW chunk too large".to_string()))?;
+        let total = (SPARSE_CHUNK_HEADER_SIZE as u32)
+            .checked_add(data_len)
+            .ok_or_else(|| BackupError::InvalidBackup("sparse RAW chunk too large".to_string()))?;
+        self.write_chunk_header(SPARSE_CHUNK_RAW, self.run_blocks, total)?;
+        self.inner.write_all(&self.run_raw)?;
+        self.written += total as u64;
+        self.total_chunks = self.total_chunks.checked_add(1).ok_or_else(|| {
+            BackupError::InvalidBackup("sparse image exceeds the 32-bit chunk count".to_string())
+        })?;
+        self.run_raw.clear();
+        self.run_blocks = 0;
+        Ok(())
+    }
+
+    fn flush_dont_care_run(&mut self) -> Result<(), BackupError> {
+        if self.run_blocks == 0 || !self.run_is_zero {
+            return Ok(());
+        }
+        self.write_chunk_header(
+            SPARSE_CHUNK_DONT_CARE,
+            self.run_blocks,
+            SPARSE_CHUNK_HEADER_SIZE as u32,
+        )?;
+        self.written += SPARSE_CHUNK_HEADER_SIZE as u64;
+        self.total_chunks = self.total_chunks.checked_add(1).ok_or_else(|| {
+            BackupError::InvalidBackup("sparse image exceeds the 32-bit chunk count".to_string())
+        })?;
+        self.run_blocks = 0;
+        Ok(())
+    }
+
+    /// Cierra la imagen: vacía el último bloque parcial
+    /// (relleno con ceros: el sidecar guarda el tamaño
+    /// original, así que la reconstrucción sabe cuántos bytes
+    /// son reales), vuelca la racha abierta, comprueba que
+    /// llegaron exactamente `expected_size` bytes y parchea la
+    /// cabecera con los totales. Devuelve el SHA-256 de los
+    /// bytes originales y los bytes escritos en disco.
+    fn finish(mut self) -> Result<(String, u64), BackupError> {
+        if self.staging_len > 0 {
+            for byte in &mut self.staging[self.staging_len..] {
+                *byte = 0;
+            }
+            let block = self.staging;
+            self.push_block(&block)?;
+            self.staging_len = 0;
+        }
+        if self.run_blocks > 0 {
+            if self.run_is_zero {
+                self.flush_dont_care_run()?;
+            } else {
+                self.flush_raw_run()?;
+            }
+        }
+        if self.bytes_seen != self.expected_size {
+            return Err(BackupError::InvalidBackup(format!(
+                "sparse backup stream ended early: got {} of {} bytes",
+                self.bytes_seen, self.expected_size
+            )));
+        }
+        let mut header = [0u8; SPARSE_FILE_HEADER_SIZE as usize];
+        header[0..4].copy_from_slice(&SPARSE_MAGIC.to_le_bytes());
+        header[4..6].copy_from_slice(&SPARSE_MAJOR_VERSION.to_le_bytes());
+        header[6..8].copy_from_slice(&SPARSE_MINOR_VERSION.to_le_bytes());
+        header[8..10].copy_from_slice(&SPARSE_FILE_HEADER_SIZE.to_le_bytes());
+        header[10..12].copy_from_slice(&SPARSE_CHUNK_HEADER_SIZE.to_le_bytes());
+        header[12..16].copy_from_slice(&(SPARSE_BLOCK_SIZE as u32).to_le_bytes());
+        header[16..20].copy_from_slice(&self.total_blocks.to_le_bytes());
+        header[20..24].copy_from_slice(&self.total_chunks.to_le_bytes());
+        header[24..28].copy_from_slice(&0u32.to_le_bytes());
+        self.inner.seek(io::SeekFrom::Start(0))?;
+        self.inner.write_all(&header)?;
+        self.inner.flush()?;
+        let sha256 = self
+            .hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok((sha256, self.written))
+    }
+}
+
+impl<W: Write + Seek> Write for SparseEncoder<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.push_bytes(buf).map_err(|error| match error {
+            BackupError::Io(inner) => inner,
+            other => io::Error::other(other.to_string()),
+        })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Escribe un backup sparse de partición a partir de unos
+/// bytes ya leídos (particiones pequeñas). El sidecar lleva
+/// format "sparse", el tamaño original y el SHA-256 de los
+/// bytes originales.
+pub fn write_partition_backup_sparse_bytes(
+    dir: &Path,
+    name: &str,
+    address: u64,
+    hw_code: Option<u16>,
+    data: &[u8],
+) -> Result<PartitionBackupInfo, BackupError> {
+    let size = data.len() as u64;
+    write_backup_file(dir, name, address, size, hw_code, "sparse", |file| {
+        let mut encoder = SparseEncoder::new(&mut *file, size)?;
+        encoder.write_all(data)?;
+        let (sha256, _written) = encoder.finish()?;
+        Ok(sha256)
+    })
+}
+
+/// Escribe un backup sparse volcando `size` bytes desde
+/// `reader` (particiones grandes, sin cargarlas en RAM). Si
+/// el lector da menos bytes de los pedidos (o más), error.
+pub fn write_partition_backup_sparse_stream(
+    dir: &Path,
+    name: &str,
+    address: u64,
+    hw_code: Option<u16>,
+    reader: &mut dyn Read,
+    size: u64,
+) -> Result<PartitionBackupInfo, BackupError> {
+    write_backup_file(dir, name, address, size, hw_code, "sparse", |file| {
+        let mut encoder = SparseEncoder::new(&mut *file, size)?;
+        let mut remaining = size;
+        let mut buf = vec![0u8; 1024 * 1024];
+        while remaining > 0 {
+            let want = (remaining.min(buf.len() as u64)) as usize;
+            let read = reader.read(&mut buf[..want]).map_err(|error| {
+                BackupError::Io(io::Error::new(
+                    error.kind(),
+                    format!("sparse backup stream read failed: {error}"),
+                ))
+            })?;
+            if read == 0 {
+                return Err(BackupError::InvalidBackup(format!(
+                    "sparse backup stream ended early: {remaining} of {size} bytes missing"
+                )));
+            }
+            encoder.write_all(&buf[..read])?;
+            remaining -= read as u64;
+        }
+        let mut extra = [0u8; 1];
+        if reader.read(&mut extra)? != 0 {
+            return Err(BackupError::InvalidBackup(format!(
+                "sparse backup stream has more than {size} bytes"
+            )));
+        }
+        let (sha256, _written) = encoder.finish()?;
+        Ok(sha256)
+    })
+}
+
+/// Lee una partición por nombre y la vuelca a disco como
+/// imagen sparse (`<nombre>-<YYYYMMDD-HHMMSS>.bin` + sidecar
+/// `.json` con format "sparse", tamaño original y SHA-256 de
+/// los bytes originales). Particiones pequeñas se leen
+/// enteras; las grandes se vuelcan por tramos con
+/// read_flash_to_writer, sin cargarlas en RAM. El fichero en
+/// disco solo guarda los bloques con datos: una userdata de
+/// 64 GB casi vacía ocupa lo que tengan sus datos, no 64 GB.
+/// La lectura sí recorre la partición entera (hay que leer
+/// para saber qué bloques están vacíos): el sparse ahorra
+/// disco, no tiempo de lectura.
+pub fn backup_partition_to_sparse_file(
+    session: &mut DaSession,
+    name: &str,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    dir: &Path,
+) -> Result<PartitionBackupInfo, BackupError> {
+    let (offset, size) = resolve_partition_range(name, gpt, pmt)?;
+    let hw_code = session.hw_code;
+    if size <= BACKUP_WHOLE_READ_LIMIT {
+        let length = u32::try_from(size).map_err(|_| {
+            BackupError::InvalidPartition(format!(
+                "partition {name} size 0x{size:x} does not fit in a 32-bit legacy read length"
+            ))
+        })?;
+        let data = session.read_partition_any(name, gpt, pmt, length)?;
+        if data.len() as u64 != size {
+            return Err(BackupError::InvalidBackup(format!(
+                "short read backing up {name}: got {} of {size} bytes",
+                data.len()
+            )));
+        }
+        return write_partition_backup_sparse_bytes(dir, name, offset, hw_code, &data);
+    }
+    let address = u32::try_from(offset).map_err(|_| {
+        BackupError::InvalidPartition(format!(
+            "partition {name} offset 0x{offset:x} does not fit in a 32-bit legacy address"
+        ))
+    })?;
+    let storage = session.storage;
+    let part = session.part;
+    write_backup_file(dir, name, offset, size, hw_code, "sparse", |file| {
+        let mut encoder = SparseEncoder::new(&mut *file, size)?;
+        let mut remaining = size;
+        let mut chunk_offset: u64 = 0;
+        while remaining > 0 {
+            let chunk = remaining.min(BACKUP_STREAM_CHUNK);
+            let chunk_address = (address as u64)
+                .checked_add(chunk_offset)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    BackupError::InvalidPartition(format!(
+                        "partition {name} chunk at 0x{chunk_offset:x} does not fit in a 32-bit legacy address"
+                    ))
+                })?;
+            let chunk_len = u32::try_from(chunk).map_err(|_| {
+                BackupError::InvalidPartition(format!(
+                    "partition {name} chunk size 0x{chunk:x} does not fit in a 32-bit legacy read length"
+                ))
+            })?;
+            let written =
+                session.read_flash_to_writer(chunk_address, chunk_len, storage, part, &mut encoder)?;
+            if written != chunk {
+                return Err(BackupError::InvalidBackup(format!(
+                    "short read backing up {name}: got {written} of {chunk} bytes in chunk at 0x{chunk_offset:x}"
+                )));
+            }
+            chunk_offset += chunk;
+            remaining -= chunk;
+        }
+        let (sha256, _written) = encoder.finish()?;
+        Ok(sha256)
+    })
+}
+
+/// Qué copia se hace antes de borrar una partición (regla de
+/// backup): todo se respalda en raw salvo userdata, que solo
+/// se respalda en sparse y solo si se pide (opcional); sin esa
+/// opción, userdata se borra sin copia.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EraseBackupPlan {
+    /// Copia raw completa (todas las particiones menos userdata).
+    Raw,
+    /// Copia sparse (solo userdata, cuando se pide).
+    Sparse,
+    /// Sin copia (solo userdata sin la opción sparse).
+    Skip,
+}
+
+/// Plan de backup antes de borrar `partition_name`:
+/// userdata en sparse si `sparse_userdata` está pedido, sin
+/// copia si no; cualquier otra partición, en raw.
+pub fn erase_backup_plan(partition_name: &str, sparse_userdata: bool) -> EraseBackupPlan {
+    if partition_name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME) {
+        if sparse_userdata {
+            EraseBackupPlan::Sparse
+        } else {
+            EraseBackupPlan::Skip
+        }
+    } else {
+        EraseBackupPlan::Raw
     }
 }
 
@@ -1017,5 +1457,171 @@ mod tests {
             "sidecar SHA-256 mismatch must be refused"
         );
         remove_test_dir(&dir);
+    }
+
+    /// Codifica `data` en sparse (en memoria) y devuelve el
+    /// fichero: alimenta el codificador en trozos de 1000
+    /// bytes (desalineados con el bloque de 4 KiB) para
+    /// ejercitar el staging de bloques parciales.
+    fn sparse_encode(data: &[u8]) -> (Vec<u8>, String) {
+        let mut cursor = Cursor::new(Vec::new());
+        let mut encoder =
+            SparseEncoder::new(&mut cursor, data.len() as u64).expect("encoder must be created");
+        for chunk in data.chunks(1000) {
+            encoder.write_all(chunk).expect("encoder must accept bytes");
+        }
+        let (sha256, _written) = encoder.finish().expect("encoder must finish");
+        (cursor.into_inner(), sha256)
+    }
+
+    /// Decodificador sparse mínimo (solo para tests): parsea
+    /// cabecera y trozos y reconstruye los bytes originales
+    /// (DONT_CARE -> ceros). Panic si el formato es inválido.
+    fn sparse_decode(bytes: &[u8]) -> Vec<u8> {
+        assert!(
+            bytes.len() >= SPARSE_FILE_HEADER_SIZE as usize,
+            "sparse file too short"
+        );
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(magic, SPARSE_MAGIC, "sparse magic must match");
+        let blk_sz = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(blk_sz, SPARSE_BLOCK_SIZE, "sparse block size must be 4 KiB");
+        let total_blks = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let total_chunks = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let mut out = Vec::new();
+        let mut pos = SPARSE_FILE_HEADER_SIZE as usize;
+        for _ in 0..total_chunks {
+            let chunk_type = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap());
+            let chunk_blocks =
+                u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let total_size =
+                u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
+            pos += SPARSE_CHUNK_HEADER_SIZE as usize;
+            match chunk_type {
+                SPARSE_CHUNK_RAW => {
+                    let data_len = chunk_blocks * blk_sz;
+                    assert_eq!(total_size, SPARSE_CHUNK_HEADER_SIZE as usize + data_len);
+                    out.extend_from_slice(&bytes[pos..pos + data_len]);
+                    pos += data_len;
+                }
+                SPARSE_CHUNK_DONT_CARE => {
+                    assert_eq!(total_size, SPARSE_CHUNK_HEADER_SIZE as usize);
+                    out.extend(std::iter::repeat(0u8).take(chunk_blocks * blk_sz));
+                }
+                other => panic!("unexpected sparse chunk type {other:#x}"),
+            }
+        }
+        assert_eq!(
+            out.len(),
+            total_blks * blk_sz,
+            "decoded size must match total blocks"
+        );
+        out
+    }
+
+    #[test]
+    fn sparse_all_zero_is_tiny() {
+        let data = vec![0u8; 3 * SPARSE_BLOCK_SIZE];
+        let (encoded, sha256) = sparse_encode(&data);
+        // Cabecera (28) + un solo trozo DONT_CARE (12).
+        assert_eq!(encoded.len(), 40, "all-zero input must encode to 40 bytes");
+        assert_eq!(sha256, sha256_hex(&data));
+        let total_chunks = u32::from_le_bytes(encoded[20..24].try_into().unwrap());
+        assert_eq!(total_chunks, 1);
+        assert_eq!(sparse_decode(&encoded), data, "roundtrip must be lossless");
+    }
+
+    #[test]
+    fn sparse_mixed_layout_roundtrip() {
+        let mut data = vec![0u8; 4 * SPARSE_BLOCK_SIZE];
+        data[SPARSE_BLOCK_SIZE..2 * SPARSE_BLOCK_SIZE].fill(0xAB);
+        data[2 * SPARSE_BLOCK_SIZE..3 * SPARSE_BLOCK_SIZE].fill(0xCD);
+        let (encoded, sha256) = sparse_encode(&data);
+        assert_eq!(sha256, sha256_hex(&data));
+        let total_chunks = u32::from_le_bytes(encoded[20..24].try_into().unwrap());
+        assert_eq!(total_chunks, 3, "zero, RAW(2), zero must be 3 chunks");
+        let total_blks = u32::from_le_bytes(encoded[16..20].try_into().unwrap());
+        assert_eq!(total_blks, 4);
+        assert_eq!(sparse_decode(&encoded), data, "roundtrip must be lossless");
+    }
+
+    #[test]
+    fn sparse_partial_final_block_is_zero_padded() {
+        let mut data = vec![0u8; 5000];
+        data[4096..5000].fill(0x5A);
+        let (encoded, _sha256) = sparse_encode(&data);
+        let total_blks = u32::from_le_bytes(encoded[16..20].try_into().unwrap());
+        assert_eq!(total_blks, 2, "5000 bytes need 2 sparse blocks");
+        let decoded = sparse_decode(&encoded);
+        assert_eq!(decoded.len(), 2 * SPARSE_BLOCK_SIZE);
+        assert_eq!(&decoded[..5000], &data[..]);
+        assert!(
+            decoded[5000..].iter().all(|byte| *byte == 0),
+            "padding must be zero"
+        );
+    }
+
+    #[test]
+    fn sparse_short_stream_errors() {
+        let dir = test_dir("sparse-short");
+        let data = vec![0xAAu8; 2 * SPARSE_BLOCK_SIZE];
+        let mut short = Cursor::new(data[..100].to_vec());
+        let error = write_partition_backup_sparse_stream(
+            &dir,
+            "userdata",
+            0x1000000,
+            None,
+            &mut short,
+            data.len() as u64,
+        )
+        .expect_err("short sparse stream must error");
+        assert!(
+            matches!(error, BackupError::InvalidBackup(_)),
+            "short sparse stream must be InvalidBackup: {error}"
+        );
+        remove_test_dir(&dir);
+    }
+
+    #[test]
+    fn sparse_bytes_sidecar_says_sparse() {
+        let dir = test_dir("sparse-bytes");
+        let mut data = vec![0u8; 5 * SPARSE_BLOCK_SIZE];
+        data[SPARSE_BLOCK_SIZE..2 * SPARSE_BLOCK_SIZE].fill(0x11);
+        let info =
+            write_partition_backup_sparse_bytes(&dir, "userdata", 0x1000000, None, &data)
+                .expect("sparse backup must be written");
+        assert_eq!(info.format, "sparse");
+        assert_eq!(info.size, data.len() as u64);
+        assert_eq!(info.sha256, sha256_hex(&data));
+        assert!(
+            info.file_size < data.len() as u64,
+            "sparse file must be smaller than the partition"
+        );
+        let back = fs::read(&info.path).expect("sparse backup must be readable");
+        assert_eq!(back.len() as u64, info.file_size);
+        assert_eq!(
+            sparse_decode(&back),
+            data,
+            "stored sparse file must decode to the original"
+        );
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(info.path.with_extension("json")).expect("sidecar must exist"),
+        )
+        .expect("sidecar must be valid JSON");
+        assert_eq!(sidecar["format"], "sparse");
+        assert_eq!(sidecar["size"], data.len() as u64);
+        assert_eq!(sidecar["file_size"], info.file_size);
+        assert_eq!(sidecar["sha256"], sha256_hex(&data));
+        remove_test_dir(&dir);
+    }
+
+    #[test]
+    fn erase_backup_plan_userdata_is_optional() {
+        assert_eq!(erase_backup_plan("userdata", false), EraseBackupPlan::Skip);
+        assert_eq!(erase_backup_plan("userdata", true), EraseBackupPlan::Sparse);
+        assert_eq!(erase_backup_plan("USERDATA", true), EraseBackupPlan::Sparse);
+        assert_eq!(erase_backup_plan("frp", false), EraseBackupPlan::Raw);
+        assert_eq!(erase_backup_plan("frp", true), EraseBackupPlan::Raw);
+        assert_eq!(erase_backup_plan("persistent", false), EraseBackupPlan::Raw);
     }
 }

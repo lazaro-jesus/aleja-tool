@@ -110,6 +110,12 @@ pub struct MtkState {
     /// MTK (por defecto "frp"; la lista GPT del panel de DA lo
     /// rellena con los nombres del equipo).
     pub erase_partition_name: String,
+    /// Backup sparse de userdata en el panel de borrado MTK
+    /// (opcional, por defecto false): si está marcado y la
+    /// partición a borrar es userdata, se guarda primero una
+    /// copia sparse (solo bloques con datos); sin marcar,
+    /// userdata se borra sin copia.
+    pub erase_backup_userdata_sparse: bool,
     /// Salida propia del último job de borrado MTK.
     pub erase_output: Vec<String>,
     /// Error de validación del formulario de borrado MTK.
@@ -155,6 +161,7 @@ impl Default for MtkState {
             seccfg_restore_pending: None,
             confirm_seccfg_restore: false,
             erase_partition_name: "frp".to_string(),
+            erase_backup_userdata_sparse: false,
             erase_output: Vec::new(),
             erase_error: String::new(),
             confirm_mtk_erase: false,
@@ -234,6 +241,9 @@ pub struct MtkEraseRequest {
     pub preloader_path: String,
     /// Nombre de la partición a borrar ("frp", "userdata", ...).
     pub partition_name: String,
+    /// Backup sparse de userdata antes de borrar (solo
+    /// aplica si la partición es userdata; opcional).
+    pub backup_userdata_sparse: bool,
 }
 
 /// Centinela del job al log: nombres de la GPT leída.

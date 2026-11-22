@@ -192,10 +192,12 @@ pub mod xflash;
 pub mod xml;
 
 pub use self::backup::{
-    backup_partition_to_file, default_backup_dir, load_seccfg_backup, save_seccfg_backup,
-    seccfg_backup_filename, sha256_hex, timestamp_now, verify_seccfg_backup_bytes,
-    write_partition_backup_bytes, write_partition_backup_stream, BackupError,
-    LoadedSeccfgBackup, PartitionBackupInfo, SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
+    backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
+    erase_backup_plan, load_seccfg_backup, save_seccfg_backup, seccfg_backup_filename,
+    sha256_hex, timestamp_now, verify_seccfg_backup_bytes, write_partition_backup_bytes,
+    write_partition_backup_sparse_bytes, write_partition_backup_sparse_stream,
+    write_partition_backup_stream, BackupError, EraseBackupPlan, LoadedSeccfgBackup,
+    PartitionBackupInfo, SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
 };
 pub use self::emi::{
     dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, EmiBlob,

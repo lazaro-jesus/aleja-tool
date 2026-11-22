@@ -19,3 +19,7 @@ assets/platform-tools/
 # Assets MTK descargados por build.rs desde el repo público
 # mtk-assets (DA y payloads Penumbra): no se suben al repo.
 assets/mtk-da/
+
+# Zip de distribución (package.ps1 / package.bat lo crean junto
+# al script): es un artefacto del build, no se sube al repo.
+ALEJA-Tool.zip

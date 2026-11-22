@@ -22,13 +22,13 @@
       "model_code": "SM-A125F",
       "variant": "A125FXXU1BUF9",
       "chipset": "MTK6765",
-      "android_version": "",
-      "build": "",
-      "security_patch": "",
+      "android_version": "11",
+      "build": "A125FXXU1BUF9",
+      "security_patch": "2021-05-01",
       "method": "samsung_frp_enable_adb_mtp_test_mode",
       "outcome": "passed",
       "tested_at": "2026-11-20 UTC",
-      "notes": "FRP removed after manual factory reset; ADB enabled via test mode",
+      "notes": "FRP removed after manual factory reset; ADB enabled via test mode; CSC LUX (A125FOXM1BUFA)",
       "session_log": ""
     }
   ]

@@ -10,7 +10,8 @@
 #   mtk-da\...         (11 archivos: da\ + payloads\)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
 # El zip se crea con 7z si está instalado (se busca en PATH y en
-# C:\Program Files\7-Zip\7z.exe); si no hay 7z, con Compress-Archive.
+# C:\Program Files\7-Zip\7z.exe y C:\Program Files (x86)\7-Zip\7z.exe);
+# si no hay 7z, con Compress-Archive.
 #
 # El .exe busca esas carpetas junto a él; sin ellas no arrancan
 # los flujos que las necesitan (el error dice qué fichero y
@@ -65,6 +66,7 @@ if ($ptFiles.Count -ne 4) {
 # solo lo que creó esta ejecución (nunca borra un directorio
 # de otro empaquetado en curso ni datos previos).
 $stage = Join-Path $env:TEMP ("ALEJA-Tool-package-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+Write-Host "Directorio temporal: $stage"
 New-Item -ItemType Directory -Force $stage | Out-Null
 # Copiar el .exe y los assets al staging (con error si falla
 # alguna copia: un zip sin ficheros no sirve).
@@ -86,6 +88,10 @@ if ($sevenZipCmd) { $sevenZipPath = $sevenZipCmd.Source }
 if (-not $sevenZipPath) {
     $sevenZipDefault = "C:\Program Files\7-Zip\7z.exe"
     if (Test-Path $sevenZipDefault) { $sevenZipPath = $sevenZipDefault }
+}
+if (-not $sevenZipPath) {
+    $sevenZipDefault86 = "C:\Program Files (x86)\7-Zip\7z.exe"
+    if (Test-Path $sevenZipDefault86) { $sevenZipPath = $sevenZipDefault86 }
 }
 if ($sevenZipPath) {
     Write-Host "Empaquetando con 7z ..."

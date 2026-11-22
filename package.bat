@@ -73,11 +73,12 @@ rem cada empaquetado usa su propio directorio y al final limpia
 rem solo lo que creó esta ejecución (nunca borra un directorio
 rem de otro empaquetado en curso ni datos previos).
 set "STAGE=%TEMP%\ALEJA-Tool-package-%RANDOM%%RANDOM%"
-mkdir "%STAGE%" || exit /b 1
-copy /Y "%EXE%" "%STAGE%\aleja-tool.exe" >nul || exit /b 1
-copy /Y "%LIBUSB%" "%STAGE%\libusb-1.0.dll" >nul || exit /b 1
-xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul || exit /b 1
-xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul || exit /b 1
+echo Directorio temporal: %STAGE%
+mkdir "%STAGE%" || (echo No se pudo crear el directorio temporal: %STAGE% & exit /b 1)
+copy /Y "%EXE%" "%STAGE%\aleja-tool.exe" >nul || (echo No se pudo copiar el ejecutable a %STAGE% & exit /b 1)
+copy /Y "%LIBUSB%" "%STAGE%\libusb-1.0.dll" >nul || (echo No se pudo copiar libusb-1.0.dll a %STAGE% & exit /b 1)
+xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul || (echo No se pudo copiar mtk-da a %STAGE% & exit /b 1)
+xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul || (echo No se pudo copiar platform-tools a %STAGE% & exit /b 1)
 if exist "%STAGE%\mtk-da\.ok" del "%STAGE%\mtk-da\.ok"
 if exist "%STAGE%\platform-tools\.ok" del "%STAGE%\platform-tools\.ok"
 
@@ -89,6 +90,7 @@ rem Si no hay 7z, Compress-Archive como antes.
 set "SEVENZIP="
 for /f "delims=" %%Z in ('where 7z 2^>nul') do set "SEVENZIP=%%Z"
 if not defined SEVENZIP if exist "C:\Program Files\7-Zip\7z.exe" set "SEVENZIP=C:\Program Files\7-Zip\7z.exe"
+if not defined SEVENZIP if exist "C:\Program Files (x86)\7-Zip\7z.exe" set "SEVENZIP=C:\Program Files (x86)\7-Zip\7z.exe"
 if defined SEVENZIP (
   echo Empaquetando con 7z ...
   "%SEVENZIP%" a -tzip "%OUTZIP%" "%STAGE%\*" >nul

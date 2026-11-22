@@ -1,3 +1,4 @@
+﻿# Windows PowerShell 5.1 needs a UTF-8 BOM to parse this file's Spanish text.
 # package.ps1 — compila y empaqueta ALEJA Tool en un zip para distribuir.
 #
 # Uso (en Windows, desde la raíz del repo):

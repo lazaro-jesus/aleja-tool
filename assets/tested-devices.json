@@ -15,6 +15,21 @@
       "tested_at": "2026-11-19 UTC",
       "notes": "ADB became available",
       "session_log": ""
+    },
+    {
+      "manufacturer": "Samsung",
+      "model": "Galaxy A12",
+      "model_code": "SM-A125F",
+      "variant": "A125FXXU1BUF9",
+      "chipset": "MTK6765",
+      "android_version": "",
+      "build": "",
+      "security_patch": "",
+      "method": "samsung_frp_enable_adb_mtp_test_mode",
+      "outcome": "passed",
+      "tested_at": "2026-11-20 UTC",
+      "notes": "FRP removed after manual factory reset; ADB enabled via test mode",
+      "session_log": ""
     }
   ]
 }

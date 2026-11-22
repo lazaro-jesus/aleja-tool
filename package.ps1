@@ -25,6 +25,17 @@ param(
 $ErrorActionPreference = "Stop"
 
 # Compila primero: el zip sale del build recién hecho.
+# El build cruzado a GNU necesita el target instalado; si falta, se instala solo.
+if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+    throw "rustup no está en el PATH: no se puede compilar ni instalar el target"
+}
+if (-not (rustup target list --installed | Select-String -Quiet "x86_64-pc-windows-gnu")) {
+    Write-Host "Instalando el target x86_64-pc-windows-gnu con rustup target add ..."
+    rustup target add x86_64-pc-windows-gnu
+    if ($LASTEXITCODE -ne 0) {
+        throw "No se pudo instalar el target x86_64-pc-windows-gnu"
+    }
+}
 Write-Host "Compilando: cargo build --release --target x86_64-pc-windows-gnu ..."
 cargo build --release --target x86_64-pc-windows-gnu
 if ($LASTEXITCODE -ne 0) {

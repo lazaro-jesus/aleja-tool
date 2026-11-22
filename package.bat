@@ -20,10 +20,20 @@ rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
 setlocal EnableDelayedExpansion
 
 rem Compila primero: el zip sale del build recien hecho.
+rem El build cruzado a GNU necesita el target instalado; si falta, se instala solo.
+rustup target list --installed 2>nul | findstr /C:"x86_64-pc-windows-gnu" >nul
+if errorlevel 1 (
+  echo Instalando el target x86_64-pc-windows-gnu con rustup target add ...
+  rustup target add x86_64-pc-windows-gnu
+  if errorlevel 1 (
+    echo No se pudo instalar el target x86_64-pc-windows-gnu
+    exit /b 1
+  )
+)
 echo Compilando: cargo build --release --target x86_64-pc-windows-gnu ...
 cargo build --release --target x86_64-pc-windows-gnu
 if errorlevel 1 (
-  echo La compilacion fallo (cargo build termino con error)
+  echo La compilacion fallo
   exit /b 1
 )
 

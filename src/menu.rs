@@ -17,6 +17,8 @@
 // de operación solo vuelven al menú (o salen limpio si no hay
 // terminal interactiva).
 
+use std::path::PathBuf;
+
 use dialoguer::{Input, Select};
 
 use crate::adb::cli::{self, AdbRebootMode};
@@ -49,9 +51,10 @@ use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::{
-    is_userdata_partition, parse_partition_selection, zeroable_partitions, MtpSession,
-    OdinSession, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, MTP_PARENT_ROOT,
-    ZERO_OVERWRITE_NOT_AN_ERASE,
+    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
+    FirmwareSlot, PlannedEntry, is_userdata_partition, parse_partition_selection,
+    zeroable_partitions, MtpSession, OdinSession, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    MTP_PARENT_ROOT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
@@ -197,6 +200,7 @@ fn run_section_action(
         (Section::Samsung, 6) => frp14_guide(frp14_attempts),
         (Section::Samsung, 7) => wpd_read_info(),
         (Section::Samsung, 8) => samsung_reboot_download_suddlemod(),
+        (Section::Samsung, 9) => odin_flash_firmware(dry_run),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -812,6 +816,210 @@ fn odin_flash_lz4(dry_run: bool) {
             }
         }
         Err(error) => clog!("Flasheo falló: {error}"),
+    }
+    let _ = session.end_session();
+}
+
+/// 7d. Download/Odin: flashea firmware Samsung en .tar/.tar.md5
+/// (los 5 archivos: BL, AP, CP, CSC y USERDATA opcional) por Odin,
+/// en una sola sesión y en orden de slot. Si solo se da uno de
+/// ellos, flashea solo ese. CSC puede venir como CSC o HOME_CSC:
+/// se flashea lo que traiga el archivo, sin distinguirlos. Cada
+/// entrada del tar se mapea a su partición por nombre en el PIT;
+/// las que no tienen partición se saltan con mensaje. Los md5 de
+/// los .tar.md5 NO se verifican (solo se quita el trailer):
+/// verificarlos demora como en Odin 3. En Odin no hay backup del
+/// contenido original (no hay comando de lectura verificado);
+/// solo se respalda el PIT. El borrado es OPCIONAL (pregunta por
+/// defecto NO): cubre la repartición con el .pit que traiga el
+/// CSC y la imagen USERDATA del firmware. Con el borrado apagado,
+/// el .pit y la imagen userdata se omiten del plan y se flashea
+/// con la tabla PIT actual del teléfono (como HOME_CSC). Con el
+/// borrado encendido, el .pit se envía por 0x65 antes que las
+/// particiones (como samloader-rs) y la imagen userdata se
+/// flashea como una más. Con dry-run activado solo valida y
+/// anota el plan, sin escribir en el equipo. No reinicia el
+/// equipo: tras un flasheo real hay que reiniciarlo a mano.
+fn odin_flash_firmware(dry_run: bool) {
+    // 1. Rutas de los 5 slots (vacío = ese slot no se flashea).
+    let mut slots: Vec<(FirmwareSlot, PathBuf)> = Vec::new();
+    for slot in FirmwareSlot::ALL {
+        let prompt = match slot {
+            FirmwareSlot::Bl => "BL (.tar/.tar.md5, vacío si no): ",
+            FirmwareSlot::Ap => "AP (.tar/.tar.md5, vacío si no): ",
+            FirmwareSlot::Cp => "CP (.tar/.tar.md5, vacío si no): ",
+            FirmwareSlot::Csc => "CSC (.tar/.tar.md5, CSC o HOME_CSC; vacío si no): ",
+            FirmwareSlot::Userdata => {
+                "USERDATA (.tar/.tar.md5, opcional; su imagen de fábrica borra los datos del usuario; vacío si no): "
+            }
+        };
+        let path = ask(prompt);
+        if path.is_empty() {
+            continue;
+        }
+        slots.push((slot, PathBuf::from(path)));
+    }
+    if slots.is_empty() {
+        clog!("Sin archivos: no se flashea nada.");
+        return;
+    }
+    // Borrado opcional (por defecto NO): cubre la repartición
+    // con el .pit que traiga el CSC y la imagen USERDATA del
+    // firmware, y además GARANTIZA el borrado con NandErase
+    // (0x64/0x07) al final del flasheo, aunque no se flasheen
+    // CSC ni USERDATA. Apagado, no hay NandErase y ambas se
+    // omiten del plan.
+    let erase_answer = ask(
+        "¿Borrar datos del usuario? (s para sí; por defecto NO: con SÍ se ejecuta NandErase al final, aunque no se flasheen CSC ni USERDATA): ",
+    );
+    let erase = matches!(erase_answer.to_lowercase().as_str(), "s" | "si" | "sí");
+    // 2. Inspección host-only (solo cabeceras, sin USB): si un
+    // fichero no se puede leer, se avisa antes de tocar el equipo.
+    let mut plans: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)> = Vec::new();
+    for (slot, path) in &slots {
+        match inspect_firmware_file(*slot, path) {
+            Ok(plan) => plans.push((*slot, path.display().to_string(), plan)),
+            Err(error) => {
+                clog!("No se pudo leer {}: {error}", path.display());
+                return;
+            }
+        }
+    }
+    // 3. Equipo, sesión y PIT (el PIT también se respalda a disco).
+    let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
+        return;
+    };
+    let mut session = match OdinSession::begin_by_id(device.id) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir Download/Odin: {error}");
+            return;
+        }
+    };
+    clog!(
+        "Odin protocol v{} ({})",
+        session.protocol_version,
+        session.transport_description()
+    );
+    session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
+    }
+    let pit = match session.dump_pit() {
+        Ok(pit) => pit,
+        Err(error) => {
+            clog!("No se pudo respaldar el archivo PIT: {error}");
+            let _ = session.end_session();
+            return;
+        }
+    };
+    clog!("{}", pit.display());
+    match crate::samsung::odin::save_pit_backup(&pit) {
+        Ok(path) => clog!("PIT backup saved: {}", path.display()),
+        Err(error) => clog!("PIT read, but backup failed: {error}"),
+    }
+    // PIT de mapeo: si el borrado está encendido y algún tar trae
+    // un .pit, ese es el PIT con el que se mapea y el que se
+    // envía por 0x65. Un .pit corrupto aborta antes de escribir.
+    let mapping = match resolve_mapping_pit(&pit, &plans, erase) {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            clog!("{error}");
+            let _ = session.end_session();
+            return;
+        }
+    };
+    // 4. Plan completo por archivo (mapeo definitivo al PIT).
+    let mut any_userdata = false;
+    let mut total_mapped = 0usize;
+    clog!(
+        "  Borrar datos: {}",
+        if erase {
+            "SÍ — se ejecutará el borrado de userdata (NandErase) al final del flasheo, aunque no se flasheen CSC ni USERDATA"
+        } else {
+            "NO"
+        }
+    );
+    for (slot, file, plan) in &plans {
+        let mapped = map_plan_to_pit(&mapping.pit, plan, erase);
+        total_mapped += mapped.partitions.len();
+        clog!("  [{}] {}:", slot.label(), file);
+        if let Some(pit_entry) = &mapped.pit {
+            clog!(
+                "    {}: REPARTICIÓN — flashear el PIT borra TODOS los datos (el bootloader aplica la tabla nueva y reformatea)",
+                pit_entry.entry_name
+            );
+        }
+        for entry in &mapped.partitions {
+            if is_userdata_partition(&entry.pit_entry) {
+                any_userdata = true;
+            }
+            clog!(
+                "    {} -> {} ({} bytes{})",
+                entry.planned.entry_name,
+                entry.pit_name,
+                entry.planned.size_bytes,
+                if entry.planned.compressed { ", lz4" } else { "" }
+            );
+        }
+        for entry in &mapped.skipped {
+            clog!(
+                "    {}: se salta ({})",
+                entry.planned.entry_name,
+                entry.reason
+            );
+        }
+    }
+    // Si solo hay un .pit y nada más que flashear, igual hay
+    // algo que hacer (la repartición): total_mapped no lo cuenta.
+    // Con el borrado encendido también hay algo que hacer aunque
+    // nada mapee al PIT: el NandErase garantizado al final.
+    let has_pit = mapping.pit_bytes.is_some();
+    if total_mapped == 0 && !has_pit && !erase {
+        clog!("Nada que flashear: ninguna entrada tiene partición en el PIT.");
+        let _ = session.end_session();
+        return;
+    }
+    // 5. Avisos honestos y UNA sola confirmación para todo.
+    clog!("  Los md5 de los .tar.md5 NO se verifican (solo se quita el trailer): verificarlos demora como en Odin 3.");
+    clog!("  ATENCIÓN: en Odin no hay backup del contenido original (no hay comando de lectura verificado); solo se respaldó el PIT.");
+    if has_pit {
+        clog!("  ATENCIÓN: el plan incluye repartición con el .pit: BORRA TODOS LOS DATOS.");
+    }
+    if any_userdata {
+        clog!("  ATENCIÓN: flashear USERDATA borra todos los datos del usuario (imagen de fábrica).");
+    }
+    if erase {
+        clog!("  ATENCIÓN: con el borrado activado se ejecutará NandErase al final del flasheo (borra todos los datos), aunque no se flasheen CSC ni USERDATA.");
+    }
+    clog!(
+        "  {}",
+        if dry_run {
+            "dry-run: solo se valida y se anota el plan"
+        } else {
+            "ATENCIÓN: se flashea de verdad"
+        }
+    );
+    let answer = ask("¿Flashear todo lo listado? (s para sí): ");
+    if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
+        clog!("Cancelado.");
+        let _ = session.end_session();
+        return;
+    }
+    // 6. Flasheo en una sola sesión, en orden de slot.
+    let report = flash_firmware_slots(
+        &mut session,
+        &mapping,
+        &slots,
+        erase,
+        &mut |line: &str| clog!("{line}"),
+    );
+    clog!("{}", report.display());
+    if dry_run {
+        clog!("Dry-run OK (nada escrito):");
+        clog!("{}", session.dry_run_plan());
+    } else if report.is_success() {
+        clog!("Flasheo OK. Reinicia el teléfono a mano para aplicar el cambio.");
     }
     let _ = session.end_session();
 }

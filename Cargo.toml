@@ -44,6 +44,14 @@ dialoguer = "0.12.0"
 # NO está en Cargo.lock todavía; la primera compilación lo
 # resuelve y actualiza el lock automáticamente (cargo lo hace solo).
 lz4_flex = { version = "0.14", features = ["frame"] }
+# Tar (ustar) para el flasheo Odin de firmware Samsung .tar/.tar.md5
+# (samsung/firmware_tar.rs): el crate estándar para leer tars
+# (ustar, GNU longname y pax), solo lectura de cabeceras en la
+# inspección y lectura por entradas en el flasheo. 0.4.46 es la
+# última estable (crates.io, 2026-11-22; MSRV 1.63, no yanked);
+# sus dependencias (filetime, xattr) son solo de Unix y no se
+# compilan en el target Windows-GNU.
+tar = "0.4.46"
 # Interfaz gráfica (GUI) con egui/eframe 0.37.0, últimas estables
 # (crates.io, 2026-11-18; eframe 0.37.0 exige Rust 1.95+).
 # default-features = false + "glow": solo el backend OpenGL

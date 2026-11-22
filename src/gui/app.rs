@@ -71,6 +71,7 @@ pub enum Panel {
     Mtp,
     OdinPit,
     OdinLz4,
+    OdinTar,
     OdinErase,
     OdinZeroPartitions,
     EdlSahara,
@@ -99,7 +100,7 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 31] = [
+    pub const ALL: [Panel; 32] = [
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
@@ -108,6 +109,7 @@ impl Panel {
         Panel::Mtp,
         Panel::OdinPit,
         Panel::OdinLz4,
+        Panel::OdinTar,
         Panel::OdinErase,
         Panel::OdinZeroPartitions,
         Panel::EdlSahara,
@@ -145,6 +147,7 @@ impl Panel {
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
+            | Panel::OdinTar
             | Panel::OdinErase
             | Panel::OdinZeroPartitions
             | Panel::FrpAt
@@ -175,6 +178,7 @@ impl Panel {
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
+            Panel::OdinTar => "Download/Odin: flashear firmware .tar",
             Panel::OdinErase => "Download/Odin: borrar datos de usuario",
             Panel::OdinZeroPartitions => "Download/Odin: limpiar particiones con ceros",
             Panel::EdlSahara => "EDL: handshake Sahara",
@@ -234,6 +238,7 @@ pub enum JobOutput {
     Mtp,
     OdinPit,
     OdinLz4,
+    OdinTar,
     OdinErase,
     OdinZeroPartitions,
     EdlSahara,
@@ -494,6 +499,7 @@ impl GuiApp {
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinLz4 => &mut self.samsung_state.lz4_output,
+            JobOutput::OdinTar => &mut self.samsung_state.tar_output,
             JobOutput::OdinErase => &mut self.samsung_state.erase_output,
             JobOutput::OdinZeroPartitions => &mut self.samsung_state.partitions_output,
             JobOutput::EdlSahara => &mut self.edl_state.hello_output,
@@ -607,6 +613,7 @@ impl GuiApp {
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
+            Panel::OdinTar => panels_samsung::show_odin_tar(self, ui),
             Panel::OdinErase => panels_samsung::show_odin_erase_userdata(self, ui),
             Panel::OdinZeroPartitions => {
                 panels_samsung::show_odin_zero_partitions(self, ui)
@@ -939,7 +946,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 31);
+        assert_eq!(Panel::ALL.len(), 32);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -952,11 +959,11 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 4, ADB/Fastboot 2, Samsung 7, Qualcomm 5,
-        // Spreadtrum 5, MTK 5, Xiaomi 3 = 31.
+        // General 4, ADB/Fastboot 2, Samsung 8, Qualcomm 5,
+        // Spreadtrum 5, MTK 5, Xiaomi 3 = 32.
         assert_eq!(panels_in(Section::General).len(), 4);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
-        assert_eq!(panels_in(Section::Samsung).len(), 7);
+        assert_eq!(panels_in(Section::Samsung).len(), 8);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
         assert_eq!(panels_in(Section::Mtk).len(), 5);
@@ -1005,6 +1012,7 @@ mod tests {
         assert!(samsung.contains(&Panel::Mtp));
         assert!(samsung.contains(&Panel::OdinPit));
         assert!(samsung.contains(&Panel::OdinLz4));
+        assert!(samsung.contains(&Panel::OdinTar));
         assert!(samsung.contains(&Panel::OdinErase));
         assert!(samsung.contains(&Panel::OdinZeroPartitions));
         assert!(samsung.contains(&Panel::FrpAt));

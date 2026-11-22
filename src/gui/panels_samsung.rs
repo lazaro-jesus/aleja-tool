@@ -1,7 +1,7 @@
 // Paneles Samsung de la GUI (egui): MTP y Download/Odin.
 //
 // Espejo de las funciones de consola de menu.rs (mtp_list_root,
-// odin_backup_pit, odin_flash_lz4): llaman a las MISMAS APIs de
+// odin_backup_pit, odin_flash_lz4, odin_flash_firmware): llaman a las MISMAS APIs de
 // samsung/ (MtpSession, OdinSession), pero todo el trabajo USB
 // que bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 // Los resultados del job llegan al log de GuiApp por el canal y
@@ -10,6 +10,7 @@
 // spawn_job al salir del hilo (DoneGuard en app.rs): los jobs
 // no lo mandan.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -17,8 +18,10 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::samsung::{
-    is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry, MTP_PARENT_ROOT,
-    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
+    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
+    FirmwareSlot, PlannedEntry, is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot,
+    PitEntry, MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
@@ -76,6 +79,27 @@ pub struct SamsungState {
     /// Petición de flasheo ya validada, esperando confirmación
     /// (o lista para lanzar en dry-run).
     pub lz4_pending: Option<Lz4FlashRequest>,
+    /// Salida propia del último flasheo de firmware .tar/.tar.md5.
+    pub tar_output: Vec<String>,
+    /// Rutas de los 5 archivos de firmware (BL/AP/CP/CSC/USERDATA).
+    pub tar_bl_path: String,
+    pub tar_ap_path: String,
+    pub tar_cp_path: String,
+    pub tar_csc_path: String,
+    pub tar_userdata_path: String,
+    /// Error de validación del formulario de firmware, para
+    /// mostrarlo en el panel sin tocar el log.
+    pub tar_error: String,
+    /// True mientras la ventana de confirmación de flasheo de
+    /// firmware está abierta.
+    pub confirm_tar_flash: bool,
+    /// Petición de flasheo de firmware ya validada, esperando
+    /// confirmación (o lista para lanzar en dry-run).
+    pub tar_pending: Option<TarFlashRequest>,
+    /// Casilla "Borrar datos del usuario" del panel de firmware:
+    /// cubre la repartición con el .pit que traiga el CSC y la
+    /// imagen USERDATA del firmware. Por defecto apagada.
+    pub tar_erase_userdata: bool,
 }
 
 /// Una petición de flasheo Odin ya validada en el hilo de UI.
@@ -87,6 +111,23 @@ pub struct Lz4FlashRequest {
     pub path: String,
     /// Tamaño descomprimido esperado, si se conoce.
     pub expected_size: Option<u64>,
+}
+
+/// Una petición de flasheo de firmware Odin ya validada en el
+/// hilo de UI: los slots con fichero, en orden de slot, y el
+/// plan inspeccionado (host-only) para la ventana de confirmación.
+#[derive(Debug, Clone)]
+pub struct TarFlashRequest {
+    /// (slot, ruta) en orden de slot; solo los slots con fichero.
+    pub slots: Vec<(FirmwareSlot, String)>,
+    /// Plan inspeccionado por slot: (slot, fichero, entradas).
+    /// El mapeo definitivo al PIT lo hace el job al leer el PIT;
+    /// aquí van las entradas tal cual vienen en cada fichero.
+    pub plan: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)>,
+    /// Casilla "Borrar datos del usuario": con ella encendida se
+    /// incluyen la repartición con el .pit y la imagen userdata;
+    /// apagada (por defecto), ambas se omiten del plan.
+    pub erase: bool,
 }
 
 /// Manda una línea al log (por el canal del job). Si el receptor
@@ -825,6 +866,452 @@ fn odin_flash_lz4_job(
             }
         }
         Err(error) => send_line(tx, &format!("Flash failed: {error}")),
+    }
+    let _ = session.end_session();
+}
+
+/// Download/Odin: flashea firmware Samsung en .tar/.tar.md5
+/// (los 5 archivos: BL, AP, CP, CSC y USERDATA opcional), como
+/// menu.rs::odin_flash_firmware. Un campo por archivo, como los
+/// slots de Odin 3: si solo se da uno, flashea solo ese. CSC
+/// puede venir como CSC o HOME_CSC: se flashea lo que traiga el
+/// archivo. Con dry-run solo valida y anota el plan. Sin dry-run,
+/// pide confirmación en una ventana con la lista completa de
+/// particiones antes de flashear de verdad: nunca se escribe en
+/// el equipo sin confirmar. El borrado es opcional (casilla por
+/// defecto apagada): cubre la repartición con el .pit que traiga
+/// el CSC y la imagen USERDATA del firmware; apagado, ambas se
+/// omiten y se flashea con la tabla PIT actual del teléfono
+/// (como HOME_CSC). El md5 de los .tar.md5 NO se verifica (solo
+/// se quita el trailer) y en Odin no hay backup del contenido
+/// original (solo se respalda el PIT).
+pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Download / Odin: flash firmware .tar/.tar.md5");
+    ui.label(selected_device_line(app));
+    if app.dry_run {
+        ui.colored_label(
+            egui::Color32::LIGHT_GREEN,
+            "DRY-RUN enabled: the flash is only validated and planned, nothing is written.",
+        );
+    } else {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Dry-run is OFF: flashing writes to the device for real. Confirmation is required.",
+        );
+    }
+    ui.label("Odin cannot read partition contents back, so there is no backup of the original content — only the PIT is backed up. The md5 of .tar.md5 files is NOT verified (only stripped).");
+    ui.label("BL file (.tar/.tar.md5):");
+    pickers::open_file_field(
+        ui,
+        &mut app.samsung_state.tar_bl_path,
+        pickers::TAR_FILTERS,
+        None,
+    );
+    ui.label("AP file (.tar/.tar.md5):");
+    pickers::open_file_field(
+        ui,
+        &mut app.samsung_state.tar_ap_path,
+        pickers::TAR_FILTERS,
+        None,
+    );
+    ui.label("CP file (.tar/.tar.md5):");
+    pickers::open_file_field(
+        ui,
+        &mut app.samsung_state.tar_cp_path,
+        pickers::TAR_FILTERS,
+        None,
+    );
+    ui.label("CSC file (.tar/.tar.md5, CSC or HOME_CSC):");
+    pickers::open_file_field(
+        ui,
+        &mut app.samsung_state.tar_csc_path,
+        pickers::TAR_FILTERS,
+        None,
+    );
+    ui.colored_label(
+        egui::Color32::LIGHT_RED,
+        "USERDATA file (.tar/.tar.md5, optional): flashing the factory USERDATA image erases all user data.",
+    );
+    pickers::open_file_field(
+        ui,
+        &mut app.samsung_state.tar_userdata_path,
+        pickers::TAR_FILTERS,
+        None,
+    );
+    ui.checkbox(
+        &mut app.samsung_state.tar_erase_userdata,
+        "Borrar datos del usuario",
+    );
+    ui.label("Covers both wipes this flash can cause: repartition with the .pit from the CSC file, and the USERDATA firmware image. OFF (default): the .pit and the userdata image are omitted from the plan and the flash uses the phone's current PIT table (like HOME_CSC). ON: the .pit is sent first (0x65), the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
+    if !app.samsung_state.tar_error.is_empty() {
+        ui.colored_label(
+            egui::Color32::LIGHT_RED,
+            app.samsung_state.tar_error.clone(),
+        );
+    }
+    let busy = app.is_busy();
+    if ui.add_enabled(!busy, egui::Button::new("Flash firmware")).clicked() {
+        // Validación en el hilo de UI: sin USB, sin bloqueo.
+        // Solo cabeceras de los tars (host-only).
+        app.samsung_state.tar_error.clear();
+        let device = match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => device,
+            Err(message) => {
+                app.samsung_state.tar_error = message;
+                return;
+            }
+        };
+        let paths = [
+            (FirmwareSlot::Bl, app.samsung_state.tar_bl_path.trim().to_string()),
+            (FirmwareSlot::Ap, app.samsung_state.tar_ap_path.trim().to_string()),
+            (FirmwareSlot::Cp, app.samsung_state.tar_cp_path.trim().to_string()),
+            (FirmwareSlot::Csc, app.samsung_state.tar_csc_path.trim().to_string()),
+            (
+                FirmwareSlot::Userdata,
+                app.samsung_state.tar_userdata_path.trim().to_string(),
+            ),
+        ];
+        let mut slots: Vec<(FirmwareSlot, String)> = Vec::new();
+        let mut plan: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)> = Vec::new();
+        for (slot, path) in paths {
+            if path.is_empty() {
+                continue;
+            }
+            match inspect_firmware_file(slot, PathBuf::from(&path).as_path()) {
+                Ok(entries) => {
+                    slots.push((slot, path.clone()));
+                    plan.push((slot, path, entries));
+                }
+                Err(error) => {
+                    app.samsung_state.tar_error =
+                        format!("Could not read {}: {error}", slot.label());
+                    return;
+                }
+            }
+        }
+        if slots.is_empty() {
+            app.samsung_state.tar_error =
+                "No firmware file given: fill in at least one slot (BL/AP/CP/CSC/USERDATA)."
+                    .to_string();
+            return;
+        }
+        let request = TarFlashRequest {
+            slots,
+            plan,
+            erase: app.samsung_state.tar_erase_userdata,
+        };
+        if app.dry_run {
+            // En dry-run no se escribe nada: no hace falta
+            // confirmar, se lanza directo.
+            launch_tar_job(app, device, request);
+        } else {
+            // Flasheo real: se guarda la petición validada y se
+            // abre la ventana de confirmación.
+            app.samsung_state.tar_pending = Some(request);
+            app.samsung_state.confirm_tar_flash = true;
+        }
+    }
+    show_tar_confirm_window(app, ui);
+    show_output(ui, &app.samsung_state.tar_output, app.is_busy());
+}
+
+/// Ventana de confirmación del flasheo de firmware. Muestra la
+/// lista completa de particiones que se van a escribir, por
+/// archivo (nombres derivados de los ficheros; el mapeo
+/// definitivo al PIT lo hace el job y las entradas sin
+/// partición en el PIT se saltan). La decisión se recoge en
+/// variables locales y el job se lanza fuera de la ventana.
+fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.samsung_state.confirm_tar_flash {
+        return;
+    }
+    let Some(request) = app.samsung_state.tar_pending.clone() else {
+        app.samsung_state.confirm_tar_flash = false;
+        return;
+    };
+    let mut window_open = true;
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let has_pit = request
+        .plan
+        .iter()
+        .any(|(_, _, entries)| entries.iter().any(|entry| entry.is_pit));
+    let has_userdata_image = request.plan.iter().any(|(_, _, entries)| {
+        entries.iter().any(|entry| entry.is_userdata_image())
+    });
+    egui::Window::new("Confirm Odin firmware flash")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .open(&mut window_open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "This writes to the device for real. Reboot the phone by hand afterwards.",
+            );
+            ui.label(format!(
+                "Erase user data: {}",
+                if request.erase {
+                    "YES — userdata erase (NandErase) will run at the end of the flash, even if neither CSC nor USERDATA is flashed"
+                } else {
+                    "NO"
+                }
+            ));
+            for (slot, file, entries) in &request.plan {
+                ui.label(format!("[{}] {}", slot.label(), file));
+                for entry in entries {
+                    if entry.is_pit {
+                        if request.erase {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_RED,
+                                format!(
+                                    "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
+                                    entry.entry_name
+                                ),
+                            );
+                        } else {
+                            ui.label(format!(
+                                "    {}: omitted (erase is OFF — repartition with the .pit wipes data)",
+                                entry.entry_name
+                            ));
+                        }
+                    } else if entry.is_userdata_image() && !request.erase {
+                        ui.label(format!(
+                            "    {}: omitted (erase is OFF — the USERDATA image erases user data)",
+                            entry.entry_name
+                        ));
+                    } else {
+                        ui.label(format!(
+                            "    {} -> {} ({} bytes{})",
+                            entry.entry_name,
+                            entry.partition_base,
+                            entry.size_bytes,
+                            if entry.compressed { ", lz4" } else { "" },
+                        ));
+                    }
+                }
+            }
+            ui.label("Entries without a PIT match are skipped when the PIT is read.");
+            if has_pit && request.erase {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "The plan includes repartition with the .pit: ALL DATA WILL BE WIPED.",
+                );
+            }
+            if has_userdata_image && request.erase {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "USERDATA is in the plan: flashing the factory USERDATA image erases all user data.",
+                );
+            }
+            if request.erase {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "Erase is ON: NandErase will run at the end of the flash and wipes ALL user data, even if neither CSC nor USERDATA is flashed.",
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Flash for real").clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if confirmed || cancelled || !window_open {
+        app.samsung_state.confirm_tar_flash = false;
+    }
+    if confirmed {
+        // El equipo puede haber cambiado mientras la ventana
+        // estaba abierta: se vuelve a resolver la selección.
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => launch_tar_job(app, device, request),
+            Err(message) => app.log_line(message),
+        }
+    }
+}
+
+/// Lanza el job de flasheo de firmware (hilo de trabajo, nunca UI).
+fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest) {
+    app.samsung_state.tar_pending = None;
+    let dry_run = app.dry_run;
+    let port = app.selected_samsung_port();
+    app.spawn_job("Odin flash firmware .tar", JobOutput::OdinTar, move |tx| {
+        odin_flash_firmware_tar_job(&tx, device, request, dry_run, port);
+    });
+}
+
+/// Trabajo del job de flasheo de firmware (hilo de trabajo, nunca UI).
+/// Espejo de menu.rs::odin_flash_firmware: vuelca el PIT (y lo
+/// respalda), muestra el plan definitivo por archivo, y flashea
+/// en una sola sesión en orden de slot (o anota el plan en
+/// dry-run). No reinicia el equipo.
+fn odin_flash_firmware_tar_job(
+    tx: &Sender<String>,
+    device: UsbDevice,
+    request: TarFlashRequest,
+    dry_run: bool,
+    port: Option<String>,
+) {
+    send_line(
+        tx,
+        "Odin: flashing firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)...",
+    );
+    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("Could not open Download/Odin: {error}"));
+            return;
+        }
+    };
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
+    session.set_dry_run(dry_run);
+    if dry_run {
+        send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
+    }
+    let pit = match session.dump_pit() {
+        Ok(pit) => pit,
+        Err(error) => {
+            send_line(tx, &format!("Could not back up PIT file: {error}"));
+            let _ = session.end_session();
+            return;
+        }
+    };
+    match crate::samsung::odin::save_pit_backup(&pit) {
+        Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
+        Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
+    }
+    // PIT de mapeo: si el borrado está encendido y algún tar trae
+    // un .pit, ese es el PIT con el que se mapea y el que se
+    // envía por 0x65. Un .pit corrupto aborta antes de escribir.
+    let mapping = match resolve_mapping_pit(&pit, &request.plan, request.erase) {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            send_line(tx, &error);
+            let _ = session.end_session();
+            return;
+        }
+    };
+    // Plan definitivo por archivo (mapeo al PIT) antes de escribir.
+    let mut total_mapped = 0usize;
+    let mut any_userdata = false;
+    send_line(
+        tx,
+        &format!(
+            "  Erase user data: {}",
+            if request.erase {
+                "YES — userdata erase (NandErase) will run at the end of the flash, even if neither CSC nor USERDATA is flashed"
+            } else {
+                "NO"
+            }
+        ),
+    );
+    for (slot, file, plan) in &request.plan {
+        let mapped = map_plan_to_pit(&mapping.pit, plan, request.erase);
+        total_mapped += mapped.partitions.len();
+        send_line(tx, &format!("  [{}] {}:", slot.label(), file));
+        if let Some(pit_entry) = &mapped.pit {
+            send_line(
+                tx,
+                &format!(
+                    "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
+                    pit_entry.entry_name
+                ),
+            );
+        }
+        for entry in &mapped.partitions {
+            if is_userdata_partition(&entry.pit_entry) {
+                any_userdata = true;
+            }
+            send_line(
+                tx,
+                &format!(
+                    "    {} -> {} ({} bytes{})",
+                    entry.planned.entry_name,
+                    entry.pit_name,
+                    entry.planned.size_bytes,
+                    if entry.planned.compressed { ", lz4" } else { "" }
+                ),
+            );
+        }
+        for entry in &mapped.skipped {
+            send_line(
+                tx,
+                &format!(
+                    "    {}: skipped ({})",
+                    entry.planned.entry_name, entry.reason
+                ),
+            );
+        }
+    }
+    // Si solo hay un .pit y nada más que flashear, igual hay
+    // algo que hacer (la repartición): total_mapped no lo cuenta.
+    // Con el borrado encendido también hay algo que hacer aunque
+    // nada mapee al PIT: el NandErase garantizado al final.
+    let has_pit = mapping.pit_bytes.is_some();
+    if total_mapped == 0 && !has_pit && !request.erase {
+        send_line(
+            tx,
+            "Nothing to flash: no entry has a partition in the PIT.",
+        );
+        let _ = session.end_session();
+        return;
+    }
+    send_line(
+        tx,
+        "  The md5 of .tar.md5 files is NOT verified (only stripped).",
+    );
+    send_line(
+        tx,
+        "  Odin cannot read partition contents back: no backup of the original content, only the PIT was backed up.",
+    );
+    if has_pit {
+        send_line(
+            tx,
+            "  WARNING: the plan includes repartition with the .pit: ALL DATA WILL BE WIPED.",
+        );
+    }
+    if any_userdata {
+        send_line(
+            tx,
+            "  WARNING: flashing USERDATA erases all user data (factory image).",
+        );
+    }
+    if request.erase {
+        send_line(
+            tx,
+            "  WARNING: with erase ON, NandErase runs at the end of the flash (wipes all user data), even if neither CSC nor USERDATA is flashed.",
+        );
+    }
+    let slots: Vec<(FirmwareSlot, PathBuf)> = request
+        .slots
+        .iter()
+        .map(|(slot, path)| (*slot, PathBuf::from(path)))
+        .collect();
+    let report = flash_firmware_slots(
+        &mut session,
+        &mapping,
+        &slots,
+        request.erase,
+        &mut |line: &str| send_line(tx, line),
+    );
+    send_block(tx, &report.display());
+    if dry_run {
+        send_line(tx, "Dry-run OK (nothing written):");
+        send_block(tx, &session.dry_run_plan());
+    } else if report.is_success() {
+        send_line(
+            tx,
+            "Flash OK. Reboot the phone by hand to apply the change.",
+        );
     }
     let _ = session.end_session();
 }

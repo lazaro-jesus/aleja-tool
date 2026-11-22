@@ -39,6 +39,14 @@ pub const LZ4_FILTERS: FileFilters<'static> = &[
     ("All files", &["*"]),
 ];
 
+/// Firmware Samsung en .tar/.tar.md5 (o imagen suelta
+/// .img/.img.lz4): el .tar.md5 se reconoce por la extensión
+/// "md5" (el nombre entero es "AP.tar.md5").
+pub const TAR_FILTERS: FileFilters<'static> = &[
+    ("Samsung firmware", &["tar", "md5", "img", "lz4"]),
+    ("All files", &["*"]),
+];
+
 /// Carpeta inicial del diálogo: el padre de la ruta que ya
 /// hay en el campo, si existe (o la propia ruta si es una
 /// carpeta); si el campo está vacío o su carpeta no existe,

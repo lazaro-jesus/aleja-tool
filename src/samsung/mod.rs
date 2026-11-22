@@ -19,6 +19,7 @@
 // Samsung, sin WinUSB) y solo cae al bulk USB —que sí pide
 // WinUSB— si no hay un único COM Samsung.
 
+pub mod firmware_tar;
 pub mod frp;
 pub mod mtp;
 pub mod odin;
@@ -28,6 +29,10 @@ pub mod wpd;
 #[cfg(windows)]
 mod wpd_com;
 
+pub use self::firmware_tar::{
+    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
+    FirmwareSlot, PlannedEntry,
+};
 pub use self::frp::frp14::{
     probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AdbReport,
     Frp14AttemptLog, Frp14Guide, Frp14Step, Frp14StepKind, Frp14StepStatus, Frp14Version,

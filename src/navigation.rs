@@ -113,6 +113,7 @@ impl Section {
                 "MTP (WPD): leer información del equipo",
                 "AT (experimental): reiniciar a Download con SUDDLMOD",
                 "Download/Odin: flashear firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)",
+                "Download/Odin: reiniciar a Download Mode",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
             Section::Spreadtrum => &[
@@ -157,14 +158,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_31() {
+    fn console_action_count_is_32() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB/Fastboot + 10 Samsung + 1 EDL +
-        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 31.
-        assert_eq!(total, 31);
+        // 3 general + 2 ADB/Fastboot + 11 Samsung + 1 EDL +
+        // 3 Spreadtrum + 9 MTK + 3 Xiaomi = 32.
+        assert_eq!(total, 32);
     }
 
     #[test]
@@ -206,12 +207,15 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 10);
+        assert_eq!(items.len(), 11);
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
         assert!(items.iter().any(|item| item.contains("WPD")));
         assert!(items.iter().any(|item| item.contains("PIT")));
         assert!(items.iter().any(|item| item.contains(".lz4")));
         assert!(items.iter().any(|item| item.contains(".tar.md5")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("reiniciar a Download Mode")));
         assert!(items
             .iter()
             .any(|item| item.contains("borrar datos de usuario")));

@@ -204,6 +204,7 @@ fn run_section_action(
         (Section::Samsung, 7) => wpd_read_info(),
         (Section::Samsung, 8) => samsung_reboot_download_suddlemod(),
         (Section::Samsung, 9) => odin_flash_firmware(dry_run),
+        (Section::Samsung, 10) => odin_reboot_to_download(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -676,6 +677,39 @@ fn odin_backup_pit() {
             clog!("No se pudo respaldar el archivo PIT: {error}");
             let _ = session.end_session();
         }
+    }
+}
+
+/// Download/Odin: reinicia el equipo a Download Mode (0x67/0x02)
+/// desde Download. Termina la sesión y pide el reinicio a
+/// Download: el equipo vuelve a Download, no al sistema. La
+/// confirmación es verlo re-enumerar en Download (lectura del
+/// PIT). No es el botón AT SUDDLMOD: ese va de MTP a Download
+/// por el módem; este va de Download a Download por Odin.
+/// Reutiliza `OdinSession::finish_to_download()`, sin inventar
+/// comandos nuevos.
+fn odin_reboot_to_download() {
+    let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
+        return;
+    };
+    if !crate::ask_yes_no(
+        "¿Reiniciar el equipo a Download Mode? Volverá a Download, no al sistema.",
+    ) {
+        clog!("Cancelado.");
+        return;
+    }
+    let mut session = match OdinSession::begin_by_id(device.id) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir Download/Odin: {error}");
+            return;
+        }
+    };
+    match session.finish_to_download() {
+        Ok(()) => clog!(
+            "Reinicio a Download Mode enviado: el equipo vuelve a Download. Confírmalo viendo que re-enumere en Download (lectura del PIT)."
+        ),
+        Err(error) => clog!("No se pudo reiniciar a Download Mode: {error}"),
     }
 }
 

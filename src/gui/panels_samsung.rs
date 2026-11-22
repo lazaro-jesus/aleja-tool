@@ -36,6 +36,9 @@ pub struct SamsungState {
     pub mtp_output: Vec<String>,
     /// Salida propia del último volcado del PIT.
     pub pit_output: Vec<String>,
+    /// Salida propia del último reinicio a Download Mode desde
+    /// Download (botón "Reboot to Download" del panel PIT).
+    pub reboot_download_output: Vec<String>,
     /// Salida propia del último flasheo LZ4.
     pub lz4_output: Vec<String>,
     /// Salida propia del último borrado de userdata.
@@ -397,6 +400,80 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     show_output(ui, &app.samsung_state.pit_output, app.is_busy());
+
+    // Reboot to Download desde Download: el equipo vuelve a
+    // Download, no al sistema (0x67/0x02, como
+    // menu.rs::odin_reboot_to_download). No es el botón AT
+    // SUDDLMOD del panel MTP: ese va de MTP a Download por el
+    // módem; este va de Download a Download por Odin. La
+    // confirmación es ver el equipo re-enumerar en Download
+    // (lectura del PIT).
+    ui.separator();
+    ui.heading("Reboot to Download");
+    ui.label("Reboots the phone back into Download Mode (it does NOT reboot to the system). Confirm it by seeing the phone re-enumerate in Download Mode (PIT read).");
+    let busy = app.is_busy();
+    if ui
+        .add_enabled(!busy, egui::Button::new("Reboot to Download"))
+        .clicked()
+    {
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => {
+                let port = app.selected_samsung_port();
+                app.spawn_job(
+                    "Odin reboot to Download",
+                    JobOutput::OdinRebootDownload,
+                    move |tx| {
+                        odin_reboot_to_download_job(&tx, device, port);
+                    },
+                );
+            }
+            Err(message) => app.log_line(message),
+        }
+    }
+    show_output(
+        ui,
+        &app.samsung_state.reboot_download_output,
+        app.is_busy(),
+    );
+}
+
+/// Trabajo del job de reinicio a Download desde Download:
+/// termina la sesión Odin y pide el reinicio a Download
+/// (0x67/0x02). El equipo vuelve a Download, no al sistema.
+fn odin_reboot_to_download_job(
+    tx: &Sender<String>,
+    device: UsbDevice,
+    port: Option<String>,
+) {
+    send_line(
+        tx,
+        &format!("Odin: rebooting {} to Download Mode", device.display()),
+    );
+    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("Could not open Download/Odin: {error}"));
+            return;
+        }
+    };
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
+    match session.finish_to_download() {
+        Ok(()) => send_line(
+            tx,
+            "Reboot to Download Mode requested: the phone returns to Download. Confirm it re-enumerates in Download Mode (PIT read).",
+        ),
+        Err(error) => send_line(
+            tx,
+            &format!("Could not reboot to Download Mode: {error}"),
+        ),
+    }
 }
 
 /// Trabajo del job de respaldo exclusivo del archivo PIT.

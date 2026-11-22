@@ -29,10 +29,10 @@
 //! - Download/Odin (`read_samsung_download_info`): el módem AT
 //!   primero (como SamFw: en Download la info sale del módem,
 //!   no de la interfaz USB) y el Odin como enriquecimiento si
-//!   abre (`OdinSession::dump_pit` + `device_model_code`: versión
-//!   del protocolo, código de modelo y PIT). Download no tiene
-//!   una consulta de info como getvar, así que el PIT es lo más
-//!   parecido a un inventario del equipo por protocolo.
+//!   abre (`device_model_code`: versión del protocolo y código
+//!   de modelo). Leer información no reinicia el equipo y no
+//!   lee el PIT: el PIT es otra acción (respaldo del PIT), no
+//!   parte de la información.
 //! - EDL (`SaharaSession::hello_handshake`: versión, modo y
 //!   tamaño máximo de paquete del HELLO).
 //! - Spreadtrum (`SpdSession::version`, `stage` y `transcode`,
@@ -45,16 +45,18 @@
 //! Regla de resultados parciales: cada campo que no se puede leer
 //! queda en None y suma un aviso; la lectura entera solo falla
 //! (Err) si no se pudo leer nada y el error es de transporte.
-//! Cada llamada que falla (un getvar, un comando AT, el `dump_pit`)
-//! deja su propio aviso con el error. Los campos de `extra` son
-//! detalles opcionales: si no vienen, se omiten sin aviso.
+//! Cada llamada que falla (un getvar, un comando AT, un comando
+//! Odin) deja su propio aviso con el error. Los campos de `extra`
+//! son detalles opcionales: si no vienen, se omiten sin aviso.
 //!
 //! Límites conocidos:
 //! - Odin no tiene consulta de información del equipo: no hay
 //!   modelo, serie ni versión por protocolo; solo la versión del
-//!   protocolo negociada, el código de modelo (si el equipo lo da)
-//!   y el PIT. La familia 0x66 se usa para escribir y este módulo
-//!   no implementa una lectura de contenido de particiones. Por eso en modo Download la fuente principal de
+//!   protocolo negociada y el código de modelo (si el equipo lo
+//!   da). La familia 0x66 se usa para escribir y este módulo
+//!   no implementa una lectura de contenido de particiones. El
+//!   PIT no es información del equipo: se lee aparte, con su
+//!   propia acción de respaldo. Por eso en modo Download la fuente principal de
 //!   info es el módem AT (`read_samsung_download_info`): el
 //!   Odin solo enriquece si abre. Los campos que SamFw muestra
 //!   en Download y no tienen equivalente AT conocido (CSC, AP,
@@ -961,12 +963,17 @@ pub fn read_samsung_device_info(device: &UsbDevice) -> Result<DeviceInfo, Channe
 ///    fuente del IMEI y de la revisión de firmware (y de la
 ///    versión de software con AT+SWVER, si el módem contesta).
 /// 2. Odin (`OdinSession::begin_by_id` + `read_odin_info`):
-///    enriquece con la versión del protocolo, el código de
-///    modelo y el PIT, si abre. Si no abre (ni el COM serie
-///    ni el USB bulk), se devuelve la info AT con un aviso, NO un
+///    enriquece con la versión del protocolo y el código de
+///    modelo, si abre. Si no abre (ni el COM serie ni el USB
+///    bulk), se devuelve la info AT con un aviso, NO un
 ///    error. Si no hay módem o está ocupado, se devuelve solo
 ///    Odin con un aviso. Si AMBOS fallan, Err con el motivo de
 ///    ambos. El modo del resultado es siempre DownloadMode.
+///
+/// Leer información NO reinicia el equipo: la lectura termina
+/// la sesión con `end_session()`, sin reboot; el equipo sigue
+/// en Download. El PIT es otra acción (respaldo del PIT), no
+/// parte de la información: `read_odin_info` no lo lee.
 ///
 /// Los campos de SamFw sin equivalente AT conocido (CSC, AP,
 /// Bit, FWVER 0003, Unique number, DID, storage, disk) no se
@@ -983,27 +990,14 @@ pub fn read_samsung_download_info(device: &UsbDevice) -> Result<DeviceInfo, Chan
     let (odin, odin_error) = match OdinSession::begin_by_id(device.id) {
         Ok(mut session) => {
             let info = read_odin_info(&mut session);
-            let return_to_download = session.finish_to_download();
-            match (info, return_to_download) {
-                (Ok(mut info), Ok(())) => {
-                    info.extra.push((
-                        "return to Download Mode".to_string(),
-                        "reboot requested".to_string(),
-                    ));
-                    (Some(info), None)
-                }
-                (Ok(mut info), Err(error)) => {
-                    info.warnings
-                        .push(format!("return to Download Mode failed: {error}"));
-                    (Some(info), None)
-                }
-                (Err(error), Ok(())) => (None, Some(error)),
-                (Err(info_error), Err(reboot_error)) => (
-                    None,
-                    Some(ChannelError::Protocol(format!(
-                        "Odin info failed ({info_error}); return to Download Mode failed ({reboot_error})"
-                    ))),
-                ),
+            // Leer información no reinicia el equipo: solo se
+            // termina la sesión, sin reboot (antes se llamaba
+            // a finish_to_download() y el equipo se reiniciaba
+            // tras cada lectura). El equipo sigue en Download.
+            let _ = session.end_session();
+            match info {
+                Ok(info) => (Some(info), None),
+                Err(error) => (None, Some(error)),
             }
         }
         Err(error) => (None, Some(error)),
@@ -1029,10 +1023,14 @@ pub fn read_at_only_info() -> Result<DeviceInfo, ChannelError> {
 }
 
 /// Información por Download/Odin: versión del protocolo negociada,
-/// soporte LZ4 y tamaño de paquete (campos de la sesión), código
-/// de modelo si el equipo lo da y resumen del PIT (número de
-/// particiones y sus nombres). Download no tiene getvar: el PIT es
-/// lo más parecido a un inventario del equipo.
+/// soporte LZ4 y tamaño de paquete (campos de la sesión) y código
+/// de modelo si el equipo lo da. Download no tiene getvar.
+///
+/// Leer información NO es leer el PIT: son dos funciones
+/// diferentes. Esta no lee el PIT (ni el número de particiones
+/// ni sus nombres): eso es el respaldo del PIT, acción aparte.
+/// Tampoco reinicia el equipo: solo lee y el llamador termina
+/// la sesión sin reboot.
 pub fn read_odin_info(session: &mut OdinSession) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(DeviceMode::DownloadMode);
     let mut first_error: Option<ChannelError> = None;
@@ -1062,20 +1060,6 @@ pub fn read_odin_info(session: &mut OdinSession) -> Result<DeviceInfo, ChannelEr
             "device_model_code",
             error,
         ),
-    }
-    match session.dump_pit() {
-        Ok(pit) => {
-            info.extra
-                .push(("partitions".to_string(), pit.entries.len().to_string()));
-            let names: Vec<&str> = pit
-                .entries
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect();
-            info.extra
-                .push(("partition names".to_string(), names.join(", ")));
-        }
-        Err(error) => note_error(&mut first_error, &mut info.warnings, "dump_pit", error),
     }
     finish(info, first_error)
 }
@@ -1581,13 +1565,12 @@ mod tests {
     }
 
     /// Fixture Odin: lo que da read_odin_info (versión del
-    /// protocolo y PIT) sin campos de identidad.
+    /// protocolo y código de modelo, sin PIT) sin campos de
+    /// identidad.
     fn odin_info() -> DeviceInfo {
         let mut info = DeviceInfo::new(DeviceMode::DownloadMode);
         info.extra
             .push(("odin protocol version".to_string(), "2".to_string()));
-        info.extra
-            .push(("partitions".to_string(), "28".to_string()));
         info
     }
 
@@ -1601,11 +1584,73 @@ mod tests {
             assert_eq!(merged.mode, DeviceMode::DownloadMode);
             // Extras: primero los del AT, luego los del Odin.
             let keys: Vec<&str> = merged.extra.iter().map(|(key, _)| key.as_str()).collect();
-            assert_eq!(
-                keys,
-                ["firmware revision", "odin protocol version", "partitions"]
-            );
+            assert_eq!(keys, ["firmware revision", "odin protocol version"]);
         }
+    }
+
+    /// Leer información por Odin no es leer el PIT y no
+    /// reinicia: `read_odin_info` solo pide el código de modelo
+    /// (0x64/0x01) tras el inicio de sesión; no manda el
+    /// volcado del PIT (0x65) ni el cierre con reinicio (0x67).
+    /// Sin el PIT, la info tampoco trae "partitions" ni
+    /// "partition names": eso es el respaldo del PIT, acción
+    /// aparte. Sesión falsa (transporte falso de Odin).
+    #[test]
+    fn read_odin_info_reads_no_pit_and_sends_no_reboot() {
+        let replies = vec![
+            odin_response(0x64, (2 << 16) | 0x8000),
+            odin_response(0x64, 0),
+            odin_response(0x64, 0x1e),
+        ];
+        let (mut session, written, _) =
+            crate::samsung::odin::fake_transport::session_with_replies(
+                vec![b"LOKE".to_vec()],
+                replies,
+            );
+        let info =
+            super::read_odin_info(&mut session).expect("fake Odin info must succeed");
+        // Sin PIT: ni número de particiones ni sus nombres.
+        assert!(
+            !info.extra.iter().any(|(key, _)| key == "partitions"),
+            "extras: {:?}",
+            info.extra
+        );
+        assert!(
+            !info.extra
+                .iter()
+                .any(|(key, _)| key == "partition names"),
+            "extras: {:?}",
+            info.extra
+        );
+        assert!(
+            info.extra
+                .iter()
+                .any(|(key, value)| key == "model code" && value == "0x0000001e"),
+            "extras: {:?}",
+            info.extra
+        );
+        // Solo inicio (0x64/0x00, 0x64/0x05) y código de modelo
+        // (0x64/0x01): nada de PIT (0x65) ni de cierre (0x67).
+        let bytes = written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(bytes.len() >= 4, "written: {} bytes", bytes.len());
+        let mut sent: Vec<(u32, u32)> = Vec::new();
+        for chunk in bytes[4..].chunks_exact(1024) {
+            let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let sub = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            sent.push((id, sub));
+        }
+        assert_eq!(sent, vec![(0x64, 0x00), (0x64, 0x05), (0x64, 0x01)]);
+    }
+
+    /// Respuesta Odin de 8 bytes (id + valor, little-endian).
+    fn odin_response(id: u32, value: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+        out
     }
 
     #[test]

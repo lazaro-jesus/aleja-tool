@@ -51,8 +51,8 @@ use crate::mtk::da::{
 use crate::mtk::devices::{embedded_devices, MtkDevice};
 use crate::mtk::procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 use crate::mtk::{
-    da_file_kind, find_mtk_serial_port, wait_for_mtk_port, BromSerialSession, BromSession,
-    DaKind, MTK_PORT_WAIT_TIMEOUT,
+    da_file_kind, detect_mtk_transport, find_mtk_serial_port, wait_for_mtk_port,
+    BromSerialSession, BromSession, DaKind, MtkTransport, MTK_PORT_WAIT_TIMEOUT,
 };
 
 use super::panels_adb::{send_block, send_line};
@@ -754,10 +754,23 @@ pub(crate) fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
 }
 
 /// BROM por USB con el equipo ya resuelto (hilo de trabajo).
-/// Si al abrir resulta ir por VCOM (WrongMode), se lee por
-/// serie con auto-detección en vez de fallar: el puerto COM
-/// solo viene en el texto del error, no de forma estructurada.
+/// El transporte se reconoce ANTES de abrir: si el equipo va
+/// por el driver VCOM, se lee por serie directamente, sin
+/// intentar el open USB (que fallaría con WrongMode y dejaría
+/// la línea "Could not open BROM" en el log). El fallback por
+/// WrongMode queda como red de seguridad por si el driver
+/// cambia entre la detección y el open.
 fn mtk_brom_usb_job(tx: &Sender<String>, device: UsbDevice) {
+    if let Ok(MtkTransport::Serial) =
+        detect_mtk_transport(device.vendor_id, device.product_id)
+    {
+        send_line(
+            tx,
+            "The MTK device is on the VCOM serial driver: reading info over serial.",
+        );
+        mtk_serial_job(tx, String::new());
+        return;
+    }
     send_line(tx, &format!("MTK: BROM handshake on {}", device.display()));
     let Some(info) = find_device_info(device.id) else {
         send_line(tx, "The device disconnected.");

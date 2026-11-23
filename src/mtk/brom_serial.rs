@@ -64,15 +64,18 @@
 // - El modo (BROM/Preloader) sale del PID del puerto. Si el
 //   puerto se identificó solo por la descripción, el modo es
 //   BROM por defecto y se puede corregir con set_command_echo().
-// - OJO, eco de comandos: mtkclient (Port.echo/mtk_cmd) y
-//   Penumbra (PlProtocol::echo) esperan el opcode ecoado también
-//   en modo BROM, mientras que este proyecto parte de que el BROM
-//   no ecoa y el Preloader sí (verificado en MT6789 y en da-boot,
-//   según mtk/mod.rs). Por serie se mantiene la regla del
-//   proyecto (BROM: sin eco, Preloader: con eco). Si chip_info()
-//   falla por serie con "command echo mismatch", el primer
-//   sospechoso es este: probar set_command_echo(true) y anotar
-//   el resultado. Es lo primero que hay que comprobar en hardware.
+// - Eco de comandos, VERIFICADO en hardware (MT6765 por COM23,
+//   2026-11-23): por serie el equipo ecoa cada opcode en BROM y
+//   en Preloader, como esperan mtkclient (Port.mtk_cmd / Port.echo)
+//   y Penumbra (PlProtocol::echo) sin distinguir modo ni
+//   transporte. Por eso la sesión serie lleva command_echo = true
+//   siempre. La regla vieja ("BROM no ecoa", verificada en MT6789
+//   y en da-boot) vale SOLO para USB. Sin consumir el eco, el
+//   primer byte leído es el opcode y todo sale desplazado: el log
+//   real leyó hw code 0xFD07 en vez de 0x0766 y ME ID con longitud
+//   15007744. Excepción: GET_BROM_VER (0xFF) y GET_PRELOADER_VER
+//   (0xFE) no ecoan en ningún transporte ni modo (su único byte de
+//   respuesta es la versión); BromProto los lee sin consumir eco.
 //
 // Flujo (el llamador lo encadena):
 // 1. BromSerialSession::open() (o open_named) con el equipo ya en
@@ -413,8 +416,9 @@ pub struct BromSerialSession {
     channel: SerialChannel,
     port_name: String,
     mode: BromMode,
-    /// Si el equipo ecoa cada opcode (Preloader sí, BROM no, según
-    /// las fuentes; se puede cambiar con set_command_echo()).
+    /// Por serie el equipo ecoa cada opcode, en BROM y en
+    /// Preloader (verificado en hardware; ver la nota del eco en
+    /// la cabecera). Se puede cambiar con set_command_echo().
     command_echo: bool,
 }
 
@@ -422,11 +426,12 @@ impl BromSerialSession {
     /// Abre el puerto serie con el modo indicado.
     fn open_with_mode(name: &str, mode: BromMode) -> Result<Self, ChannelError> {
         let channel = SerialChannel::open(name)?;
-        // Misma regla que en USB: el Preloader ecoa cada comando
-        // (download.c); el BROM no (verificado en MT6789 y en
-        // da-boot). Se puede cambiar a mano si un chip se comporta
-        // distinto; ver la nota del eco en la cabecera.
-        let command_echo = mode == BromMode::Preloader;
+        // Por serie el equipo ecoa cada opcode, en BROM y en
+        // Preloader (verificado en MT6765 por COM23, 2026-11-23;
+        // ver la nota del eco en la cabecera). Distinto de USB,
+        // donde el BROM no ecoa. Se puede cambiar a mano con
+        // set_command_echo() si un chip se comporta distinto.
+        let command_echo = true;
         Ok(Self {
             channel,
             port_name: name.to_string(),
@@ -515,8 +520,7 @@ impl BromSerialSession {
     /// COM de com0com con un respondedor falso): el llamador
     /// asume la responsabilidad de no mandar comandos BROM a un
     /// puerto que no sea el del equipo. El modo es BROM por
-    /// defecto; si el equipo es un Preloader, llamar después a
-    /// set_command_echo(true).
+    /// defecto; el eco de comandos va siempre activado en serie.
     pub fn open_named_unchecked(name: &str) -> Result<Self, ChannelError> {
         Self::open_with_mode(name, BromMode::Brom)
     }
@@ -530,11 +534,11 @@ impl BromSerialSession {
         self.mode
     }
 
-    /// Cambia el comportamiento del eco de comandos. Úsalo si un
-    /// chip ecoa (o no ecoa) distinto de lo esperado: el primer
-    /// comando fallaría con echo mismatch y aquí se corrige. Por
-    /// serie es el primer sospechoso si chip_info() falla (ver la
-    /// nota del eco en la cabecera del módulo).
+    /// Cambia el comportamiento del eco de comandos. Es una
+    /// válvula de escape para un chip que ecoe (o no ecoe)
+    /// distinto de lo esperado: el primer comando fallaría con
+    /// echo mismatch y aquí se corrige. Por serie el eco va
+    /// activado por defecto (verificado en hardware).
     pub fn set_command_echo(&mut self, echo: bool) {
         self.command_echo = echo;
     }
@@ -577,7 +581,24 @@ impl BromSerialSession {
             restart_on_mismatch: true,
             retry_delay: SERIAL_RETRY_DELAY,
             max_bytes_per_attempt: SERIAL_HANDSHAKE_MAX_BYTES_PER_ATTEMPT,
-        })
+        })?;
+        // Drenaje tras el sync, como Penumbra (ba90a8c "core:
+        // Drain port during pl handshake on echo"): si el equipo
+        // ya estaba sincronizado puede quedar un byte viejo en el
+        // buffer (p. ej. un 0xA0) que contaminaría el primer
+        // comando. Best-effort y con tope: si el buffer está
+        // limpio, la primera lectura agota el timeout (20 ms) y
+        // se sale. Solo serie: el handshake USB no se toca.
+        for _ in 0..16 {
+            match self
+                .channel
+                .read_exact_timeout(1, Duration::from_millis(20))
+            {
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        Ok(())
     }
 
     /// HW code del chip (GET_HW_CODE 0xFD). Respuesta: hwcode u16

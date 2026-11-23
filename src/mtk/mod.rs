@@ -40,11 +40,23 @@
 //   uno con su eco invertido (0x5F 0xF5 0xAF 0xFA). Si se mandan los
 //   4 juntos en un solo paquete, el BROM trata el 0x0A como un
 //   comando nuevo y todo lo demás sale basura.
-// - Comandos de un byte, respuestas big-endian. En modo BROM el
-//   opcode NO se ecoa (verificado en MT6789 y en da-boot); en modo
-//   Preloader el preloader SÍ ecoa cada comando (download.c:
-//   usbdl_put_byte(cmd), salvo GET_BL_VER). Por eso la sesión lleva
-//   el flag command_echo según el modo, y se puede cambiar a mano.
+// - Comandos de un byte, respuestas big-endian. El eco depende del
+//   TRANSPORTE, no solo del modo: por USB en modo BROM el opcode NO
+//   se ecoa (verificado en MT6789 y en da-boot); por SERIE (UART) el
+//   equipo SÍ ecoa cada opcode en BROM y en Preloader (verificado en
+//   MT6765 por COM23, 2026-11-23: sin consumir el eco, chip_info
+//   leyó hw code 0xFD07 en vez de 0x0766; mtkclient Port.mtk_cmd y
+//   Penumbra PlProtocol::echo lo esperan siempre). En modo Preloader
+//   por USB el preloader SÍ ecoa cada comando (download.c:
+//   usbdl_put_byte(cmd), salvo GET_BL_VER). Por eso cada sesión lleva
+//   el flag command_echo según su transporte y modo, y se puede
+//   cambiar a mano.
+// - Excepción: GET_BROM_VER (0xFF) y GET_PRELOADER_VER (0xFE) NO
+//   llevan eco en ningún transporte ni modo: su único byte de
+//   respuesta es la versión (0xFE en modo BROM = identidad, como
+//   hacen mtkclient get_blver/get_bromver y Penumbra get_br_ver/
+//   get_bl_ver). Por eso brom_version() y preloader_version() no
+//   consumen eco nunca.
 // - GET_HW_CODE 0xFD -> hwcode u16 + hw_sub_code u16 (mtkclient
 //   llama al segundo "hwver"; da-boot lo trata como status que
 //   debe ser 0: en la práctica suele ser 0, aquí se devuelve tal
@@ -611,6 +623,16 @@ impl<'a> BromProto<'a> {
         Ok(())
     }
 
+    /// Envía un opcode de un byte sin leer eco. Solo para
+    /// GET_BROM_VER (0xFF) y GET_PRELOADER_VER (0xFE): esos dos
+    /// comandos no ecoan en ningún transporte ni modo (su único
+    /// byte de respuesta ES la versión); consumir un eco ahí
+    /// leería la versión como si fuera eco y la perdería.
+    fn send_opcode_no_echo(&mut self, opcode: u8) -> Result<(), ChannelError> {
+        self.transport.write(&[opcode])?;
+        Ok(())
+    }
+
     /// Lee un u16 big-endian.
     fn read_u16_be(&mut self) -> Result<u16, ChannelError> {
         let bytes = self.transport.read_exact(2)?;
@@ -728,17 +750,19 @@ impl<'a> BromProto<'a> {
     }
 
     /// Versión del BROM (GET_BROM_VER 0xFF): 1 byte. Si devuelve
-    /// 0xFF, el equipo está en modo Preloader, no BROM.
+    /// 0xFF, el equipo está en modo Preloader, no BROM. Sin eco:
+    /// el comando de versión no ecoa en ningún transporte ni modo.
     pub(crate) fn brom_version(&mut self) -> Result<u8, ChannelError> {
-        self.send_opcode(CMD_GET_BROM_VER)?;
+        self.send_opcode_no_echo(CMD_GET_BROM_VER)?;
         let bytes = self.transport.read_exact(1)?;
         Ok(bytes[0])
     }
 
     /// Versión del Preloader (GET_PRELOADER_VER 0xFE): 1 byte. Si
     /// devuelve 0xFE, el equipo está en modo BROM, no Preloader.
+    /// Sin eco, como brom_version().
     pub(crate) fn preloader_version(&mut self) -> Result<u8, ChannelError> {
-        self.send_opcode(CMD_GET_PRELOADER_VER)?;
+        self.send_opcode_no_echo(CMD_GET_PRELOADER_VER)?;
         let bytes = self.transport.read_exact(1)?;
         Ok(bytes[0])
     }
@@ -921,9 +945,11 @@ impl BromSession {
                 )));
             }
         };
-        // El Preloader ecoa cada comando (download.c); el BROM no
-        // (verificado en MT6789 y en da-boot). Se puede cambiar a
-        // mano si un chip se comporta distinto.
+        // Regla SOLO para USB: el Preloader ecoa cada comando
+        // (download.c); el BROM por USB no (verificado en MT6789 y
+        // en da-boot). Por serie la regla es otra (ver
+        // brom_serial.rs: el equipo ecoa siempre). Se puede cambiar
+        // a mano si un chip se comporta distinto.
         let command_echo = mode == BromMode::Preloader;
         Ok(Self {
             channel,
@@ -1176,5 +1202,151 @@ pub fn find_first_device_info(mode: BromMode) -> Option<DeviceInfo> {
             BromMode::from_pid(info.product_id()) == Some(mode) && info.vendor_id() == MTK_VENDOR_ID
         }),
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// ME ID de 16 bytes del equipo falso.
+    const FAKE_ME_ID: [u8; 16] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+        0x1E, 0x1F,
+    ];
+
+    /// Transporte falso que imita un BROM serie (MT6765) que ecoa
+    /// cada opcode, salvo GET_BROM_VER (0xFF) y GET_PRELOADER_VER
+    /// (0xFE), cuya única respuesta es el byte de versión. Es el
+    /// comportamiento verificado en hardware por COM23 el
+    /// 2026-11-23 (ver la simulación en el reporte de ese día:
+    /// con eco=false reproduce el log real byte a byte).
+    struct FakeEchoBrom {
+        rx: VecDeque<u8>,
+    }
+
+    impl FakeEchoBrom {
+        fn new() -> Self {
+            Self { rx: VecDeque::new() }
+        }
+
+        fn response(opcode: u8) -> &'static [u8] {
+            match opcode {
+                // hwcode 0x0766, subcode 0x0000.
+                CMD_GET_HW_CODE => &[0x07, 0x66, 0x00, 0x00],
+                // sub 0x8A00, ver 0xCA00, sw 0x0000, status 0.
+                CMD_GET_HW_SW_VER => &[0x8A, 0x00, 0xCA, 0x00, 0x00, 0x00, 0x00, 0x00],
+                // target config 0x000000E5 (SBC y DAA, sin SLA) + status 0.
+                CMD_GET_TARGET_CONFIG => &[0x00, 0x00, 0x00, 0xE5, 0x00, 0x00],
+                CMD_GET_BROM_VER => &[0x05],
+                CMD_GET_PRELOADER_VER => &[0xFE],
+                // longitud 16 + ME ID + status 0.
+                CMD_GET_ME_ID => &[
+                    0x00, 0x00, 0x00, 0x10, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                    0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x00, 0x00,
+                ],
+                _ => &[],
+            }
+        }
+    }
+
+    impl BromTransport for FakeEchoBrom {
+        fn write(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+            if data.len() == 1 {
+                let opcode = data[0];
+                if opcode != CMD_GET_BROM_VER && opcode != CMD_GET_PRELOADER_VER {
+                    self.rx.push_back(opcode);
+                }
+                self.rx.extend(Self::response(opcode));
+            } else {
+                // Parámetros (SEND_DA/JUMP_DA): eco íntegro.
+                self.rx.extend(data);
+            }
+            Ok(())
+        }
+
+        fn write_timeout(
+            &mut self,
+            data: &[u8],
+            _timeout: Duration,
+        ) -> Result<(), ChannelError> {
+            self.write(data)
+        }
+
+        fn write_zlp(&mut self) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        fn read_exact(&mut self, needed: usize) -> Result<Vec<u8>, ChannelError> {
+            if self.rx.len() < needed {
+                return Err(ChannelError::Protocol(format!(
+                    "short read: got {} of {} bytes",
+                    self.rx.len(),
+                    needed
+                )));
+            }
+            Ok(self.rx.drain(..needed).collect())
+        }
+
+        fn read_exact_timeout(
+            &mut self,
+            needed: usize,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, ChannelError> {
+            self.read_exact(needed)
+        }
+
+        fn max_packet_size(&self) -> usize {
+            512
+        }
+    }
+
+    #[test]
+    fn serial_echo_brom_chip_info_parses_hw_code_0766() {
+        let mut fake = FakeEchoBrom::new();
+        let mut proto = BromProto::new(&mut fake, true);
+        let info = proto.chip_info().expect("chip_info");
+        assert_eq!(info.hw_code, 0x0766);
+        assert_eq!(info.hw_sub_code, 0x0000);
+        assert_eq!(info.hw_ver, 0xCA00);
+        assert_eq!(info.sw_ver, 0x0000);
+        let config = info.target_config.expect("target config");
+        assert_eq!(config.raw, 0x0000_00E5);
+        assert!(config.secure_boot);
+        assert!(!config.sla);
+        assert!(config.daa);
+        assert_eq!(info.brom_version, Some(0x05));
+        assert_eq!(info.preloader_version, Some(0xFE));
+        // Misma secuencia que el job serie: chip_info, target_config, me_id.
+        let standalone = proto.target_config().expect("target config");
+        assert_eq!(standalone.raw, 0x0000_00E5);
+        let me_id = proto.me_id().expect("me id");
+        assert_eq!(me_id, FAKE_ME_ID);
+    }
+
+    #[test]
+    fn serial_brom_without_echo_misreads_hw_code_as_fd07() {
+        // El log real del A125U1 por COM23 (2026-11-23): sin
+        // consumir el eco, el primer byte leído es el opcode y
+        // todo lo demás sale desplazado. Este test fija el
+        // comportamiento viejo para que el flag no se pierda.
+        let mut fake = FakeEchoBrom::new();
+        let mut proto = BromProto::new(&mut fake, false);
+        let info = proto.chip_info().expect("chip_info");
+        assert_eq!(info.hw_code, 0xFD07);
+        assert_eq!(info.hw_sub_code, 0x6600);
+        assert_eq!(info.hw_ver, 0x8A00);
+        assert_eq!(info.sw_ver, 0xCA00);
+        assert_eq!(info.target_config.map(|c| c.raw), Some(0x0000_D800));
+        assert_eq!(info.brom_version, Some(0xE5));
+        assert_eq!(info.preloader_version, Some(0x00));
+        let standalone = proto.target_config().expect("target config");
+        assert_eq!(standalone.raw, 0x0005_FED8);
+        let error = proto.me_id().expect_err("me id debe fallar sin eco");
+        assert!(
+            error.to_string().contains("15007744"),
+            "error inesperado: {error}"
+        );
     }
 }

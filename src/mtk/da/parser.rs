@@ -123,6 +123,135 @@ fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, ChannelError> {
 /// Parsea un fichero DA completo (MTK_AllInOne_DA.bin y compañía).
 /// Valida el magic, la versión, el magic 0x22668899, el número de
 /// SoC y cada entrada (magic 0xDADA, regiones dentro del fichero).
+/// Detecta el tamaño de entrada de un fichero DA probando los
+/// dos strides contra los bytes reales: el bueno es el que
+/// deja el magic DADA al inicio de la entrada 1 (y la 2 si
+/// la hay). Con una sola entrada no hay segunda que probar y
+/// se usa el file_id ("v6"/"AllInOne" -> 0xDC, resto ->
+/// 0xD8). Si ningún stride cuadra, se devuelve el del
+/// file_id y el chequeo de magic de la entrada 1 dará el
+/// error.
+fn detect_entry_size(data: &[u8], soc_count: usize, file_id: &str) -> usize {
+    if soc_count > 1 {
+        for stride in [DA_ENTRY_SIZE_XFLASH, DA_ENTRY_SIZE_LEGACY] {
+            let mut ok = true;
+            for i in 1..soc_count.min(3) {
+                let base = DA_HEADER_LEN + i * stride;
+                if base + 2 > data.len() || data[base..base + 2] != DA_ENTRY_MAGIC {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return stride;
+            }
+        }
+    }
+    if file_id.contains("v6") || file_id.contains("AllInOne") {
+        DA_ENTRY_SIZE_XFLASH
+    } else {
+        DA_ENTRY_SIZE_LEGACY
+    }
+}
+
+/// Layout de una entrada DA: dónde van entry_region_index,
+/// region_count y la tabla de regiones (ver
+/// detect_entry_layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryLayout {
+    /// Layout nuevo: sw_version en 0x08, entry_region_index
+    /// en 0x10, region_count en 0x12, regiones en 0x14.
+    New,
+    /// Layout viejo (old_ldr en mtkclient): sin sw_version,
+    /// entry_region_index en 0x0C, region_count en 0x0E,
+    /// regiones en 0x10.
+    Old,
+}
+
+impl EntryLayout {
+    fn entry_region_index_off(self) -> usize {
+        match self {
+            EntryLayout::New => 0x10,
+            EntryLayout::Old => 0x0C,
+        }
+    }
+
+    fn region_count_off(self) -> usize {
+        match self {
+            EntryLayout::New => 0x12,
+            EntryLayout::Old => 0x0E,
+        }
+    }
+
+    fn regions_base(self) -> usize {
+        match self {
+            EntryLayout::New => 0x14,
+            EntryLayout::Old => 0x10,
+        }
+    }
+}
+
+/// Detecta el layout de una entrada DA probando los dos
+/// contra los bytes: el bueno es el que da un region_count
+/// en 1..=10 con regiones dentro del fichero (y +2 si la
+/// región DA1 empieza por el magic "MMM" del loader). En
+/// empate gana el nuevo, que es el caso común. El stride
+/// (0xD8/0xDC) y el layout son independientes: un fichero
+/// puede tener stride corto y layout nuevo.
+fn detect_entry_layout(data: &[u8], entry: &[u8], entry_size: usize) -> EntryLayout {
+    fn score(data: &[u8], entry: &[u8], entry_size: usize, layout: EntryLayout) -> i32 {
+        let Ok(count) = read_u16_le(entry, layout.region_count_off()) else {
+            return -1;
+        };
+        if count == 0 || count as usize > DA_MAX_REGIONS {
+            return -1;
+        }
+        let mut points = 1;
+        let base = layout.regions_base();
+        for r in 0..count as usize {
+            let rbase = base + r * DA_REGION_SIZE;
+            if rbase + DA_REGION_SIZE > entry_size {
+                return -1;
+            }
+            let (Ok(off), Ok(len)) = (
+                read_u32_le(entry, rbase),
+                read_u32_le(entry, rbase + 4),
+            ) else {
+                return -1;
+            };
+            if off == 0 || len == 0 {
+                continue;
+            }
+            if (off as usize) + (len as usize) > data.len() {
+                return -1;
+            }
+            points += 1;
+        }
+        // Bonus: la región DA1 (entry_region_index) empieza
+        // por "MMM" (magic del loader MediaTek).
+        if let Ok(index) = read_u16_le(entry, layout.entry_region_index_off()) {
+            let rbase = base + (index as usize) * DA_REGION_SIZE;
+            if rbase + DA_REGION_SIZE <= entry_size {
+                if let Ok(off) = read_u32_le(entry, rbase) {
+                    let off = off as usize;
+                    if off + 3 <= data.len() && &data[off..off + 3] == b"MMM" {
+                        points += 2;
+                    }
+                }
+            }
+        }
+        points
+    }
+
+    let new_score = score(data, entry, entry_size, EntryLayout::New);
+    let old_score = score(data, entry, entry_size, EntryLayout::Old);
+    if old_score > new_score {
+        EntryLayout::Old
+    } else {
+        EntryLayout::New
+    }
+}
+
 pub fn parse_da_file(data: &[u8]) -> Result<DaFile, ChannelError> {
     if data.len() < DA_HEADER_LEN {
         return Err(ChannelError::Protocol(format!(
@@ -156,16 +285,17 @@ pub fn parse_da_file(data: &[u8]) -> Result<DaFile, ChannelError> {
             "bad DA SoC count: {soc_count}"
         )));
     }
-    // El tamaño de entrada depende del tipo: 0xD8 legacy, 0xDC
-    // XFlash/XML (penumbra, tabla de la estructura del DA).
-    // La variante legacy del magic cubre legacy y XFlash: se
-    // distingue por el file_id ("MTK_DA_v6" y "MTK_AllInOne_DA_v3"
-    // usan 0xDC).
-    let entry_size = if file_id.contains("v6") || file_id.contains("AllInOne") {
-        DA_ENTRY_SIZE_XFLASH
-    } else {
-        DA_ENTRY_SIZE_LEGACY
-    };
+    // El tamaño de entrada NO se adivina por el file_id (el
+    // file_id no lo dice: el DA de MDC Optima trae
+    // "MDC OPTIMA_SECURE_DA_Bexruz19" y usa 0xDC; y hay V3
+    // reales con 0xD8, como DA_PL_M6768_HONOR.bin y
+    // DA_fogorow.bin). Se prueba: con más de una entrada, el
+    // stride bueno es el que pone DADA al inicio de las
+    // entradas 1 y 2 (0xDC primero, luego 0xD8). Con una sola
+    // entrada no hay segunda que probar y se cae al file_id
+    // ("v6"/"AllInOne" -> 0xDC, resto -> 0xD8), que acierta
+    // en todos los de una entrada conocidos.
+    let entry_size = detect_entry_size(data, soc_count as usize, &file_id);
     let mut entries = Vec::with_capacity(soc_count as usize);
     for i in 0..soc_count as usize {
         let base = DA_HEADER_LEN + i * entry_size;
@@ -180,36 +310,29 @@ pub fn parse_da_file(data: &[u8]) -> Result<DaFile, ChannelError> {
                 "bad DA entry magic at 0x{base:04x}: expected 0xDADA"
             )));
         }
-        // V3 (0xD8) y V4 (0xDC) tienen layouts distintos (mtkclient
-        // daconfig.py DA.__init__ con old_ldr, y hacc src/da.rs
-        // DaEntryHeaderV3/V4): en V3 no hay hw_sub_code (es 0),
-        // hw_ver está en 0x04 y sw_ver en 0x06; entry_region_index
-        // en 0x0C, region_count en 0x0E y regiones en 0x10. En V4:
-        // hw_sub_code en 0x04, hw_ver en 0x06, sw_ver en 0x08,
-        // entry_region_index en 0x10, region_count en 0x12 y
-        // regiones en 0x14.
-        let is_v3 = entry_size == DA_ENTRY_SIZE_LEGACY;
+        // Layout de la entrada: dónde van entry_region_index,
+        // region_count y la tabla de regiones. NO va ligado al
+        // stride: hay ficheros con stride 0xD8 y layout nuevo
+        // (regiones en 0x14), como DA_PL_M6768_HONOR.bin y
+        // DA_fogorow.bin, y el layout viejo (regiones en 0x10,
+        // old_ldr en mtkclient) solo se distingue probando los
+        // dos contra los bytes (ver detect_entry_layout).
+        let layout = detect_entry_layout(data, entry, entry_size);
         let hw_code = read_u16_le(entry, 0x02)?;
-        let (hw_sub_code, hw_version, sw_version, entry_region_index, region_count, regions_base) =
-            if is_v3 {
-                (
-                    0,
-                    read_u16_le(entry, 0x04)?,
-                    read_u16_le(entry, 0x06)?,
-                    read_u16_le(entry, 0x0C)?,
-                    read_u16_le(entry, 0x0E)? as usize,
-                    0x10,
-                )
-            } else {
-                (
-                    read_u16_le(entry, 0x04)?,
-                    read_u16_le(entry, 0x06)?,
-                    read_u16_le(entry, 0x08)?,
-                    read_u16_le(entry, 0x10)?,
-                    read_u16_le(entry, 0x12)? as usize,
-                    0x14,
-                )
-            };
+        // hw_sub_code (0x04) y hw_version (0x06) van en el
+        // mismo sitio en los dos layouts (mtkclient los lee
+        // antes de la rama old_ldr); solo sw_version (0x08)
+        // falta en el layout viejo.
+        let hw_sub_code = read_u16_le(entry, 0x04)?;
+        let hw_version = read_u16_le(entry, 0x06)?;
+        let sw_version = if layout == EntryLayout::New {
+            read_u16_le(entry, 0x08)?
+        } else {
+            0
+        };
+        let entry_region_index = read_u16_le(entry, layout.entry_region_index_off())?;
+        let region_count = read_u16_le(entry, layout.region_count_off())? as usize;
+        let regions_base = layout.regions_base();
         if region_count == 0 || region_count > DA_MAX_REGIONS {
             return Err(ChannelError::Protocol(format!(
                 "bad DA region count {region_count} in entry {i}"
@@ -367,6 +490,92 @@ mod tests {
         data
     }
 
+    /// Fichero DA sintético con N entradas y el stride que se
+    /// pida (0xDC V4, 0xD8 V3), con el file_id que se pida.
+    /// Cada entrada lleva 3 regiones que apuntan a 16 bytes
+    /// compartidos al final. Para probar que el tamaño de
+    /// entrada se detecta por los bytes, no por el file_id.
+    fn synthetic_da_file_with(file_id: &str, entry_size: usize, dacodes: &[u16]) -> Vec<u8> {
+        let blob_off = 0x6c + entry_size * dacodes.len();
+        let mut data = vec![0u8; blob_off + 16];
+        data[0..18].copy_from_slice(b"MTK_DOWNLOAD_AGENT");
+        let fid = file_id.as_bytes();
+        data[0x20..0x20 + fid.len()].copy_from_slice(fid);
+        data[0x60..0x64].copy_from_slice(&4u32.to_le_bytes());
+        data[0x64..0x68].copy_from_slice(&DA_FILE_MAGIC.to_le_bytes());
+        data[0x68..0x6c].copy_from_slice(&(dacodes.len() as u32).to_le_bytes());
+        let is_v4 = entry_size == DA_ENTRY_SIZE_XFLASH;
+        for (i, dacode) in dacodes.iter().enumerate() {
+            let base = 0x6c + i * entry_size;
+            data[base..base + 2].copy_from_slice(&DA_ENTRY_MAGIC);
+            data[base + 0x02..base + 0x04].copy_from_slice(&dacode.to_le_bytes());
+            if is_v4 {
+                data[base + 0x04..base + 0x06].copy_from_slice(&0x8a00u16.to_le_bytes());
+                data[base + 0x06..base + 0x08].copy_from_slice(&0xca00u16.to_le_bytes());
+                data[base + 0x08..base + 0x0a].copy_from_slice(&0x0008u16.to_le_bytes());
+                data[base + 0x10..base + 0x12].copy_from_slice(&1u16.to_le_bytes());
+                data[base + 0x12..base + 0x14].copy_from_slice(&3u16.to_le_bytes());
+            } else {
+                // Layout viejo (old_ldr en mtkclient): hw_sub_code
+                // en 0x04 y hw_ver en 0x06 como en el nuevo (solo
+                // falta sw_version); entry_region_index en 0x0C,
+                // region_count en 0x0E, regiones en 0x10.
+                data[base + 0x04..base + 0x06].copy_from_slice(&0x8a00u16.to_le_bytes());
+                data[base + 0x06..base + 0x08].copy_from_slice(&0xca00u16.to_le_bytes());
+                data[base + 0x0c..base + 0x0e].copy_from_slice(&1u16.to_le_bytes());
+                data[base + 0x0e..base + 0x10].copy_from_slice(&3u16.to_le_bytes());
+            }
+            let regions_base = if is_v4 { 0x14 } else { 0x10 };
+            for (j, load_address) in [0x50000000u32, 0x00200000, 0x40000000].iter().enumerate() {
+                let rbase = base + regions_base + j * DA_REGION_SIZE;
+                data[rbase..rbase + 4].copy_from_slice(&(blob_off as u32).to_le_bytes());
+                data[rbase + 4..rbase + 8].copy_from_slice(&16u32.to_le_bytes());
+                data[rbase + 8..rbase + 12].copy_from_slice(&load_address.to_le_bytes());
+                data[rbase + 12..rbase + 16].copy_from_slice(&16u32.to_le_bytes());
+                data[rbase + 16..rbase + 20].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        for (i, byte) in (0xabu8..0xbb).enumerate() {
+            data[blob_off + i] = byte;
+        }
+        data
+    }
+
+    #[test]
+    fn entry_size_detected_from_bytes_not_file_id() {
+        // V4 (0xDC) con file_id neutro, como el DA de MDC
+        // Optima ("MDC OPTIMA_SECURE_DA_Bexruz19"): con la
+        // heurística vieja (file_id) se leía 0xD8 y la entrada
+        // 1 fallaba con "bad DA entry magic".
+        let data = synthetic_da_file_with(
+            "MDC OPTIMA_SECURE_DA_X",
+            DA_ENTRY_SIZE_XFLASH,
+            &[0x6575, 0x6577],
+        );
+        let parsed = parse_da_file(&data).expect("V4 con file_id neutro parsea");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].hw_code, 0x6575);
+        assert_eq!(parsed.entries[1].hw_code, 0x6577);
+        assert_eq!(parsed.entries[1].regions.len(), 3);
+        // V3 (0xD8) real, como DA_PL_M6768_HONOR.bin y
+        // DA_fogorow.bin: también se detecta por los bytes.
+        // Ojo: stride corto NO significa layout viejo: estos
+        // ficheros usan el layout nuevo (regiones en 0x14).
+        // El layout viejo (regiones en 0x10) se prueba con el
+        // sintético de abajo: hw_sub_code y hw_ver van en el
+        // mismo sitio en los dos layouts; solo falta sw_version.
+        let data =
+            synthetic_da_file_with("DA_PL_X", DA_ENTRY_SIZE_LEGACY, &[0x6768, 0x6765]);
+        let parsed = parse_da_file(&data).expect("V3 parsea");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].hw_code, 0x6768);
+        assert_eq!(parsed.entries[1].hw_code, 0x6765);
+        assert_eq!(parsed.entries[0].hw_sub_code, 0x8a00);
+        assert_eq!(parsed.entries[0].hw_version, 0xca00);
+        assert_eq!(parsed.entries[0].sw_version, 0);
+        assert_eq!(parsed.entries[0].regions.len(), 3);
+    }
+
     #[test]
     fn synthetic_da_parses_and_finds_mt6765_by_brom_hw_code() {
         let data = synthetic_da_file(0x6765);
@@ -471,5 +680,38 @@ mod tests {
         // MTK_DA_V6: parsea (entradas XML).
         let parsed = parse_da_file(&read("MTK_DA_V6.bin")).expect("MTK_DA_V6.bin parsea");
         assert!(!parsed.entries.is_empty());
+        // MDC Optima (MTK_AllInOne_DA_SP.bin): 17 entradas V4
+        // con file_id neutro ("MDC OPTIMA_SECURE_DA_Bexruz19"):
+        // sin la detección por bytes se leía 0xD8 y fallaba.
+        // Cubre chips viejos (MT6575, MT6577, MT6572, MT6582,
+        // MT6592, MT6595, MT6735, MT8127, MT8163...).
+        if dir.join("MTK_AllInOne_DA_SP.bin").exists() {
+            let parsed = parse_da_file(&read("MTK_AllInOne_DA_SP.bin"))
+                .expect("MDC Optima DA parsea");
+            assert_eq!(parsed.entries.len(), 17);
+            assert_eq!(parsed.entries[0].hw_code, 0x6575);
+            assert_eq!(parsed.entries[1].hw_code, 0x6575);
+            assert_eq!(parsed.entries[2].hw_code, 0x6577);
+        }
+        // V3 reales (0xD8): DA_PL_M6768_HONOR.bin (MT6768) y
+        // DA_fogorow.bin (Moto G24). Stride corto con layout
+        // nuevo (regiones en 0x14): la DA1 empieza por "MMM".
+        if dir.join("DA_PL_M6768_HONOR.bin").exists() {
+            let bytes = read("DA_PL_M6768_HONOR.bin");
+            let parsed =
+                parse_da_file(&bytes).expect("DA_PL_M6768_HONOR.bin parsea");
+            assert_eq!(parsed.entries.len(), 1);
+            assert_eq!(parsed.entries[0].hw_code, 0x6768);
+            assert_eq!(parsed.entries[0].regions.len(), 3);
+            let entry = &parsed.entries[0];
+            let da1 = parsed.da1_bytes(&bytes, entry).expect("DA1 del Honor");
+            assert_eq!(&da1[..3], b"MMM", "la DA1 empieza por el magic MMM");
+        }
+        if dir.join("DA_fogorow.bin").exists() {
+            let parsed =
+                parse_da_file(&read("DA_fogorow.bin")).expect("DA_fogorow.bin parsea");
+            assert_eq!(parsed.entries.len(), 1);
+            assert!(!parsed.entries[0].regions.is_empty());
+        }
     }
 }

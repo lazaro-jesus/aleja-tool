@@ -937,7 +937,10 @@ pub fn run_gui() {
     if let Err(error) = eframe::run_native(
         "ALEJA Tool",
         options,
-        Box::new(|_cc| Ok(Box::new(GuiApp::new()))),
+        Box::new(|cc| {
+            super::theme::apply_github_dark(&cc.egui_ctx);
+            Ok(Box::new(GuiApp::new()))
+        }),
     ) {
         eprintln!("GUI error: {error}");
     }

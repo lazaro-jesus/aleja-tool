@@ -69,6 +69,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/platform-tools");
     println!("cargo:rerun-if-changed=assets/mtk-da");
+    println!("cargo:rerun-if-changed=assets/aleja-icon.ico");
+    let target_os =
+        std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo provides CARGO_CFG_TARGET_OS");
+    if target_os == "windows" {
+        let mut resource = winres::WindowsResource::new();
+        resource.set_icon("assets/aleja-icon.ico");
+        resource
+            .compile()
+            .unwrap_or_else(|error| panic!("build.rs: no se pudo incorporar el icono: {error}"));
+    }
+
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let dir = manifest_dir.join("assets").join("platform-tools");
     let marker = dir.join(".ok");

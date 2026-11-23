@@ -21,8 +21,10 @@ rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
 setlocal EnableDelayedExpansion
 
 rem Compila primero: el zip sale del build recien hecho.
-echo Compilando: cargo build --release ...
-cargo build --release
+rem --cap-lints allow quita los warnings del build (cargo --quiet no los
+rem quita); los errores siguen saliendo. Solo afecta a este crate.
+echo Compilando: cargo rustc --release --bin aleja-tool -- --cap-lints allow ...
+cargo rustc --release --bin aleja-tool -- --cap-lints allow
 if errorlevel 1 (
   echo La compilacion fallo
   exit /b 1
@@ -35,7 +37,7 @@ set "MTKDIR=%ROOT%assets\mtk-da"
 set "PTDIR=%ROOT%assets\platform-tools"
 
 if not exist "%EXE%" (
-  echo No esta el ejecutable: %EXE% - compila primero con: cargo build --release
+  echo No esta el ejecutable: %EXE% - compila primero con cargo build --release
   exit /b 1
 )
 if not exist "%LIBUSB%" (
@@ -68,9 +70,9 @@ if not "%PTCOUNT%"=="4" (
   exit /b 1
 )
 
-rem Directorio temporal único por ejecución (sufijo aleatorio):
+rem Directorio temporal unico por ejecucion (sufijo aleatorio):
 rem cada empaquetado usa su propio directorio y al final limpia
-rem solo lo que creó esta ejecución (nunca borra un directorio
+rem solo lo que creo esta ejecucion (nunca borra un directorio
 rem de otro empaquetado en curso ni datos previos).
 set "STAGE=%TEMP%\ALEJA-Tool-package-%RANDOM%%RANDOM%"
 echo Directorio temporal: %STAGE%

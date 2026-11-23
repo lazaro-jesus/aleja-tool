@@ -103,9 +103,11 @@ impl From<ChannelError> for SpdError {
     /// Mapeo de los errores de apertura de BulkChannel a SpdError.
     /// Conserva el mensaje y el tipo de cada fallo: Usb y Transfer
     /// llegan tal cual, y NotFound ("no bulk endpoints found") es
-    /// Protocol, como lo era en la apertura local anterior. WrongMode
-    /// y Auth no pueden salir de la apertura y caen también a
-    /// Protocol por exhaustividad.
+    /// Protocol, como lo era en la apertura local anterior. WrongMode,
+    /// Auth y Cancelled no pueden salir de la apertura y caen
+    /// también a Protocol por exhaustividad (SpdError no tiene
+    /// variante de cancelación y los flujos SPD no usan el token
+    /// de Stop).
     fn from(error: ChannelError) -> Self {
         match error {
             ChannelError::Usb(message) => SpdError::Usb(message),
@@ -114,6 +116,7 @@ impl From<ChannelError> for SpdError {
             ChannelError::Protocol(message) => SpdError::Protocol(message),
             ChannelError::WrongMode(message) => SpdError::Protocol(message),
             ChannelError::Auth(message) => SpdError::Protocol(message),
+            ChannelError::Cancelled => SpdError::Protocol("cancelled by user".to_string()),
         }
     }
 }

@@ -26,6 +26,7 @@ use nusb::DeviceInfo;
 use crate::core::bulk_channel::{find_first_device_info, ChannelError};
 use crate::core::dry_run::DryRun;
 use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
+use crate::mtk::da::partition_names::is_critical_partition_name;
 
 use super::transport::{
     find_unique_samsung_serial_port, BulkTransport, OdinTransport, SerialTransport, TransportKind,
@@ -208,11 +209,15 @@ pub fn is_userdata_partition(entry: &PitEntry) -> bool {
 /// Particiones del PIT que se pueden seleccionar en el panel
 /// de limpieza con ceros: TODAS menos userdata (ver
 /// USERDATA_NOT_ZEROABLE_HERE: userdata solo se borra con su
-/// botón propio, NandErase 0x64/0x07).
+/// botón propio, NandErase 0x64/0x07) y menos las críticas
+/// (ver is_critical_partition_name: Odin no puede respaldar
+/// su contenido).
 pub fn zeroable_partitions(pit: &PitData) -> Vec<&PitEntry> {
     pit.entries
         .iter()
-        .filter(|entry| !is_userdata_partition(entry))
+        .filter(|entry| {
+            !is_userdata_partition(entry) && !is_critical_partition_name(&entry.name)
+        })
         .collect()
 }
 
@@ -240,6 +245,12 @@ pub fn validate_partition_zero_selection<'a>(
             return Err(ChannelError::Protocol(
                 USERDATA_NOT_ZEROABLE_HERE.to_string(),
             ));
+        }
+        if is_critical_partition_name(&entry.name) {
+            return Err(ChannelError::Protocol(format!(
+                "partition {} (id {}) is critical (bootloader, partition table, NVRAM/EFS or seccfg): refusing to overwrite with zeros; Odin cannot read its content back for a backup",
+                entry.name, entry.partition_id
+            )));
         }
         if !selected.iter().any(|e| e.partition_id == entry.partition_id) {
             selected.push(entry);
@@ -1685,6 +1696,19 @@ impl OdinSession {
                 USERDATA_NOT_ZEROABLE_HERE.to_string(),
             ));
         }
+        if let Some(critical) = entries
+            .iter()
+            .find(|entry| is_critical_partition_name(&entry.name))
+        {
+            // Odin no puede leer el contenido para respaldarlo:
+            // una crítica a cero es brick o IMEI perdido sin
+            // vuelta atrás. frp y persistent no están en la
+            // lista: son el objetivo del borrado FRP.
+            return Err(ChannelError::Protocol(format!(
+                "partition {} (id {}) is critical (bootloader, partition table, NVRAM/EFS or seccfg): refusing to overwrite with zeros; Odin cannot read its content back for a backup",
+                critical.name, critical.partition_id
+            )));
+        }
         // Validación completa ANTES de escribir nada: tamaño
         // conocido del PIT y dentro del límite de 256 MiB.
         let mut plan: Vec<(&PitEntry, u64)> = Vec::with_capacity(entries.len());
@@ -1745,7 +1769,25 @@ impl OdinSession {
             // exige la imagen cruda entera; el límite de
             // 256 MiB acota el búfer.
             let zeros = vec![0u8; *size as usize];
-            self.flash(entry, &zeros)?;
+            if let Err(error) = self.flash(entry, &zeros) {
+                // El error dice qué particiones ya se pusieron
+                // a cero: sin esto, un fallo en la k-ésima no
+                // dejaba saber cuáles anteriores ya perdieron
+                // su contenido.
+                let done = if overwritten.is_empty() {
+                    "none".to_string()
+                } else {
+                    overwritten
+                        .iter()
+                        .map(|(name, size)| format!("{name} ({size} bytes)"))
+                        .collect::<Vec<String>>()
+                        .join(", ")
+                };
+                return Err(ChannelError::Protocol(format!(
+                    "zero-overwrite failed on partition {} (id {}): {error}; already overwritten with zeros: {done}",
+                    entry.name, entry.partition_id
+                )));
+            }
             overwritten.push((entry.name.clone(), *size));
         }
         // Como Heimdall: la sesión se termina siempre antes
@@ -3403,7 +3445,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_overwrite_rejects_unknown_size_oversize_and_userdata() {
+    fn zero_overwrite_rejects_unknown_size_oversize_userdata_and_critical() {
         // Rechazos defensivos, sin enviar nada al equipo:
         // userdata (blocks=0, tamaño desconocido), super
         // (~6 GiB, sobre el límite de 256 MiB) y una entrada
@@ -3445,6 +3487,28 @@ mod tests {
             Ok(_) => assert!(false, "a partition of unknown size must be rejected"),
             Err(error) => assert!(
                 error.to_string().contains("unknown size"),
+                "unexpected error: {error}"
+            ),
+        }
+        let critical = PitEntry {
+            binary_type: 0,
+            device_type: 1,
+            partition_id: 98,
+            attributes: 0,
+            update_attributes: 0,
+            block_size: 4096,
+            block_count: 256,
+            name: "nvdata".to_string(),
+            flash_filename: String::new(),
+            fota_filename: String::new(),
+        };
+        match session.overwrite_partitions_with_zeros_and_reboot(&[critical]) {
+            Ok(_) => assert!(
+                false,
+                "a critical partition must not be overwritten with zeros"
+            ),
+            Err(error) => assert!(
+                error.to_string().contains("critical"),
                 "unexpected error: {error}"
             ),
         }

@@ -218,7 +218,8 @@ pub use self::parser::{
     DA_ENTRY_SIZE_XFLASH, DA_FILE_MAGIC, DA_MAX_REGIONS, DA_MAX_SOC_ENTRIES, DA_REGION_SIZE,
 };
 pub use self::partition_names::{
-    is_userdata_name, FRP_PARTITION_NAME, PRELOADER_PARTITION_NAME, SECCFG_PARTITION_NAME,
+    is_critical_partition_name, is_userdata_name, CRITICAL_PARTITION_NAMES,
+    FRP_PARTITION_NAME, PRELOADER_PARTITION_NAME, SECCFG_PARTITION_NAME,
     USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
 };
 pub use self::restore::{

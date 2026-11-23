@@ -43,7 +43,7 @@ use crate::mtk::da::{
     chip_for_brom_hw_code, damode_for_brom_hw_code, select_da_for_hw_code,
     xf_user_area_params, DaBootMode, DaMode, DaSession, EraseBackupPlan, FlashKind,
     LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState, XFlashSession,
-    XmlSession, SECCFG_PARTITION_NAME, is_userdata_name,
+    XmlSession, SECCFG_PARTITION_NAME, is_critical_partition_name, is_userdata_name,
 };
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::core::port_wait::PortAppearance;
@@ -1967,6 +1967,9 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
                 Ok((write, read)) => clog!("XFlash packet length: write {write}, read {read}"),
                 Err(error) => {
                     clog!("XFlash packet length falló: {error}");
+                    // Apagar la DA antes de soltar la sesión:
+                    // si no, el equipo queda en modo DA.
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
                     return None;
                 }
             }
@@ -1974,17 +1977,20 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
                 Ok(()) => clog!("XFlash DA1 setup OK"),
                 Err(error) => {
                     clog!("XFlash DA1 setup falló: {error}");
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
                     return None;
                 }
             }
             let (Some(da2), Some(da2_region)) = (da2, da2_region) else {
                 clog!("La entrada DA no tiene bytes DA2");
+                let _ = xf.shutdown(false, false, DaBootMode::Normal);
                 return None;
             };
             match xf.boot_to_da2(da2, da2_region.load_address) {
                 Ok(()) => clog!("DA2 corriendo"),
                 Err(error) => {
                     clog!("XFlash DA2 boot falló: {error}");
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
                     return None;
                 }
             }
@@ -2464,6 +2470,28 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
     chain.session.set_dry_run(dry_run);
     if dry_run {
         clog!("DRY-RUN activado: no se borra nada en el equipo ni se copia nada a disco.");
+    }
+    // Qué se va a borrar, antes de pedir confirmación: offset
+    // y tamaño de la tabla (GPT o PMT). Si la partición no
+    // está en ninguna tabla, se sigue: el backup y el borrado
+    // dirán el error real.
+    match mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) {
+        Some((address, size)) => {
+            clog!("Partición {name}: offset 0x{address:x}, {size} bytes.");
+        }
+        None => {
+            clog!("Partición {name}: no está en la tabla GPT ni PMT leída.");
+        }
+    }
+    if is_critical_partition_name(name) {
+        clog!("ATENCIÓN: {name} es una partición crítica (sin arranque o sin IMEI si se pierde).");
+        if !crate::ask_yes_no(&format!(
+            "¿Borrar la partición crítica {name} de verdad?"
+        )) {
+            clog!("Cancelado.");
+            let _ = chain.session.finish();
+            return;
+        }
     }
     if console_is_userdata(name) {
         clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");

@@ -496,6 +496,18 @@ pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
                     }
                     if device.preloader.is_some() {
                         app.mtk_state.preloader_path = files.preloader_path;
+                    } else if let Some(previous) = &app.mtk_state.catalog_device {
+                        // El modelo anterior sí traía preloader
+                        // en el catálogo y la ruta actual es esa
+                        // misma: venía del catálogo, no la
+                        // escribió el usuario; limpiarla para no
+                        // inyectar el EMI de otro modelo cuando
+                        // la DA pida la configuración DRAM.
+                        if let Some(previous_preloader) = &previous.preloader {
+                            if app.mtk_state.preloader_path == *previous_preloader {
+                                app.mtk_state.preloader_path.clear();
+                            }
+                        }
                     }
                     app.mtk_state.catalog_device = Some(device.clone());
                 }
@@ -1282,6 +1294,9 @@ pub(crate) fn run_da_chain(
                 ),
                 Err(error) => {
                     send_line(tx, &format!("XFlash packet length failed: {error}"));
+                    // Apagar la DA antes de soltar la sesión:
+                    // si no, el equipo queda en modo DA.
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
                     return None;
                 }
             }
@@ -1289,17 +1304,20 @@ pub(crate) fn run_da_chain(
                 Ok(()) => send_line(tx, "XFlash DA1 setup OK"),
                 Err(error) => {
                     send_line(tx, &format!("XFlash DA1 setup failed: {error}"));
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
                     return None;
                 }
             }
             let (Some(da2), Some(da2_region)) = (da2, da2_region) else {
                 send_line(tx, "DA entry has no DA2 bytes");
+                let _ = xf.shutdown(false, false, DaBootMode::Normal);
                 return None;
             };
             match xf.boot_to_da2(da2, da2_region.load_address) {
                 Ok(()) => send_line(tx, "DA2 running"),
                 Err(error) => {
                     send_line(tx, &format!("XFlash DA2 boot failed: {error}"));
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
                     return None;
                 }
             }

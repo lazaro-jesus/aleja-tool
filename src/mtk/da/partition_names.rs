@@ -32,6 +32,40 @@ pub fn is_userdata_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case(USERDATA_PMT_ALIAS)
 }
 
+/// Particiones críticas: perder su contenido deja el equipo
+/// sin arranque o sin IMEI/calibración, sin vía de
+/// recuperación por flasheo normal. NUNCA se sobrescriben
+/// con ceros por Odin (ese transporte no puede leer el
+/// contenido para respaldarlo) y en consola exigen una
+/// confirmación explícita adicional. frp y persistent NO
+/// están aquí: son el objetivo del borrado FRP.
+pub const CRITICAL_PARTITION_NAMES: &[&str] = &[
+    "preloader",
+    "bootloader",
+    "sbl1",
+    "aboot",
+    "pgpt",
+    "sgpt",
+    "nvram",
+    "nvdata",
+    "efs",
+    "sec_efs",
+    "protect1",
+    "protect2",
+    "seccfg",
+];
+
+/// `true` si `name` es una partición crítica (ver
+/// CRITICAL_PARTITION_NAMES). Sin distinguir mayúsculas y
+/// sin espacios alrededor: usar siempre este helper en vez
+/// de comparar con un literal.
+pub fn is_critical_partition_name(name: &str) -> bool {
+    let name = name.trim();
+    CRITICAL_PARTITION_NAMES
+        .iter()
+        .any(|critical| name.eq_ignore_ascii_case(critical))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,6 +80,19 @@ mod tests {
         assert!(!is_userdata_name("frp"));
         assert!(!is_userdata_name(""));
         assert!(!is_userdata_name("userdata2"));
+    }
+
+    #[test]
+    fn is_critical_partition_name_matches_known_criticals() {
+        assert!(is_critical_partition_name("preloader"));
+        assert!(is_critical_partition_name("PGPT"));
+        assert!(is_critical_partition_name(" nvdata "));
+        assert!(is_critical_partition_name("seccfg"));
+        assert!(is_critical_partition_name("SEC_EFS"));
+        assert!(!is_critical_partition_name("frp"));
+        assert!(!is_critical_partition_name("persistent"));
+        assert!(!is_critical_partition_name("boot"));
+        assert!(!is_critical_partition_name(""));
     }
 }
 /// Partición seccfg (estado de bloqueo del equipo).

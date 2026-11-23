@@ -17,6 +17,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+use crate::mtk::da::partition_names::is_critical_partition_name;
 use crate::samsung::{
     disable_system_updates, flash_firmware_slots, inspect_firmware_file, map_plan_to_pit,
     resolve_mapping_pit, restore_system_updates, FirmwareSlot, PlannedEntry,
@@ -1547,6 +1548,14 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
                         // estado; se muestra como texto fijo.
                         ui.label(format!(
                             "[ ] {label} — userdata: use its own erase button"
+                        ));
+                    } else if is_critical_partition_name(&entry.name) {
+                        // Crítica tampoco: a cero es brick o
+                        // IMEI perdido, y Odin no puede
+                        // respaldar su contenido (la API lo
+                        // rechaza igual; aquí ni se ofrece).
+                        ui.label(format!(
+                            "[ ] {label} — critical partition: cannot be overwritten with zeros"
                         ));
                     } else {
                         ui.checkbox(&mut app.samsung_state.pit_selected[index], label);

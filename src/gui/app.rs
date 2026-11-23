@@ -764,16 +764,16 @@ impl GuiApp {
                         ui.separator();
                         // Selector de dispositivo, visible en
                         // cualquier sección: el mismo estado que
-                        // el panel de dispositivos (app.selected).
+                        // el panel de dispositivos (self.selected).
                         // Sin esto había que cambiar de sección
                         // para elegir el equipo antes de usar
                         // los demás paneles.
-                        if app.devices.is_empty() {
+                        if self.devices.is_empty() {
                             ui.label("Dispositivo: ninguno conectado");
                         } else {
                             // Las filas se preparan antes, como en
                             // show_devices: mismo formato.
-                            let rows: Vec<String> = app
+                            let rows: Vec<String> = self
                                 .devices
                                 .iter()
                                 .map(|device| {
@@ -792,7 +792,7 @@ impl GuiApp {
                                     )
                                 })
                                 .collect();
-                            let selected_text = match app.selected.and_then(|index| rows.get(index))
+                            let selected_text = match self.selected.and_then(|index| rows.get(index))
                             {
                                 Some(row) => row.clone(),
                                 None => "Elegir dispositivo…".to_string(),
@@ -801,24 +801,24 @@ impl GuiApp {
                                 .selected_text(selected_text)
                                 .show_ui(ui, |ui| {
                                     if ui
-                                        .selectable_value(&mut app.selected, None, "Ninguno")
+                                        .selectable_value(&mut self.selected, None, "Ninguno")
                                         .changed()
                                     {
                                         // Quitar la selección es explícito:
                                         // olvidar la memoria para que el
                                         // próximo refresco no la resucite.
-                                        app.selection_memory.forget();
+                                        self.selection_memory.forget();
                                     }
                                     for (index, row) in rows.iter().enumerate() {
                                         if ui
-                                            .selectable_value(&mut app.selected, Some(index), row)
+                                            .selectable_value(&mut self.selected, Some(index), row)
                                             .changed()
                                         {
                                             // El clic es la selección explícita:
                                             // se recuerda para sobrevivir al
                                             // hueco del reinicio a Download.
-                                            if let Some(device) = app.devices.get(index) {
-                                                app.selection_memory.remember(device.identity());
+                                            if let Some(device) = self.devices.get(index) {
+                                                self.selection_memory.remember(device.identity());
                                             }
                                         }
                                     }

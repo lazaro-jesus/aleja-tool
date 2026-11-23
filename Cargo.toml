@@ -116,6 +116,9 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Com", "Win32_Devices_PortableDevices"] }
 
+[build-dependencies]
+winres = "0.1.12"
+
 # La optimización también acelera el procesamiento de protocolos en debug.
 [profile.dev]
 opt-level = 3

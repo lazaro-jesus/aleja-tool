@@ -59,5 +59,6 @@ pub mod panels_spd;
 pub mod panels_tested_devices;
 pub mod panels_xiaomi;
 pub mod pickers;
+mod theme;
 
 pub use app::run_gui;

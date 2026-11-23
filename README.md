@@ -98,6 +98,9 @@ cargo build --release --target x86_64-pc-windows-gnu
 .\package.ps1
 ```
 
+El ejecutable incorpora el icono azul de ALEJA (`assets/aleja-icon.ico`).
+Para compilar el target Windows se necesita un compilador de recursos
+(`windres` para GNU o `rc.exe` para MSVC), además del toolchain Rust.
 Produce `ALEJA-Tool.zip` con `aleja-tool.exe` + `libusb-1.0.dll` +
 `mtk-da/` (11 archivos: 4 DA + 7 payloads) + `platform-tools/`
 (`adb.exe`, `fastboot.exe` + 2 DLLs). Hay también `package.bat`

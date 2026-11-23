@@ -556,9 +556,7 @@ impl GuiApp {
             }
             if matches!(
                 target,
-                JobOutput::MtkSeccfgRead
-                    | JobOutput::MtkSeccfgWrite
-                    | JobOutput::MtkSeccfgBackup
+                JobOutput::MtkSeccfgRead | JobOutput::MtkSeccfgWrite | JobOutput::MtkSeccfgBackup
             ) {
                 panels_mtk_seccfg::note_seccfg_line(&mut self.mtk_state, &line);
             }
@@ -628,9 +626,7 @@ impl GuiApp {
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
             Panel::OdinTar => panels_samsung::show_odin_tar(self, ui),
             Panel::OdinErase => panels_samsung::show_odin_erase_userdata(self, ui),
-            Panel::OdinZeroPartitions => {
-                panels_samsung::show_odin_zero_partitions(self, ui)
-            }
+            Panel::OdinZeroPartitions => panels_samsung::show_odin_zero_partitions(self, ui),
             Panel::EdlSahara => panels_edl::show_edl_sahara(self, ui),
             Panel::EdlGpt => panels_edl::show_edl_gpt(self, ui),
             Panel::EdlRead => panels_edl_firehose::show_edl_read(self, ui),
@@ -937,7 +933,10 @@ pub fn run_gui() {
     if let Err(error) = eframe::run_native(
         "ALEJA Tool",
         options,
-        Box::new(|_cc| Ok(Box::new(GuiApp::new()))),
+        Box::new(|cc| {
+            super::theme::apply_github_dark(&cc.egui_ctx);
+            Ok(Box::new(GuiApp::new()))
+        }),
     ) {
         eprintln!("GUI error: {error}");
     }

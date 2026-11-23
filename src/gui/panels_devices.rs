@@ -22,7 +22,8 @@ use crate::core::device_info::{
 };
 use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 use crate::fastboot::FastbootCli;
-use crate::mtk::BromSession;
+use crate::core::port_wait::PortAppearance;
+use crate::mtk::open_mtk_brom;
 use crate::qualcomm::SaharaSession;
 use crate::spreadtrum::SpdSession;
 
@@ -400,11 +401,7 @@ fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
             }
         }
         DeviceMode::Preloader | DeviceMode::Brom => {
-            let Some(info) = find_device_info(device.id) else {
-                send_line(tx, "El dispositivo se desconectó.");
-                return;
-            };
-            match BromSession::open(&info) {
+            match open_mtk_brom(PortAppearance::Usb(device.clone())) {
                 Ok(mut session) => {
                     if let Err(error) = session.handshake() {
                         send_line(tx, &format!("Handshake BROM falló: {error}"));

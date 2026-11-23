@@ -42,7 +42,7 @@ use super::panels_devices::{
     selected_device_in_modes, selected_device_line, show_output,
 };
 use super::panels_mtk::{
-    resolve_mtk_device, run_da_chain, DaChain, MtkEraseModesRequest, MtkEraseRequest,
+    resolve_mtk_brom_session, run_da_chain, DaChain, MtkEraseModesRequest, MtkEraseRequest,
     MtkRestoreRequest,
 };
 
@@ -199,7 +199,7 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
 fn mtk_restore_clicked(app: &mut GuiApp) {
     app.mtk_state.restore_error.clear();
     // Sin equipo seleccionado no se falla: el job espera a que
-    // aparezca el puerto MTK (ver resolve_mtk_device).
+    // aparezca el puerto MTK (ver resolve_mtk_brom_session).
     let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
     let da_path = app.mtk_state.da_path.trim().to_string();
     if da_path.is_empty() {
@@ -326,10 +326,10 @@ fn mtk_restore_job(
     request: MtkRestoreRequest,
     dry_run: bool,
 ) {
-    let Some(device) = resolve_mtk_device(tx, selected) else {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -385,7 +385,7 @@ fn mtk_erase_clicked(app: &mut GuiApp) {
         return;
     }
     // Sin equipo seleccionado no se falla: el job espera a que
-    // aparezca el puerto MTK (ver resolve_mtk_device).
+    // aparezca el puerto MTK (ver resolve_mtk_brom_session).
     let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
     let da_path = app.mtk_state.da_path.trim().to_string();
     if da_path.is_empty() {
@@ -495,7 +495,7 @@ fn launch_mtk_erase_job(app: &mut GuiApp, device: Option<UsbDevice>, request: Mt
 pub(crate) fn mtk_erase_modes_clicked(app: &mut GuiApp, mode: MtkEraseMode) {
     app.mtk_state.erase_error.clear();
     // Sin equipo seleccionado no se falla: el job espera a que
-    // aparezca el puerto MTK (ver resolve_mtk_device).
+    // aparezca el puerto MTK (ver resolve_mtk_brom_session).
     let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
     let da_path = app.mtk_state.da_path.trim().to_string();
     if da_path.is_empty() {
@@ -783,10 +783,10 @@ fn erase_partition_with_spot_check(
 /// comprobación puntual tras el borrado. En dry-run no se
 /// copia ni se borra nada: solo se valida y se anota el plan.
 fn mtk_erase_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkEraseRequest, dry_run: bool) {
-    let Some(device) = resolve_mtk_device(tx, selected) else {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -882,10 +882,10 @@ fn mtk_erase_modes_job(
     request: MtkEraseModesRequest,
     dry_run: bool,
 ) {
-    let Some(device) = resolve_mtk_device(tx, selected) else {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };

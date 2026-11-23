@@ -49,8 +49,8 @@ use crate::core::port_wait::PortAppearance;
 use crate::mtk::devices::{embedded_devices, MtkDevice};
 use crate::mtk::procedures::MtkEraseMode;
 use crate::mtk::{
-    da_file_kind, find_mediatek_devices, find_mtk_serial_port, BromSerialSession, BromSession,
-    DaKind, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
+    da_file_kind, find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, BromSerialSession,
+    DaKind, MtkBromSession, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
 };
 use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
@@ -446,11 +446,7 @@ fn show_device_info() {
             }
         }
         DeviceMode::Preloader | DeviceMode::Brom => {
-            let Some(info) = find_device_info(device.id) else {
-                clog!("El dispositivo se desconectó.");
-                return;
-            };
-            match BromSession::open(&info) {
+            match open_mtk_brom(PortAppearance::Usb(device.clone())) {
                 Ok(mut session) => {
                     if let Err(error) = session.handshake() {
                         clog!("Handshake BROM falló: {error}");
@@ -1503,24 +1499,39 @@ fn spd_erase(dry_run: bool) {
 /// cancelar) y solo entonces sigue. Si el puerto aparece como COM
 /// (driver VCOM), lo dice y devuelve None: ese equipo va por el
 /// flujo BROM por serie, no por USB.
-fn pick_mtk_device_or_wait() -> Option<UsbDevice> {
+/// Espera al puerto MTK (USB o serie) y abre la sesión BROM por
+/// el transporte que apareció: un solo punto de entrada para
+/// todos los trabajos MTK de la consola (Read Info y cadena DA).
+/// None si se cancela o no aparece nada.
+fn pick_mtk_brom_session() -> Option<MtkBromSession> {
     let devices = find_mediatek_devices();
     if !devices.is_empty() {
-        return pick_device(&devices);
+        let device = pick_device(&devices)?;
+        return match open_mtk_brom(PortAppearance::Usb(device)) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                clog!("No se pudo abrir BROM: {error}");
+                None
+            }
+        };
     }
     clog!("No hay ningún MTK en BROM/Preloader conectado. Esperando a que aparezca el puerto MTK (conecta o enciende el teléfono en modo BROM/Preloader; Ctrl+C para cancelar)...");
     match wait_for_mtk_port(MTK_PORT_WAIT_TIMEOUT) {
-        Some(PortAppearance::Usb(device)) => {
-            clog!("Puerto MTK aparecido: {}", device.display());
-            Some(device)
-        }
-        Some(PortAppearance::Serial(port)) => {
-            clog!("El puerto MTK apareció como {port} (driver VCOM): usa la acción MTK BROM por serie (COM) para este equipo.");
-            None
+        Some(appearance) => {
+            if let PortAppearance::Serial(port) = &appearance {
+                clog!("El puerto MTK apareció como {port} (driver VCOM): usando la conexión serie.");
+            }
+            match open_mtk_brom(appearance) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    clog!("No se pudo abrir BROM: {error}");
+                    None
+                }
+            }
         }
         None => {
             if let Some(port) = find_mtk_serial_port() {
-                clog!("No apareció ningún puerto MTK en 120 s. Hay un puerto serie MTK ({port}): usa la acción MTK BROM por serie (COM).");
+                clog!("No apareció ningún puerto MTK en 120 s. Hay un puerto serie MTK ({port}).");
             } else {
                 clog!("No apareció ningún puerto MTK en 120 s.");
             }
@@ -1529,23 +1540,11 @@ fn pick_mtk_device_or_wait() -> Option<UsbDevice> {
     }
 }
 
-/// 10. MTK: handshake BROM, chip info, target config, ME ID e
-/// información del equipo.
-fn mtk_brom_info() {
-    let Some(device) = pick_mtk_device_or_wait() else {
-        return;
-    };
-    let Some(info) = find_device_info(device.id) else {
-        clog!("El dispositivo se desconectó.");
-        return;
-    };
-    let mut session = match BromSession::open(&info) {
-        Ok(session) => session,
-        Err(error) => {
-            clog!("No se pudo abrir BROM: {error}");
-            return;
-        }
-    };
+/// Imprime el bloque de info BROM por la sesión ya abierta
+/// (handshake + chip info + target config + ME ID + DeviceInfo):
+/// lo mismo por USB que por serie, con las mismas líneas. La
+/// comparten la acción 10 (Read Info) y la 14 (BROM por serie).
+fn print_mtk_brom_info(session: &mut MtkBromSession) {
     if let Err(error) = session.handshake() {
         clog!("Handshake BROM falló: {error}");
         return;
@@ -1569,10 +1568,19 @@ fn mtk_brom_info() {
         }
         Err(error) => clog!("ME ID falló: {error}"),
     }
-    match read_mtk_info(&mut session) {
+    match read_mtk_info(session) {
         Ok(info) => clog!("{}", info.display()),
         Err(error) => clog!("Información del equipo falló: {error}"),
     }
+}
+
+/// 10. MTK: handshake BROM, chip info, target config, ME ID e
+/// información del equipo.
+fn mtk_brom_info() {
+    let Some(mut session) = pick_mtk_brom_session() else {
+        return;
+    };
+    print_mtk_brom_info(&mut session);
 }
 
 /// 14. MTK: handshake BROM por puerto serie COM (para equipos
@@ -1601,33 +1609,8 @@ fn mtk_brom_serial_info() {
         }
     };
     clog!("Puerto serie: {}", session.port_name());
-    if let Err(error) = session.handshake() {
-        clog!("Handshake BROM por serie falló: {error}");
-        return;
-    }
-    clog!("Handshake BROM por serie ok ({})", session.display());
-    match session.chip_info() {
-        Ok(info) => clog!("{}", info.display()),
-        Err(error) => {
-            clog!("chip info falló: {error}");
-            return;
-        }
-    }
-    match session.target_config() {
-        Ok(config) => clog!("target config: {}", config.display()),
-        Err(error) => clog!("target config falló: {error}"),
-    }
-    match session.me_id() {
-        Ok(me_id) => {
-            let hex: String = me_id.iter().map(|byte| format!("{byte:02x}")).collect();
-            clog!("ME ID: {hex}");
-        }
-        Err(error) => clog!("ME ID falló: {error}"),
-    }
-    match read_mtk_info(&mut session) {
-        Ok(info) => clog!("{}", info.display()),
-        Err(error) => clog!("Información del equipo falló: {error}"),
-    }
+    let mut session = MtkBromSession::Serial(session);
+    print_mtk_brom_info(&mut session);
 }
 
 /// Cadena DA de consola, con sus tablas: la sesión DA2 en
@@ -1677,11 +1660,7 @@ fn pick_mtk_catalog_device() -> Option<Option<MtkDevice>> {
 /// nada. Solo cubre la DA legacy (como probe_da): la XML
 /// solo hace wait_start + runtime.
 fn mtk_da_chain() -> Option<ConsoleDaChain> {
-    let Some(device) = pick_mtk_device_or_wait() else {
-        return None;
-    };
-    let Some(info) = find_device_info(device.id) else {
-        clog!("El dispositivo se desconectó.");
+    let Some(session) = pick_mtk_brom_session() else {
         return None;
     };
     // Dispositivo del catálogo (opcional): su DA y su
@@ -1719,13 +1698,7 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
         return None;
     };
     let preloader_path = preloader_path.trim().to_string();
-    let mut session = match BromSession::open(&info) {
-        Ok(session) => session,
-        Err(error) => {
-            clog!("No se pudo abrir BROM: {error}");
-            return None;
-        }
-    };
+    let mut session = session;
     if let Err(error) = session.handshake() {
         clog!("Handshake BROM falló: {error}");
         return None;

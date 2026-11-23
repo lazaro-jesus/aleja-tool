@@ -19,7 +19,7 @@
 // Flujo completo que hay que seguir (el DA es por SoC y va firmado
 // por el OEM: este módulo no lo suministra, solo habla con un DA
 // que ya está subido):
-//   1. BromSession::open() -> handshake() -> chip_info().
+//   1. open_mtk_brom(appearance) -> handshake() -> chip_info().
 //   2. parse_da_file(&da_file) -> find_entry(hw_code) -> la región
 //      DA1 (entry_region_index, 1 por defecto) con region_bytes().
 //   3. session.send_da(da1_address, da1_bytes, sig_len) ->

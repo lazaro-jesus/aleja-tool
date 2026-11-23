@@ -34,7 +34,7 @@ use super::panels_devices::{
     parse_u64, selected_device_in_modes, selected_device_line, show_output,
 };
 use super::panels_mtk::{
-    resolve_mtk_device, run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest, MtkState,
+    resolve_mtk_brom_session, run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest, MtkState,
     SeccfgBackupRecord, SeccfgCurrentInfo,
 };
 
@@ -559,7 +559,7 @@ fn seccfg_restore_clicked(app: &mut GuiApp) {
 /// (equipo en BROM/Preloader, fichero DA, dirección explícita)
 /// y devuelve el equipo y la petición. Sin equipo seleccionado
 /// no falla: el job espera a que aparezca el puerto MTK (ver
-/// resolve_mtk_device); el equipo va como Option.
+/// resolve_mtk_brom_session); el equipo va como Option.
 fn seccfg_request(app: &mut GuiApp) -> Result<(Option<UsbDevice>, MtkSeccfgRequest), String> {
     let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
     let da_path = app.mtk_state.da_path.trim().to_string();
@@ -764,10 +764,10 @@ fn launch_seccfg_restore_job(
 /// nunca UI): cadena DA, detección de formato y lectura con
 /// verificación. Solo lectura: no escribe nada en el equipo.
 fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
-    let Some(device) = resolve_mtk_device(tx, selected) else {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -848,10 +848,10 @@ fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: Mt
 /// lectura del equipo + escritura en disco: no escribe nada
 /// en el equipo.
 fn seccfg_backup_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
-    let Some(device) = resolve_mtk_device(tx, selected) else {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -893,10 +893,10 @@ fn seccfg_restore_job(
     request: MtkSeccfgRestoreRequest,
     dry_run: bool,
 ) {
-    let Some(device) = resolve_mtk_device(tx, selected) else {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };
@@ -965,10 +965,10 @@ fn seccfg_write_job(
     request: MtkSeccfgRequest,
     dry_run: bool,
 ) {
-    let Some(device) = resolve_mtk_device(tx, selected) else {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, &device, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
     else {
         return;
     };

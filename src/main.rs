@@ -55,9 +55,10 @@ use core::usb_monitor::{
     find_device_info, format_table, list_devices, spawn_usb_watcher, DeviceMode, UsbDevice,
     UsbEvent,
 };
+use core::port_wait::PortAppearance;
 use fastboot::FastbootCli;
 use mtk::da::{parse_da_file, DaSession, FlashInfo, FlashKind, LegacyFlashType, XmlSession};
-use mtk::{da_file_kind, BromSession, DaKind};
+use mtk::{da_file_kind, open_mtk_brom, DaKind, MtkBromSession};
 use qualcomm::SaharaSession;
 use samsung::frp::{
     adb_connect_hint, find_devices_with_adb_interface, run_manual_frp_bypass, AtStatus,
@@ -396,11 +397,7 @@ fn probe_spreadtrum(device: &UsbDevice) {
 
 fn probe_mediatek(device: &UsbDevice) {
     clog!("[+] MTK CONNECTED {}", device.display_detailed());
-    let Some(info) = find_device_info(device.id) else {
-        clog!("    device not found");
-        return;
-    };
-    match BromSession::open(&info) {
+    match open_mtk_brom(PortAppearance::Usb(device.clone())) {
         Ok(mut session) => {
             match session.handshake() {
                 Ok(()) => clog!("    handshake ok ({})", session.display()),
@@ -504,7 +501,7 @@ fn probe_pmt(da: &mut DaSession) {
 /// pasa, extrae la región DA1 del hw_code, la sube, salta a ella
 /// y habla el protocolo del DA. Si no hay fichero DA, no hace
 /// nada: el BROM ya quedó probado.
-fn probe_da(session: BromSession, hw_code: u16, da_path: &str) {
+fn probe_da(session: MtkBromSession, hw_code: u16, da_path: &str) {
     let da_file = match std::fs::read(da_path) {
         Ok(bytes) => bytes,
         Err(_) => {

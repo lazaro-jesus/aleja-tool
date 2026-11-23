@@ -55,10 +55,6 @@
 //   512 bytes, ~10 s por MB). Lento, pero es lo que hay a 115200.
 //
 // Límites:
-// - La capa del DA (mtk/da) sigue tomando BulkChannel:
-//   into_channel() entrega un SerialChannel, así que send_da() y
-//   jump_da() funcionan por serie, pero continuar dentro del DA
-//   por serie necesita generalizar esa capa (trabajo futuro).
 // - Sin SLA/DAA: cero código de eso, como siempre. Si el target
 //   config dice SLA o DAA, send_da() devuelve el error de siempre.
 // - El modo (BROM/Preloader) sale del PID del puerto. Si el
@@ -85,7 +81,8 @@
 // 2. handshake() (100 intentos por defecto, 20 ms por byte).
 // 3. chip_info(), target_config(), me_id(), read32(), send_da(),
 //    jump_da(), como en BromSession.
-// 4. Tras jump_da(), into_channel() entrega el SerialChannel.
+// 4. Tras jump_da(), into_channel() entrega el canal como
+//    MtkChannel::Serial, para seguir con la DA por serie.
 
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -94,8 +91,8 @@ use crate::core::bulk_channel::{ChannelError, DEFAULT_TIMEOUT};
 use crate::core::usb_monitor::{is_phone_serial_port, DeviceMode};
 
 use super::{
-    BromMode, BromProto, BromTransport, ChipInfo, HandshakeConfig, MtkInfoSession, TargetConfig,
-    MTK_BROM_PIDS, MTK_PRELOADER_PIDS, MTK_VENDOR_ID,
+    BromMode, BromProto, BromTransport, ChipInfo, HandshakeConfig, MtkChannel, MtkInfoSession,
+    TargetConfig, MTK_BROM_PIDS, MTK_PRELOADER_PIDS, MTK_VENDOR_ID,
 };
 
 /// Baud del puerto serie BROM/Preloader, como mtkclient
@@ -558,11 +555,11 @@ impl BromSerialSession {
 
     /// Entrega el canal serie de esta sesión, para seguir hablando
     /// con el equipo tras jump_da(): el DA corre en el equipo y
-    /// habla por el mismo puerto. Consume la sesión. OJO: la capa
-    /// del DA (mtk/da) todavía toma BulkChannel, así que este
-    /// canal aún no alimenta a DaSession: es el siguiente paso.
-    pub fn into_channel(self) -> SerialChannel {
-        self.channel
+    /// habla por el mismo puerto. Consume la sesión. El canal sale
+    /// como MtkChannel::Serial, así que alimenta a DaSession igual
+    /// que los de USB.
+    pub fn into_channel(self) -> MtkChannel {
+        MtkChannel::Serial(self.channel)
     }
 
     /// Handshake de sincronización con los reintentos habituales

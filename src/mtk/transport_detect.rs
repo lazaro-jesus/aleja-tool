@@ -170,8 +170,8 @@ pub fn detect_mtk_transport(vendor_id: u16, product_id: u16) -> Result<MtkTransp
 
 /// Hechos del driver de un equipo MTK por VID/PID (Windows:
 /// SetupAPI + enumeración serie; fuera de Windows: vacío).
-/// La usa BromSession::open para el mensaje del caso serie
-/// (qué puerto COM es) además de detect_mtk_transport.
+/// La usa open_mtk_brom para abrir por serie el equipo USB con
+/// driver VCOM (qué puerto COM es) además de detect_mtk_transport.
 pub(crate) fn gather_driver_facts(vendor_id: u16, product_id: u16) -> DriverFacts {
     #[cfg(windows)]
     {

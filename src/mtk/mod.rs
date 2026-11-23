@@ -77,10 +77,9 @@
 // - Compila: `cargo check` y `cargo build` pasan (cargo 1.100.0,
 //   verificado 2026-11-17); la prueba con un equipo real sigue
 //   pendiente en Windows.
-// - La capa del DA (mtk/da) toma MtkChannel (nusb o rusb): la
-//   sesión serie entrega un SerialChannel con into_channel(), así
-//   que send_da()/jump_da() funcionan por serie, pero continuar
-//   dentro del DA por serie necesita generalizar esa capa (futuro).
+// - La capa del DA (mtk/da) toma MtkChannel (nusb, rusb o serie):
+//   la sesión serie entrega su canal como MtkChannel::Serial, así
+//   que la DA corre por serie igual que por USB (a 115200, lenta).
 
 pub mod brom_serial;
 pub mod da;
@@ -97,12 +96,14 @@ pub use transport_detect::{
     detect_mtk_transport, find_mtk_serial_port, wait_for_mtk_port, MtkTransport,
     MTK_PORT_WAIT_TIMEOUT,
 };
+use transport_detect::gather_driver_facts;
 
 use std::time::Duration;
 
 use nusb::{DeviceInfo, MaybeFuture};
 
 use crate::core::bulk_channel::{BulkChannel, ChannelError, DEFAULT_TIMEOUT};
+use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
 
 /// VID de MediaTek.
@@ -460,8 +461,8 @@ pub fn find_mediatek_devices() -> Vec<UsbDevice> {
         .collect()
 }
 
-/// Canal MTK (BROM/DA): nusb o rusb según el driver que la
-/// detección reconoció antes de abrir (ver transport_detect.rs).
+/// Canal MTK (BROM/DA): nusb, rusb o serie, según el driver que
+/// la detección reconoció antes de abrir (ver transport_detect.rs).
 /// El protocolo (BromProto, DA legacy/XFlash/XML) solo ve el
 /// trait BromTransport; el transporte concreto no se filtra a
 /// los paneles ni al menú, así que el rediseño MTK por
@@ -472,6 +473,7 @@ pub fn find_mediatek_devices() -> Vec<UsbDevice> {
 pub enum MtkChannel {
     Nusb(BulkChannel),
     Rusb(RusbChannel),
+    Serial(SerialChannel),
 }
 
 impl MtkChannel {
@@ -480,6 +482,7 @@ impl MtkChannel {
         match self {
             MtkChannel::Nusb(_) => MtkTransport::Nusb,
             MtkChannel::Rusb(_) => MtkTransport::Rusb,
+            MtkChannel::Serial(_) => MtkTransport::Serial,
         }
     }
 
@@ -492,6 +495,7 @@ impl MtkChannel {
         match self {
             MtkChannel::Nusb(channel) => BulkChannel::write(channel, data),
             MtkChannel::Rusb(channel) => BromTransport::write(channel, data),
+            MtkChannel::Serial(channel) => BromTransport::write(channel, data),
         }
     }
 
@@ -499,6 +503,9 @@ impl MtkChannel {
         match self {
             MtkChannel::Nusb(channel) => BulkChannel::write_timeout(channel, data, timeout),
             MtkChannel::Rusb(channel) => BromTransport::write_timeout(channel, data, timeout),
+            MtkChannel::Serial(channel) => {
+                BromTransport::write_timeout(channel, data, timeout)
+            }
         }
     }
 
@@ -506,6 +513,7 @@ impl MtkChannel {
         match self {
             MtkChannel::Nusb(channel) => BulkChannel::write_empty_timeout(channel, DEFAULT_TIMEOUT),
             MtkChannel::Rusb(channel) => BromTransport::write_zlp(channel),
+            MtkChannel::Serial(channel) => BromTransport::write_zlp(channel),
         }
     }
 
@@ -513,6 +521,7 @@ impl MtkChannel {
         match self {
             MtkChannel::Nusb(channel) => BulkChannel::read_exact(channel, needed),
             MtkChannel::Rusb(channel) => BromTransport::read_exact(channel, needed),
+            MtkChannel::Serial(channel) => BromTransport::read_exact(channel, needed),
         }
     }
 
@@ -528,6 +537,9 @@ impl MtkChannel {
             MtkChannel::Rusb(channel) => {
                 BromTransport::read_exact_timeout(channel, needed, timeout)
             }
+            MtkChannel::Serial(channel) => {
+                BromTransport::read_exact_timeout(channel, needed, timeout)
+            }
         }
     }
 
@@ -537,6 +549,7 @@ impl MtkChannel {
             // método (ver el trait impl de abajo).
             MtkChannel::Nusb(channel) => channel.max_packet_size,
             MtkChannel::Rusb(channel) => BromTransport::max_packet_size(channel),
+            MtkChannel::Serial(channel) => BromTransport::max_packet_size(channel),
         }
     }
 }
@@ -1301,6 +1314,212 @@ impl BromSession {
     }
 }
 
+/// Sesión BROM abierta, por USB o por serie: la decide el
+/// transporte que la detección reconoció antes de abrir (ver
+/// open_mtk_brom). Es el tipo que devuelven TODOS los trabajos
+/// MTK (Read Info, subir DA, particiones, borrado, seccfg, en GUI
+/// y en consola): ningún job vuelve a decidir el transporte por su
+/// cuenta ni a abrir BromSession/BromSerialSession directamente.
+/// Los métodos son los mismos que los de las dos sesiones, con las
+/// mismas firmas, así que el código que usaba una de ellas no
+/// cambia salvo el tipo.
+pub enum MtkBromSession {
+    Usb(BromSession),
+    Serial(BromSerialSession),
+}
+
+impl MtkBromSession {
+    /// Handshake de sincronización con los reintentos habituales.
+    pub fn handshake(&mut self) -> Result<(), ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.handshake(),
+            MtkBromSession::Serial(session) => session.handshake(),
+        }
+    }
+
+    pub fn chip_info(&mut self) -> Result<ChipInfo, ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.chip_info(),
+            MtkBromSession::Serial(session) => session.chip_info(),
+        }
+    }
+
+    pub fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.target_config(),
+            MtkBromSession::Serial(session) => session.target_config(),
+        }
+    }
+
+    pub fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.me_id(),
+            MtkBromSession::Serial(session) => session.me_id(),
+        }
+    }
+
+    pub fn soc_id(&mut self) -> Result<[u8; 32], ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.soc_id(),
+            MtkBromSession::Serial(session) => session.soc_id(),
+        }
+    }
+
+    pub fn brom_version(&mut self) -> Result<u8, ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.brom_version(),
+            MtkBromSession::Serial(session) => session.brom_version(),
+        }
+    }
+
+    pub fn preloader_version(&mut self) -> Result<u8, ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.preloader_version(),
+            MtkBromSession::Serial(session) => session.preloader_version(),
+        }
+    }
+
+    pub fn send_da(&mut self, address: u32, da: &[u8], sig_len: u32) -> Result<(), ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.send_da(address, da, sig_len),
+            MtkBromSession::Serial(session) => session.send_da(address, da, sig_len),
+        }
+    }
+
+    pub fn jump_da(&mut self, address: u32) -> Result<(), ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.jump_da(address),
+            MtkBromSession::Serial(session) => session.jump_da(address),
+        }
+    }
+
+    /// Entrega el canal de esta sesión, para seguir hablando con
+    /// el equipo tras jump_da(): la DA corre en el equipo y habla
+    /// por el mismo transporte. Consume la sesión.
+    pub fn into_channel(self) -> MtkChannel {
+        match self {
+            MtkBromSession::Usb(session) => session.into_channel(),
+            MtkBromSession::Serial(session) => session.into_channel(),
+        }
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            MtkBromSession::Usb(session) => session.display(),
+            MtkBromSession::Serial(session) => session.display(),
+        }
+    }
+}
+
+impl MtkInfoSession for MtkBromSession {
+    fn device_mode(&self) -> DeviceMode {
+        let mode = match self {
+            MtkBromSession::Usb(session) => session.mode(),
+            MtkBromSession::Serial(session) => session.mode(),
+        };
+        match mode {
+            BromMode::Brom => DeviceMode::Brom,
+            BromMode::Preloader => DeviceMode::Preloader,
+        }
+    }
+
+    fn chip_info(&mut self) -> Result<ChipInfo, ChannelError> {
+        MtkBromSession::chip_info(self)
+    }
+
+    fn hw_code(&mut self) -> Result<u16, ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => {
+                <BromSession as MtkInfoSession>::hw_code(session)
+            }
+            MtkBromSession::Serial(session) => {
+                <BromSerialSession as MtkInfoSession>::hw_code(session)
+            }
+        }
+    }
+
+    fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => {
+                <BromSession as MtkInfoSession>::hw_sw_ver(session)
+            }
+            MtkBromSession::Serial(session) => {
+                <BromSerialSession as MtkInfoSession>::hw_sw_ver(session)
+            }
+        }
+    }
+
+    fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+        MtkBromSession::target_config(self)
+    }
+
+    fn brom_version(&mut self) -> Result<u8, ChannelError> {
+        MtkBromSession::brom_version(self)
+    }
+
+    fn preloader_version(&mut self) -> Result<u8, ChannelError> {
+        MtkBromSession::preloader_version(self)
+    }
+
+    fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
+        MtkBromSession::me_id(self)
+    }
+
+    fn soc_id(&mut self) -> Result<[u8; 32], ChannelError> {
+        MtkBromSession::soc_id(self)
+    }
+}
+
+/// Abre la sesión BROM del equipo, por el transporte que la
+/// detección reconoció: el ÚNICO punto de entrada para abrir un
+/// BROM en todos los trabajos MTK (GUI y consola). Un puerto USB
+/// con driver VCOM se abre por serie (su puerto COM sale de los
+/// hechos del driver); un puerto serie se abre por nombre.
+/// Devuelve la sesión lista para handshake().
+pub fn open_mtk_brom(port: PortAppearance) -> Result<MtkBromSession, ChannelError> {
+    match port {
+        PortAppearance::Usb(device) => {
+            let transport = detect_mtk_transport(device.vendor_id, device.product_id)?;
+            match transport {
+                MtkTransport::Serial => Ok(MtkBromSession::Serial(open_serial_for_device(
+                    &device,
+                )?)),
+                _ => {
+                    let Some(info) =
+                        crate::core::usb_monitor::find_device_info(device.id)
+                    else {
+                        return Err(ChannelError::NotFound(format!(
+                            "MTK device {} disconnected",
+                            device.display()
+                        )));
+                    };
+                    Ok(MtkBromSession::Usb(BromSession::open(&info)?))
+                }
+            }
+        }
+        PortAppearance::Serial(port) => Ok(MtkBromSession::Serial(
+            BromSerialSession::open_named(&port)?,
+        )),
+    }
+}
+
+/// Abre el puerto serie del equipo USB dado (driver VCOM): por su
+/// puerto COM si los hechos del driver lo dan, si no el único
+/// puerto serie MTK que haya.
+fn open_serial_for_device(device: &UsbDevice) -> Result<BromSerialSession, ChannelError> {
+    let facts = gather_driver_facts(device.vendor_id, device.product_id);
+    if let Some(port) = facts.com_port {
+        match BromSerialSession::open_named(&port) {
+            Ok(session) => return Ok(session),
+            Err(first) => match BromSerialSession::open() {
+                Ok(session) => return Ok(session),
+                Err(_) => return Err(first),
+            },
+        }
+    }
+    BromSerialSession::open()
+}
+
 /// Transporte mínimo que necesita el protocolo BROM/Preloader.
 ///
 /// El protocolo (handshake, comandos de un byte, SEND_DA/JUMP_DA)
@@ -1551,10 +1770,12 @@ mod tests {
     #[test]
     fn both_sessions_implement_mtk_info_session() {
         // Comprobación en compilación: `read_mtk_info` acepta
-        // las dos sesiones (USB y serie) sin duplicar lógica.
+        // las dos sesiones (USB y serie) y la sesión unificada
+        // sin duplicar lógica.
         fn assert_info_session<T: MtkInfoSession>() {}
         assert_info_session::<BromSession>();
         assert_info_session::<BromSerialSession>();
+        assert_info_session::<MtkBromSession>();
     }
 
     #[test]

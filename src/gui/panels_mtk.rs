@@ -31,7 +31,6 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::bulk_channel::ChannelError;
 use crate::core::device_info::read_mtk_info;
 use crate::core::gpt::{parse_gpt, GptTable};
 use crate::core::pmt::PmtTable;
@@ -51,8 +50,8 @@ use crate::mtk::da::{
 use crate::mtk::devices::{embedded_devices, MtkDevice};
 use crate::mtk::procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 use crate::mtk::{
-    da_file_kind, detect_mtk_transport, find_mtk_serial_port, wait_for_mtk_port,
-    BromSerialSession, BromSession, DaKind, MtkTransport, MTK_PORT_WAIT_TIMEOUT,
+    da_file_kind, find_mtk_serial_port, open_mtk_brom, wait_for_mtk_port, BromSerialSession,
+    DaKind, MtkBromSession, MTK_PORT_WAIT_TIMEOUT,
 };
 
 use super::panels_adb::{send_block, send_line};
@@ -575,7 +574,7 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
         MtkProcedure::ReadInfo => {
             // Sin equipo seleccionado no se falla: el job
             // espera a que aparezca el puerto MTK (ver
-            // resolve_mtk_device).
+            // resolve_mtk_brom_session).
             let selected =
                 selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
             app.spawn_job("MTK Read Info", JobOutput::MtkProcedures, move |tx| {
@@ -597,12 +596,12 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
                 "MTK Read partitions",
                 JobOutput::MtkProcedures,
                 move |tx| {
-                    let Some(device) = resolve_mtk_device(&tx, selected) else {
+                    let Some(session) = resolve_mtk_brom_session(&tx, selected) else {
                         return;
                     };
                     let Some(mut chain) = run_da_chain(
                         &tx,
-                        &device,
+                        session,
                         &da_path,
                         &preloader_path,
                         &da_x_path,
@@ -644,7 +643,7 @@ pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
     {
         // Sin equipo seleccionado no se falla: el job espera a
-        // que aparezca el puerto MTK (ver resolve_mtk_device).
+        // que aparezca el puerto MTK (ver resolve_mtk_brom_session).
         let selected =
             selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
         app.spawn_job("MTK BROM info", JobOutput::MtkBrom, move |tx| {
@@ -655,11 +654,10 @@ pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Espera a que aparezca el puerto MTK y dice cómo apareció
-/// (USB o serie), sin decidir qué hacer con él. Núcleo común
-/// de resolve_mtk_device (jobs USB: la DA necesita USB, así
-/// que la aparición serie solo redirige al panel COM) y de
-/// mtk_brom_job (Read Info: la aparición serie se lee por
-/// serie). Hilo de trabajo, nunca UI.
+/// (USB o serie), sin decidir qué hacer con él. Núcleo común de
+/// resolve_mtk_brom_session (abre la sesión por el transporte
+/// que apareció) y de mtk_brom_job (Read Info). Hilo de trabajo,
+/// nunca UI.
 fn wait_for_mtk_device(
     tx: &Sender<String>,
     selected: Option<UsbDevice>,
@@ -700,93 +698,57 @@ fn wait_for_mtk_device(
     }
 }
 
-/// Resuelve el equipo MTK de un job USB (hilo de trabajo, nunca
-/// UI). Si el panel tenía uno seleccionado y sigue presente, es
-/// ese; si no, NO falla con "No device selected": espera a que
+/// Resuelve la sesión BROM de un job MTK (hilo de trabajo, nunca
+/// UI). Si el panel tenía un equipo seleccionado y sigue presente,
+/// es ese; si no, NO falla con "No device selected": espera a que
 /// aparezca el puerto MTK (el usuario conecta o enciende el
 /// teléfono en modo BROM/Preloader; botón Stop para cancelar) y
-/// solo entonces sigue. Si el puerto aparece como COM (driver
-/// VCOM), lo dice y devuelve None: ese equipo va por el panel
-/// BROM por COM, no por USB. La comparten los jobs de DA,
-/// borrado, restauración y seccfg (el Read Info/BROM usa
-/// wait_for_mtk_device directamente para poder leer por serie).
-pub(crate) fn resolve_mtk_device(
+/// solo entonces sigue. El puerto puede aparecer por USB o por
+/// serie (driver VCOM): la sesión se abre por el transporte que
+/// apareció. La comparten los jobs de DA, borrado, restauración,
+/// seccfg y Read Info.
+pub(crate) fn resolve_mtk_brom_session(
     tx: &Sender<String>,
     selected: Option<UsbDevice>,
-) -> Option<UsbDevice> {
-    match wait_for_mtk_device(tx, selected) {
-        Some(PortAppearance::Usb(device)) => Some(device),
-        Some(PortAppearance::Serial(port)) => {
-            send_line(
-                tx,
-                &format!(
-                    "The MTK port appeared as {port} (VCOM driver): use the 'MTK BROM over COM' panel for this device."
-                ),
-            );
+) -> Option<MtkBromSession> {
+    let appearance = wait_for_mtk_device(tx, selected)?;
+    if let PortAppearance::Serial(port) = &appearance {
+        send_line(
+            tx,
+            &format!(
+                "The MTK port appeared as {port} (VCOM driver): using the serial connection."
+            ),
+        );
+    }
+    match open_mtk_brom(appearance) {
+        Ok(session) => Some(session),
+        Err(error) => {
+            send_line(tx, &format!("Could not open BROM: {error}"));
             None
         }
-        None => None,
     }
 }
 
 /// Trabajo del job del BROM (hilo de trabajo, nunca UI).
 /// pub(crate): lo comparte el panel de BROM y el panel de
-/// procedimientos (Read Info corre este mismo job). Si el equipo
-/// va por el driver VCOM, no redirige a otro panel: la
-/// información se lee por serie (handshake + chip info +
-/// target config + ME ID + el bloque DeviceInfo de
-/// read_mtk_info, igual que por USB). Si va por USB, el flujo
-/// es el de siempre.
+/// procedimientos (Read Info corre este mismo job). La sesión se
+/// abre por el transporte que apareció (USB o serie, ver
+/// resolve_mtk_brom_session): la información se lee igual por los
+/// dos (handshake + chip info + target config + ME ID + el bloque
+/// DeviceInfo de read_mtk_info).
 pub(crate) fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
-    match wait_for_mtk_device(tx, selected) {
-        Some(PortAppearance::Usb(device)) => mtk_brom_usb_job(tx, device),
-        Some(PortAppearance::Serial(port)) => {
-            send_line(
-                tx,
-                &format!(
-                    "The MTK port appeared as {port} (VCOM driver): reading info over serial."
-                ),
-            );
-            mtk_serial_job(tx, port);
-        }
-        None => {}
-    }
+    let Some(mut session) = resolve_mtk_brom_session(tx, selected) else {
+        return;
+    };
+    print_mtk_brom_info(tx, &mut session);
 }
 
-/// BROM por USB con el equipo ya resuelto (hilo de trabajo).
-/// El transporte se reconoce ANTES de abrir: si el equipo va
-/// por el driver VCOM, se lee por serie directamente, sin
-/// intentar el open USB (que fallaría con WrongMode y dejaría
-/// la línea "Could not open BROM" en el log). El fallback por
-/// WrongMode queda como red de seguridad por si el driver
-/// cambia entre la detección y el open.
-fn mtk_brom_usb_job(tx: &Sender<String>, device: UsbDevice) {
-    if let Ok(MtkTransport::Serial) =
-        detect_mtk_transport(device.vendor_id, device.product_id)
-    {
-        send_line(
-            tx,
-            "The MTK device is on the VCOM serial driver: reading info over serial.",
-        );
-        mtk_serial_job(tx, String::new());
-        return;
-    }
-    send_line(tx, &format!("MTK: BROM handshake on {}", device.display()));
-    let Some(info) = find_device_info(device.id) else {
-        send_line(tx, "The device disconnected.");
-        return;
-    };
-    let mut session = match BromSession::open(&info) {
-        Ok(session) => session,
-        Err(error) => {
-            send_line(tx, &format!("Could not open BROM: {error}"));
-            if is_vcom_wrong_mode(&error) {
-                send_line(tx, "Reading info over serial instead.");
-                mtk_serial_job(tx, String::new());
-            }
-            return;
-        }
-    };
+/// Imprime el bloque de info BROM por la sesión ya abierta
+/// (handshake + chip info + target config + ME ID + DeviceInfo):
+/// lo mismo por USB que por serie, con las mismas líneas. La
+/// comparten el Read Info y el panel BROM por COM.
+fn print_mtk_brom_info(tx: &Sender<String>, session: &mut MtkBromSession) {
+    send_line(tx, &format!("MTK: BROM handshake on {}", session.display()));
     if let Err(error) = session.handshake() {
         send_line(tx, &format!("BROM handshake failed: {error}"));
         return;
@@ -810,19 +772,10 @@ fn mtk_brom_usb_job(tx: &Sender<String>, device: UsbDevice) {
         }
         Err(error) => send_line(tx, &format!("ME ID failed: {error}")),
     }
-    match read_mtk_info(&mut session) {
+    match read_mtk_info(session) {
         Ok(info) => send_block(tx, &info.display()),
         Err(error) => send_line(tx, &format!("Device info failed: {error}")),
     }
-}
-
-/// True si el error es el WrongMode del driver VCOM (el equipo
-/// va por serie, no por USB). El puerto COM solo viene en el
-/// texto del error, no de forma estructurada: se distingue por
-/// el marcador "VCOM serial driver", que no aparece en ningún
-/// otro WrongMode.
-fn is_vcom_wrong_mode(error: &ChannelError) -> bool {
-    matches!(error, ChannelError::WrongMode(message) if message.contains("VCOM serial driver"))
 }
 
 /// MTK: handshake BROM por puerto serie COM, como
@@ -869,36 +822,8 @@ fn mtk_serial_job(tx: &Sender<String>, manual_port: String) {
         }
     };
     send_line(tx, &format!("Serial port: {}", session.port_name()));
-    if let Err(error) = session.handshake() {
-        send_line(tx, &format!("BROM handshake over serial failed: {error}"));
-        return;
-    }
-    send_line(
-        tx,
-        &format!("BROM handshake over serial ok ({})", session.display()),
-    );
-    match session.chip_info() {
-        Ok(info) => send_line(tx, &format!("{}", info.display())),
-        Err(error) => {
-            send_line(tx, &format!("chip info failed: {error}"));
-            return;
-        }
-    }
-    match session.target_config() {
-        Ok(config) => send_line(tx, &format!("target config: {}", config.display())),
-        Err(error) => send_line(tx, &format!("target config failed: {error}")),
-    }
-    match session.me_id() {
-        Ok(me_id) => {
-            let hex: String = me_id.iter().map(|byte| format!("{byte:02x}")).collect();
-            send_line(tx, &format!("ME ID: {hex}"));
-        }
-        Err(error) => send_line(tx, &format!("ME ID failed: {error}")),
-    }
-    match read_mtk_info(&mut session) {
-        Ok(info) => send_block(tx, &info.display()),
-        Err(error) => send_line(tx, &format!("Device info failed: {error}")),
-    }
+    let mut session = MtkBromSession::Serial(session);
+    print_mtk_brom_info(tx, &mut session);
 }
 
 /// Lee la GPT del equipo (34 sectores: MBR + cabecera +
@@ -995,7 +920,7 @@ fn validate_extension_paths(tx: &Sender<String>, da_x_path: &str, da_xml_path: &
 /// cadenas vacías (extensiones no configuradas).
 pub(crate) fn run_da_chain(
     tx: &Sender<String>,
-    device: &UsbDevice,
+    mut session: MtkBromSession,
     da_path: &str,
     preloader_path: &str,
     da_x_path: &str,
@@ -1004,17 +929,6 @@ pub(crate) fn run_da_chain(
     // Validación de las extensiones en el host, sin USB y
     // antes de tocar el equipo (véase validate_extension_paths).
     validate_extension_paths(tx, da_x_path, da_xml_path);
-    let Some(info) = find_device_info(device.id) else {
-        send_line(tx, "The device disconnected.");
-        return None;
-    };
-    let mut session = match BromSession::open(&info) {
-        Ok(session) => session,
-        Err(error) => {
-            send_line(tx, &format!("Could not open BROM: {error}"));
-            return None;
-        }
-    };
     if let Err(error) = session.handshake() {
         send_line(tx, &format!("BROM handshake failed: {error}"));
         return None;
@@ -1316,7 +1230,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
     {
         // Sin equipo seleccionado no se falla: el job espera a
-        // que aparezca el puerto MTK (ver resolve_mtk_device).
+        // que aparezca el puerto MTK (ver resolve_mtk_brom_session).
         let selected =
             selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
         let da_path = app.mtk_state.da_path.trim().to_string();
@@ -1328,12 +1242,12 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         let da_x_path = app.mtk_state.da_x_path.trim().to_string();
         let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
         app.spawn_job("MTK upload DA", JobOutput::MtkDa, move |tx| {
-            let Some(device) = resolve_mtk_device(&tx, selected) else {
+            let Some(session) = resolve_mtk_brom_session(&tx, selected) else {
                 return;
             };
             let Some(mut chain) = run_da_chain(
                 &tx,
-                &device,
+                session,
                 &da_path,
                 &preloader_path,
                 &da_x_path,
@@ -1350,27 +1264,3 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_output(ui, &app.mtk_state.da_output, app.is_busy());
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vcom_wrong_mode_detects_only_the_vcom_message() {
-        let vcom = ChannelError::WrongMode(
-            "MTK device [0e8d:0003] is on the VCOM serial driver (COM23): use the MTK BROM over COM flow (serial), not USB"
-                .to_string(),
-        );
-        assert!(is_vcom_wrong_mode(&vcom));
-        let wrong_ids = ChannelError::WrongMode(
-            "expected MediaTek BROM/Preloader, got 0e8d:0003 mode=BROM".to_string(),
-        );
-        assert!(!is_vcom_wrong_mode(&wrong_ids));
-        let wrong_serial = ChannelError::WrongMode(
-            "serial port COM23 exists but does not look like a MediaTek BROM/Preloader port; use open_named_unchecked only if you are sure"
-                .to_string(),
-        );
-        assert!(!is_vcom_wrong_mode(&wrong_serial));
-        let usb = ChannelError::Usb("Access denied (insufficient permissions)".to_string());
-        assert!(!is_vcom_wrong_mode(&usb));
-    }
-}

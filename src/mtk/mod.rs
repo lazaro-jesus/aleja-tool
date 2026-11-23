@@ -976,21 +976,31 @@ impl<'a> BromProto<'a> {
     /// Lee dwords de 32 bits de la memoria del equipo (READ32 0xD1):
     /// dirección y cantidad como u32 big-endian, y devuelve los
     /// valores como u32 big-endian.
-    /// TODO: verificar en hardware que los parámetros no llevan eco
-    /// y que no hay status final; las fuentes consultadas no lo
-    /// dicen y aquí se asume el flujo mínimo (da-boot).
+    ///
+    /// Flujo verificado contra mtkclient (mtk_preloader.py `read`):
+    /// opcode con eco, dirección y cantidad con eco (BE u32),
+    /// status u16 antes de los datos, datos, y status u16 final.
+    /// Los dos status deben ser 0, como en el resto de comandos
+    /// BROM de este archivo; mtkclient acepta cualquier status
+    /// <= 0xFF, así que si el hardware devuelve un status pequeño
+    /// distinto de cero, este es el primer sitio que hay que
+    /// revisar. El flujo mínimo anterior (sin eco de parámetros
+    /// ni status, tomado de da-boot) leía los ecos como si fueran
+    /// datos y por eso no podía funcionar en serie.
     pub(crate) fn read32(&mut self, address: u32, dwords: u32) -> Result<Vec<u32>, ChannelError> {
         if dwords == 0 {
             return Ok(Vec::new());
         }
         self.send_opcode(CMD_READ32)?;
-        self.transport.write(&address.to_be_bytes())?;
-        self.transport.write(&dwords.to_be_bytes())?;
+        self.write_u32_be_echo(address)?;
+        self.write_u32_be_echo(dwords)?;
+        self.read_status()?;
         let bytes = self.transport.read_exact(dwords as usize * 4)?;
         let mut out = Vec::with_capacity(dwords as usize);
         for word in bytes.chunks_exact(4) {
             out.push(u32::from_be_bytes([word[0], word[1], word[2], word[3]]));
         }
+        self.read_status()?;
         Ok(out)
     }
 
@@ -1641,13 +1651,20 @@ mod tests {
     /// comportamiento verificado en hardware por COM23 el
     /// 2026-11-23 (ver la simulación en el reporte de ese día:
     /// con eco=false reproduce el log real byte a byte).
+    /// Para READ32 (0xD1) además sirve status + datos + status
+    /// tras el eco de la cantidad, como hace mtkclient; los datos
+    /// son 0x10000000 + i por palabra.
     struct FakeEchoBrom {
         rx: VecDeque<u8>,
+        read32_stage: u8,
     }
 
     impl FakeEchoBrom {
         fn new() -> Self {
-            Self { rx: VecDeque::new() }
+            Self {
+                rx: VecDeque::new(),
+                read32_stage: 0,
+            }
         }
 
         fn response(opcode: u8) -> &'static [u8] {
@@ -1684,10 +1701,27 @@ mod tests {
                 if opcode != CMD_GET_BROM_VER && opcode != CMD_GET_PRELOADER_VER {
                     self.rx.push_back(opcode);
                 }
+                if opcode == CMD_READ32 {
+                    self.read32_stage = 1;
+                }
                 self.rx.extend(Self::response(opcode));
             } else {
                 // Parámetros (SEND_DA/JUMP_DA): eco íntegro.
                 self.rx.extend(data);
+                if self.read32_stage == 1 {
+                    self.read32_stage = 2;
+                } else if self.read32_stage == 2 {
+                    // Segunda palabra de parámetros (cantidad):
+                    // tras su eco van status, datos y status final.
+                    self.read32_stage = 0;
+                    let dwords =
+                        u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    self.rx.extend([0x00, 0x00]);
+                    for i in 0..dwords {
+                        self.rx.extend((0x1000_0000u32 + i).to_be_bytes());
+                    }
+                    self.rx.extend([0x00, 0x00]);
+                }
             }
             Ok(())
         }
@@ -1726,6 +1760,21 @@ mod tests {
         fn max_packet_size(&self) -> usize {
             512
         }
+    }
+
+    #[test]
+    fn read32_echoes_params_and_statuses_like_mtkclient() {
+        // mtkclient (mtk_preloader.py `read`): eco del opcode,
+        // eco de dirección y cantidad, status, datos, status.
+        // Cualquier lectura de más o de menos desalinea la cola
+        // y los valores salen mal, así que este test fija el flujo.
+        let mut fake = FakeEchoBrom::new();
+        let mut proto = BromProto::new(&mut fake, true);
+        let words = proto.read32(0x1000_0000, 3).expect("read32");
+        assert_eq!(words, vec![0x1000_0000, 0x1000_0001, 0x1000_0002]);
+        // Sin dwords no se habla con el equipo.
+        let empty = proto.read32(0x1000_0000, 0).expect("read32 vacio");
+        assert!(empty.is_empty());
     }
 
     #[test]

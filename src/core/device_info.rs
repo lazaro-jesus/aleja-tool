@@ -37,7 +37,8 @@
 //!   tamaño máximo de paquete del HELLO).
 //! - Spreadtrum (`SpdSession::version`, `stage` y `transcode`,
 //!   todo leído de la sesión, sin mandar nada nuevo).
-//! - MediaTek BROM/Preloader (`BromSession::chip_info` y `me_id`,
+//! - MediaTek BROM/Preloader (`MtkInfoSession`: `BromSession` por
+//!   USB o `BromSerialSession` por serie; `chip_info` y `me_id`,
 //!   con llamadas individuales de reserva si `chip_info` falla).
 //! - AT por serie (`FrpAtSession::send`: AT+CGMI, AT+CGMM, AT+CGMR,
 //!   AT+SWVER, AT+CGSN y las sondas AT+IMEINUM y AT+DEVCONINFO;
@@ -93,7 +94,7 @@ use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::fastboot::FastbootCli;
-use crate::mtk::{chip_name, BromSession};
+use crate::mtk::{chip_name, MtkInfoSession};
 use crate::qualcomm::SaharaSession;
 use crate::samsung::frp::{AtStatus, FrpAtSession};
 use crate::samsung::{MtpSession, OdinSession};
@@ -1166,8 +1167,8 @@ fn fill_from_chip_info(info: &mut DeviceInfo, chip: &crate::mtk::ChipInfo) {
 /// individuales (hw_code, hw_sw_ver, target_config, versiones);
 /// cada una que falla deja un aviso. Solo si no se leyó nada y
 /// hubo un error de transporte devuelve Err.
-pub fn read_mtk_info(session: &mut BromSession) -> Result<DeviceInfo, ChannelError> {
-    let mut info = DeviceInfo::new(session.device().mode);
+pub fn read_mtk_info(session: &mut impl MtkInfoSession) -> Result<DeviceInfo, ChannelError> {
+    let mut info = DeviceInfo::new(session.device_mode());
     let mut first_error: Option<ChannelError> = None;
     match session.chip_info() {
         Ok(chip) => fill_from_chip_info(&mut info, &chip),
@@ -2145,6 +2146,122 @@ mod tests {
         assert_eq!(
             detect_root(&test_keys, "/system/bin/su\n"),
             "su found at /system/bin/su; test-keys build"
+        );
+    }
+
+    /// Sesión MTK falsa con los valores del A125U1 real por COM23
+    /// (2026-11-23): hw 0x0766, target config 0x000000E5, ME ID
+    /// 0ccc6a3c94c1b4d47ed941eb9e9d31d0.
+    struct FakeInfoSession {
+        chip: crate::mtk::ChipInfo,
+        me_id: Vec<u8>,
+        fail_chip_info: bool,
+    }
+
+    impl FakeInfoSession {
+        fn a125u1() -> Self {
+            Self {
+                chip: crate::mtk::ChipInfo {
+                    hw_code: 0x0766,
+                    hw_sub_code: 0x0000,
+                    hw_ver: 0xCA00,
+                    sw_ver: 0x0000,
+                    target_config: Some(crate::mtk::TargetConfig::from_raw(0x0000_00E5)),
+                    brom_version: Some(0x05),
+                    preloader_version: Some(0xFE),
+                },
+                me_id: vec![
+                    0x0c, 0xcc, 0x6a, 0x3c, 0x94, 0xc1, 0xb4, 0xd4, 0x7e, 0xd9, 0x41, 0xeb,
+                    0x9e, 0x9d, 0x31, 0xd0,
+                ],
+                fail_chip_info: false,
+            }
+        }
+    }
+
+    impl MtkInfoSession for FakeInfoSession {
+        fn device_mode(&self) -> DeviceMode {
+            DeviceMode::Brom
+        }
+
+        fn chip_info(&mut self) -> Result<crate::mtk::ChipInfo, ChannelError> {
+            if self.fail_chip_info {
+                return Err(ChannelError::Protocol("chip_info falló".to_string()));
+            }
+            Ok(self.chip.clone())
+        }
+
+        fn hw_code(&mut self) -> Result<u16, ChannelError> {
+            Ok(self.chip.hw_code)
+        }
+
+        fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
+            Ok((self.chip.hw_sub_code, self.chip.hw_ver, self.chip.sw_ver))
+        }
+
+        fn target_config(&mut self) -> Result<crate::mtk::TargetConfig, ChannelError> {
+            self.chip
+                .target_config
+                .ok_or_else(|| ChannelError::Protocol("sin target config".to_string()))
+        }
+
+        fn brom_version(&mut self) -> Result<u8, ChannelError> {
+            self.chip
+                .brom_version
+                .ok_or_else(|| ChannelError::Protocol("sin brom version".to_string()))
+        }
+
+        fn preloader_version(&mut self) -> Result<u8, ChannelError> {
+            self.chip
+                .preloader_version
+                .ok_or_else(|| ChannelError::Protocol("sin preloader version".to_string()))
+        }
+
+        fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
+            Ok(self.me_id.clone())
+        }
+    }
+
+    #[test]
+    fn read_mtk_info_builds_device_info_block() {
+        let mut session = FakeInfoSession::a125u1();
+        let info = read_mtk_info(&mut session).expect("read_mtk_info");
+        assert_eq!(info.mode, DeviceMode::Brom);
+        assert_eq!(info.hw_code, Some(0x0766));
+        assert_eq!(info.chip.as_deref(), Some("MT6765"));
+        let shown = info.display();
+        assert!(shown.contains("mode: BROM"), "display:\n{shown}");
+        assert!(shown.contains("chip: MT6765"), "display:\n{shown}");
+        assert!(
+            shown.contains("me id: 0ccc6a3c94c1b4d47ed941eb9e9d31d0"),
+            "display:\n{shown}"
+        );
+        assert!(
+            shown.contains("target config 0x000000e5"),
+            "display:\n{shown}"
+        );
+        assert!(
+            shown.contains("device requires SLA/DAA"),
+            "display:\n{shown}"
+        );
+    }
+
+    #[test]
+    fn read_mtk_info_falls_back_to_individual_calls() {
+        let mut session = FakeInfoSession::a125u1();
+        session.fail_chip_info = true;
+        let info = read_mtk_info(&mut session).expect("read_mtk_info");
+        assert_eq!(info.hw_code, Some(0x0766));
+        assert_eq!(info.chip.as_deref(), Some("MT6765"));
+        assert!(
+            info.warnings.iter().any(|w| w.starts_with("chip_info:")),
+            "warnings: {:?}",
+            info.warnings
+        );
+        let shown = info.display();
+        assert!(
+            shown.contains("me id: 0ccc6a3c94c1b4d47ed941eb9e9d31d0"),
+            "display:\n{shown}"
         );
     }
 }

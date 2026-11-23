@@ -294,6 +294,7 @@ impl ChipInfo {
 pub fn chip_name(hw_code: u16) -> Option<&'static str> {
     match hw_code {
         0x6789 => Some("MT6789 Helio G99"),
+        0x0766 => Some("MT6765"),
         0x1296 => Some("MT6985 Dimensity 9200/9200+"),
         0x6580 => Some("MT6580"),
         0x6582 => Some("MT6582"),
@@ -488,6 +489,65 @@ pub struct BromSession {
     /// Si el equipo ecoa cada opcode (Preloader sí, BROM no, según
     /// las fuentes; se puede cambiar con set_command_echo()).
     command_echo: bool,
+}
+
+/// Sesión MTK (USB o serie) que puede contestar las lecturas de
+/// información del equipo: `chip_info`, ME ID y las llamadas
+/// individuales de reserva. `BromSession` (USB) y
+/// `BromSerialSession` (COM) la implementan con los mismos
+/// métodos; `read_mtk_info` solo depende de ella, así que el
+/// mismo lector sirve para los dos transportes sin duplicar
+/// la lógica.
+pub trait MtkInfoSession {
+    /// Modo del equipo como `DeviceMode` (BROM o Preloader).
+    /// Es el mismo que `UsbDevice.mode` en el flujo USB: las
+    /// dos clasificaciones usan las mismas listas de PID
+    /// (`MTK_BROM_PIDS` / `MTK_PRELOADER_PIDS`).
+    fn device_mode(&self) -> DeviceMode;
+    fn chip_info(&mut self) -> Result<ChipInfo, ChannelError>;
+    fn hw_code(&mut self) -> Result<u16, ChannelError>;
+    fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError>;
+    fn target_config(&mut self) -> Result<TargetConfig, ChannelError>;
+    fn brom_version(&mut self) -> Result<u8, ChannelError>;
+    fn preloader_version(&mut self) -> Result<u8, ChannelError>;
+    fn me_id(&mut self) -> Result<Vec<u8>, ChannelError>;
+}
+
+impl MtkInfoSession for BromSession {
+    fn device_mode(&self) -> DeviceMode {
+        match self.mode() {
+            BromMode::Brom => DeviceMode::Brom,
+            BromMode::Preloader => DeviceMode::Preloader,
+        }
+    }
+
+    fn chip_info(&mut self) -> Result<ChipInfo, ChannelError> {
+        self.proto().chip_info()
+    }
+
+    fn hw_code(&mut self) -> Result<u16, ChannelError> {
+        self.proto().hw_code()
+    }
+
+    fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
+        self.proto().hw_sw_ver()
+    }
+
+    fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+        self.proto().target_config()
+    }
+
+    fn brom_version(&mut self) -> Result<u8, ChannelError> {
+        self.proto().brom_version()
+    }
+
+    fn preloader_version(&mut self) -> Result<u8, ChannelError> {
+        self.proto().preloader_version()
+    }
+
+    fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
+        self.proto().me_id()
+    }
 }
 
 /// Parámetros del handshake de sincronización. La secuencia de
@@ -1348,5 +1408,20 @@ mod tests {
             error.to_string().contains("15007744"),
             "error inesperado: {error}"
         );
+    }
+
+    #[test]
+    fn both_sessions_implement_mtk_info_session() {
+        // Comprobación en compilación: `read_mtk_info` acepta
+        // las dos sesiones (USB y serie) sin duplicar lógica.
+        fn assert_info_session<T: MtkInfoSession>() {}
+        assert_info_session::<BromSession>();
+        assert_info_session::<BromSerialSession>();
+    }
+
+    #[test]
+    fn chip_name_knows_mt6765() {
+        // Verificado en hardware: A125U1 por COM23, hw 0x0766.
+        assert_eq!(chip_name(0x0766), Some("MT6765"));
     }
 }

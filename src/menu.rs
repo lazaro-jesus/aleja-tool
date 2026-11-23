@@ -1624,8 +1624,10 @@ fn mtk_brom_serial_info() {
         }
         Err(error) => clog!("ME ID falló: {error}"),
     }
-    // read_mtk_info solo acepta BromSession (USB): por serie no
-    // hay lector de información todavía.
+    match read_mtk_info(&mut session) {
+        Ok(info) => clog!("{}", info.display()),
+        Err(error) => clog!("Información del equipo falló: {error}"),
+    }
 }
 
 /// Cadena DA de consola, con sus tablas: la sesión DA2 en

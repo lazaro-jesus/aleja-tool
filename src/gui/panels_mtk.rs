@@ -734,8 +734,9 @@ pub(crate) fn resolve_mtk_device(
 /// procedimientos (Read Info corre este mismo job). Si el equipo
 /// va por el driver VCOM, no redirige a otro panel: la
 /// información se lee por serie (handshake + chip info +
-/// target config + ME ID; sin read_mtk_info, que solo acepta
-/// USB). Si va por USB, el flujo es el de siempre.
+/// target config + ME ID + el bloque DeviceInfo de
+/// read_mtk_info, igual que por USB). Si va por USB, el flujo
+/// es el de siempre.
 pub(crate) fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
     match wait_for_mtk_device(tx, selected) {
         Some(PortAppearance::Usb(device)) => mtk_brom_usb_job(tx, device),
@@ -815,8 +816,8 @@ fn is_vcom_wrong_mode(error: &ChannelError) -> bool {
 /// menu.rs::mtk_brom_serial_info. Para equipos que no enumeran
 /// por USB o van con el driver VCOM. Conecta el equipo
 /// apagado: el puerto aparece al enchufarlo. 115200 8N1, sin
-/// tocar RTS/DTR. No hay lector de información por serie
-/// (read_mtk_info solo acepta BromSession por USB).
+/// tocar RTS/DTR. Al final lee el bloque DeviceInfo con
+/// read_mtk_info, igual que el flujo por USB.
 pub fn show_mtk_serial(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("MTK: BROM over serial (COM)");
     ui.label("Handshake with the BROM over a serial VCOM port. The auto-detection scores ports by VID/PID; if no port appears, type it by hand (e.g. COM3).");
@@ -880,6 +881,10 @@ fn mtk_serial_job(tx: &Sender<String>, manual_port: String) {
             send_line(tx, &format!("ME ID: {hex}"));
         }
         Err(error) => send_line(tx, &format!("ME ID failed: {error}")),
+    }
+    match read_mtk_info(&mut session) {
+        Ok(info) => send_block(tx, &info.display()),
+        Err(error) => send_line(tx, &format!("Device info failed: {error}")),
     }
 }
 

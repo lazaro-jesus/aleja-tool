@@ -91,11 +91,11 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::core::bulk_channel::{ChannelError, DEFAULT_TIMEOUT};
-use crate::core::usb_monitor::is_phone_serial_port;
+use crate::core::usb_monitor::{is_phone_serial_port, DeviceMode};
 
 use super::{
-    BromMode, BromProto, BromTransport, ChipInfo, HandshakeConfig, TargetConfig, MTK_BROM_PIDS,
-    MTK_PRELOADER_PIDS, MTK_VENDOR_ID,
+    BromMode, BromProto, BromTransport, ChipInfo, HandshakeConfig, MtkInfoSession, TargetConfig,
+    MTK_BROM_PIDS, MTK_PRELOADER_PIDS, MTK_VENDOR_ID,
 };
 
 /// Baud del puerto serie BROM/Preloader, como mtkclient
@@ -670,6 +670,43 @@ impl BromSerialSession {
     /// entrega con into_channel().
     pub fn jump_da(&mut self, address: u32) -> Result<(), ChannelError> {
         self.proto().jump_da(address)
+    }
+}
+
+impl MtkInfoSession for BromSerialSession {
+    fn device_mode(&self) -> DeviceMode {
+        match self.mode() {
+            BromMode::Brom => DeviceMode::Brom,
+            BromMode::Preloader => DeviceMode::Preloader,
+        }
+    }
+
+    fn chip_info(&mut self) -> Result<ChipInfo, ChannelError> {
+        self.proto().chip_info()
+    }
+
+    fn hw_code(&mut self) -> Result<u16, ChannelError> {
+        self.proto().hw_code()
+    }
+
+    fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
+        self.proto().hw_sw_ver()
+    }
+
+    fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+        self.proto().target_config()
+    }
+
+    fn brom_version(&mut self) -> Result<u8, ChannelError> {
+        self.proto().brom_version()
+    }
+
+    fn preloader_version(&mut self) -> Result<u8, ChannelError> {
+        self.proto().preloader_version()
+    }
+
+    fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
+        self.proto().me_id()
     }
 }
 

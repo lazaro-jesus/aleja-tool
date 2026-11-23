@@ -43,7 +43,7 @@ use crate::mtk::da::{
     chip_for_brom_hw_code, damode_for_brom_hw_code, select_da_for_hw_code,
     xf_user_area_params, DaBootMode, DaMode, DaSession, EraseBackupPlan, FlashKind,
     LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState, XFlashSession,
-    XmlSession, SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
+    XmlSession, SECCFG_PARTITION_NAME, is_userdata_name,
 };
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::core::port_wait::PortAppearance;
@@ -2223,8 +2223,7 @@ fn mtk_partition_manager(dry_run: bool) {
 /// cualquiera de sus ortografías: "userdata" (GPT) o
 /// "USRDATA" (PMT de MTK, abreviatura sin la 'e').
 fn console_is_userdata(name: &str) -> bool {
-    name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
-        || name.eq_ignore_ascii_case(USERDATA_PMT_ALIAS)
+    is_userdata_name(name)
 }
 
 /// Copia de seguridad de una partición antes de borrarla

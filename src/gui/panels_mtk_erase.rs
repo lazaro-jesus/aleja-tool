@@ -32,8 +32,8 @@ use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use crate::mtk::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    erase_backup_plan, inspect_backup, restore_partition_backup, DaSession, EraseBackupPlan,
-    USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
+    erase_backup_plan, inspect_backup, is_userdata_name, restore_partition_backup, DaSession,
+    EraseBackupPlan,
 };
 use crate::mtk::procedures::MtkEraseMode;
 
@@ -101,12 +101,7 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
             });
     }
-    if app
-        .mtk_state
-        .erase_partition_name
-        .trim()
-        .eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
-    {
+    if is_userdata_name(&app.mtk_state.erase_partition_name) {
         ui.checkbox(
             &mut app.mtk_state.erase_backup_userdata_sparse,
             "Back up userdata as a sparse image first (optional: only blocks with data are stored)",
@@ -446,10 +441,7 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     );
                 }
             }
-            if request
-                .partition_name
-                .eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
-            {
+            if is_userdata_name(&request.partition_name) {
                 ui.colored_label(
                     egui::Color32::LIGHT_RED,
                     "Factory reset: ALL user data on the device is lost.",
@@ -544,10 +536,7 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let (proposed, confirmed) = request
         .mode
         .proposed_list(request.catalog_set.as_deref());
-    let has_userdata = proposed.iter().any(|name| {
-        name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
-            || name.eq_ignore_ascii_case(USERDATA_PMT_ALIAS)
-    });
+    let has_userdata = proposed.iter().any(|name| is_userdata_name(name));
     let mut window_open = true;
     let mut confirmed_button = false;
     let mut cancelled = false;

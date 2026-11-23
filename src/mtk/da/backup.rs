@@ -36,7 +36,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
-use super::partition_names::{USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS};
+use super::partition_names::is_userdata_name;
 use super::seccfg::{parse_seccfg, SECCFG_READ_LEN};
 use super::seccfg_v3::{parse_seccfg_v3, SECCFG_V3_READ_LEN};
 use crate::core::bulk_channel::ChannelError;
@@ -927,9 +927,7 @@ pub fn erase_backup_plan(partition_name: &str, sparse_userdata: bool) -> EraseBa
     // "USRDATA" (PMT de MTK, abreviatura sin la 'e'). Sin el
     // alias, una userdata resuelta por la PMT caería en Raw y
     // el backup intentaría volcar la partición entera en raw.
-    if partition_name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
-        || partition_name.eq_ignore_ascii_case(USERDATA_PMT_ALIAS)
-    {
+    if is_userdata_name(partition_name) {
         if sparse_userdata {
             EraseBackupPlan::Sparse
         } else {

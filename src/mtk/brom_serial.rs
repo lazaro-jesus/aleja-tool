@@ -366,7 +366,7 @@ impl BromTransport for SerialChannel {
         // a la escritura en sí (ver la doc del struct).
         for chunk in data.chunks(SERIAL_WRITE_CHUNK) {
             self.port.write_all(chunk).map_err(io_err)?;
-            let _ = self.port.flush();
+            self.port.flush().map_err(io_err)?;
             std::thread::sleep(SERIAL_WRITE_SETTLE_DELAY);
         }
         Ok(())

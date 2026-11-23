@@ -39,17 +39,8 @@ use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 
 use super::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
-use super::da::{FRP_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS};
+use super::da::{is_userdata_name, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS};
 use super::devices::MtkDevice;
-
-/// True si el nombre es la partición de datos de usuario en
-/// cualquiera de sus ortografías: "userdata" (GPT) o
-/// "USRDATA" (PMT de MTK, abreviatura sin la 'e' — no basta
-/// con ignorar mayúsculas).
-fn is_userdata_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(USERDATA_PARTITION_NAME)
-        || name.eq_ignore_ascii_case(USERDATA_PMT_ALIAS)
-}
 
 /// Los procedimientos MTK, en el orden en que se ofrecen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

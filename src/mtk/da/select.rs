@@ -51,6 +51,14 @@ fn load_da_with_entry(path: &Path, dacode: u16) -> Option<(Vec<u8>, DaFile)> {
     Some((data, file))
 }
 
+/// `true` si la ruta es un fichero DA por su extensión, sin
+/// distinguir mayúsculas: en Windows los .BIN también son DA
+/// (el filtro comparaba ext == "bin" y los saltaba).
+fn is_da_bin_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+}
+
 /// Elige el DA para el hw_code BROM del equipo. El hint es la
 /// ruta que pide el usuario o el catálogo (vacía = sin pista).
 /// Err si el chip no está en la tabla o si ningún DA probado
@@ -116,7 +124,7 @@ pub fn select_da_for_hw_code(brom_hw_code: u16, hint_path: &str) -> Result<DaSel
             let mut extra: Vec<PathBuf> = entries
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
+                .filter(|path| is_da_bin_file(path))
                 .collect();
             extra.sort();
             for path in extra {
@@ -200,6 +208,15 @@ mod tests {
     fn unknown_chip_errors() {
         let error = select_da_for_hw_code(0xffff, "").expect_err("chip fuera de tabla");
         assert!(error.contains("0xffff"), "el error nombra el chip: {error}");
+    }
+
+    #[test]
+    fn da_bin_extension_is_case_insensitive() {
+        assert!(is_da_bin_file(Path::new("MTK_AllInOne_DA.bin")));
+        assert!(is_da_bin_file(Path::new("DA_PL_M6768.BIN")));
+        assert!(is_da_bin_file(Path::new("da/otro.Bin")));
+        assert!(!is_da_bin_file(Path::new("nota.txt")));
+        assert!(!is_da_bin_file(Path::new("sin-extension")));
     }
 
     #[test]

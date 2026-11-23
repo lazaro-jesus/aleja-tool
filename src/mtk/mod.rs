@@ -943,7 +943,7 @@ impl<'a> BromProto<'a> {
         self.send_opcode(CMD_GET_SOC_ID)?;
         let len_bytes = self.transport.read_exact(4)?;
         let len = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-        if len as usize > 32 {
+        if len != 32 {
             return Err(ChannelError::Protocol(format!(
                 "SOC ID length out of range: {len}"
             )));
@@ -1657,6 +1657,10 @@ mod tests {
     struct FakeEchoBrom {
         rx: VecDeque<u8>,
         read32_stage: u8,
+        /// Si se pone, GET_SOC_ID anuncia esta longitud (con 32
+        /// bytes de ID detrás) en vez de 32: para probar que
+        /// soc_id rechaza longitudes cortas.
+        soc_id_short_len: Option<u32>,
     }
 
     impl FakeEchoBrom {
@@ -1664,6 +1668,7 @@ mod tests {
             Self {
                 rx: VecDeque::new(),
                 read32_stage: 0,
+                soc_id_short_len: None,
             }
         }
 
@@ -1704,7 +1709,17 @@ mod tests {
                 if opcode == CMD_READ32 {
                     self.read32_stage = 1;
                 }
-                self.rx.extend(Self::response(opcode));
+                if opcode == CMD_GET_SOC_ID {
+                    if let Some(short) = self.soc_id_short_len {
+                        self.rx.extend(short.to_be_bytes());
+                        self.rx.extend([0xAA; 32]);
+                        self.rx.extend([0x00, 0x00]);
+                    } else {
+                        self.rx.extend(Self::response(opcode));
+                    }
+                } else {
+                    self.rx.extend(Self::response(opcode));
+                }
             } else {
                 // Parámetros (SEND_DA/JUMP_DA): eco íntegro.
                 self.rx.extend(data);
@@ -1775,6 +1790,22 @@ mod tests {
         // Sin dwords no se habla con el equipo.
         let empty = proto.read32(0x1000_0000, 0).expect("read32 vacio");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn soc_id_rejects_short_length() {
+        // Un equipo que anuncia len < 32: el chequeo antiguo
+        // (solo len > 32) leía 32 bytes igual y el status
+        // terminaba dentro del ID. Ahora debe fallar antes de
+        // leer el identificador.
+        let mut fake = FakeEchoBrom::new();
+        fake.soc_id_short_len = Some(16);
+        let mut proto = BromProto::new(&mut fake, true);
+        let error = proto.soc_id().expect_err("len 16 no es un SOC ID");
+        assert!(
+            matches!(error, ChannelError::Protocol(_)),
+            "debe ser error de protocolo"
+        );
     }
 
     #[test]

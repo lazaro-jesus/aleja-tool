@@ -17,12 +17,13 @@
 //   CLSID_PortableDeviceValues y CLSID_PortableDeviceKeyCollection:
 //   windows-sys 0.52.0 y 0.59.0 coinciden, y
 //   CLSID_PortableDeviceValues coincide además con MinGW.
-// - IID_IPortableDeviceManager e IID_IPortableDevice: NO hay
-//   copia local del SDK (PortableDeviceApi.h) para verificarlos;
-//   son los documentados en el SDK y en los ejemplos WPD de
-//   Microsoft. Un IID incorrecto falla rápido con E_NOINTERFACE
-//   (0x80004002) y el error nombra el IID: la primera corrida
-//   en Windows lo confirma o lo descarta sin tocar el equipo.
+// - IID_IPortableDeviceManager e IID_IPortableDevice:
+//   verificados 2026-11-23 contra los crates `windows` 0.62.2
+//   (define_interface!, generado desde los metadatos del SDK)
+//   y `winapi` 0.3.9 (RIDL uuid, transcrito de
+//   PortableDeviceApi.h): ambos coinciden. El valor anterior
+//   estaba mal y causó E_NOINTERFACE en hardware el
+//   2026-11-22 (el error nombra el IID, así se detectó).
 // - IPortableDevice, IPortableDeviceContent e
 //   IPortableDeviceProperties: sus punteros llegan por llamadas
 //   (Open/Content/Properties), no por CoCreateInstance, así que
@@ -62,16 +63,19 @@ pub const CLSID_PORTABLE_DEVICE_VALUES: GUID =
 pub const CLSID_PORTABLE_DEVICE_KEY_COLLECTION: GUID =
     GUID::from_u128(0xde2d022d_2480_43be_97f0_d1fa2cf98f4f);
 
-/// IID_IPortableDeviceManager: documentado en el SDK
-/// (PortableDeviceApi.h). SIN verificar contra una copia local
-/// del SDK: la primera corrida en Windows lo confirma
-/// (E_NOINTERFACE si fuera incorrecto).
+/// IID_IPortableDeviceManager (PortableDeviceApi.h). Verificado
+/// 2026-11-23 contra `windows` 0.62.2 (define_interface!) y
+/// `winapi` 0.3.9 (RIDL uuid): termina en 9a40, no en 9b78
+/// como estaba antes — ese IID incorrecto causaba E_NOINTERFACE
+/// en hardware el 2026-11-22.
 pub const IID_PORTABLE_DEVICE_MANAGER: GUID =
-    GUID::from_u128(0xa1567595_4c2f_4574_a6fa_ecef917f9b78);
-/// IID_IPortableDevice: documentado en el SDK
-/// (PortableDeviceApi.h). Misma advertencia que el anterior.
+    GUID::from_u128(0xa1567595_4c2f_4574_a6fa_ecef917b9a40);
+/// IID_IPortableDevice (PortableDeviceApi.h). Verificado
+/// 2026-11-23 igual que el anterior: termina en 5f17775c, no
+/// en 2457621c; con el valor viejo, el open del equipo también
+/// habría fallado con E_NOINTERFACE.
 pub const IID_PORTABLE_DEVICE: GUID =
-    GUID::from_u128(0x625e2df8_6392_4cf0_9ad1_3cfa2457621c);
+    GUID::from_u128(0x625e2df8_6392_4cf0_9ad1_3cfa5f17775c);
 /// IID_IPortableDeviceValues (MinGW portabledevicetypes.h).
 pub const IID_PORTABLE_DEVICE_VALUES: GUID =
     GUID::from_u128(0x6848f6f2_3155_4f86_b6f5_263eeeab3143);

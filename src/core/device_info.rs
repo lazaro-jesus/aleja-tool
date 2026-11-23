@@ -41,7 +41,8 @@
 //!   USB o `BromSerialSession` por serie; `chip_info` y `me_id`,
 //!   con llamadas individuales de reserva si `chip_info` falla).
 //! - AT por serie (`FrpAtSession::send`: AT+CGMI, AT+CGMM, AT+CGMR,
-//!   AT+SWVER, AT+CGSN y las sondas AT+IMEINUM y AT+DEVCONINFO;
+//!   AT+SWVER, AT+CGSN y las sondas AT+IMEINUM, AT+DEVCONINFO,
+//!   AT+VERSNAME=3,2,3, AT+SVCIFPGM=1,4 y AT+SYSSCOPE=1,0;
 //!   es el único modo que da el IMEI).
 //!
 //! Regla de resultados parciales: cada campo que no se puede leer
@@ -757,7 +758,8 @@ pub fn merge_device_info(primary: DeviceInfo, fallback: DeviceInfo) -> DeviceInf
 /// intenta primero es el módem, porque es la única fuente del
 /// IMEI y de la revisión de firmware. La fusión da prioridad
 /// al AT en cada campo y MTP rellena lo que el AT no trajo
-/// (sobre todo el número de serie, que AT no da).
+/// (sobre todo el número de serie, que el AT solo da si el
+/// módem contesta AT+DEVCONINFO).
 ///
 /// Retroceso sin romper nada: si no hay puerto módem, si hay
 /// varios y no se puede elegir solo, o si está ocupado (otro
@@ -1343,17 +1345,92 @@ fn at_query(
 /// AT+CGMI (fabricante), AT+CGMM (modelo), AT+CGMR (revisión del
 /// firmware), AT+SWVER (versión de software, documentado en el
 /// repo Mobile-Diagnostics-Research de fsinnes) y AT+CGSN (IMEI),
-/// más dos sondas de solo lectura: AT+IMEINUM (IMEI alternativo,
-/// también de fsinnes; solo se usa si AT+CGSN no dio IMEI) y
-/// AT+DEVCONINFO (comando Samsung propietario en forma de consulta;
-/// puede dar CSC, product code y serie, pero su formato de
-/// respuesta no está verificado: el valor, si lo hay, queda en
-/// `extra` tal cual). Cada comando es independiente: si uno falla
-/// queda en aviso y se sigue con el siguiente. Solo si los siete
-/// fallan por transporte devuelve Err. El AT+CGSN devuelve el IMEI
-/// en la mayoría de módems; algunos devuelven el IMEISV (16 dígitos)
-/// y se guarda tal cual. AT+SWVER es un intento de solo lectura:
-/// si el módem no lo implementa, queda el aviso y se sigue.
+/// más cinco sondas Samsung de solo lectura (todas de fsinnes,
+/// verificadas en hardware en un SM-A125U1, 2026-11-23):
+/// AT+IMEINUM (IMEI alternativo; solo se usa si AT+CGSN no dio
+/// IMEI), AT+DEVCONINFO (se parsea: modelo, serie, IMEI, versiones
+/// de software, carrier, bloqueo y HVID; rellena solo los campos
+/// que los comandos estándar no dieron), AT+VERSNAME=3,2,3
+/// (versión de Android), AT+SVCIFPGM=1,4 (bloqueo de red) y
+/// AT+SYSSCOPE=1,0 (estado de root). Cada comando es independiente:
+/// si uno falla queda en aviso y se sigue con el siguiente. Solo
+/// si los diez fallan por transporte devuelve Err. El AT+CGSN
+/// devuelve el IMEI en la mayoría de módems; algunos devuelven el
+/// IMEISV (16 dígitos) y se guarda tal cual. AT+SWVER es un intento
+/// de solo lectura: si el módem no lo implementa, queda el aviso
+/// y se sigue.
+/// Versión de Android de `+VERSNAME:3,12`: el último segmento
+/// (12) es la versión mayor. Formato verificado en un SM-A125U1.
+fn parse_versname(value: &str) -> Option<String> {
+    let version = value.rsplit(',').next()?.trim();
+    if !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(version.to_string())
+    } else {
+        None
+    }
+}
+
+/// Bloqueo de red de `+SVCIFPGM:1,4,UNLOCK,OK`: el tercer
+/// segmento (UNLOCK / LOCK). Formato verificado en un SM-A125U1.
+fn parse_svcifpgm(value: &str) -> Option<String> {
+    let status = value.split(',').nth(2)?.trim();
+    if status.is_empty() {
+        None
+    } else {
+        Some(status.to_string())
+    }
+}
+
+/// Estado de root de `+SYSSCOPE:1,NORMAL`: el segundo segmento.
+/// Formato verificado en un SM-A125U1.
+fn parse_sysscope(value: &str) -> Option<String> {
+    let status = value.split(',').nth(1)?.trim();
+    if status.is_empty() {
+        None
+    } else {
+        Some(status.to_string())
+    }
+}
+
+/// Campos de `+DEVCONINFO: MN(...);BASE(...);VER(...);...`:
+/// devuelve (etiqueta, valor) en orden de aparición, con las
+/// etiquetas que usa `read_at_info` ("model", "serial", "imei"
+/// rellenan campos; el resto va a `extra`). Se descartan los
+/// valores vacíos, UNKNOWN y null (p. ej. BASE y PN cuando el
+/// módem no los da). Formato verificado en un SM-A125U1.
+fn parse_devconinfo(value: &str) -> Vec<(&'static str, String)> {
+    let mut fields = Vec::new();
+    for segment in value.split(';') {
+        let Some((key, rest)) = segment.split_once('(') else {
+            continue;
+        };
+        let Some(raw) = rest.strip_suffix(')') else {
+            continue;
+        };
+        let raw = raw.trim();
+        if raw.is_empty()
+            || raw.eq_ignore_ascii_case("unknown")
+            || raw.eq_ignore_ascii_case("null")
+        {
+            continue;
+        }
+        let label = match key.trim() {
+            "MN" => "model",
+            "SN" => "serial",
+            "IMEI" => "imei",
+            "VER" => "software versions",
+            "PRD" => "carrier code",
+            "CC" => "country code",
+            "LOCK" => "device lock",
+            "SDP" => "SDP state",
+            "HVID" => "hardware version ids",
+            _ => continue,
+        };
+        fields.push((label, raw.to_string()));
+    }
+    fields
+}
+
 pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(DeviceMode::Serial);
     let mut first_error: Option<ChannelError> = None;
@@ -1383,7 +1460,65 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
         &mut info.warnings,
         "AT+DEVCONINFO",
     ) {
-        info.extra.push(("device config info".to_string(), value));
+        let fields = parse_devconinfo(&value);
+        if fields.is_empty() {
+            // Formato inesperado: se guarda tal cual, como antes.
+            info.extra.push(("device config info".to_string(), value));
+        } else {
+            for (label, field) in fields {
+                match label {
+                    "model" if info.model.is_none() => info.model = Some(field),
+                    "serial" if info.serial.is_none() => info.serial = Some(field),
+                    "imei" if info.imei.is_none() && is_valid_imei(&field) => {
+                        info.imei = Some(field)
+                    }
+                    "model" | "serial" | "imei" => {}
+                    _ => info.extra.push((label.to_string(), field)),
+                }
+            }
+        }
+    }
+    if let Some(value) = at_query(
+        session,
+        &mut first_error,
+        &mut info.warnings,
+        "AT+VERSNAME=3,2,3",
+    ) {
+        if let Some(version) = parse_versname(&value) {
+            info.android_version = Some(version);
+        } else {
+            info.warnings.push(format!(
+                "AT+VERSNAME=3,2,3 returned an unexpected value: {value}"
+            ));
+        }
+    }
+    if let Some(value) = at_query(
+        session,
+        &mut first_error,
+        &mut info.warnings,
+        "AT+SVCIFPGM=1,4",
+    ) {
+        if let Some(status) = parse_svcifpgm(&value) {
+            info.extra.push(("network lock".to_string(), status));
+        } else {
+            info.warnings.push(format!(
+                "AT+SVCIFPGM=1,4 returned an unexpected value: {value}"
+            ));
+        }
+    }
+    if let Some(value) = at_query(
+        session,
+        &mut first_error,
+        &mut info.warnings,
+        "AT+SYSSCOPE=1,0",
+    ) {
+        if let Some(status) = parse_sysscope(&value) {
+            info.extra.push(("root status".to_string(), status));
+        } else {
+            info.warnings.push(format!(
+                "AT+SYSSCOPE=1,0 returned an unexpected value: {value}"
+            ));
+        }
     }
     finish(info, first_error)
 }
@@ -1839,6 +1974,95 @@ mod tests {
             Some("SM-A505G")
         );
         assert_eq!(at_value("AT+DEVCONINFO\r\nOK\r\n", "AT+DEVCONINFO"), None);
+    }
+
+    #[test]
+    fn at_value_parses_new_at_commands() {
+        // Las tres sondas nuevas de read_at_info, con el eco
+        // del módem y la respuesta real de un SM-A125U1. Estas
+        // respuestas no llevan ": " tras el prefijo, así que
+        // at_value devuelve la línea entera y son los parsers
+        // (parse_versname, etc.) los que quitan el prefijo.
+        assert_eq!(
+            at_value(
+                "AT+VERSNAME=3,2,3\r\n+VERSNAME:3,12\r\nOK\r\n",
+                "AT+VERSNAME=3,2,3"
+            )
+            .as_deref(),
+            Some("+VERSNAME:3,12")
+        );
+        assert_eq!(
+            at_value(
+                "AT+SVCIFPGM=1,4\r\n+SVCIFPGM:1,4,UNLOCK,OK\r\nOK\r\n",
+                "AT+SVCIFPGM=1,4"
+            )
+            .as_deref(),
+            Some("+SVCIFPGM:1,4,UNLOCK,OK")
+        );
+        assert_eq!(
+            at_value(
+                "AT+SYSSCOPE=1,0\r\n+SYSSCOPE:1,NORMAL\r\nOK\r\n",
+                "AT+SYSSCOPE=1,0"
+            )
+            .as_deref(),
+            Some("+SYSSCOPE:1,NORMAL")
+        );
+    }
+
+    #[test]
+    fn new_at_parsers_read_a125u1_replies() {
+        assert_eq!(parse_versname("3,12").as_deref(), Some("12"));
+        assert_eq!(parse_versname("3,13").as_deref(), Some("13"));
+        assert_eq!(parse_versname("3,"), None);
+        assert_eq!(parse_versname(""), None);
+        // Con el prefijo +VERSNAME que at_value deja pasar.
+        assert_eq!(parse_versname("+VERSNAME:3,12").as_deref(), Some("12"));
+        assert_eq!(
+            parse_svcifpgm("1,4,UNLOCK,OK").as_deref(),
+            Some("UNLOCK")
+        );
+        assert_eq!(parse_svcifpgm("1,4,LOCK,OK").as_deref(), Some("LOCK"));
+        assert_eq!(parse_svcifpgm("1,4"), None);
+        assert_eq!(
+            parse_svcifpgm("+SVCIFPGM:1,4,UNLOCK,OK").as_deref(),
+            Some("UNLOCK")
+        );
+        assert_eq!(parse_sysscope("1,NORMAL").as_deref(), Some("NORMAL"));
+        assert_eq!(parse_sysscope("1"), None);
+        assert_eq!(
+            parse_sysscope("+SYSSCOPE:1,NORMAL").as_deref(),
+            Some("NORMAL")
+        );
+    }
+
+    #[test]
+    fn parse_devconinfo_reads_a125u1_reply() {
+        // Respuesta real de un SM-A125U1 con la serie y el IMEI
+        // sustituidos por valores de prueba.
+        let reply = "MN(SM-A125U1);BASE(UNKNOWN);VER(A125U1UES8CWL1/A125U1OYM8CWL1/A125U1UES8CWL1/A125U1UES8CWL1);HIDVER(A125U1UES8CWL1/A125U1OYM8CWL1/A125U1UES8CWL1/A125U1UES8CWL1);MNC();MCC();PRD(XAA);AID();CC(US);OMCCODE();SN(R58TEST12345);IMEI(354462102486010);UN(CDX000000000000);PN(null);CON(AT,MTP);LOCK(NONE);LIMIT(FALSE);SDP(RUNTIME);HVID(Data:196609,Cache:262145,System:327681)";
+        let fields = parse_devconinfo(reply);
+        assert_eq!(
+            fields,
+            vec![
+                ("model", "SM-A125U1".to_string()),
+                (
+                    "software versions",
+                    "A125U1UES8CWL1/A125U1OYM8CWL1/A125U1UES8CWL1/A125U1UES8CWL1".to_string()
+                ),
+                ("carrier code", "XAA".to_string()),
+                ("country code", "US".to_string()),
+                ("serial", "R58TEST12345".to_string()),
+                ("imei", "354462102486010".to_string()),
+                ("device lock", "NONE".to_string()),
+                ("SDP state", "RUNTIME".to_string()),
+                (
+                    "hardware version ids",
+                    "Data:196609,Cache:262145,System:327681".to_string()
+                ),
+            ]
+        );
+        assert_eq!(parse_devconinfo("SM-A505G"), Vec::new());
+        assert_eq!(parse_devconinfo(""), Vec::new());
     }
 
     #[test]

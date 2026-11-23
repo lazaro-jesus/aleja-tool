@@ -1291,6 +1291,13 @@ impl XFlashSession {
                     download_status: None,
                     boot_style: None,
                     soc_ok: None,
+                    // El CID ya viene parseado en get_emmc_info
+                    // (16 B @72); todo ceros es "sin CID".
+                    cid: if emmc.cid.iter().all(|b| *b == 0) {
+                        None
+                    } else {
+                        Some(emmc.cid)
+                    },
                 };
                 self.storage_info = Some(info);
                 return Ok(info);
@@ -1308,6 +1315,10 @@ impl XFlashSession {
                     download_status: None,
                     boot_style: None,
                     soc_ok: None,
+                    // El cid de UFS no es un CID eMMC (otro
+                    // layout): no se guarda ni se deriva el
+                    // producto de él.
+                    cid: None,
                 };
                 self.storage_info = Some(info);
                 return Ok(info);
@@ -1325,6 +1336,7 @@ impl XFlashSession {
                     download_status: None,
                     boot_style: None,
                     soc_ok: None,
+                    cid: None,
                 };
                 self.storage_info = Some(info);
                 return Ok(info);
@@ -1342,6 +1354,7 @@ impl XFlashSession {
                     download_status: None,
                     boot_style: None,
                     soc_ok: None,
+                    cid: None,
                 };
                 self.storage_info = Some(info);
                 return Ok(info);

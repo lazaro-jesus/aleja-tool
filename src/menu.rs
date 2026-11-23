@@ -37,11 +37,11 @@ use crate::core::usb_monitor::{
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    detect_seccfg_format, erase_backup_plan, extract_emi, inspect_backup, read_seccfg,
-    read_seccfg_v3, restore_partition_backup, save_seccfg_backup, seccfg_backup_filename,
-    sha256_hex, timestamp_now, write_seccfg, write_seccfg_v3, DaSession, EraseBackupPlan,
-    FlashKind, LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState,
-    SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
+    detect_seccfg_format, erase_backup_plan, extract_emi, human_size, inspect_backup,
+    read_seccfg, read_seccfg_v3, restore_partition_backup, save_seccfg_backup,
+    seccfg_backup_filename, sha256_hex, timestamp_now, write_seccfg, write_seccfg_v3,
+    DaSession, EraseBackupPlan, FlashKind, LegacyFlashType, SecCfgFormat, SeccfgBackupMeta,
+    SeccfgLockState, SECCFG_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
 };
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::mtk::da::parse_da_file;
@@ -1845,11 +1845,11 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
                         Ok(dram) => {
                             match dram {
                                 Some(dram) => clog!(
-                                    "DRAM configurada: ret {} tipo 0x{:02x} chip_select {} tamaño {} bytes (checksum 0x{:04x})",
+                                    "DRAM configurada: ret {} tipo 0x{:02x} chip_select {} tamaño {} (checksum 0x{:04x})",
                                     dram.ret,
                                     dram.ram_type,
                                     dram.chip_select,
-                                    dram.size,
+                                    human_size(dram.size),
                                     dram.checksum
                                 ),
                                 None => clog!("No hace falta configuración DRAM."),

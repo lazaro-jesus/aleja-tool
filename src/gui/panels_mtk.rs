@@ -45,8 +45,8 @@ use crate::mtk::da::assets::{
 };
 use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
 use crate::mtk::da::{
-    extract_emi, parse_da_file, BackupInspection, DaSession, FlashKind, LegacyFlashType,
-    SecCfgFormat, SeccfgLockState, XmlSession,
+    extract_emi, human_size, parse_da_file, BackupInspection, DaSession, FlashKind,
+    LegacyFlashType, SecCfgFormat, SeccfgLockState, XmlSession,
 };
 use crate::mtk::devices::{embedded_devices, MtkDevice};
 use crate::mtk::procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
@@ -1161,8 +1161,8 @@ pub(crate) fn run_da_chain(
                             Some(dram) => send_line(
                                 tx,
                                 &format!(
-                                    "DRAM configured: ret {} type 0x{:02x} chip_select {} size {} bytes (checksum 0x{:04x})",
-                                    dram.ret, dram.ram_type, dram.chip_select, dram.size, dram.checksum
+                                    "DRAM configured: ret {} type 0x{:02x} chip_select {} size {} (checksum 0x{:04x})",
+                                    dram.ret, dram.ram_type, dram.chip_select, human_size(dram.size), dram.checksum
                                 ),
                             ),
                             None => send_line(tx, "No DRAM config needed."),

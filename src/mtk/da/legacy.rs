@@ -640,6 +640,18 @@ fn check_preloader_header(name: &str, data: &[u8]) -> Result<(), ChannelError> {
     ))
 }
 
+/// CID del eMMC (Legacy_EmmcInfo, 2×u64 BE @68, 16 bytes).
+/// None si el bloque es más corto o todo ceros (sin eMMC).
+fn emmc_cid(emmc: &[u8]) -> Option<[u8; 16]> {
+    let bytes = emmc.get(68..84)?;
+    if bytes.iter().all(|b| *b == 0) {
+        return None;
+    }
+    let mut cid = [0u8; 16];
+    cid.copy_from_slice(bytes);
+    Some(cid)
+}
+
 impl DaSession {
     /// Sincroniza con la DA1: lee el sync 0xC0, la fase corta
     /// de info de flash (read_da1_flash_info), manda el ACK
@@ -1710,6 +1722,7 @@ impl DaSession {
         let emmc_boot2 = be_u64(&emmc, 12).unwrap_or(0);
         let emmc_rpmb = be_u64(&emmc, 20).unwrap_or(0);
         let emmc_ua_size = be_u64(&emmc, 60).unwrap_or(0);
+        let emmc_cid = emmc_cid(&emmc);
         // SDC (Legacy_SdcInfo, 0x1C): ua_size u64 @4.
         let sdc = self
             .channel
@@ -1757,6 +1770,7 @@ impl DaSession {
             info.boot1_size_bytes = Some(emmc_boot1);
             info.boot2_size_bytes = Some(emmc_boot2);
             info.rpmb_size_bytes = Some(emmc_rpmb);
+            info.cid = emmc_cid;
         } else if nand_flash_size != 0 {
             info.kind = FlashKind::Nand;
             info.total_size_bytes = Some(nand_flash_size);
@@ -2356,5 +2370,25 @@ mod tests {
         // Otras particiones no se comprueban.
         assert!(check_preloader_header("boot", b"NOT_A_PRELOADER").is_ok());
         assert!(check_preloader_header("frp", b"").is_ok());
+    }
+
+    #[test]
+    fn emmc_cid_reads_the_16_bytes_at_offset_68() {
+        // Bloque Legacy_EmmcInfo sintético (0x5C bytes): CID
+        // con producto "GX6BAB" en 68..84.
+        let mut block = vec![0u8; 0x5C];
+        block[68..84].copy_from_slice(&[
+            0x15, 0x01, 0x00, b'G', b'X', b'6', b'B', b'A', b'B', 0x00, 0x01, 0x02, 0x03,
+            0x04, 0x89, 0x91,
+        ]);
+        assert_eq!(
+            emmc_cid(&block),
+            Some([
+                0x15, 0x01, 0x00, b'G', b'X', b'6', b'B', b'A', b'B', 0x00, 0x01, 0x02,
+                0x03, 0x04, 0x89, 0x91,
+            ])
+        );
+        assert_eq!(emmc_cid(&vec![0u8; 0x5C]), None);
+        assert_eq!(emmc_cid(&[0u8; 67]), None);
     }
 }

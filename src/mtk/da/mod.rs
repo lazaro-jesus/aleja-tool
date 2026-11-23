@@ -203,7 +203,7 @@ pub use self::backup::{
 pub use self::emi::{
     dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, EmiBlob,
 };
-pub use self::flash_info::{FlashInfo, FlashKind};
+pub use self::flash_info::{human_size, FlashInfo, FlashKind};
 pub use self::legacy::{
     build_stage2_setup, legacy_bmt_settings, Da1FlashInfo, DaBootMode, DaInfo, DaSession,
     LegacyFlashType, LegacyUsbSpeed,

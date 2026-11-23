@@ -210,6 +210,13 @@ impl FlashSelection {
         self.deselected.remove(&(slot, entry_name.to_string()));
     }
 
+    /// Olvida las desmarcadas de un slot (p. ej. cambió el
+    /// fichero de ese slot y las elecciones viejas ya no
+    /// aplican a las entradas del fichero nuevo).
+    pub fn clear_slot(&mut self, slot: FirmwareSlot) {
+        self.deselected.retain(|(entry_slot, _)| *entry_slot != slot);
+    }
+
     /// True si la entrada se flashea (no está desmarcada).
     pub fn is_selected(&self, entry: &PlannedEntry) -> bool {
         self.is_selected_named(entry.slot, &entry.entry_name)
@@ -1218,6 +1225,18 @@ mod tests {
         selection.select(FirmwareSlot::Ap, "boot.img.lz4");
         assert!(selection.is_selected(&boot));
         assert!(selection.is_empty());
+    }
+
+    #[test]
+    fn flash_selection_clear_slot_forgets_only_that_slot() {
+        let mut selection = FlashSelection::default();
+        selection.deselect(FirmwareSlot::Ap, "boot.img.lz4");
+        selection.deselect(FirmwareSlot::Bl, "aboot.mbn");
+        assert_eq!(selection.deselected_count(), 2);
+        selection.clear_slot(FirmwareSlot::Ap);
+        assert_eq!(selection.deselected_count(), 1);
+        assert!(selection.is_selected_named(FirmwareSlot::Ap, "boot.img.lz4"));
+        assert!(!selection.is_selected_named(FirmwareSlot::Bl, "aboot.mbn"));
     }
 
     #[test]

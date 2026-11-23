@@ -108,10 +108,31 @@ pub struct SamsungState {
     /// cubre la repartición con el .pit que traiga el CSC y la
     /// imagen USERDATA del firmware. Por defecto apagada.
     pub tar_erase_userdata: bool,
-    /// Particiones desmarcadas por el usuario en la ventana de
-    /// confirmación del flasheo (checkboxes): no se flashean.
-    /// Se vacía al construir cada petición nueva.
+    /// Particiones desmarcadas por el usuario en el panel de
+    /// firmware (checkboxes bajo cada selector BL/AP/CP/CSC/
+    /// USERDATA): no se flashean. Persisten entre flasheos; se
+    /// olvidan solo con el botón "Marcar todo" de su slot
+    /// (FlashSelection::clear_slot). Cambiar el fichero de un
+    /// slot NO las borra: la selección es por nombre de
+    /// entrada, y el panel muestra su estado, así que nada
+    /// queda oculto.
     pub tar_deselected: FlashSelection,
+    /// Entradas inspeccionadas (solo cabeceras, sin leer
+    /// datos) por slot, en caché: (slot, ruta, tamaño,
+    /// fecha de modificación, entradas o error). La clave
+    /// incluye tamaño y fecha: si el fichero se reemplaza en
+    /// la misma ruta, la caché se invalida sola. El error
+    /// también se guarda: un fichero que falla no se
+    /// reinspecciona en cada frame, solo cuando cambia su
+    /// tamaño o su fecha. La petición de flasheo se construye
+    /// aparte al pulsar "Flash firmware".
+    pub tar_slot_plan: Vec<(
+        FirmwareSlot,
+        String,
+        u64,
+        std::time::SystemTime,
+        Result<Vec<PlannedEntry>, String>,
+    )>,
 }
 
 /// Una petición de flasheo Odin ya validada en el hilo de UI.
@@ -974,6 +995,176 @@ fn odin_flash_lz4_job(
 /// (como HOME_CSC). El md5 de los .tar.md5 NO se verifica (solo
 /// se quita el trailer) y en Odin no hay backup del contenido
 /// original (solo se respalda el PIT).
+/// Refresca la caché de entradas inspeccionadas por slot
+/// (SamsungState::tar_slot_plan) cuando cambia la ruta, el
+/// tamaño o la fecha de un slot: solo cabeceras, sin leer
+/// datos. La clave es (ruta, tamaño, fecha): si el fichero
+/// se reemplaza en la misma ruta, la caché se invalida sola;
+/// si no cambia nada, no se reinspecciona. El resultado
+/// (entradas o error) se guarda en la caché: un fichero que
+/// falla no se reinspecciona en cada frame, solo cuando
+/// cambia su tamaño o su fecha. La selección (tar_deselected)
+/// NO se toca aquí: es por nombre de entrada, persiste entre
+/// ficheros y el panel muestra su estado.
+fn refresh_tar_slot_plan(app: &mut GuiApp) {
+    let paths = [
+        (
+            FirmwareSlot::Bl,
+            app.samsung_state.tar_bl_path.trim().to_string(),
+        ),
+        (
+            FirmwareSlot::Ap,
+            app.samsung_state.tar_ap_path.trim().to_string(),
+        ),
+        (
+            FirmwareSlot::Cp,
+            app.samsung_state.tar_cp_path.trim().to_string(),
+        ),
+        (
+            FirmwareSlot::Csc,
+            app.samsung_state.tar_csc_path.trim().to_string(),
+        ),
+        (
+            FirmwareSlot::Userdata,
+            app.samsung_state.tar_userdata_path.trim().to_string(),
+        ),
+    ];
+    for (slot, path) in paths {
+        // Tamaño y fecha baratos (un stat): la clave de la
+        // caché. Sin fichero, clave vacía.
+        let (len, mtime) = match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let mtime = match meta.modified() {
+                    Ok(mtime) => mtime,
+                    Err(_) => std::time::SystemTime::UNIX_EPOCH,
+                };
+                (meta.len(), mtime)
+            }
+            Err(_) => (0, std::time::SystemTime::UNIX_EPOCH),
+        };
+        let cached = app.samsung_state.tar_slot_plan.iter().any(
+            |(cached_slot, cached_path, cached_len, cached_mtime, _)| {
+                *cached_slot == slot
+                    && *cached_path == path
+                    && *cached_len == len
+                    && *cached_mtime == mtime
+            },
+        );
+        if cached {
+            continue;
+        }
+        // Ruta, tamaño o fecha distintos: la entrada vieja de
+        // la caché ya no vale.
+        app.samsung_state
+            .tar_slot_plan
+            .retain(|(cached_slot, _, _, _, _)| *cached_slot != slot);
+        if path.is_empty() {
+            continue;
+        }
+        // El resultado (entradas o error) se guarda en la
+        // caché: un fichero que falla no se reinspecciona en
+        // cada frame, solo cuando cambia su tamaño o su fecha.
+        // La selección (tar_deselected) NO se toca aquí: es
+        // por nombre de entrada, persiste entre ficheros y el
+        // panel muestra su estado.
+        let inspected = inspect_firmware_file(slot, PathBuf::from(&path).as_path());
+        app.samsung_state
+            .tar_slot_plan
+            .push((slot, path, len, mtime, inspected));
+    }
+}
+
+/// Desplegables de particiones bajo los selectores de
+/// firmware: cada slot con fichero muestra sus entradas con
+/// checkbox (todo marcado por defecto). No es una ventana ni
+/// una pestaña nueva: la selección sale de los mismos
+/// selectores BL/AP/CP/CSC/USERDATA. El .pit y la imagen
+/// userdata omitida (borrado OFF) no se ofrecen: los controla
+/// la casilla de borrado, como en la ventana de confirmación.
+fn show_tar_slot_selectors(app: &mut GuiApp, ui: &mut egui::Ui) {
+    // La petición se clona como en la ventana de confirmación:
+    // los checkboxes mutan tar_deselected mientras se itera.
+    let plan = app.samsung_state.tar_slot_plan.clone();
+    for (slot, file, _len, _mtime, inspected) in &plan {
+        match inspected {
+            Err(error) => {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    format!("No se pudo leer {}: {error}", slot.label()),
+                );
+            }
+            Ok(entries) => {
+                egui::CollapsingHeader::new(format!(
+                    "[{}] particiones ({}) — {}",
+                    slot.label(),
+                    entries.len(),
+                    file
+                ))
+                .default_open(false)
+                .show(ui, |ui| {
+                    // "Marcar todo" del slot: olvida sus
+                    // desmarcadas (es el único sitio donde se
+                    // borra selección; cambiar el fichero no
+                    // la borra).
+                    if ui.button("Marcar todo").clicked() {
+                        app.samsung_state.tar_deselected.clear_slot(*slot);
+                    }
+                    for entry in entries {
+                if entry.is_pit {
+                    if app.samsung_state.tar_erase_userdata {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_RED,
+                            format!(
+                                "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
+                                entry.entry_name
+                            ),
+                        );
+                    } else {
+                        ui.label(format!(
+                            "    {}: omitted (erase is OFF — repartition with the .pit wipes data)",
+                            entry.entry_name
+                        ));
+                    }
+                } else if entry.is_userdata_image() && !app.samsung_state.tar_erase_userdata {
+                    ui.label(format!(
+                        "    {}: omitted (erase is OFF — the USERDATA image erases user data)",
+                        entry.entry_name
+                    ));
+                } else {
+                    // Checkbox por partición: todo marcado por
+                    // defecto. El .pit y la imagen userdata
+                    // omitida no se ofrecen (los controla la
+                    // casilla de borrado).
+                    let mut checked = app
+                        .samsung_state
+                        .tar_deselected
+                        .is_selected_named(*slot, &entry.entry_name);
+                    let label = format!(
+                        "    {} -> {} ({} bytes{})",
+                        entry.entry_name,
+                        entry.partition_base,
+                        entry.size_bytes,
+                        if entry.compressed { ", lz4" } else { "" },
+                    );
+                    if ui.checkbox(&mut checked, label).changed() {
+                        if checked {
+                            app.samsung_state
+                                .tar_deselected
+                                .select(*slot, &entry.entry_name);
+                        } else {
+                            app.samsung_state
+                                .tar_deselected
+                                .deselect(*slot, &entry.entry_name);
+                        }
+                    }
+                }
+            }
+        });
+            }
+        }
+    }
+}
+
 pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Download / Odin: flash firmware .tar/.tar.md5");
     ui.label(selected_device_line(app));
@@ -1027,11 +1218,20 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
         pickers::TAR_FILTERS,
         None,
     );
+    // Refrescar la caché de entradas por slot (solo cabeceras):
+    // los desplegables de particiones de abajo se alimentan de
+    // ella, sin releer el tar en cada frame.
+    refresh_tar_slot_plan(app);
     ui.checkbox(
         &mut app.samsung_state.tar_erase_userdata,
         "Borrar datos del usuario",
     );
     ui.label("Covers both wipes this flash can cause: repartition with the .pit from the CSC file, and the USERDATA firmware image. OFF (default): the .pit and the userdata image are omitted from the plan and the flash uses the phone's current PIT table (like HOME_CSC). ON: the .pit is sent first (0x65), the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
+    // Desplegables de particiones, bajo los mismos selectores
+    // BL/AP/CP/CSC/USERDATA (no es una ventana ni una pestaña
+    // nueva): cada slot con fichero muestra sus entradas con
+    // checkbox, todo marcado por defecto.
+    show_tar_slot_selectors(app, ui);
     if !app.samsung_state.tar_error.is_empty() {
         ui.colored_label(
             egui::Color32::LIGHT_RED,
@@ -1088,11 +1288,13 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             slots,
             plan,
             erase: app.samsung_state.tar_erase_userdata,
-            // Plan nuevo = selección nueva: las desmarcadas de
-            // una petición anterior no se arrastran.
-            selection: FlashSelection::default(),
+            // La selección ya se hizo en línea, bajo cada
+            // selector del panel: no se reinicia aquí (antes se
+            // vaciaba al construir cada petición nueva, cuando
+            // los checkboxes vivían en la ventana de
+            // confirmación).
+            selection: app.samsung_state.tar_deselected.clone(),
         };
-        app.samsung_state.tar_deselected = FlashSelection::default();
         if app.dry_run {
             // En dry-run no se escribe nada: no hace falta
             // confirmar, se lanza directo.
@@ -1108,12 +1310,14 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_output(ui, &app.samsung_state.tar_output, app.is_busy());
 }
 
-/// Ventana de confirmación del flasheo de firmware. Muestra la
-/// lista completa de particiones que se van a escribir, por
-/// archivo (nombres derivados de los ficheros; el mapeo
-/// definitivo al PIT lo hace el job y las entradas sin
-/// partición en el PIT se saltan). La decisión se recoge en
-/// variables locales y el job se lanza fuera de la ventana.
+/// Ventana de confirmación del flasheo de firmware: solo
+/// RESUMEN de lo que se va a escribir, por archivo (nombres
+/// derivados de los ficheros; el mapeo definitivo al PIT lo
+/// hace el job y las entradas sin partición en el PIT se
+/// saltan). La selección se hace en el panel, bajo cada
+/// selector BL/AP/CP/CSC/USERDATA — aquí no hay checkboxes.
+/// La decisión se recoge en variables locales y el job se
+/// lanza fuera de la ventana.
 fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !app.samsung_state.confirm_tar_flash {
         return;
@@ -1158,10 +1362,7 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     "NO"
                 }
             ));
-            ui.label("Particiones a flashear (desmarca las que no quieras):");
-            if ui.button("Marcar todo").clicked() {
-                app.samsung_state.tar_deselected = FlashSelection::default();
-            }
+            ui.label("Particiones a flashear (la selección se hace en el panel, bajo cada selector BL/AP/CP/CSC/USERDATA):");
             // La lista puede ser larga (20+ particiones): con
             // área de scroll y cada slot plegable, la ventana
             // cabe en pantalla y los botones de abajo siempre
@@ -1196,30 +1397,27 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                                             entry.entry_name
                                         ));
                                     } else {
-                                        // Checkbox por partición: todo marcado por
-                                        // defecto. El .pit y la imagen userdata
-                                        // omitida no se ofrecen (los controla la
-                                        // casilla de borrado).
-                                        let mut checked = app
+                                        // Solo resumen: la selección se
+                                        // hace en línea, en el panel, bajo
+                                        // cada selector. Aquí se muestra
+                                        // qué se flashea y qué se omitió.
+                                        let selected = app
                                             .samsung_state
                                             .tar_deselected
                                             .is_selected_named(*slot, &entry.entry_name);
-                                        let label = format!(
-                                            "    {} -> {} ({} bytes{})",
+                                        let marker = if selected {
+                                            "✓"
+                                        } else {
+                                            "✗ omitido"
+                                        };
+                                        ui.label(format!(
+                                            "    {} {} -> {} ({} bytes{})",
+                                            marker,
                                             entry.entry_name,
                                             entry.partition_base,
                                             entry.size_bytes,
                                             if entry.compressed { ", lz4" } else { "" },
-                                        );
-                                        if ui.checkbox(&mut checked, label).changed() {
-                                            if checked {
-                                                app.samsung_state.tar_deselected.select(*slot, &entry.entry_name);
-                                            } else {
-                                                app.samsung_state
-                                                    .tar_deselected
-                                                    .deselect(*slot, &entry.entry_name);
-                                            }
-                                        }
+                                        ));
                                     }
                                 }
                             });
@@ -1334,7 +1532,16 @@ fn odin_flash_firmware_tar_job(
         tx,
         "Odin: flashing firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)...",
     );
-    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
+    // Apertura con reintentos (ODIN_OPEN_MAX_ATTEMPTS): un
+    // LOKE vacío transitorio o un puerto serie que aún está
+    // enumerando no puede tumbar el flasheo; cada intento
+    // reabre el puerto desde cero, con su probe DVIF y su
+    // handshake con reintentos (odin4 #284).
+    let mut session = match OdinSession::begin_by_id_with_retries_on_port(
+        device.id,
+        ODIN_OPEN_MAX_ATTEMPTS,
+        port.as_deref(),
+    ) {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));

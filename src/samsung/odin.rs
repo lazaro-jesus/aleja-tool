@@ -33,8 +33,23 @@ use super::transport::{
     ODIN_EMPTY_PACKET_TIMEOUT,
 };
 
-/// Tiempo de espera del handshake ODIN/LOKE (1 s, como samloader).
-const ODIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+/// True si el texto es la respuesta LOKE del handshake:
+/// "LOKE" solo, o un "FAIL" viejo seguido de LOKE (en la
+/// misma lectura o acumulado de dos lecturas, samloader).
+fn is_loke_reply(text: &str) -> bool {
+    let text = text.trim();
+    text == "LOKE" || (text.starts_with("FAIL") && text.ends_with("LOKE"))
+}
+const ODIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Intentos del handshake ODIN/LOKE dentro de una apertura
+/// (odin4 #284: algunos bootloaders 0x685d no contestan el
+/// primer ODIN — NAKean el bulk OUT hasta re-armar el
+/// endpoint — y el parche de OnigiriDeX reintenta 5 veces
+/// con clear_halt antes de cada intento; en serie no hay
+/// clear_halt, el equivalente es reescribir ODIN y dejar que
+/// el teléfono complete el intercambio). Un solo intento
+/// rendía el flasheo por un LOKE vacío transitorio.
+const ODIN_HANDSHAKE_MAX_ATTEMPTS: u32 = 5;
 /// Tiempo de espera del intento DVIF (500 ms): la cadena de
 /// información llega enseguida si el teléfono la contesta; si
 /// no contesta, no se espera más y se sigue con el handshake
@@ -1361,26 +1376,65 @@ impl OdinSession {
         // Si el teléfono no contesta o contesta otra cosa, se
         // sigue con el handshake ODIN normal, sin error.
         let download_info = probe_download_info(&mut transport);
-        // Handshake: "ODIN" -> "LOKE" (1 s).
-        transport.write(b"ODIN", ODIN_HANDSHAKE_TIMEOUT)?;
-        let reply = transport.read_packet(ODIN_HANDSHAKE_TIMEOUT)?;
-        let mut text = String::from_utf8_lossy(&reply).into_owned();
-        // Un "FAIL" viejo puede preceder al LOKE, en la misma lectura
-        // o en la siguiente (samloader).
-        if text.starts_with("FAIL") {
-            if text.ends_with("LOKE") {
-                text = "LOKE".to_string();
-            } else if let Ok(more) = transport.read_packet(Duration::from_millis(500)) {
-                if String::from_utf8_lossy(&more).trim() == "LOKE" {
-                    text = "LOKE".to_string();
+        // Handshake: "ODIN" -> "LOKE", con reintentos (odin4
+        // #284: 5 intentos de 2 s). El primer ODIN puede
+        // perderse (teléfono aún enumerando, endpoint sin
+        // re-armar) y el LOKE puede venir detrás de otra
+        // respuesta (un "FAIL" viejo, o el resto de una DVIF):
+        // por eso, si la primera lectura no es LOKE pero trae
+        // algo, se lee una vez más sin reescribir ODIN antes de
+        // rendir ese intento. Si tras los 5 intentos no hay
+        // LOKE, el error dice si el teléfono contestó DVIF
+        // (está en Download y responde, pero el handshake no
+        // completó: hay que volver a entrar en Download) o si
+        // no contestó a nada (no está en Download, o el puerto
+        // no es el del teléfono).
+        let mut last_text = String::new();
+        let mut handshake_ok = false;
+        for attempt in 1..=ODIN_HANDSHAKE_MAX_ATTEMPTS {
+            transport.write(b"ODIN", ODIN_HANDSHAKE_TIMEOUT)?;
+            let reply = transport.read_packet(ODIN_HANDSHAKE_TIMEOUT)?;
+            let mut text = String::from_utf8_lossy(&reply).into_owned();
+            if !is_loke_reply(&text) && !text.is_empty() {
+                // El LOKE puede venir partido ("LO" + "KE") o
+                // detrás de un "FAIL" viejo o del resto de una
+                // respuesta anterior (p. ej. una DVIF): una
+                // lectura más, sin reescribir ODIN, y se ACUMULA
+                // (comparar el segundo trozo solo perdería el
+                // LOKE partido).
+                if let Ok(more) = transport.read_packet(Duration::from_millis(500)) {
+                    text.push_str(&String::from_utf8_lossy(&more));
                 }
             }
+            if is_loke_reply(&text) {
+                handshake_ok = true;
+                break;
+            }
+            last_text = text;
+            if attempt < ODIN_HANDSHAKE_MAX_ATTEMPTS {
+                thread::sleep(ODIN_OPEN_RETRY_DELAY);
+            }
         }
-        if text.trim() != "LOKE" {
+        if !handshake_ok {
             return Err(ChannelError::Protocol(format!(
-                "Odin handshake mismatch: expected LOKE, got {text:?}"
+                "Odin handshake mismatch: expected LOKE, got {last_text:?} (tras {ODIN_HANDSHAKE_MAX_ATTEMPTS} intentos). {}",
+                if download_info.is_some() {
+                    "El teléfono contestó DVIF pero el handshake no completó: vuelve a entrar en Download Mode y reintenta."
+                } else {
+                    "El teléfono no contestó ni a DVIF ni a ODIN: revisa que esté en Download Mode (pantalla Downloading...) y que el puerto sea el correcto."
+                }
             )));
         }
+
+        // Drenar restos del handshake: si el teléfono contestó
+        // a dos ODIN (el primero tardío y el reintento), un
+        // segundo LOKE puede quedar en el buffer y desfasar la
+        // lectura de 0x64/0x00 (leer "LOKE" + 4 bytes de la
+        // caja de respuesta como si fuera la respuesta entera).
+        // Nada legítimo puede estar en vuelo aún (no se ha
+        // enviado ninguna caja de comando), así que lo que haya
+        // se descarta. Best-effort: si no hay nada, no pasa nada.
+        let _ = transport.read_packet(Duration::from_millis(100));
 
         let mut session = Self {
             transport,
@@ -1556,8 +1610,10 @@ impl OdinSession {
     /// Como begin_by_id(), con reintentos del handshake
     /// (ODIN_OPEN_MAX_ATTEMPTS). Úsala en los flujos que no
     /// pueden permitirse perder la sesión por un LOKE vacío
-    /// transitorio (lectura del PIT, reapertura tras el
-    /// reinicio a Download).
+    /// transitorio: lectura del PIT, reapertura tras el
+    /// reinicio a Download, y la apertura del flasheo de
+    /// firmware (cada intento reabre el puerto desde cero,
+    /// con su probe DVIF y su handshake con reintentos).
     pub fn begin_by_id_with_retries(
         id: nusb::DeviceId,
         attempts: u32,
@@ -4193,6 +4249,69 @@ mod tests {
                 error.to_string().contains("expected LOKE"),
                 "unexpected error: {error}"
             ),
+        }
+    }
+
+    #[test]
+    fn is_loke_reply_matches_split_and_fail_forms() {
+        assert!(is_loke_reply("LOKE"));
+        assert!(is_loke_reply("  LOKE\n"));
+        assert!(is_loke_reply("FAILLOKE"));
+        assert!(!is_loke_reply(""));
+        assert!(!is_loke_reply("FAIL"));
+        assert!(!is_loke_reply("NOPE"));
+        // Una cola DVIF terminada en LOKE no es un LOKE: el
+        // bucle lo resuelve con la lectura extra o el reintento.
+        assert!(!is_loke_reply("FWVER=3;LOKE"));
+    }
+
+    #[test]
+    fn begin_with_transport_handshake_retries_empty_first_read() {
+        // Handshake con reintentos (odin4 #284): la primera
+        // lectura del handshake sale vacía (ODIN perdido o
+        // teléfono aún enumerando) y la segunda trae el LOKE:
+        // la sesión abre igual, sin rendir el flujo. Tarda
+        // ~3 s por la pausa de ODIN_SESSION_SETUP_DELAY.
+        let fake = FakeOdinTransport::new(
+            // Primera packet_reply vacía: la consume el probe
+            // DVIF (teléfono que no contesta DVIF); segunda
+            // vacía: primer intento de handshake sin respuesta;
+            // tercera: el LOKE del segundo intento.
+            vec![Vec::new(), Vec::new(), b"LOKE".to_vec()],
+            vec![
+                odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+                odin_response(ODIN_CMD_SESSION, 0),
+            ],
+        );
+        let written = fake.written_handle();
+        let session = OdinSession::begin_with_transport(Box::new(fake)).unwrap();
+        assert_eq!(session.protocol_version, 2);
+        // Lo escrito: "DVIF" + "ODIN" (intento 1, sin
+        // respuesta) + "ODIN" (intento 2) + las dos cajas.
+        let bytes = written_bytes(&written);
+        assert_eq!(bytes.len(), 12 + ODIN_REQUEST_SIZE * 2);
+        assert_eq!(&bytes[..4], b"DVIF");
+        assert_eq!(&bytes[4..8], b"ODIN");
+        assert_eq!(&bytes[8..12], b"ODIN");
+    }
+
+    #[test]
+    fn begin_with_transport_handshake_silent_phone_reports_no_reply() {
+        // Teléfono en silencio total (ni DVIF ni ODIN, 5
+        // intentos): el error sigue diciendo "expected LOKE"
+        // pero añade el diagnóstico (no contestó a nada).
+        // Tarda ~2 s por las pausas entre intentos.
+        let fake = FakeOdinTransport::new(vec![Vec::new()], vec![]);
+        match OdinSession::begin_with_transport(Box::new(fake)) {
+            Ok(_) => assert!(false, "expected a handshake error"),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(text.contains("expected LOKE"), "unexpected error: {text}");
+                assert!(
+                    text.contains("no contestó ni a DVIF ni a ODIN"),
+                    "unexpected error: {text}"
+                );
+            }
         }
     }
 

@@ -1,17 +1,18 @@
-//! Experimental AT command: reboot a Samsung phone from normal/MTP
+//! AT command: reboot a Samsung phone from normal/MTP
 //! mode into Download mode with `AT+SUDDLMOD=0,0` over the modem
 //! serial port.
 //!
 //! Source of the command: the Samsung/Android AT command notebook
-//! fsinnes/Mobile-Diagnostics-Research. UNVERIFIED on real hardware:
-//! nothing in this module claims the reboot works until a lab test
-//! sees the phone re-enumerate in Download mode (Odin PIT read).
+//! fsinnes/Mobile-Diagnostics-Research. Verified on real hardware
+//! 2026-11-22 (Galaxy A12 SM-A125U1, COM129): `AT+SUDDLMOD=0,0`
+//! answered OK and the phone re-enumerated in Download mode
+//! (04e8:685d).
 //!
 //! Deliberately NOT part of the device-info reader nor of any FRP
-//! flow: the command is only sent by the dedicated experimental
-//! action (console menu / GUI button). It sends exactly one AT
-//! command and shows the modem reply verbatim; it never interprets
-//! an OK reply as proof that the phone rebooted.
+//! flow: the command is only sent by the dedicated action
+//! (console menu / GUI button). It sends exactly one AT command
+//! and shows the modem reply verbatim; it never interprets an OK
+//! reply as proof that the phone rebooted.
 
 use crate::core::bulk_channel::ChannelError;
 use crate::samsung::frp::{AtResult, FrpAtSession};
@@ -49,7 +50,7 @@ pub fn format_suddlemod_outcome(result: &AtResult) -> String {
         result.reply.trim_end().to_string()
     };
     format!(
-        "{}\nraw reply:\n{}\nEXPERIMENTAL, UNVERIFIED: the reply above is shown as received. \
+        "{}\nraw reply:\n{}\nThe reply above is shown as received. \
          It does NOT confirm a reboot into Download mode: only seeing the phone \
          re-enumerate in Download mode (Odin PIT read) confirms it.",
         result.display(),

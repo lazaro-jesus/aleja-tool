@@ -258,11 +258,11 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             wpd_read_info_job(&tx);
         });
     }
-    ui.label("AT (experimental, unverified): reboot the phone from normal/MTP mode into Download mode with AT+SUDDLMOD=0,0 over the modem serial port (fsinnes/Mobile-Diagnostics-Research). The reply is shown as received; it does not confirm the reboot.");
+    ui.label("AT: reboot the phone from normal/MTP mode into Download mode with AT+SUDDLMOD=0,0 over the modem serial port (fsinnes/Mobile-Diagnostics-Research; verified on A125U1, 2026-11-22). The reply is shown as received; it does not confirm the reboot.");
     if ui
         .add_enabled(
             !busy,
-            egui::Button::new("Reboot to Download (AT SUDDLMOD, experimental)"),
+            egui::Button::new("Reboot to Download (AT SUDDLMOD)"),
         )
         .clicked()
     {
@@ -359,7 +359,7 @@ fn wpd_read_info_job(tx: &Sender<String>) {
 fn suddlemod_reboot_job(tx: &Sender<String>, port: Option<String>) {
     send_line(
         tx,
-        "EXPERIMENTAL, UNVERIFIED: AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research). If the command works, the phone reboots into Download mode.",
+        "AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research; verified on A125U1, 2026-11-22). The phone reboots into Download mode.",
     );
     if let Some(name) = &port {
         send_line(tx, &format!("modem port chosen in the top bar: {name}"));

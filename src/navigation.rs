@@ -113,7 +113,7 @@ impl Section {
                 "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
                 "MTP (WPD): leer información del equipo",
-                "AT (experimental): reiniciar a Download con SUDDLMOD",
+                "AT: reiniciar a Download con SUDDLMOD",
                 "Download/Odin: flashear firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)",
                 "Download/Odin: reiniciar a Download Mode",
             ],
@@ -225,9 +225,8 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("FRP Samsung TalkBack")));
-        assert!(items
-            .iter()
-            .any(|item| item.contains("SUDDLMOD") && item.contains("experimental")));
+        assert!(items.iter().any(|item| item.contains("SUDDLMOD")));
+        assert!(!items.iter().any(|item| item.contains("experimental")));
     }
 
     #[test]

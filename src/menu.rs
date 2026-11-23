@@ -614,16 +614,17 @@ fn wpd_read_info() {
     }
 }
 
-/// AT (experimental, sin verificar): manda `AT+SUDDLMOD=0,0` por
+/// AT: manda `AT+SUDDLMOD=0,0` por
 /// el puerto módem para reiniciar un Samsung desde el modo
 /// normal/MTP al modo Download. El comando viene de la libreta
-/// fsinnes/Mobile-Diagnostics-Research y NO está verificado en
-/// hardware: la respuesta se muestra tal cual y un OK solo dice
-/// que el módem contestó, no que el equipo reiniciara. Pide
-/// confirmación antes de mandar nada: si funciona, el equipo se
-/// reinicia. No toca la lectura de información ni el flujo FRP.
+/// fsinnes/Mobile-Diagnostics-Research y está verificado en
+/// hardware (A125U1, 2026-11-22): la respuesta se muestra tal cual
+/// y un OK solo dice que el módem contestó, no que el equipo
+/// reiniciara. Pide confirmación antes de mandar nada: si funciona,
+/// el equipo se reinicia. No toca la lectura de información ni el
+/// flujo FRP.
 fn samsung_reboot_download_suddlemod() {
-    clog!("EXPERIMENTAL, SIN VERIFICAR: AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research).");
+    clog!("AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research; verificado en A125U1, 2026-11-22).");
     clog!("Si el comando funciona, el equipo se reinicia a Download Mode.");
     if !crate::ask_yes_no("¿Enviar AT+SUDDLMOD=0,0 al puerto módem?") {
         clog!("Cancelado.");

@@ -266,6 +266,25 @@ pub struct XmlSession {
     extensions_booted: bool,
 }
 
+/// Rechaza una escritura mayor que el total conocido del
+/// disco. `total` es None cuando get_hw_info() no se llamó
+/// o no devolvió tamaño: entonces no se comprueba nada (la
+/// DA resuelve el nombre y decide).
+fn check_within_known_total(
+    total: Option<u64>,
+    name: &str,
+    len: u64,
+) -> Result<(), ChannelError> {
+    if let Some(total) = total {
+        if len > total {
+            return Err(ChannelError::Protocol(format!(
+                "XML write partition {name}: {len} bytes exceed known total {total} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl XmlSession {
     /// Envuelve el canal: la DA1 XML ya está escuchando.
     pub fn start(channel: MtkChannel) -> Self {
@@ -977,6 +996,19 @@ impl XmlSession {
                 "XML write partition: empty data".to_string(),
             ));
         }
+        // Límite del storage conocido (ver el campo
+        // storage_info): ninguna escritura puede pasar del
+        // tamaño total del disco. Solo cuando get_hw_info()
+        // ya se llamó con éxito; si el total no se conoce,
+        // la DA resuelve el nombre y decide. Va antes del
+        // dry-run para que el dry-run también lo valide.
+        check_within_known_total(
+            self.storage_info
+                .as_ref()
+                .and_then(|info| info.total_size_bytes),
+            name,
+            data.len() as u64,
+        )?;
         if self.dry_run.is_enabled() {
             self.dry_run
                 .record("xml write_partition", name.to_string(), data.len() as u64);
@@ -1031,5 +1063,18 @@ impl XmlSession {
         Err(ChannelError::Protocol(
             "XML write partition did not finish (no CMD:END)".to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_within_known_total() {
+        assert!(check_within_known_total(None, "boot", 1).is_ok());
+        assert!(check_within_known_total(Some(100), "boot", 100).is_ok());
+        assert!(check_within_known_total(Some(100), "boot", 101).is_err());
+        assert!(check_within_known_total(Some(0), "boot", 1).is_err());
     }
 }

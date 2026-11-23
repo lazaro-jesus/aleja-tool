@@ -1270,6 +1270,34 @@ impl XFlashSession {
         })
     }
 
+    /// FlashInfo desde la info UFS de la DA. El área de
+    /// usuario es LU0 (la grande: ~120 GB en los logs de
+    /// mtkclient, LU0 Size 0x1dcd800000); LU1 y LU2 son las
+    /// LUN de boot (4 MB). Antes el total se ponía en LU2 y
+    /// el boot1 en LU0, al revés: en UFS el total salía 4 MB
+    /// y check_write_bounds rechazaba cualquier escritura
+    /// mayor. None si LU0 es 0 (sin área de usuario).
+    fn ufs_flash_info(ufs: &XFlashUfsInfo) -> Option<FlashInfo> {
+        if ufs.lu0_size == 0 {
+            return None;
+        }
+        Some(FlashInfo {
+            kind: FlashKind::Ufs,
+            total_size_bytes: Some(ufs.lu0_size),
+            boot1_size_bytes: Some(ufs.lu1_size),
+            boot2_size_bytes: Some(ufs.lu2_size),
+            rpmb_size_bytes: None,
+            block_size_bytes: Some(ufs.block_size as u64),
+            download_status: None,
+            boot_style: None,
+            soc_ok: None,
+            // El cid de UFS no es un CID eMMC (otro
+            // layout): no se guarda ni se deriva el
+            // producto de él.
+            cid: None,
+        })
+    }
+
     /// Prueba los storages en orden (eMMC, UFS, NAND, NOR) y
     /// devuelve el FlashInfo del primero que conteste con un
     /// tamaño mayor que cero; lo guarda en storage_info, que
@@ -1304,22 +1332,7 @@ impl XFlashSession {
             }
         }
         if let Ok(ufs) = self.get_ufs_info() {
-            if ufs.lu2_size > 0 {
-                let info = FlashInfo {
-                    kind: FlashKind::Ufs,
-                    total_size_bytes: Some(ufs.lu2_size),
-                    boot1_size_bytes: Some(ufs.lu0_size),
-                    boot2_size_bytes: Some(ufs.lu1_size),
-                    rpmb_size_bytes: None,
-                    block_size_bytes: Some(ufs.block_size as u64),
-                    download_status: None,
-                    boot_style: None,
-                    soc_ok: None,
-                    // El cid de UFS no es un CID eMMC (otro
-                    // layout): no se guarda ni se deriva el
-                    // producto de él.
-                    cid: None,
-                };
+            if let Some(info) = Self::ufs_flash_info(&ufs) {
                 self.storage_info = Some(info);
                 return Ok(info);
             }
@@ -1586,6 +1599,15 @@ impl XFlashSession {
         size: u64,
         progress: &mut dyn FnMut(u32),
     ) -> Result<(), ChannelError> {
+        // Un formato de tamaño cero no es un borrado: es un
+        // error del llamador (los tamaños salen de la tabla de
+        // particiones, que rechaza size 0). Fallar antes de
+        // mandar nada al equipo.
+        if size == 0 {
+            return Err(ChannelError::Protocol(
+                "XFlash format: zero size".to_string(),
+            ));
+        }
         // Límite de tamaño conocido (punto 7): se comprueba
         // antes de mandar nada al equipo.
         self.check_write_bounds(address, size)?;
@@ -1763,6 +1785,29 @@ mod tests {
         assert_eq!(&params[0..4], &0x30u32.to_le_bytes());
         assert_eq!(&params[4..8], &3u32.to_le_bytes());
         assert_eq!(&params[24..56], &[0u8; 32]);
+    }
+
+    #[test]
+    fn ufs_flash_info_uses_lu0_as_total() {
+        // mtkclient: LU0 es el área de usuario (~120 GB),
+        // LU1 y LU2 las LUN de boot (4 MB). El total es LU0.
+        let ufs = XFlashUfsInfo {
+            block_size: 0x1000,
+            lu2_size: 0x400000,
+            lu1_size: 0x400000,
+            lu0_size: 0x1dcd800000,
+            cid: [0u8; 16],
+        };
+        let info = XFlashSession::ufs_flash_info(&ufs).expect("LU0 con tamaño");
+        assert!(matches!(info.kind, FlashKind::Ufs));
+        assert_eq!(info.total_size_bytes, Some(0x1dcd800000));
+        assert_eq!(info.boot1_size_bytes, Some(0x400000));
+        assert_eq!(info.boot2_size_bytes, Some(0x400000));
+        assert!(XFlashSession::ufs_flash_info(&XFlashUfsInfo {
+            lu0_size: 0,
+            ..ufs
+        })
+        .is_none());
     }
 
     #[test]

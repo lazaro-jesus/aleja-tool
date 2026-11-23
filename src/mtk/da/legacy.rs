@@ -1479,7 +1479,18 @@ impl DaSession {
         params.push(part);
         params.extend_from_slice(&(address as u64).to_be_bytes());
         params.extend_from_slice(&(padded_len as u64).to_be_bytes());
-        params.extend_from_slice(&(LEGACY_PACKET_SIZE as u32).to_be_bytes());
+        // La cabecera anuncia el mismo tamaño de paquete que el
+        // bucle manda por chunk (self.packet_size): antes
+        // anunciaba siempre LEGACY_PACKET_SIZE (1 MiB) y el
+        // bucle usaba self.packet_size, que hoy siempre es
+        // 1 MiB pero nada lo garantiza si set_packet_size cambia.
+        let packet_size = u32::try_from(self.packet_size).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "legacy packet size {} does not fit in u32",
+                self.packet_size
+            ))
+        })?;
+        params.extend_from_slice(&packet_size.to_be_bytes());
         self.channel.write(&params)?;
         // ACK tras la cabecera completa.
         self.expect_ack()?;

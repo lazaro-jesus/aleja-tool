@@ -415,14 +415,26 @@ pub enum DaKind {
 /// Clasifica un fichero DA por su magic. Para parsear la cabecera
 /// completa (0x6C bytes, entradas por SoC y regiones) y elegir la
 /// región del hw_code que toca con su dirección de carga y sig_len,
-/// usa mtk::da::parse_da_file().
+/// usa mtk::da::parse_da_file(). OJO: ningún DA real empieza por
+/// "MTK_DA_v6" (todos empiezan por "MTK_DOWNLOAD_AGENT"); el
+/// marcador V6 está en el file_id (0x20..0x60). La ruta por chip
+/// (damode) es la que manda en la cadena DA; esto es solo el
+/// fallback cuando el chip no está en la tabla.
 pub fn da_file_kind(data: &[u8]) -> DaKind {
     if data.starts_with(DA_MAGIC_V6) {
+        return DaKind::V6;
+    }
+    if !data.starts_with(DA_MAGIC_LEGACY) {
+        return DaKind::Unknown;
+    }
+    let file_id = data.get(0x20..0x60).unwrap_or(&[]);
+    if file_id
+        .windows(DA_MAGIC_V6.len())
+        .any(|window| window == DA_MAGIC_V6)
+    {
         DaKind::V6
-    } else if data.starts_with(DA_MAGIC_LEGACY) {
-        DaKind::Legacy
     } else {
-        DaKind::Unknown
+        DaKind::Legacy
     }
 }
 

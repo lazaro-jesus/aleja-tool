@@ -57,7 +57,11 @@ use core::usb_monitor::{
 };
 use core::port_wait::PortAppearance;
 use fastboot::FastbootCli;
-use mtk::da::{parse_da_file, DaSession, FlashInfo, FlashKind, LegacyFlashType, XmlSession};
+use mtk::da::{
+    chip_for_brom_hw_code, damode_for_brom_hw_code, select_da_for_hw_code, xf_user_area_params,
+    DaBootMode, DaMode, DaSession, FlashInfo, FlashKind, LegacyFlashType, XFlashSession,
+    XmlSession,
+};
 use mtk::{da_file_kind, open_mtk_brom, DaKind, MtkBromSession};
 use qualcomm::SaharaSession;
 use samsung::frp::{
@@ -482,6 +486,48 @@ fn probe_gpt(da: &mut DaSession, flash_info: &FlashInfo) {
     }
 }
 
+/// Lee la GPT del equipo por la DA XFlash (espejo de
+/// probe_gpt): primeros 34 sectores por lectura cruda del
+/// área de usuario, con sector de 512 primero y 4096 si no
+/// hay GPT. Solo se llama con el tamaño del flash ya conocido.
+fn probe_gpt_xflash(xf: &mut XFlashSession, flash_info: &FlashInfo) {
+    let Some(total) = flash_info.total_size_bytes else {
+        return;
+    };
+    let Ok((storage, parttype)) = xf_user_area_params(flash_info.kind) else {
+        clog!("    XFlash GPT: unknown flash kind, no user-area params");
+        return;
+    };
+    for sector_size in [512usize, 4096usize] {
+        let bytes_needed = 34 * sector_size;
+        if bytes_needed as u64 > total {
+            continue;
+        }
+        match xf.read_data(storage, parttype, 0, bytes_needed as u64) {
+            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
+                Ok(table) => {
+                    clog!(
+                        "    GPT ({} partitions, sector {}):",
+                        table.partitions.len(),
+                        sector_size
+                    );
+                    for partition in &table.partitions {
+                        clog!("      {}", partition.display());
+                    }
+                    return;
+                }
+                Err(error) => {
+                    clog!("    GPT parse failed (sector {sector_size}): {error}");
+                }
+            },
+            Err(error) => {
+                clog!("    GPT read failed (sector {sector_size}): {error}");
+                return;
+            }
+        }
+    }
+}
+
 /// Lee la PMT del equipo (tabla de particiones MTK, fase DA2) y
 /// la imprime. Solo tiene sentido en NAND, donde no hay GPT: en
 /// eMMC/UFS la tabla es la GPT de probe_gpt.
@@ -502,21 +548,27 @@ fn probe_pmt(da: &mut DaSession) {
 /// y habla el protocolo del DA. Si no hay fichero DA, no hace
 /// nada: el BROM ya quedó probado.
 fn probe_da(session: MtkBromSession, hw_code: u16, da_path: &str) {
-    let da_file = match std::fs::read(da_path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            clog!("    no DA file ({da_path}) — skipping DA");
-            return;
-        }
-    };
-    let da = match parse_da_file(&da_file) {
-        Ok(da) => da,
+    // Qué DA usar lo decide el chip: la ruta es solo la pista
+    // (si no cubre el chip, se busca solo entre los DA del
+    // paquete y de la carpeta mtk-da/).
+    let selection = match select_da_for_hw_code(hw_code, da_path) {
+        Ok(selection) => selection,
         Err(error) => {
-            clog!("    DA file parse failed: {error}");
+            clog!("    DA select failed: {error}");
             return;
         }
     };
-    let Some(entry) = da.find_entry(hw_code) else {
+    if selection.auto_picked {
+        clog!(
+            "    DA auto: {} (la ruta pedida no cubría el chip)",
+            selection.path
+        );
+    } else {
+        clog!("    DA: {}", selection.path);
+    }
+    let da_file = selection.data;
+    let da = selection.file;
+    let Some(entry) = da.find_entry_for_brom_hw_code(hw_code) else {
         clog!("    no DA entry for hw_code 0x{hw_code:04x}");
         return;
     };
@@ -556,9 +608,36 @@ fn probe_da(session: MtkBromSession, hw_code: u16, da_path: &str) {
         return;
     }
     clog!("    DA uploaded, jumping to 0x{:08x}", region.load_address);
+    // Protocolo por chip (damode): la tabla dice si el chip
+    // habla Legacy, XFlash o XML. Si el chip no está en la
+    // tabla, se cae al marcador del fichero (V6 -> XML, resto
+    // -> Legacy); un fichero sin marcador no se arranca.
+    let damode = match damode_for_brom_hw_code(hw_code) {
+        Some(damode) => {
+            if let Some(chip) = chip_for_brom_hw_code(hw_code) {
+                clog!(
+                    "    Chip {}: protocolo {} (dacode 0x{:04x})",
+                    chip.name,
+                    damode.label(),
+                    chip.dacode
+                );
+            }
+            damode
+        }
+        None => match da_file_kind(&da_file) {
+            DaKind::V6 => DaMode::Xml,
+            DaKind::Legacy => DaMode::Legacy,
+            DaKind::Unknown => {
+                clog!(
+                    "    chip 0x{hw_code:04x} no está en la tabla de chips y el fichero DA no se reconoce"
+                );
+                return;
+            }
+        },
+    };
     let channel = session.into_channel();
-    match da_file_kind(&da_file) {
-        DaKind::Legacy => match DaSession::start(channel) {
+    match damode {
+        DaMode::Legacy => match DaSession::start(channel) {
             Ok(mut da) => {
                 if let Some(info) = &da.info {
                     clog!("    {}", info.display());
@@ -620,7 +699,61 @@ fn probe_da(session: MtkBromSession, hw_code: u16, da_path: &str) {
             }
             Err(error) => clog!("    DA start failed: {error}"),
         },
-        DaKind::V6 => {
+        DaMode::XFlash => {
+            // La DA1 XFlash ya escucha tras el jump: sync +
+            // setup + DA2 + flash info + GPT. Sin preloader
+            // aquí: setup_da1 va sin EMI.
+            let mut xf = XFlashSession::start(channel);
+            xf.set_dacode(entry.hw_code as u32);
+            match xf.get_packet_length() {
+                Ok((write, read)) => {
+                    clog!("    XFlash packet length: write {write}, read {read}")
+                }
+                Err(error) => {
+                    clog!("    XFlash packet length failed: {error}");
+                    return;
+                }
+            }
+            match xf.setup_da1(None) {
+                Ok(()) => clog!("    XFlash DA1 setup OK"),
+                Err(error) => {
+                    clog!("    XFlash DA1 setup failed: {error}");
+                    return;
+                }
+            }
+            let (Some(da2), Some(da2_region)) = (da2, da2_region) else {
+                clog!("    DA entry has no DA2 bytes");
+                return;
+            };
+            match xf.boot_to_da2(da2, da2_region.load_address) {
+                Ok(()) => clog!("    DA2 running"),
+                Err(error) => {
+                    clog!("    XFlash DA2 boot failed: {error}");
+                    return;
+                }
+            }
+            match xf.get_storage_info() {
+                Ok(flash_info) => {
+                    clog!("    {}", flash_info.display());
+                    if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
+                        probe_gpt_xflash(&mut xf, &flash_info);
+                    }
+                    if matches!(flash_info.kind, FlashKind::Nand) {
+                        clog!("    NAND: PMT read on XFlash is not implemented yet.");
+                    }
+                }
+                Err(error) => {
+                    clog!("    XFlash storage info failed: {error}");
+                }
+            }
+            match xf.shutdown(false, false, DaBootMode::Normal) {
+                Ok(()) => clog!("    XFlash DA finished"),
+                Err(error) => {
+                    clog!("    XFlash shutdown failed: {error}");
+                }
+            }
+        }
+        DaMode::Xml => {
             let mut xml = XmlSession::start(channel);
             match xml.wait_start() {
                 Ok(()) => {
@@ -633,13 +766,10 @@ fn probe_da(session: MtkBromSession, hw_code: u16, da_path: &str) {
                 Err(error) => clog!("    XML DA start failed: {error}"),
             }
         }
-        DaKind::Unknown => clog!("    unknown DA kind"),
     }
-    // XFlash (V5): XFlashSession existe en mtk/da/xflash.rs, pero el
-    // fichero DA no trae un marcador fiable V3/V5, así que este
-    // ejemplo no lo elige solo: usa XFlashSession::start(channel)
-    // cuando sepas que el DA es V5 y los IDs de comando de
-    // xflash_param.py.
+    // XFlash (V5): XFlashSession existe en mtk/da/xflash.rs y
+    // ahora se elige solo por el damode del chip (ver arriba):
+    // ya no hace falta saber de antemano que el DA es V5.
 }
 
 /// Pregunta sí/no por stdin; por defecto NO: vacío, EOF,

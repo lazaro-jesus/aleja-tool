@@ -44,8 +44,10 @@ use crate::mtk::da::assets::{
 };
 use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
 use crate::mtk::da::{
-    extract_emi, human_size, parse_da_file, BackupInspection, DaSession, FlashKind,
-    LegacyFlashType, SecCfgFormat, SeccfgLockState, XmlSession,
+    chip_for_brom_hw_code, damode_for_brom_hw_code, extract_emi, human_size,
+    select_da_for_hw_code, xf_user_area_params, BackupInspection, DaBootMode, DaMode,
+    DaSession, FlashKind, LegacyFlashType, SecCfgFormat, SeccfgLockState, XFlashSession,
+    XmlSession,
 };
 use crate::mtk::devices::{embedded_devices, MtkDevice};
 use crate::mtk::procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
@@ -585,10 +587,8 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
             let selected =
                 selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
             let da_path = app.mtk_state.da_path.trim().to_string();
-            if da_path.is_empty() {
-                app.log_line("DA file path is empty.".to_string());
-                return;
-            }
+            // Vacío vale: run_da_chain elige solo el DA por el
+            // chip del equipo (ver select_da_for_hw_code).
             let preloader_path = app.mtk_state.preloader_path.trim().to_string();
             let da_x_path = app.mtk_state.da_x_path.trim().to_string();
             let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
@@ -885,6 +885,69 @@ fn read_gpt_table(
     None
 }
 
+/// Lee la GPT por la DA XFlash (espejo de read_gpt_table):
+/// primeros 34 sectores por lectura cruda del área de
+/// usuario, con sector de 512 primero y 4096 si no hay GPT.
+/// Solo se llama con el tamaño del flash ya conocido.
+fn read_gpt_table_xflash(
+    tx: &Sender<String>,
+    xf: &mut XFlashSession,
+    total_size_bytes: u64,
+    kind: FlashKind,
+) -> Option<GptTable> {
+    let Ok((storage, parttype)) = xf_user_area_params(kind) else {
+        send_line(tx, "XFlash GPT: unknown flash kind, no user-area params");
+        return None;
+    };
+    for sector_size in [512usize, 4096usize] {
+        let bytes_needed = 34 * sector_size;
+        if bytes_needed as u64 > total_size_bytes {
+            continue;
+        }
+        match xf.read_data(storage, parttype, 0, bytes_needed as u64) {
+            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
+                Ok(table) => {
+                    send_line(
+                        tx,
+                        &format!(
+                            "GPT ({} partitions, sector {}):",
+                            table.partitions.len(),
+                            sector_size
+                        ),
+                    );
+                    for partition in &table.partitions {
+                        send_line(tx, &format!("  {}", partition.display()));
+                    }
+                    // Centinela con los nombres, para el
+                    // desplegable del panel de borrado (igual
+                    // que la GPT legacy).
+                    let names: Vec<String> = table
+                        .partitions
+                        .iter()
+                        .map(|partition| partition.name.clone())
+                        .collect();
+                    send_line(tx, &format!("MTK-GPT: {}", names.join(", ")));
+                    return Some(table);
+                }
+                Err(error) => {
+                    send_line(
+                        tx,
+                        &format!("GPT parse failed (sector {sector_size}): {error}"),
+                    );
+                }
+            },
+            Err(error) => {
+                send_line(
+                    tx,
+                    &format!("GPT read failed (sector {sector_size}): {error}"),
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// Valida los ficheros de extensión (da_x.bin / da_xml.bin)
 /// en el host y deja el resultado en el log del job
 /// ("da_x.bin OK, PTRT presente" o el motivo claro del
@@ -962,21 +1025,30 @@ pub(crate) fn run_da_chain(
             0
         }
     };
-    let da_file = match std::fs::read(da_path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            send_line(tx, &format!("no DA file ({da_path})"));
-            return None;
-        }
-    };
-    let da = match parse_da_file(&da_file) {
-        Ok(da) => da,
+    // Qué DA usar lo decide el chip: la ruta del panel es solo
+    // la pista (si no cubre el chip, se busca solo entre los DA
+    // del paquete y de la carpeta mtk-da/).
+    let selection = match select_da_for_hw_code(hw_code, da_path) {
+        Ok(selection) => selection,
         Err(error) => {
-            send_line(tx, &format!("DA file parse failed: {error}"));
+            send_line(tx, &format!("DA select failed: {error}"));
             return None;
         }
     };
-    let Some(entry) = da.find_entry(hw_code) else {
+    if selection.auto_picked {
+        send_line(
+            tx,
+            &format!(
+                "DA auto: {} (la ruta pedida no cubría el chip)",
+                selection.path
+            ),
+        );
+    } else {
+        send_line(tx, &format!("DA: {}", selection.path));
+    }
+    let da_file = selection.data;
+    let da = selection.file;
+    let Some(entry) = da.find_entry_for_brom_hw_code(hw_code) else {
         send_line(tx, &format!("no DA entry for hw_code 0x{hw_code:04x}"));
         return None;
     };
@@ -1002,9 +1074,78 @@ pub(crate) fn run_da_chain(
         tx,
         &format!("DA uploaded, jumping to 0x{:08x}", region.load_address),
     );
+    // Blob EMI del preloader, solo si se dio uno: sin él, el
+    // flujo 0xBC3 se para con el id DRAM. Lo usan la DA legacy
+    // (send_setup_with_dram) y la XFlash (setup_da1).
+    let emi = if preloader_path.is_empty() {
+        None
+    } else {
+        match std::fs::read(preloader_path) {
+            Ok(bytes) => match extract_emi(&bytes, false) {
+                Some(blob) => {
+                    send_line(
+                        tx,
+                        &format!(
+                            "EMI blob from preloader (version 0x{:x}, {} bytes)",
+                            blob.version,
+                            blob.data.len()
+                        ),
+                    );
+                    Some(blob)
+                }
+                None => {
+                    send_line(
+                        tx,
+                        "No EMI blob in the preloader file; DRAM setup will fail if the DA asks for it.",
+                    );
+                    None
+                }
+            },
+            Err(error) => {
+                send_line(
+                    tx,
+                    &format!("Could not read preloader {preloader_path}: {error}"),
+                );
+                None
+            }
+        }
+    };
+    // Protocolo por chip (damode): la tabla dice si el chip
+    // habla Legacy, XFlash o XML. Si el chip no está en la
+    // tabla, se cae al marcador del fichero (V6 -> XML, resto
+    // -> Legacy); un fichero sin marcador no se arranca.
+    let damode = match damode_for_brom_hw_code(hw_code) {
+        Some(damode) => {
+            if let Some(chip) = chip_for_brom_hw_code(hw_code) {
+                send_line(
+                    tx,
+                    &format!(
+                        "Chip {}: protocolo {} (dacode 0x{:04x})",
+                        chip.name,
+                        damode.label(),
+                        chip.dacode
+                    ),
+                );
+            }
+            damode
+        }
+        None => match da_file_kind(&da_file) {
+            DaKind::V6 => DaMode::Xml,
+            DaKind::Legacy => DaMode::Legacy,
+            DaKind::Unknown => {
+                send_line(
+                    tx,
+                    &format!(
+                        "chip 0x{hw_code:04x} no está en la tabla de chips y el fichero DA no se reconoce"
+                    ),
+                );
+                return None;
+            }
+        },
+    };
     let channel = session.into_channel();
-    match da_file_kind(&da_file) {
-        DaKind::Legacy => {
+    match damode {
+        DaMode::Legacy => {
             let mut da_session = match DaSession::start(channel) {
                 Ok(da_session) => da_session,
                 Err(error) => {
@@ -1028,41 +1169,6 @@ pub(crate) fn run_da_chain(
                 .map_or(LegacyFlashType::Unknown, |info| info.flash_type);
             let mut da2_running = false;
             if let (Some(da2), Some(da2_region)) = (da2, da2_region) {
-                // Blob EMI del preloader, solo si se dio uno: sin
-                // él, el flujo 0xBC3 se para con el id DRAM.
-                let emi = if preloader_path.is_empty() {
-                    None
-                } else {
-                    match std::fs::read(preloader_path) {
-                        Ok(bytes) => match extract_emi(&bytes, false) {
-                            Some(blob) => {
-                                send_line(
-                                    tx,
-                                    &format!(
-                                        "EMI blob from preloader (version 0x{:x}, {} bytes)",
-                                        blob.version,
-                                        blob.data.len()
-                                    ),
-                                );
-                                Some(blob)
-                            }
-                            None => {
-                                send_line(
-                                    tx,
-                                    "No EMI blob in the preloader file; DRAM setup will fail if the DA asks for it.",
-                                );
-                                None
-                            }
-                        },
-                        Err(error) => {
-                            send_line(
-                                tx,
-                                &format!("Could not read preloader {preloader_path}: {error}"),
-                            );
-                            None
-                        }
-                    }
-                };
                 match da_session.send_setup_with_dram(
                     hw_code,
                     brom_ver,
@@ -1160,7 +1266,75 @@ pub(crate) fn run_da_chain(
             }
             None
         }
-        DaKind::V6 => {
+        DaMode::XFlash => {
+            // La DA1 XFlash ya escucha tras el jump: sync +
+            // setup + DA2 + flash info + GPT. No devuelve
+            // DaChain (la sesión XFlash aún no se unifica con
+            // la legacy para borrar/escribir particiones): el
+            // panel deja constancia de que la DA funciona y de
+            // lo que se leyó.
+            let mut xf = XFlashSession::start(channel);
+            xf.set_dacode(entry.hw_code as u32);
+            match xf.get_packet_length() {
+                Ok((write, read)) => send_line(
+                    tx,
+                    &format!("XFlash packet length: write {write}, read {read}"),
+                ),
+                Err(error) => {
+                    send_line(tx, &format!("XFlash packet length failed: {error}"));
+                    return None;
+                }
+            }
+            match xf.setup_da1(emi.as_ref().map(|blob| blob.data.as_slice())) {
+                Ok(()) => send_line(tx, "XFlash DA1 setup OK"),
+                Err(error) => {
+                    send_line(tx, &format!("XFlash DA1 setup failed: {error}"));
+                    return None;
+                }
+            }
+            let (Some(da2), Some(da2_region)) = (da2, da2_region) else {
+                send_line(tx, "DA entry has no DA2 bytes");
+                return None;
+            };
+            match xf.boot_to_da2(da2, da2_region.load_address) {
+                Ok(()) => send_line(tx, "DA2 running"),
+                Err(error) => {
+                    send_line(tx, &format!("XFlash DA2 boot failed: {error}"));
+                    return None;
+                }
+            }
+            match xf.get_storage_info() {
+                Ok(flash_info) => {
+                    send_line(tx, &format!("    {}", flash_info.display()));
+                    if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
+                        if let Some(total) = flash_info.total_size_bytes {
+                            let _ = read_gpt_table_xflash(tx, &mut xf, total, flash_info.kind);
+                        }
+                    }
+                    if matches!(flash_info.kind, FlashKind::Nand) {
+                        send_line(
+                            tx,
+                            "NAND: PMT read on XFlash is not implemented yet.",
+                        );
+                    }
+                }
+                Err(error) => {
+                    send_line(tx, &format!("XFlash storage info failed: {error}"));
+                }
+            }
+            match xf.shutdown(false, false, DaBootMode::Normal) {
+                Ok(()) => send_line(tx, "XFlash DA finished"),
+                Err(error) => {
+                    send_line(tx, &format!("XFlash shutdown failed: {error}"));
+                }
+            }
+            send_line(
+                tx,
+                "XFlash: DA running and flash read OK. Partition ops on XFlash need the session unification (next step).",
+            );
+            None
+        }
+        DaMode::Xml => {
             let mut xml = XmlSession::start(channel);
             match xml.wait_start() {
                 Ok(()) => {
@@ -1177,13 +1351,6 @@ pub(crate) fn run_da_chain(
             send_line(
                 tx,
                 "XML DA: no flash info is read here (same as the console probe).",
-            );
-            None
-        }
-        DaKind::Unknown => {
-            send_line(
-                tx,
-                "unknown DA kind (XFlash V5 has no reliable marker and is not auto-selected)",
             );
             None
         }
@@ -1234,10 +1401,8 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         let selected =
             selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
         let da_path = app.mtk_state.da_path.trim().to_string();
-        if da_path.is_empty() {
-            app.log_line("DA file path is empty.".to_string());
-            return;
-        }
+        // Vacío vale: run_da_chain elige solo el DA por el
+        // chip del equipo (ver select_da_for_hw_code).
         let preloader_path = app.mtk_state.preloader_path.trim().to_string();
         let da_x_path = app.mtk_state.da_x_path.trim().to_string();
         let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();

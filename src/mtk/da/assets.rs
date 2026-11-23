@@ -12,10 +12,10 @@
 // descomprimir el zip o recompilar para que build.rs los
 // vuelva a bajar. Nada se extrae, no hay carpetas caché.
 //
-// La DA por defecto es la AllInOne de Oppo
-// (oppo_2_MTK_AllInOne_DA.bin): es la que antes se pedía
-// como "MTK_AllInOne_DA.bin" en los paneles y en el menú
-// de consola. Las rutas de las extensiones da_x.bin y
+// La DA por defecto es la MTK_DA_V5 (MTK_DA_V5.bin): 50
+// entradas, la cobertura más amplia de los 4 DA del paquete.
+// La AllInOne de Oppo solo trae MT6779 y era un mal valor por
+// defecto. Las rutas de las extensiones da_x.bin y
 // da_xml.bin las pide el panel DA (con validación en el
 // host, sin USB: la tabla PTRT en da_x y el contenedor v6
 // en da_xml); el extloader sigue sin pedirlo ningún panel.
@@ -107,7 +107,8 @@ pub enum MtkAsset {
     DaV5,
     /// DA XML V6 (MTK_DA_V6.bin).
     DaV6,
-    /// AllInOne DA de Oppo (la DA por defecto).
+    /// AllInOne DA de Oppo (solo MT6779: no usar como DA por
+    /// defecto ni para el A125U1).
     OppoAllInOneDa,
     /// AllInOne DA de Xiaomi (6765/6785/6768/6873/6885/6853).
     XiaomiAllInOneDa,
@@ -214,7 +215,7 @@ pub fn classify_default_path(
 /// Estado de la ruta por defecto del fichero DA.
 pub fn default_da_status() -> DefaultAssetPath {
     classify_default_path(
-        asset_path(MtkAsset::OppoAllInOneDa),
+        asset_path(MtkAsset::DaV5),
         LEGACY_DEFAULT_DA_FILE,
     )
 }
@@ -230,12 +231,16 @@ pub fn default_da_xml_status() -> DefaultAssetPath {
 }
 
 /// Ruta por defecto del fichero DA para los paneles y el menú
-/// de consola: la AllInOne de Oppo en disco (mtk-da/ junto al
-/// .exe o assets/mtk-da/ del repo). Si no se encuentra, el
-/// nombre histórico ("MTK_AllInOne_DA.bin"), para que el
-/// usuario pueda poner su propio fichero a mano como antes.
-/// Ese nombre NO existe en disco: quien lo muestre debe
-/// avisar (ver `default_da_status()`).
+/// de consola: la MTK_DA_V5 en disco (mtk-da/ junto al .exe o
+/// assets/mtk-da/ del repo): 50 entradas, la cobertura más
+/// amplia de los 4 DA del paquete. La AllInOne de Oppo solo
+/// trae MT6779 y era un mal valor por defecto. Si no se
+/// encuentra, el nombre histórico ("MTK_AllInOne_DA.bin"),
+/// para que el usuario pueda poner su propio fichero a mano
+/// como antes. Ese nombre NO existe en disco: quien lo muestre
+/// debe avisar (ver `default_da_status()`). En cualquier caso,
+/// la cadena DA ya no depende solo de esta ruta: si no cubre
+/// el chip, se busca solo otro DA (ver select_da_for_hw_code).
 pub fn default_da_path() -> String {
     match default_da_status() {
         DefaultAssetPath::Found(path) => path.to_string_lossy().into_owned(),
@@ -334,11 +339,11 @@ mod tests {
     }
 
     #[test]
-    fn default_da_path_is_the_oppo_all_in_one() {
+    fn default_da_path_is_the_mtk_da_v5() {
         let path = default_da_path();
         assert!(
-            path.ends_with("oppo_2_MTK_AllInOne_DA.bin"),
-            "el DA por defecto no es la AllInOne de Oppo: {path}"
+            path.ends_with("MTK_DA_V5.bin"),
+            "el DA por defecto no es la MTK_DA_V5: {path}"
         );
         assert!(std::path::Path::new(&path).is_file());
     }

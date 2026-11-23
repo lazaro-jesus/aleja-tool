@@ -178,6 +178,7 @@
 
 pub mod assets;
 pub mod backup;
+pub mod chips;
 pub mod emi;
 pub mod extensions;
 pub mod flash_info;
@@ -189,6 +190,7 @@ pub mod seccfg;
 pub mod seccfg_v3;
 pub mod sej;
 pub mod sej_ext;
+pub mod select;
 pub mod xflash;
 pub mod xml;
 
@@ -199,6 +201,9 @@ pub use self::backup::{
     write_partition_backup_sparse_bytes, write_partition_backup_sparse_stream,
     write_partition_backup_stream, BackupError, EraseBackupPlan, LoadedSeccfgBackup,
     PartitionBackupInfo, SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
+};
+pub use self::chips::{
+    chip_for_brom_hw_code, dacode_for_brom_hw_code, damode_for_brom_hw_code, ChipDa, DaMode,
 };
 pub use self::emi::{
     dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, EmiBlob,
@@ -247,9 +252,10 @@ pub use self::sej_ext::{
     write_seccfg_v3_xflash, write_seccfg_v3_xml, write_seccfg_xflash, write_seccfg_xml,
     SejAesTransport, SejExtError, SejKeyId, SejKeySize, SejParams,
 };
+pub use self::select::{select_da_for_hw_code, DaSelection, KNOWN_DA_ASSETS};
 pub use self::xflash::{
-    pack_read_write_params, xflash_error_description, XFlashEmmcInfo, XFlashNandInfo,
-    XFlashNorInfo, XFlashSession, XFlashUfsInfo,
+    pack_read_write_params, xf_user_area_params, xflash_error_description, XFlashEmmcInfo,
+    XFlashNandInfo, XFlashNorInfo, XFlashSession, XFlashUfsInfo,
 };
 pub use self::xml::XmlSession;
 pub use crate::core::dry_run::{DryRun, PlannedAction};

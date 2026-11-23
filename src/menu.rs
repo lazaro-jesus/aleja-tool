@@ -207,6 +207,8 @@ fn run_section_action(
         (Section::Samsung, 8) => samsung_reboot_download_suddlemod(),
         (Section::Samsung, 9) => odin_flash_firmware(dry_run),
         (Section::Samsung, 10) => odin_reboot_to_download(),
+        (Section::Samsung, 11) => samsung_disable_updates(),
+        (Section::Samsung, 12) => samsung_restore_updates(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -635,6 +637,42 @@ fn samsung_reboot_download_suddlemod() {
             );
         }
         Err(error) => clog!("No se pudo enviar el comando: {error}"),
+    }
+}
+
+/// Samsung: quita las actualizaciones del sistema por ADB.
+///
+/// Desinstala para el usuario 0 los dos paquetes de
+/// actualizaciones (soagent y wssyncmldm) con `pm uninstall -k
+/// --user 0`: sin root, sin borrar datos, y reversible con la
+/// acción de restaurar (`pm install-existing`). El método lo
+/// trajo Lachi (samsung_disable_update_0_zj7p.txt).
+fn samsung_disable_updates() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
+        return;
+    };
+    match open_adb_shell_console(&device) {
+        Ok(mut opened) => {
+            let mut log = |line: &str| clog!("{line}");
+            crate::samsung::disable_system_updates(&mut opened.shell, &mut log);
+        }
+        Err(error) => clog!("No se pudo conectar por ADB: {error}"),
+    }
+}
+
+/// Samsung: restaura las actualizaciones del sistema por ADB
+/// (`pm install-existing --user 0` por paquete). Es el deshacer
+/// de samsung_disable_updates.
+fn samsung_restore_updates() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
+        return;
+    };
+    match open_adb_shell_console(&device) {
+        Ok(mut opened) => {
+            let mut log = |line: &str| clog!("{line}");
+            crate::samsung::restore_system_updates(&mut opened.shell, &mut log);
+        }
+        Err(error) => clog!("No se pudo conectar por ADB: {error}"),
     }
 }
 

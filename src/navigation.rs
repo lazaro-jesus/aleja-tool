@@ -116,6 +116,8 @@ impl Section {
                 "AT: reiniciar a Download con SUDDLMOD",
                 "Download/Odin: flashear firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)",
                 "Download/Odin: reiniciar a Download Mode",
+                "Samsung: desactivar actualizaciones del sistema",
+                "Samsung: restaurar actualizaciones del sistema",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
             Section::Spreadtrum => &[
@@ -157,14 +159,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_29() {
+    fn console_action_count_is_31() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB/Fastboot + 11 Samsung + 1 EDL +
-        // 3 Spreadtrum + 6 MTK + 3 Xiaomi = 29.
-        assert_eq!(total, 29);
+        // 3 general + 2 ADB/Fastboot + 13 Samsung + 1 EDL +
+        // 3 Spreadtrum + 6 MTK + 3 Xiaomi = 31.
+        assert_eq!(total, 31);
     }
 
     #[test]
@@ -206,7 +208,7 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 11);
+        assert_eq!(items.len(), 13);
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
         assert!(items.iter().any(|item| item.contains("WPD")));
         assert!(items.iter().any(|item| item.contains("PIT")));
@@ -226,6 +228,12 @@ mod tests {
             .iter()
             .any(|item| item.contains("FRP Samsung TalkBack")));
         assert!(items.iter().any(|item| item.contains("SUDDLMOD")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("desactivar actualizaciones")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("restaurar actualizaciones")));
         assert!(!items.iter().any(|item| item.contains("experimental")));
     }
 

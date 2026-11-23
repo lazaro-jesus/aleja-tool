@@ -92,6 +92,7 @@ pub enum Panel {
     MtkErase,
     FrpAt,
     Frp14,
+    SamsungDisableUpdates,
     Watch,
     XiaomiDeviceInfo,
     XiaomiAnti,
@@ -101,7 +102,7 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 33] = [
+    pub const ALL: [Panel; 34] = [
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
@@ -131,6 +132,7 @@ impl Panel {
         Panel::MtkErase,
         Panel::FrpAt,
         Panel::Frp14,
+        Panel::SamsungDisableUpdates,
         Panel::Watch,
         Panel::XiaomiDeviceInfo,
         Panel::XiaomiAnti,
@@ -153,7 +155,8 @@ impl Panel {
             | Panel::OdinErase
             | Panel::OdinZeroPartitions
             | Panel::FrpAt
-            | Panel::Frp14 => Section::Samsung,
+            | Panel::Frp14
+            | Panel::SamsungDisableUpdates => Section::Samsung,
             Panel::EdlSahara
             | Panel::EdlGpt
             | Panel::EdlRead
@@ -206,6 +209,7 @@ impl Panel {
             Panel::MtkErase => "MTK: partition manager",
             Panel::FrpAt => "FRP",
             Panel::Frp14 => "FRP Samsung 14/15",
+            Panel::SamsungDisableUpdates => "Samsung: desactivar actualizaciones",
             Panel::Watch => "Vigilar conexiones",
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
@@ -271,6 +275,7 @@ pub enum JobOutput {
     MtkRestore,
     FrpAt,
     Frp14,
+    SamsungDisableUpdates,
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
@@ -513,6 +518,7 @@ impl GuiApp {
             JobOutput::OdinTar => &mut self.samsung_state.tar_output,
             JobOutput::OdinErase => &mut self.samsung_state.erase_output,
             JobOutput::OdinZeroPartitions => &mut self.samsung_state.partitions_output,
+            JobOutput::SamsungDisableUpdates => &mut self.samsung_state.disable_updates_output,
             JobOutput::EdlSahara => &mut self.edl_state.hello_output,
             JobOutput::EdlGpt => &mut self.edl_state.gpt_output,
             JobOutput::EdlRead => &mut self.edl_state.read_output,
@@ -649,6 +655,9 @@ impl GuiApp {
             Panel::MtkErase => panels_mtk_erase::show_mtk_erase(self, ui),
             Panel::FrpAt => panels_frp::show_frp_at(self, ui),
             Panel::Frp14 => panels_frp::show_frp14(self, ui),
+            Panel::SamsungDisableUpdates => {
+                panels_samsung::show_samsung_disable_updates(self, ui)
+            }
             Panel::Watch => panels_frp::show_watch(self, ui),
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
             Panel::XiaomiAnti => panels_xiaomi::show_xiaomi_anti(self, ui),
@@ -963,7 +972,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 33);
+        assert_eq!(Panel::ALL.len(), 34);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -976,11 +985,11 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 4, ADB/Fastboot 2, Samsung 8, Qualcomm 5,
-        // Spreadtrum 5, MTK 6, Xiaomi 3 = 33.
+        // General 4, ADB/Fastboot 2, Samsung 9, Qualcomm 5,
+        // Spreadtrum 5, MTK 6, Xiaomi 3 = 34.
         assert_eq!(panels_in(Section::General).len(), 4);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
-        assert_eq!(panels_in(Section::Samsung).len(), 8);
+        assert_eq!(panels_in(Section::Samsung).len(), 9);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
@@ -1034,6 +1043,7 @@ mod tests {
         assert!(samsung.contains(&Panel::OdinZeroPartitions));
         assert!(samsung.contains(&Panel::FrpAt));
         assert!(samsung.contains(&Panel::Frp14));
+        assert!(samsung.contains(&Panel::SamsungDisableUpdates));
     }
 
     #[test]

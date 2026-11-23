@@ -18,14 +18,15 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::samsung::{
-    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    FirmwareSlot, PlannedEntry, is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot,
-    PitEntry, MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
-    ZERO_OVERWRITE_NOT_AN_ERASE,
+    disable_system_updates, flash_firmware_slots, inspect_firmware_file, map_plan_to_pit,
+    resolve_mapping_pit, restore_system_updates, FirmwareSlot, PlannedEntry,
+    is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry, MTP_PARENT_ROOT,
+    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
+use super::panels_adb::open_adb_shell_for;
 
 /// Estado propio de los paneles Samsung. Vive en
 /// GuiApp::samsung_state.
@@ -46,6 +47,9 @@ pub struct SamsungState {
     /// Salida propia del último flujo de limpieza con ceros
     /// por partición.
     pub partitions_output: Vec<String>,
+    /// Salida propia de la última acción de quitar o restaurar
+    /// las actualizaciones del sistema Samsung por ADB.
+    pub disable_updates_output: Vec<String>,
     /// Particiones del PIT leído por el job de limpieza con
     /// ceros (en orden del PIT; las rellena el job con
     /// líneas centinela, ver note_pit_partition_line).
@@ -1916,6 +1920,77 @@ fn run_zero_overwrite_with_session(
     }
     if !session_closed {
         let _ = session.end_session();
+    }
+}
+
+/// Samsung: quitar las actualizaciones del sistema por ADB.
+///
+/// Desinstala para el usuario 0 los dos paquetes de
+/// actualizaciones (com.sec.android.soagent y
+/// com.wssyncmldm) con `pm uninstall -k --user 0`: sin root,
+/// sin borrar datos, y reversible con el botón de restaurar
+/// (`pm install-existing`). El equipo tiene que estar en modo
+/// ADB y autorizado.
+pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Samsung: desactivar actualizaciones del sistema");
+    ui.label(selected_device_line(app));
+    ui.label("Quita las actualizaciones del sistema (OTA) desinstalando para el usuario 0 los paquetes com.sec.android.soagent y com.wssyncmldm, con sus datos conservados (-k). Sin root y reversible: el botón de restaurar los vuelve a instalar.");
+    let busy = app.is_busy();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Desactivar actualizaciones"))
+            .clicked()
+        {
+            match selected_device_in_mode(app, DeviceMode::Adb) {
+                Ok(device) => {
+                    app.spawn_job(
+                        "Samsung disable updates",
+                        JobOutput::SamsungDisableUpdates,
+                        move |tx| {
+                            samsung_disable_updates_job(&tx, device, false);
+                        },
+                    );
+                }
+                Err(message) => app.log_line(message),
+            }
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Restaurar actualizaciones"))
+            .clicked()
+        {
+            match selected_device_in_mode(app, DeviceMode::Adb) {
+                Ok(device) => {
+                    app.spawn_job(
+                        "Samsung restore updates",
+                        JobOutput::SamsungDisableUpdates,
+                        move |tx| {
+                            samsung_disable_updates_job(&tx, device, true);
+                        },
+                    );
+                }
+                Err(message) => app.log_line(message),
+            }
+        }
+    });
+    show_output(ui, &app.samsung_state.disable_updates_output, app.is_busy());
+}
+
+/// Trabajo del job de quitar/restaurar actualizaciones (hilo de
+/// trabajo, nunca UI): abre la shell ADB del equipo elegido y
+/// corre la función compartida con la consola.
+fn samsung_disable_updates_job(tx: &Sender<String>, device: UsbDevice, restore: bool) {
+    let mut opened = match open_adb_shell_for(&device, tx) {
+        Ok(opened) => opened,
+        Err(error) => {
+            send_line(tx, &format!("No se pudo conectar por ADB: {error}"));
+            return;
+        }
+    };
+    let mut log = |line: &str| send_line(tx, line);
+    if restore {
+        restore_system_updates(&mut opened.shell, &mut log);
+    } else {
+        disable_system_updates(&mut opened.shell, &mut log);
     }
 }
 

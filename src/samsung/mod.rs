@@ -19,6 +19,7 @@
 // Samsung, sin WinUSB) y solo cae al bulk USB —que sí pide
 // WinUSB— si no hay un único COM Samsung.
 
+pub mod disable_updates;
 pub mod firmware_tar;
 pub mod frp;
 pub mod mtp;
@@ -29,6 +30,9 @@ pub mod wpd;
 #[cfg(windows)]
 mod wpd_com;
 
+pub use self::disable_updates::{
+    disable_system_updates, restore_system_updates, DISABLE_UPDATES_PACKAGES,
+};
 pub use self::firmware_tar::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
     FirmwareSlot, PlannedEntry,

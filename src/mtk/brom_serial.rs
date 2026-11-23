@@ -631,6 +631,12 @@ impl BromSerialSession {
         self.proto().me_id()
     }
 
+    /// SOC ID (GET_SOC_ID 0xE7): longitud u32 big-endian, 32 bytes
+    /// de identificador y status u16 que debe ser 0.
+    pub fn soc_id(&mut self) -> Result<[u8; 32], ChannelError> {
+        self.proto().soc_id()
+    }
+
     /// Versión del BROM (GET_BROM_VER 0xFF): 1 byte. Si devuelve
     /// 0xFF, el equipo está en modo Preloader, no BROM.
     pub fn brom_version(&mut self) -> Result<u8, ChannelError> {
@@ -707,6 +713,10 @@ impl MtkInfoSession for BromSerialSession {
 
     fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
         self.proto().me_id()
+    }
+
+    fn soc_id(&mut self) -> Result<[u8; 32], ChannelError> {
+        self.proto().soc_id()
     }
 }
 

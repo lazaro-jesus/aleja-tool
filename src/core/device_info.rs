@@ -1136,6 +1136,14 @@ pub fn read_spd_info(session: &SpdSession) -> Result<DeviceInfo, ChannelError> {
 fn fill_from_chip_info(info: &mut DeviceInfo, chip: &crate::mtk::ChipInfo) {
     info.hw_code = Some(chip.hw_code);
     info.chip = chip.chip_name().map(|name| name.to_string());
+    if let Some(details) = crate::mtk::chip_details(chip.hw_code) {
+        info.extra
+            .push(("chip pid".to_string(), details.pid.to_string()));
+        info.extra
+            .push(("chip uid".to_string(), details.uid.to_string()));
+        info.extra
+            .push(("chip version".to_string(), details.ver.to_string()));
+    }
     info.extra.push((
         "hw sub code".to_string(),
         format!("0x{:04x}", chip.hw_sub_code),
@@ -1144,6 +1152,10 @@ fn fill_from_chip_info(info: &mut DeviceInfo, chip: &crate::mtk::ChipInfo) {
         .push(("hw version".to_string(), format!("0x{:04x}", chip.hw_ver)));
     info.extra
         .push(("sw version".to_string(), format!("0x{:04x}", chip.sw_ver)));
+    info.extra.push((
+        "hw_sw_ver sub code".to_string(),
+        format!("0x{:04x}", chip.hw_sw_sub_code),
+    ));
     if let Some(config) = chip.target_config {
         info.extra
             .push(("target config".to_string(), config.display()));
@@ -1164,11 +1176,11 @@ fn fill_from_chip_info(info: &mut DeviceInfo, chip: &crate::mtk::ChipInfo) {
 
 /// Información por MediaTek BROM/Preloader: `chip_info` (hw code,
 /// versiones hw/sw, target config con los bits de secure boot, SLA
-/// y DAA, y versiones del BROM/Preloader) y el ME ID como detalle
-/// en hexadecimal. Si `chip_info` falla se intentan las llamadas
-/// individuales (hw_code, hw_sw_ver, target_config, versiones);
-/// cada una que falla deja un aviso. Solo si no se leyó nada y
-/// hubo un error de transporte devuelve Err.
+/// y DAA, y versiones del BROM/Preloader) y el ME ID y el SOC ID
+/// como detalles en hexadecimal. Si `chip_info` falla se intentan
+/// las llamadas individuales (hw_code, hw_sw_ver, target_config,
+/// versiones); cada una que falla deja un aviso. Solo si no se leyó
+/// nada y hubo un error de transporte devuelve Err.
 pub fn read_mtk_info(session: &mut impl MtkInfoSession) -> Result<DeviceInfo, ChannelError> {
     let mut info = DeviceInfo::new(session.device_mode());
     let mut first_error: Option<ChannelError> = None;
@@ -1180,13 +1192,25 @@ pub fn read_mtk_info(session: &mut impl MtkInfoSession) -> Result<DeviceInfo, Ch
                 Ok(code) => {
                     info.hw_code = Some(code);
                     info.chip = chip_name(code).map(|name| name.to_string());
+                    if let Some(details) = crate::mtk::chip_details(code) {
+                        info.extra
+                            .push(("chip pid".to_string(), details.pid.to_string()));
+                        info.extra
+                            .push(("chip uid".to_string(), details.uid.to_string()));
+                        info.extra.push((
+                            "chip version".to_string(),
+                            details.ver.to_string(),
+                        ));
+                    }
                 }
                 Err(error) => note_error(&mut first_error, &mut info.warnings, "hw_code", error),
             }
             match session.hw_sw_ver() {
                 Ok((sub, ver, sw)) => {
-                    info.extra
-                        .push(("hw sub code".to_string(), format!("0x{sub:04x}")));
+                    info.extra.push((
+                        "hw_sw_ver sub code".to_string(),
+                        format!("0x{sub:04x}"),
+                    ));
                     info.extra
                         .push(("hw version".to_string(), format!("0x{ver:04x}")));
                     info.extra
@@ -1234,6 +1258,13 @@ pub fn read_mtk_info(session: &mut impl MtkInfoSession) -> Result<DeviceInfo, Ch
             info.extra.push(("me id".to_string(), hex));
         }
         Err(error) => note_error(&mut first_error, &mut info.warnings, "me_id", error),
+    }
+    match session.soc_id() {
+        Ok(id) => {
+            let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+            info.extra.push(("soc id".to_string(), hex));
+        }
+        Err(error) => note_error(&mut first_error, &mut info.warnings, "soc_id", error),
     }
     finish(info, first_error)
 }
@@ -2430,6 +2461,7 @@ mod tests {
     struct FakeInfoSession {
         chip: crate::mtk::ChipInfo,
         me_id: Vec<u8>,
+        soc_id: [u8; 32],
         fail_chip_info: bool,
     }
 
@@ -2439,6 +2471,7 @@ mod tests {
                 chip: crate::mtk::ChipInfo {
                     hw_code: 0x0766,
                     hw_sub_code: 0x0000,
+                    hw_sw_sub_code: 0x8A00,
                     hw_ver: 0xCA00,
                     sw_ver: 0x0000,
                     target_config: Some(crate::mtk::TargetConfig::from_raw(0x0000_00E5)),
@@ -2448,6 +2481,11 @@ mod tests {
                 me_id: vec![
                     0x0c, 0xcc, 0x6a, 0x3c, 0x94, 0xc1, 0xb4, 0xd4, 0x7e, 0xd9, 0x41, 0xeb,
                     0x9e, 0x9d, 0x31, 0xd0,
+                ],
+                soc_id: [
+                    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b,
+                    0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+                    0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
                 ],
                 fail_chip_info: false,
             }
@@ -2471,7 +2509,7 @@ mod tests {
         }
 
         fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
-            Ok((self.chip.hw_sub_code, self.chip.hw_ver, self.chip.sw_ver))
+            Ok((self.chip.hw_sw_sub_code, self.chip.hw_ver, self.chip.sw_ver))
         }
 
         fn target_config(&mut self) -> Result<crate::mtk::TargetConfig, ChannelError> {
@@ -2495,6 +2533,10 @@ mod tests {
         fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
             Ok(self.me_id.clone())
         }
+
+        fn soc_id(&mut self) -> Result<[u8; 32], ChannelError> {
+            Ok(self.soc_id)
+        }
     }
 
     #[test]
@@ -2508,11 +2550,34 @@ mod tests {
         assert!(shown.contains("mode: BROM"), "display:\n{shown}");
         assert!(shown.contains("chip: MT6765"), "display:\n{shown}");
         assert!(
+            shown.contains("chip pid: Helio A25/G25/P22/G35/P35"),
+            "display:\n{shown}"
+        );
+        assert!(shown.contains("chip uid: cervino"), "display:\n{shown}");
+        assert!(
+            shown.contains("chip version: CHIP_VER_E1"),
+            "display:\n{shown}"
+        );
+        assert!(
+            shown.contains("hw_sw_ver sub code: 0x8a00"),
+            "display:\n{shown}"
+        );
+        assert!(
             shown.contains("me id: 0ccc6a3c94c1b4d47ed941eb9e9d31d0"),
             "display:\n{shown}"
         );
         assert!(
+            shown.contains(
+                "soc id: 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+            ),
+            "display:\n{shown}"
+        );
+        assert!(
             shown.contains("target config 0x000000e5"),
+            "display:\n{shown}"
+        );
+        assert!(
+            shown.contains("MemRead, MemWrite, CacheOp"),
             "display:\n{shown}"
         );
         assert!(

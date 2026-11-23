@@ -139,6 +139,9 @@ pub const CMD_GET_HW_SW_VER: u8 = 0xFC;
 pub const CMD_GET_BROM_VER: u8 = 0xFF;
 pub const CMD_GET_PRELOADER_VER: u8 = 0xFE;
 pub const CMD_GET_ME_ID: u8 = 0xE1;
+/// SOC ID de 32 bytes (Penumbra: GetSocId, verificado en su
+/// protocolo; Pandora lo lee antes de cargar la DA).
+pub const CMD_GET_SOC_ID: u8 = 0xE7;
 pub const CMD_GET_TARGET_CONFIG: u8 = 0xD8;
 pub const CMD_SEND_DA: u8 = 0xD7;
 pub const CMD_JUMP_DA: u8 = 0xD5;
@@ -160,6 +163,14 @@ pub const RSP_CONT: u8 = 0x69;
 pub const TARGET_CONFIG_SBC: u32 = 0x1;
 pub const TARGET_CONFIG_SLA: u32 = 0x2;
 pub const TARGET_CONFIG_DAA: u32 = 0x4;
+/// Bits altos del target config (Penumbra: get_target_config;
+/// DFT Pro muestra MEM_READ y MEM_WRITE de aquí).
+pub const TARGET_CONFIG_EPP_PARAM: u32 = 0x8;
+pub const TARGET_CONFIG_ROOT_CERT: u32 = 0x10;
+pub const TARGET_CONFIG_MEM_READ: u32 = 0x20;
+pub const TARGET_CONFIG_MEM_WRITE: u32 = 0x40;
+pub const TARGET_CONFIG_CACHE_OP: u32 = 0x80;
+pub const TARGET_CONFIG_SCTRL_CERT: u32 = 0x100;
 
 /// Status que devuelve SEND_DA cuando el SLA bloquea la subida.
 pub const STATUS_SLA_LOCKED: u16 = 0x1D0D;
@@ -217,6 +228,20 @@ pub struct TargetConfig {
     pub sla: bool,
     /// Download Agent Authentication: el DA va firmado por chip.
     pub daa: bool,
+    /// Parámetros EPP (bit 0x8).
+    pub epp_param: bool,
+    /// Certificado raíz (bit 0x10).
+    pub root_cert: bool,
+    /// Lectura de memoria autorizada (bit 0x20; DFT Pro:
+    /// SEC_CFG_MEM_READ).
+    pub mem_read: bool,
+    /// Escritura de memoria autorizada (bit 0x40; DFT Pro:
+    /// SEC_CFG_MEM_WRITE).
+    pub mem_write: bool,
+    /// Operaciones de caché autorizadas (bit 0x80).
+    pub cache_op: bool,
+    /// Certificado de control seguro (bit 0x100).
+    pub sctrl_cert: bool,
 }
 
 impl TargetConfig {
@@ -226,13 +251,43 @@ impl TargetConfig {
             secure_boot: raw & TARGET_CONFIG_SBC != 0,
             sla: raw & TARGET_CONFIG_SLA != 0,
             daa: raw & TARGET_CONFIG_DAA != 0,
+            epp_param: raw & TARGET_CONFIG_EPP_PARAM != 0,
+            root_cert: raw & TARGET_CONFIG_ROOT_CERT != 0,
+            mem_read: raw & TARGET_CONFIG_MEM_READ != 0,
+            mem_write: raw & TARGET_CONFIG_MEM_WRITE != 0,
+            cache_op: raw & TARGET_CONFIG_CACHE_OP != 0,
+            sctrl_cert: raw & TARGET_CONFIG_SCTRL_CERT != 0,
         }
     }
 
     pub fn display(&self) -> String {
+        let mut extra = Vec::new();
+        if self.epp_param {
+            extra.push("EPP");
+        }
+        if self.root_cert {
+            extra.push("RootCert");
+        }
+        if self.mem_read {
+            extra.push("MemRead");
+        }
+        if self.mem_write {
+            extra.push("MemWrite");
+        }
+        if self.cache_op {
+            extra.push("CacheOp");
+        }
+        if self.sctrl_cert {
+            extra.push("SctrlCert");
+        }
+        let extra = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", extra.join(", "))
+        };
         format!(
-            "target config 0x{:08x} (secure boot: {}, SLA: {}, DAA: {})",
-            self.raw, self.secure_boot, self.sla, self.daa
+            "target config 0x{:08x} (secure boot: {}, SLA: {}, DAA: {}{})",
+            self.raw, self.secure_boot, self.sla, self.daa, extra
         )
     }
 }
@@ -244,6 +299,11 @@ pub struct ChipInfo {
     pub hw_code: u16,
     /// Segunda palabra de GET_HW_CODE (mtkclient: hwver).
     pub hw_sub_code: u16,
+    /// Primera palabra de GET_HW_SW_VER: el sub que Pandora y
+    /// AndroidUtility muestran como HW SUB CODE (0x8A00 en el
+    /// MT6765). Distinto de `hw_sub_code`, que en el MT6765 es
+    /// 0x0000 y antes se descartaba.
+    pub hw_sw_sub_code: u16,
     /// De GET_HW_SW_VER.
     pub hw_ver: u16,
     /// De GET_HW_SW_VER.
@@ -281,9 +341,21 @@ impl ChipInfo {
             .preloader_version
             .map(|v| format!(", preloader ver 0x{v:02x}"))
             .unwrap_or_default();
+        let details = chip_details(self.hw_code)
+            .map(|d| format!(", pid {} uid {} ver {}", d.pid, d.uid, d.ver))
+            .unwrap_or_default();
         format!(
-            "hw code 0x{:04x}{} sub 0x{:04x} hw ver 0x{:04x} sw ver 0x{:04x}{}{}{}",
-            self.hw_code, name, self.hw_sub_code, self.hw_ver, self.sw_ver, config, brom, preloader
+            "hw code 0x{:04x}{} hw_code sub 0x{:04x} hw ver 0x{:04x} sw ver 0x{:04x} hw_sw_ver sub 0x{:04x}{}{}{}{}",
+            self.hw_code,
+            name,
+            self.hw_sub_code,
+            self.hw_ver,
+            self.sw_ver,
+            self.hw_sw_sub_code,
+            config,
+            brom,
+            preloader,
+            details
         )
     }
 }
@@ -300,6 +372,30 @@ pub fn chip_name(hw_code: u16) -> Option<&'static str> {
         0x6582 => Some("MT6582"),
         0x6573 => Some("MT6573"),
         0x6250 => Some("MT6252"),
+        _ => None,
+    }
+}
+
+/// Datos conocidos de un chip (PID, UID y versión), de los logs
+/// de herramientas en hardware real. Solo hay datos verificados
+/// para el MT6765 (AndroidUtility en el A125U1 y Pandora en el
+/// A037U); que no salga no significa que el chip no exista.
+pub struct ChipDetails {
+    /// Familia comercial, p. ej. "Helio A25/G25/P22/G35/P35".
+    pub pid: &'static str,
+    /// Nombre interno del silicio, p. ej. "cervino".
+    pub uid: &'static str,
+    /// Revisión del chip, p. ej. "CHIP_VER_E1".
+    pub ver: &'static str,
+}
+
+pub fn chip_details(hw_code: u16) -> Option<ChipDetails> {
+    match hw_code {
+        0x0766 => Some(ChipDetails {
+            pid: "Helio A25/G25/P22/G35/P35",
+            uid: "cervino",
+            ver: "CHIP_VER_E1",
+        }),
         _ => None,
     }
 }
@@ -511,6 +607,7 @@ pub trait MtkInfoSession {
     fn brom_version(&mut self) -> Result<u8, ChannelError>;
     fn preloader_version(&mut self) -> Result<u8, ChannelError>;
     fn me_id(&mut self) -> Result<Vec<u8>, ChannelError>;
+    fn soc_id(&mut self) -> Result<[u8; 32], ChannelError>;
 }
 
 impl MtkInfoSession for BromSession {
@@ -547,6 +644,10 @@ impl MtkInfoSession for BromSession {
 
     fn me_id(&mut self) -> Result<Vec<u8>, ChannelError> {
         self.proto().me_id()
+    }
+
+    fn soc_id(&mut self) -> Result<[u8; 32], ChannelError> {
+        self.proto().soc_id()
     }
 }
 
@@ -759,9 +860,9 @@ impl<'a> BromProto<'a> {
         let bytes = self.transport.read_exact(4)?;
         let hw_code = u16::from_be_bytes([bytes[0], bytes[1]]);
         let hw_sub_code = u16::from_be_bytes([bytes[2], bytes[3]]);
-        let (hw_ver, sw_ver) = match self.hw_sw_ver() {
-            Ok((_, ver, sw)) => (ver, sw),
-            Err(_) => (0, 0),
+        let (hw_sw_sub_code, hw_ver, sw_ver) = match self.hw_sw_ver() {
+            Ok((sub, ver, sw)) => (sub, ver, sw),
+            Err(_) => (0, 0, 0),
         };
         let target_config = self.target_config().ok();
         let brom_version = self.brom_version().ok();
@@ -769,6 +870,7 @@ impl<'a> BromProto<'a> {
         Ok(ChipInfo {
             hw_code,
             hw_sub_code,
+            hw_sw_sub_code,
             hw_ver,
             sw_ver,
             target_config,
@@ -805,6 +907,25 @@ impl<'a> BromProto<'a> {
             )));
         }
         let id = self.transport.read_exact(len as usize)?;
+        self.read_status()?;
+        Ok(id)
+    }
+
+    /// SOC ID (GET_SOC_ID 0xE7): longitud u32 big-endian, 32 bytes
+    /// de identificador y status u16 que debe ser 0. Con eco, como
+    /// GET_ME_ID (Penumbra: core/src/preloader/protocol.rs).
+    pub(crate) fn soc_id(&mut self) -> Result<[u8; 32], ChannelError> {
+        self.send_opcode(CMD_GET_SOC_ID)?;
+        let len_bytes = self.transport.read_exact(4)?;
+        let len = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
+        if len as usize > 32 {
+            return Err(ChannelError::Protocol(format!(
+                "SOC ID length out of range: {len}"
+            )));
+        }
+        let bytes = self.transport.read_exact(32)?;
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&bytes);
         self.read_status()?;
         Ok(id)
     }
@@ -1276,6 +1397,13 @@ mod tests {
         0x1E, 0x1F,
     ];
 
+    /// SOC ID de 32 bytes del equipo falso.
+    const FAKE_SOC_ID: [u8; 32] = [
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
+        0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B,
+        0x3C, 0x3D, 0x3E, 0x3F,
+    ];
+
     /// Transporte falso que imita un BROM serie (MT6765) que ecoa
     /// cada opcode, salvo GET_BROM_VER (0xFF) y GET_PRELOADER_VER
     /// (0xFE), cuya única respuesta es el byte de versión. Es el
@@ -1305,6 +1433,13 @@ mod tests {
                 CMD_GET_ME_ID => &[
                     0x00, 0x00, 0x00, 0x10, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
                     0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x00, 0x00,
+                ],
+                // longitud 32 + SOC ID + status 0.
+                CMD_GET_SOC_ID => &[
+                    0x00, 0x00, 0x00, 0x20, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                    0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33,
+                    0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+                    0x00, 0x00,
                 ],
                 _ => &[],
             }
@@ -1369,6 +1504,7 @@ mod tests {
         let info = proto.chip_info().expect("chip_info");
         assert_eq!(info.hw_code, 0x0766);
         assert_eq!(info.hw_sub_code, 0x0000);
+        assert_eq!(info.hw_sw_sub_code, 0x8A00);
         assert_eq!(info.hw_ver, 0xCA00);
         assert_eq!(info.sw_ver, 0x0000);
         let config = info.target_config.expect("target config");
@@ -1378,11 +1514,13 @@ mod tests {
         assert!(config.daa);
         assert_eq!(info.brom_version, Some(0x05));
         assert_eq!(info.preloader_version, Some(0xFE));
-        // Misma secuencia que el job serie: chip_info, target_config, me_id.
+        // Misma secuencia que el job serie: chip_info, target_config, me_id, soc_id.
         let standalone = proto.target_config().expect("target config");
         assert_eq!(standalone.raw, 0x0000_00E5);
         let me_id = proto.me_id().expect("me id");
         assert_eq!(me_id, FAKE_ME_ID);
+        let soc_id = proto.soc_id().expect("soc id");
+        assert_eq!(soc_id, FAKE_SOC_ID);
     }
 
     #[test]
@@ -1423,5 +1561,15 @@ mod tests {
     fn chip_name_knows_mt6765() {
         // Verificado en hardware: A125U1 por COM23, hw 0x0766.
         assert_eq!(chip_name(0x0766), Some("MT6765"));
+    }
+
+    #[test]
+    fn chip_details_knows_mt6765() {
+        // AndroidUtility en el A125U1 y Pandora en el A037U.
+        let details = chip_details(0x0766).expect("MT6765 details");
+        assert_eq!(details.pid, "Helio A25/G25/P22/G35/P35");
+        assert_eq!(details.uid, "cervino");
+        assert_eq!(details.ver, "CHIP_VER_E1");
+        assert!(chip_details(0x6789).is_none());
     }
 }

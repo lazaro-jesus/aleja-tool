@@ -35,6 +35,11 @@ use super::transport::{
 
 /// Tiempo de espera del handshake ODIN/LOKE (1 s, como samloader).
 const ODIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Tiempo de espera del intento DVIF (500 ms): la cadena de
+/// información llega enseguida si el teléfono la contesta; si
+/// no contesta, no se espera más y se sigue con el handshake
+/// ODIN normal.
+const ODIN_DVIF_TIMEOUT: Duration = Duration::from_millis(500);
 /// Tiempo de espera de la mayoría de comandos Odin (3 s, como samloader).
 const ODIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// Tiempo de espera del borrado de userdata (60 s, como
@@ -1049,6 +1054,104 @@ fn check_flash_bounds(entry: &PitEntry, size: u64) -> Result<(), ChannelError> {
     Ok(())
 }
 
+/// Información del equipo en Download Mode, leída por DVIF
+/// (ver `probe_download_info`): la cadena @#...@# que el
+/// teléfono responde a "DVIF" antes del handshake ODIN.
+/// Captura real (AndroidUtility v200, SM-A115F, 2026-11-23):
+/// `@#MODEL=...;UN=...;CAPA=32;VENDOR=SAMSUNG;FWVER=3;
+/// PRODUCT=...;SALES=...;VER=...;DID=...;RAND=...=@#`.
+/// Todos los campos son opcionales: el teléfono puede traer
+/// solo algunos, y un campo ausente no es un error.
+/// RAND es un nonce aleatorio por sesión (base64 de 32 bytes),
+/// no un identificador del equipo: se parsea por fidelidad con
+/// el cable pero NO se muestra ni se guarda como identificador.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadInfo {
+    pub model: Option<String>,
+    pub un: Option<String>,
+    pub capa: Option<String>,
+    pub vendor: Option<String>,
+    pub fwver: Option<String>,
+    pub product: Option<String>,
+    pub sales: Option<String>,
+    pub ver: Option<String>,
+    pub did: Option<String>,
+    pub rand: Option<String>,
+}
+
+/// Parsea la cadena de información DVIF: `@#CLAVE=valor;...=@#`.
+/// Exige el envoltorio @#...@#; parte por `;` y cada par por el
+/// primer `=` (el valor puede traer `=` dentro, como el padding
+/// base64 de RAND); ignora pares sin `=` y claves desconocidas.
+/// Devuelve None si la cadena no tiene el envoltorio o si no
+/// trae ningún campo conocido.
+pub fn parse_download_info(text: &str) -> Option<DownloadInfo> {
+    let text = text.trim();
+    let inner = text.strip_prefix("@#")?.strip_suffix("@#")?;
+    let mut info = DownloadInfo::default();
+    let mut known = false;
+    for pair in inner.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let slot = match key {
+            "MODEL" => &mut info.model,
+            "UN" => &mut info.un,
+            "CAPA" => &mut info.capa,
+            "VENDOR" => &mut info.vendor,
+            "FWVER" => &mut info.fwver,
+            "PRODUCT" => &mut info.product,
+            "SALES" => &mut info.sales,
+            "VER" => &mut info.ver,
+            "DID" => &mut info.did,
+            "RAND" => &mut info.rand,
+            _ => continue,
+        };
+        *slot = Some(value.to_string());
+        known = true;
+    }
+    if known {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// Intento best-effort de leer la información del equipo por
+/// DVIF: escribe "DVIF" (4 bytes ASCII, como "ODIN") y lee una
+/// respuesta con timeout corto. Devuelve Some(info) solo si la
+/// respuesta parsea como cadena @#...@#; en cualquier otro caso
+/// (error de escritura o lectura, respuesta vacía, otra
+/// respuesta) devuelve None y el llamador sigue con el
+/// handshake ODIN normal, sin error.
+///
+/// Riesgo documentado: si un bootloader contesta DVIF con algo
+/// que no es la cadena @#...@# (p. ej. un error o un LOKE), esa
+/// respuesta se consume aquí y se ignora; el handshake ODIN
+/// siguiente lee la respuesta que le toca y decide, como antes.
+fn probe_download_info(transport: &mut Box<dyn OdinTransport>) -> Option<DownloadInfo> {
+    if transport.write(b"DVIF", ODIN_DVIF_TIMEOUT).is_err() {
+        return None;
+    }
+    let reply = match transport.read_packet(ODIN_DVIF_TIMEOUT) {
+        Ok(reply) => reply,
+        Err(_) => return None,
+    };
+    if reply.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&reply);
+    parse_download_info(&text)
+}
+
 /// Sesión Odin con un equipo en Download Mode.
 /// Los métodos toman &mut self; una sola operación a la vez.
 /// El transporte puede ser bulk USB o serie (COM): el protocolo
@@ -1061,6 +1164,9 @@ pub struct OdinSession {
     pub lz4_supported: bool,
     /// Tamaño de trozo negociado (128 KiB o 1 MiB).
     pub packet_size: usize,
+    /// Información del equipo leída por DVIF antes del
+    /// handshake (None si el teléfono no contestó DVIF).
+    pub download_info: Option<DownloadInfo>,
     slice_timeout: Duration,
     /// Guarda de dry-run: en dry-run, flash()/flash_lz4()/
     /// send_pit() validan y anotan sin tráfico USB. Nace
@@ -1215,9 +1321,15 @@ impl OdinSession {
     }
 
     /// Inicio de sesión compartido por begin() y begin_serial():
-    /// handshake ODIN/LOKE, 0x64/0x00, pausa de 3 s y 0x64/0x05
-    /// si el protocolo es >= 2. Idéntico en los dos transportes.
+    /// intento DVIF (best-effort), handshake ODIN/LOKE, 0x64/0x00,
+    /// pausa de 3 s y 0x64/0x05 si el protocolo es >= 2. Idéntico
+    /// en los dos transportes.
     fn begin_with_transport(mut transport: Box<dyn OdinTransport>) -> Result<Self, ChannelError> {
+        // Antes del handshake: intento best-effort de leer la
+        // información del equipo por DVIF (ver probe_download_info).
+        // Si el teléfono no contesta o contesta otra cosa, se
+        // sigue con el handshake ODIN normal, sin error.
+        let download_info = probe_download_info(&mut transport);
         // Handshake: "ODIN" -> "LOKE" (1 s).
         transport.write(b"ODIN", ODIN_HANDSHAKE_TIMEOUT)?;
         let reply = transport.read_packet(ODIN_HANDSHAKE_TIMEOUT)?;
@@ -1244,6 +1356,7 @@ impl OdinSession {
             protocol_version: 0,
             lz4_supported: false,
             packet_size: ODIN_PACKET_SIZE_V1,
+            download_info,
             slice_timeout: ODIN_SLICE_TIMEOUT_V1,
             // Dry-run desactivado: la sesión nace escribiendo de
             // verdad; el que llama lo activa con set_dry_run(true).
@@ -2697,6 +2810,12 @@ impl OdinTransport for FakeOdinTransport {
         std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
+        // El probe DVIF consume la primera packet_reply: anteponer
+        // una respuesta vacía modela un teléfono que no contesta
+        // DVIF, así los tests que pasan [LOKE] siguen funcionando
+        // sin tocar cada uno.
+        let mut packet_replies = packet_replies;
+        packet_replies.insert(0, Vec::new());
         let fake = FakeOdinTransport::new(packet_replies, exact_replies);
         let written = fake.written_handle();
         let dropped = fake.dropped_flag();
@@ -2718,6 +2837,10 @@ impl OdinTransport for FakeOdinTransport {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         FakeTransportControls,
     ) {
+        // Como session_with_replies: la primera packet_reply la
+        // consume el probe DVIF (vacía = teléfono que no contesta).
+        let mut packet_replies = packet_replies;
+        packet_replies.insert(0, Vec::new());
         let fake = FakeOdinTransport::new(packet_replies, exact_replies);
         let written = fake.written_handle();
         let dropped = fake.dropped_flag();
@@ -2743,6 +2866,10 @@ impl OdinTransport for FakeOdinTransport {
         ExclusivePortRegistry,
     ) {
         let registry = ExclusivePortRegistry::default();
+        // Como session_with_replies: la primera packet_reply la
+        // consume el probe DVIF (vacía = teléfono que no contesta).
+        let mut packet_replies = packet_replies;
+        packet_replies.insert(0, Vec::new());
         let fake = FakeOdinTransport::with_exclusive_port(
             packet_replies,
             exact_replies,
@@ -3806,7 +3933,9 @@ mod tests {
                     ));
                 }
                 let fake = FakeOdinTransport::new(
-                    vec![b"LOKE".to_vec()],
+                    // Primera packet_reply vacía: la consume el
+                    // probe DVIF (teléfono que no contesta DVIF).
+                    vec![Vec::new(), b"LOKE".to_vec()],
                     vec![
                         odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
                         odin_response(ODIN_CMD_SESSION, 0),
@@ -3988,7 +4117,9 @@ mod tests {
         // y ack 0 a 0x64/0x05. Tarda ~3 s por la pausa de
         // ODIN_SESSION_SETUP_DELAY (aceptable: es el flujo real).
         let fake = FakeOdinTransport::new(
-            vec![b"LOKE".to_vec()],
+            // Primera packet_reply vacía: la consume el probe
+            // DVIF (teléfono que no contesta DVIF).
+            vec![Vec::new(), b"LOKE".to_vec()],
             vec![
                 odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
                 odin_response(ODIN_CMD_SESSION, 0),
@@ -4000,16 +4131,17 @@ mod tests {
         assert!(session.lz4_supported);
         assert_eq!(session.packet_size, ODIN_PACKET_SIZE_V2);
         assert_eq!(session.transport_description(), "fake");
-        // Lo escrito: "ODIN" + caja 0x64/0x00 (intData[0] = 5)
-        // + caja 0x64/0x05 (intData[0] = 1 MiB).
+        // Lo escrito: "DVIF" + "ODIN" + caja 0x64/0x00
+        // (intData[0] = 5) + caja 0x64/0x05 (intData[0] = 1 MiB).
         let bytes = written_bytes(&written);
-        assert_eq!(bytes.len(), 4 + ODIN_REQUEST_SIZE * 2);
-        assert_eq!(&bytes[..4], b"ODIN");
-        let first = &bytes[4..4 + ODIN_REQUEST_SIZE];
+        assert_eq!(bytes.len(), 8 + ODIN_REQUEST_SIZE * 2);
+        assert_eq!(&bytes[..4], b"DVIF");
+        assert_eq!(&bytes[4..8], b"ODIN");
+        let first = &bytes[8..8 + ODIN_REQUEST_SIZE];
         assert_eq!(u32::from_le_bytes(first[0..4].try_into().unwrap()), 0x64);
         assert_eq!(u32::from_le_bytes(first[4..8].try_into().unwrap()), 0x00);
         assert_eq!(u32::from_le_bytes(first[8..12].try_into().unwrap()), 0x05);
-        let second = &bytes[4 + ODIN_REQUEST_SIZE..];
+        let second = &bytes[8 + ODIN_REQUEST_SIZE..];
         assert_eq!(u32::from_le_bytes(second[0..4].try_into().unwrap()), 0x64);
         assert_eq!(u32::from_le_bytes(second[4..8].try_into().unwrap()), 0x05);
         assert_eq!(
@@ -4020,6 +4152,9 @@ mod tests {
 
     #[test]
     fn begin_with_transport_handshake_mismatch() {
+        // El probe DVIF consume el "NOPE" (no parsea como
+        // @#...@#) y el handshake lee vacío: sigue dando
+        // error "expected LOKE".
         let fake = FakeOdinTransport::new(vec![b"NOPE".to_vec()], vec![]);
         match OdinSession::begin_with_transport(Box::new(fake)) {
             Ok(_) => assert!(false, "expected a handshake mismatch error"),
@@ -4028,6 +4163,92 @@ mod tests {
                 "unexpected error: {error}"
             ),
         }
+    }
+
+    /// Cadena DVIF con la forma de la real (valores sintéticos):
+    /// todos los campos parsean, incluido RAND con su padding
+    /// base64, y las claves desconocidas se ignoran.
+    #[test]
+    fn parse_download_info_full_string() {
+        let text = format!(
+            "@#MODEL=SM-A115F;UN=00112233445566778899;CAPA=32;VENDOR=SAMSUNG;FWVER=3;PRODUCT=QX63AB;SALES=SER;VER=A115FXXS6CWK2;DID=000012345678;RAND={}=@#",
+            "A".repeat(43)
+        );
+        let info = parse_download_info(&text).expect("full DVIF string must parse");
+        assert_eq!(info.model.as_deref(), Some("SM-A115F"));
+        assert_eq!(info.un.as_deref(), Some("00112233445566778899"));
+        assert_eq!(info.capa.as_deref(), Some("32"));
+        assert_eq!(info.vendor.as_deref(), Some("SAMSUNG"));
+        assert_eq!(info.fwver.as_deref(), Some("3"));
+        assert_eq!(info.product.as_deref(), Some("QX63AB"));
+        assert_eq!(info.sales.as_deref(), Some("SER"));
+        assert_eq!(info.ver.as_deref(), Some("A115FXXS6CWK2"));
+        assert_eq!(info.did.as_deref(), Some("000012345678"));
+        let rand = info.rand.as_deref().expect("RAND must parse");
+        assert_eq!(rand.len(), 44);
+        assert!(rand.ends_with('='));
+    }
+
+    #[test]
+    fn parse_download_info_rejects_without_wrapper() {
+        assert!(parse_download_info("MODEL=SM-A115F;VER=A115FXXS6CWK2").is_none());
+        assert!(parse_download_info("@#MODEL=SM-A115F;VER=A115FXXS6CWK2").is_none());
+        assert!(parse_download_info("MODEL=SM-A115F;VER=A115FXXS6CWK2@#").is_none());
+    }
+
+    #[test]
+    fn parse_download_info_empty_and_unknown_only() {
+        assert!(parse_download_info("").is_none());
+        assert!(parse_download_info("@#@#").is_none());
+        assert!(parse_download_info("@#FOO=bar;BAZ=qux=@#").is_none());
+        // Par sin `=` se ignora, pero un campo conocido basta.
+        let info = parse_download_info("@#GARBAGE;MODEL=SM-A115F;NOEQUALS=@#")
+            .expect("known field must parse");
+        assert_eq!(info.model.as_deref(), Some("SM-A115F"));
+        assert!(info.ver.is_none());
+    }
+
+    #[test]
+    fn begin_with_transport_keeps_dvif_info() {
+        // El teléfono contesta DVIF con la cadena @#...@# y
+        // luego LOKE al handshake: la sesión guarda la info.
+        // Tarda ~3 s por la pausa de inicio.
+        let dvif = format!(
+            "@#MODEL=SM-A115F;UN=00112233445566778899;CAPA=32;VENDOR=SAMSUNG;FWVER=3;PRODUCT=QX63AB;SALES=SER;VER=A115FXXS6CWK2;DID=000012345678;RAND={}=@#",
+            "A".repeat(43)
+        );
+        let fake = FakeOdinTransport::new(
+            vec![dvif.into_bytes(), b"LOKE".to_vec()],
+            vec![
+                odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+                odin_response(ODIN_CMD_SESSION, 0),
+            ],
+        );
+        let session = OdinSession::begin_with_transport(Box::new(fake)).unwrap();
+        let info = session
+            .download_info
+            .as_ref()
+            .expect("DVIF info must be kept");
+        assert_eq!(info.model.as_deref(), Some("SM-A115F"));
+        assert_eq!(info.ver.as_deref(), Some("A115FXXS6CWK2"));
+        assert_eq!(session.protocol_version, 2);
+    }
+
+    #[test]
+    fn begin_with_transport_without_dvif_reply_opens_normally() {
+        // El teléfono no contesta DVIF (primera lectura vacía):
+        // la sesión abre igual y download_info queda en None.
+        // Tarda ~3 s por la pausa de inicio.
+        let fake = FakeOdinTransport::new(
+            vec![Vec::new(), b"LOKE".to_vec()],
+            vec![
+                odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+                odin_response(ODIN_CMD_SESSION, 0),
+            ],
+        );
+        let session = OdinSession::begin_with_transport(Box::new(fake)).unwrap();
+        assert!(session.download_info.is_none());
+        assert_eq!(session.protocol_version, 2);
     }
 
     #[test]

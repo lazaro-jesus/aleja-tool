@@ -1067,6 +1067,43 @@ pub fn read_odin_info(session: &mut OdinSession) -> Result<DeviceInfo, ChannelEr
         "packet size".to_string(),
         format!("{} bytes", session.packet_size),
     ));
+    // Información DVIF (si el equipo la dio antes del handshake):
+    // modelo y detalles. El AT manda en la fusión
+    // (merge_device_info deduplica los extras por clave), así
+    // que estas claves usan los mismos nombres que el AT donde
+    // coinciden ("software version"). RAND no se incluye: es un
+    // nonce por sesión, no información del equipo.
+    if let Some(download) = &session.download_info {
+        if let Some(model) = &download.model {
+            info.model = Some(model.clone());
+        }
+        if let Some(ver) = &download.ver {
+            info.extra
+                .push(("software version".to_string(), ver.clone()));
+        }
+        if let Some(un) = &download.un {
+            info.extra.push(("unique number".to_string(), un.clone()));
+        }
+        if let Some(capa) = &download.capa {
+            info.extra.push(("capacity".to_string(), capa.clone()));
+        }
+        if let Some(vendor) = &download.vendor {
+            info.extra.push(("vendor".to_string(), vendor.clone()));
+        }
+        if let Some(fwver) = &download.fwver {
+            info.extra
+                .push(("firmware version".to_string(), fwver.clone()));
+        }
+        if let Some(product) = &download.product {
+            info.extra.push(("product".to_string(), product.clone()));
+        }
+        if let Some(sales) = &download.sales {
+            info.extra.push(("sales code".to_string(), sales.clone()));
+        }
+        if let Some(did) = &download.did {
+            info.extra.push(("device id".to_string(), did.clone()));
+        }
+    }
     match session.device_model_code() {
         Ok(code) => info
             .extra
@@ -1860,13 +1897,14 @@ mod tests {
         );
         // Solo inicio (0x64/0x00, 0x64/0x05) y código de modelo
         // (0x64/0x01): nada de PIT (0x65) ni de cierre (0x67).
+        // Los primeros 8 bytes escritos son "DVIF" + "ODIN".
         let bytes = written
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        assert!(bytes.len() >= 4, "written: {} bytes", bytes.len());
+        assert!(bytes.len() >= 8, "written: {} bytes", bytes.len());
         let mut sent: Vec<(u32, u32)> = Vec::new();
-        for chunk in bytes[4..].chunks_exact(1024) {
+        for chunk in bytes[8..].chunks_exact(1024) {
             let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let sub = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             sent.push((id, sub));

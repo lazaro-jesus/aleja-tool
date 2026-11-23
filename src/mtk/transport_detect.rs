@@ -4,8 +4,8 @@
 // transporte usar ANTES de abrir el dispositivo — nada de probar
 // nusb y, si falla, reintentar con rusb:
 //   driver WinUSB        -> nusb (BulkChannel)
-//   filtro libusb-win32  -> rusb (RusbChannel)
 //   puerto COM (VCOM)    -> serie (BromSerialSession)
+//   filtro libusb-win32  -> rusb (RusbChannel)
 // Si la detección no puede determinar el driver, se informa claro
 // lo que se encontró (VID/PID, servicio, filtros, COM) en vez de
 // ciclar transportes.
@@ -75,13 +75,20 @@ pub struct DriverFacts {
 }
 
 /// Clasifica el transporte por los hechos del driver (puro, sin
-/// hardware; testeable). Precedencia: servicio WinUSB > filtro
-/// libusb0 (superior o inferior) > puerto COM. None si no se
-/// puede determinar.
+/// hardware; testeable). Precedencia: servicio WinUSB > puerto COM
+/// > filtro libusb0 (superior o inferior). None si no se puede
+/// determinar. El COM va antes que el filtro porque un puerto COM
+/// demuestra que el driver VCOM está ligado y es dueño del equipo,
+/// mientras que el filtro no garantiza que libusb pueda abrirlo
+/// (verificado en hardware 2026-11-22: A125U1 con VCOM + filtro,
+/// rusb daba "Access denied" y el serie funcionaba).
 pub fn classify_driver(facts: &DriverFacts) -> Option<MtkTransport> {
     if matches!(facts.service.as_deref(), Some(service) if service.eq_ignore_ascii_case("WinUSB"))
     {
         return Some(MtkTransport::Nusb);
+    }
+    if facts.com_port.is_some() {
+        return Some(MtkTransport::Serial);
     }
     let has_libusb_filter = facts
         .upper_filters
@@ -90,9 +97,6 @@ pub fn classify_driver(facts: &DriverFacts) -> Option<MtkTransport> {
         .any(|filter| filter.eq_ignore_ascii_case("libusb0"));
     if has_libusb_filter {
         return Some(MtkTransport::Rusb);
-    }
-    if facts.com_port.is_some() {
-        return Some(MtkTransport::Serial);
     }
     None
 }
@@ -410,10 +414,21 @@ mod tests {
     }
 
     #[test]
-    fn classify_filter_wins_over_com() {
+    fn classify_com_wins_over_filter() {
+        // Puerto COM + filtro libusb0 superior: manda el COM (el
+        // VCOM es dueño del equipo; el filtro no garantiza que
+        // libusb pueda abrirlo — A125U1, 2026-11-22).
         assert_eq!(
             classify_driver(&facts(None, &["libusb0"], &[], Some("COM23"))),
-            Some(MtkTransport::Rusb)
+            Some(MtkTransport::Serial)
+        );
+    }
+
+    #[test]
+    fn classify_com_wins_over_lower_filter() {
+        assert_eq!(
+            classify_driver(&facts(None, &[], &["libusb0"], Some("COM23"))),
+            Some(MtkTransport::Serial)
         );
     }
 

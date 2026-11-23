@@ -77,8 +77,10 @@ pub struct DaEntry {
     pub hw_version: u16,
     /// Versión del software (V3: 0x06; V4: 0x08).
     pub sw_version: u16,
-    /// Índice de la región DA1 en el fichero (mtkclient
-    /// daconfig.py: stage1 = entry_region_index; por defecto 1).
+    /// Índice de la región DA1 en el fichero, según mtkclient.
+    /// Se guarda tal cual viene, por referencia: NO decide la
+    /// DA1 (solo lo usa un camino secundario legacy,
+    /// stage1 = entry_region_index). Ver DaEntry::da1_index.
     pub entry_region_index: u16,
     /// Regiones de la entrada (0 loader, 1 DA1, 2 DA2; con
     /// region_count == 2 son 0 DA1 y 1 DA2).
@@ -86,14 +88,32 @@ pub struct DaEntry {
 }
 
 impl DaEntry {
-    /// Índice de la región DA1 (entry_region_index del fichero).
+    /// Índice de la región DA1: la 1 cuando hay 3 o más
+    /// regiones, la 0 si hay 2 o menos. mtkclient usa siempre
+    /// `region[1]` en los caminos principales (XFlash
+    /// `xflash_lib.py`, XML `xml_lib.py`, legacy
+    /// `dalegacy_lib.py`); la región 0 es el loader/stub. En
+    /// MTK_DA_V5.bin la entrada MT6765 trae
+    /// entry_region_index = 0 y la región 0 tiene sig_len 0,
+    /// con lo que el BROM con DAA rechazaba la subida con
+    /// 0x1D15 (DA_SIG_LEN_IS_ZERO_AND_DAA_ACTIVE).
     pub fn da1_index(&self) -> usize {
-        self.entry_region_index as usize
+        if self.regions.len() > 2 {
+            1
+        } else {
+            0
+        }
     }
 
-    /// Índice de la región DA2 (la siguiente a la DA1).
+    /// Índice de la región DA2: la 2 cuando hay 3 o más
+    /// regiones, la 1 si hay 2 (sin DA2 si hay 1: da2_bytes
+    /// devuelve None).
     pub fn da2_index(&self) -> usize {
-        self.entry_region_index as usize + 1
+        if self.regions.len() > 2 {
+            2
+        } else {
+            1
+        }
     }
 }
 
@@ -227,8 +247,8 @@ fn detect_entry_layout(data: &[u8], entry: &[u8], entry_size: usize) -> EntryLay
             }
             points += 1;
         }
-        // Bonus: la región DA1 (entry_region_index) empieza
-        // por "MMM" (magic del loader MediaTek).
+        // Bonus: la región entry_region_index empieza por
+        // "MMM" (magic del loader MediaTek).
         if let Ok(index) = read_u16_le(entry, layout.entry_region_index_off()) {
             let rbase = base + (index as usize) * DA_REGION_SIZE;
             if rbase + DA_REGION_SIZE <= entry_size {
@@ -338,10 +358,10 @@ pub fn parse_da_file(data: &[u8]) -> Result<DaFile, ChannelError> {
                 "bad DA region count {region_count} in entry {i}"
             )));
         }
-        // entry_region_index es el índice de la DA1 en el fichero
-        // (mtkclient: stage1 = entry_region_index). Si viene fuera
-        // de rango, se usa la regla por region_count (hacc da1() /
-        // da2()): 2 regiones -> DA1 0 y DA2 1; si no -> DA1 1 y DA2 2.
+        // entry_region_index se guarda tal cual (con clamp si
+        // viene fuera de rango), por referencia: la DA1/DA2 ya
+        // no salen de aquí (ver DaEntry::da1_index: mtkclient
+        // usa region[1]/region[2] en los caminos principales).
         let entry_region_index = if (entry_region_index as usize) < region_count {
             entry_region_index
         } else if region_count == 2 {
@@ -429,15 +449,14 @@ impl DaFile {
         self.region_bytes(data, region)
     }
 
-    /// Bytes de la DA1 de esta entrada: región entry_region_index
-    /// (0 si region_count == 2, si no 1; hacc da1() y mtkclient
-    /// stage1 = entry_region_index).
+    /// Bytes de la DA1 de esta entrada: región 1 con 3 o más
+    /// regiones (0 si hay 2 o menos; ver DaEntry::da1_index).
     pub fn da1_bytes<'a>(&self, data: &'a [u8], entry: &DaEntry) -> Option<&'a [u8]> {
         self.region_bytes_index(data, entry, entry.da1_index())
     }
 
-    /// Bytes de la DA2 de esta entrada: la región tras la DA1
-    /// (1 si region_count == 2, si no 2).
+    /// Bytes de la DA2 de esta entrada: región 2 con 3 o más
+    /// regiones (1 si hay 2; ver DaEntry::da2_index).
     pub fn da2_bytes<'a>(&self, data: &'a [u8], entry: &DaEntry) -> Option<&'a [u8]> {
         self.region_bytes_index(data, entry, entry.da2_index())
     }
@@ -623,6 +642,36 @@ mod tests {
     }
 
     #[test]
+    fn da1_is_region_1_even_when_entry_region_index_is_0() {
+        // Caso real (MTK_DA_V5.bin, entrada MT6765, 2026-11-23):
+        // entry_region_index = 0 y la región 0 es el loader
+        // (sig_len 0); la DA1 es la región 1 (sig_len 256).
+        // Con el código viejo se subía la región 0 y el BROM
+        // con DAA rechazaba con 0x1D15.
+        let mut data = synthetic_da_file(0x6765);
+        let base = 0x6c;
+        // entry_region_index = 0 (como el fichero real).
+        data[base + 0x10..base + 0x12].copy_from_slice(&0u16.to_le_bytes());
+        // sig_len por región: 0, 256, 256.
+        for (i, sig_len) in [0u32, 256, 256].iter().enumerate() {
+            let rbase = base + 0x14 + i * DA_REGION_SIZE;
+            data[rbase + 16..rbase + 20].copy_from_slice(&sig_len.to_le_bytes());
+        }
+        let parsed = parse_da_file(&data).expect("parsea");
+        let entry = &parsed.entries[0];
+        assert_eq!(entry.entry_region_index, 0);
+        assert_eq!(entry.da1_index(), 1);
+        assert_eq!(entry.da2_index(), 2);
+        let region = &entry.regions[entry.da1_index()];
+        assert_eq!(region.load_address, 0x00200000);
+        assert_eq!(region.sig_len, 256);
+        assert_eq!(entry.regions[entry.da2_index()].load_address, 0x40000000);
+        let da1 = parsed.da1_bytes(&data, entry).expect("bytes DA1");
+        assert_eq!(da1.len(), 16);
+        assert_eq!(da1[0], 0xab);
+    }
+
+    #[test]
     fn da_file_kind_uses_file_id_for_v6() {
         // V6: el marcador está en el file_id (0x20), no al
         // principio del fichero (todos empiezan por
@@ -658,6 +707,14 @@ mod tests {
             parsed.find_entry_for_brom_hw_code(0x0766).is_some(),
             "MTK_DA_V5 cubre MT6765"
         );
+        // La DA1 del MT6765 es la región 1 (sig_len 256),
+        // no la 0 (entry_region_index = 0, sig_len 0).
+        let entry = parsed
+            .find_entry_for_brom_hw_code(0x0766)
+            .expect("entrada MT6765");
+        assert_eq!(entry.da1_index(), 1);
+        assert_eq!(entry.regions[1].sig_len, 256);
+        assert_eq!(entry.regions[1].load_address, 0x00200000);
         // oppo AllInOne: 1 entrada, solo MT6779, NO MT6765.
         let parsed = parse_da_file(&read("oppo_2_MTK_AllInOne_DA.bin"))
             .expect("oppo AllInOne parsea");

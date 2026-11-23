@@ -1154,57 +1154,69 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             if ui.button("Marcar todo").clicked() {
                 app.samsung_state.tar_deselected = FlashSelection::default();
             }
-            for (slot, file, entries) in &request.plan {
-                ui.label(format!("[{}] {}", slot.label(), file));
-                for entry in entries {
-                    if entry.is_pit {
-                        if request.erase {
-                            ui.colored_label(
-                                egui::Color32::LIGHT_RED,
-                                format!(
-                                    "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
-                                    entry.entry_name
-                                ),
-                            );
-                        } else {
-                            ui.label(format!(
-                                "    {}: omitted (erase is OFF — repartition with the .pit wipes data)",
-                                entry.entry_name
-                            ));
-                        }
-                    } else if entry.is_userdata_image() && !request.erase {
-                        ui.label(format!(
-                            "    {}: omitted (erase is OFF — the USERDATA image erases user data)",
-                            entry.entry_name
-                        ));
-                    } else {
-                        // Checkbox por partición: todo marcado por
-                        // defecto. El .pit y la imagen userdata
-                        // omitida no se ofrecen (los controla la
-                        // casilla de borrado).
-                        let mut checked = app
-                            .samsung_state
-                            .tar_deselected
-                            .is_selected_named(*slot, &entry.entry_name);
-                        let label = format!(
-                            "    {} -> {} ({} bytes{})",
-                            entry.entry_name,
-                            entry.partition_base,
-                            entry.size_bytes,
-                            if entry.compressed { ", lz4" } else { "" },
-                        );
-                        if ui.checkbox(&mut checked, label).changed() {
-                            if checked {
-                                app.samsung_state.tar_deselected.select(*slot, &entry.entry_name);
-                            } else {
-                                app.samsung_state
-                                    .tar_deselected
-                                    .deselect(*slot, &entry.entry_name);
-                            }
-                        }
+            // La lista puede ser larga (20+ particiones): con
+            // área de scroll y cada slot plegable, la ventana
+            // cabe en pantalla y los botones de abajo siempre
+            // se ven. Sin esto, en pantallas bajas el botón
+            // "Flash for real" quedaba fuera de la vista.
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for (slot, file, entries) in &request.plan {
+                        egui::CollapsingHeader::new(format!("[{}] {}", slot.label(), file))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for entry in entries {
+                                    if entry.is_pit {
+                                        if request.erase {
+                                            ui.colored_label(
+                                                egui::Color32::LIGHT_RED,
+                                                format!(
+                                                    "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
+                                                    entry.entry_name
+                                                ),
+                                            );
+                                        } else {
+                                            ui.label(format!(
+                                                "    {}: omitted (erase is OFF — repartition with the .pit wipes data)",
+                                                entry.entry_name
+                                            ));
+                                        }
+                                    } else if entry.is_userdata_image() && !request.erase {
+                                        ui.label(format!(
+                                            "    {}: omitted (erase is OFF — the USERDATA image erases user data)",
+                                            entry.entry_name
+                                        ));
+                                    } else {
+                                        // Checkbox por partición: todo marcado por
+                                        // defecto. El .pit y la imagen userdata
+                                        // omitida no se ofrecen (los controla la
+                                        // casilla de borrado).
+                                        let mut checked = app
+                                            .samsung_state
+                                            .tar_deselected
+                                            .is_selected_named(*slot, &entry.entry_name);
+                                        let label = format!(
+                                            "    {} -> {} ({} bytes{})",
+                                            entry.entry_name,
+                                            entry.partition_base,
+                                            entry.size_bytes,
+                                            if entry.compressed { ", lz4" } else { "" },
+                                        );
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            if checked {
+                                                app.samsung_state.tar_deselected.select(*slot, &entry.entry_name);
+                                            } else {
+                                                app.samsung_state
+                                                    .tar_deselected
+                                                    .deselect(*slot, &entry.entry_name);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                     }
-                }
-            }
+                });
             if !app.samsung_state.tar_deselected.is_empty() {
                 // AVB: boot y vbmeta van juntos; dejar uno viejo
                 // y el otro nuevo puede dejar el teléfono sin arrancar.

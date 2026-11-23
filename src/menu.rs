@@ -58,9 +58,10 @@ use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    FirmwareSlot, FlashSelection, PlannedEntry, is_userdata_partition, parse_partition_selection,
-    zeroable_partitions, MtpSession, OdinSession, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
-    MTP_PARENT_ROOT, ZERO_OVERWRITE_NOT_AN_ERASE,
+    FirmwareSlot, FlashProgress, FlashProgressCallback, FlashSelection, PlannedEntry,
+    is_userdata_partition, parse_partition_selection, zeroable_partitions, MtpSession,
+    OdinSession, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, MTP_PARENT_ROOT,
+    ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
@@ -1132,7 +1133,30 @@ fn odin_flash_firmware(dry_run: bool) {
         return;
     }
     // 6. Flasheo en una sola sesión, en orden de slot.
-    let report = flash_firmware_slots(
+    // Progreso en consola: una línea cada 10% de la partición
+    // (sin total general: la consola no suma el plan aquí).
+    // La sesión informa por trozo, igual que en la GUI.
+    if !dry_run {
+        let logged = std::sync::Arc::new(std::sync::Mutex::new(0u64));
+        let callback: FlashProgressCallback =
+            std::sync::Arc::new(move |snapshot: &FlashProgress| {
+                let percent = (snapshot.partition_fraction() * 100.0) as u64;
+                if let Ok(mut last) = logged.lock() {
+                    if percent >= last.saturating_add(10) || percent == 100 {
+                        *last = percent;
+                        clog!(
+                            "  progress: {}: {} / {} ({:.0}%)",
+                            snapshot.partition,
+                            crate::mtk::da::human_size(snapshot.partition_done_bytes),
+                            crate::mtk::da::human_size(snapshot.partition_total_bytes),
+                            snapshot.partition_fraction() * 100.0
+                        );
+                    }
+                }
+            });
+        session.set_flash_progress(callback, 0, 0);
+    }
+    let mut report = flash_firmware_slots(
         &mut session,
         &mapping,
         &slots,
@@ -1140,12 +1164,28 @@ fn odin_flash_firmware(dry_run: bool) {
         &selection,
         &mut |line: &str| clog!("{line}"),
     );
-    clog!("{}", report.display());
-    if dry_run {
-        clog!("Dry-run OK (nada escrito):");
-        clog!("{}", session.dry_run_plan());
-    } else if report.is_success() {
-        clog!("Flasheo OK. Reinicia el teléfono a mano para aplicar el cambio.");
+    session.clear_flash_progress();
+    if crate::core::cancel::cancel_requested() {
+        // Como en la GUI: si el fallo ES la cancelación, no
+        // se muestra como FAILED; queda una sola línea clara
+        // con el estado y el siguiente paso (Gemini tanda 8).
+        if report
+            .failed
+            .as_ref()
+            .is_some_and(|error| error.contains("cancelled by user"))
+        {
+            report.failed = None;
+        }
+        clog!("{}", report.display());
+        clog!("Stopped by user: el flasheo se interrumpió. Las particiones listadas arriba como flasheadas ya están escritas; vuelve a flashear para el resto (el selector de particiones permite saltar las ya hechas).");
+    } else {
+        clog!("{}", report.display());
+        if dry_run {
+            clog!("Dry-run OK (nada escrito):");
+            clog!("{}", session.dry_run_plan());
+        } else if report.is_success() {
+            clog!("Flasheo OK. Reinicia el teléfono a mano para aplicar el cambio.");
+        }
     }
     let _ = session.end_session();
 }

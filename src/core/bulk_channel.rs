@@ -65,6 +65,10 @@ pub enum ChannelError {
     WrongMode(String),
     Protocol(String),
     Auth(String),
+    /// El usuario pulsó Stop (botón Stop de la GUI): el trabajo
+    /// en curso se aborta limpio en el próximo trozo, sin más
+    /// tráfico. No es un fallo del equipo ni del transporte.
+    Cancelled,
 }
 
 impl ChannelError {
@@ -102,6 +106,7 @@ impl fmt::Display for ChannelError {
             ChannelError::WrongMode(message) => write!(f, "wrong mode: {message}"),
             ChannelError::Protocol(message) => write!(f, "protocol error: {message}"),
             ChannelError::Auth(message) => write!(f, "auth error: {message}"),
+            ChannelError::Cancelled => write!(f, "cancelled by user"),
         }
     }
 }

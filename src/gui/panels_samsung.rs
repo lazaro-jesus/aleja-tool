@@ -12,17 +12,19 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+use crate::mtk::da::human_size;
 use crate::mtk::da::partition_names::is_critical_partition_name;
 use crate::samsung::{
     disable_system_updates, flash_firmware_slots, inspect_firmware_file, map_plan_to_pit,
-    resolve_mapping_pit, restore_system_updates, FirmwareSlot, FlashSelection, PlannedEntry,
-    is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry, MTP_PARENT_ROOT,
-    ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
+    resolve_mapping_pit, restore_system_updates, FirmwareSlot, FlashProgress,
+    FlashProgressCallback, FlashSelection, PlannedEntry, is_userdata_partition, MtpSession,
+    OdinSession, OdinSessionSlot, PitEntry, MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS,
+    ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
@@ -133,6 +135,11 @@ pub struct SamsungState {
         std::time::SystemTime,
         Result<Vec<PlannedEntry>, String>,
     )>,
+    /// Progreso del flasheo de firmware en curso (barra de
+    /// progreso del panel): lo escribe el job por el callback
+    /// de la sesión y lo lee el panel cada frame. None fuera
+    /// de un flasheo (cada lanzamiento crea un estado nuevo).
+    pub tar_flash_progress: Option<Arc<Mutex<FlashProgress>>>,
 }
 
 /// Una petición de flasheo Odin ya validada en el hilo de UI.
@@ -1307,7 +1314,47 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     show_tar_confirm_window(app, ui);
+    show_flash_progress_bar(ui, app);
     show_output(ui, &app.samsung_state.tar_output, app.is_busy());
+}
+
+/// Barra de progreso del flasheo de firmware (ver
+/// odin_flash_firmware_tar_job): se muestra mientras el job
+/// está ocupado y la sesión ya empezó una partición. La barra
+/// es la fracción de TODO el flasheo; el texto dice la
+/// partición actual, sus bytes y su fracción. Sin esto, un
+/// super de 2,5 GB no muestra nada durante minutos y parece
+/// trabado (log 2026-11-23 13:15 UTC).
+fn show_flash_progress_bar(ui: &mut egui::Ui, app: &GuiApp) {
+    let Some(progress) = &app.samsung_state.tar_flash_progress else {
+        return;
+    };
+    if !app.is_busy() {
+        return;
+    }
+    let Ok(snapshot) = progress.lock() else {
+        return;
+    };
+    if snapshot.partition.is_empty() {
+        return;
+    }
+    ui.add(
+        egui::ProgressBar::new(snapshot.overall_fraction()).text(format!(
+            "{}: {} / {} ({:.0}%) — total {:.0}%",
+            snapshot.partition,
+            human_size(snapshot.partition_done_bytes),
+            human_size(snapshot.partition_total_bytes),
+            snapshot.partition_fraction() * 100.0,
+            snapshot.overall_fraction() * 100.0,
+        )),
+    );
+    if snapshot.partitions_total > 0 {
+        ui.label(format!(
+            "Flasheando partición {} de {}...",
+            snapshot.partitions_done + 1,
+            snapshot.partitions_total
+        ));
+    }
 }
 
 /// Ventana de confirmación del flasheo de firmware: solo
@@ -1511,8 +1558,13 @@ fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest)
     app.samsung_state.tar_pending = None;
     let dry_run = app.dry_run;
     let port = app.selected_samsung_port();
+    // Barra de progreso: el estado lo crea el hilo de UI y el
+    // job lo actualiza por el callback de la sesión; el panel
+    // lo lee cada frame (ver show_flash_progress_bar).
+    let progress = Arc::new(Mutex::new(FlashProgress::default()));
+    app.samsung_state.tar_flash_progress = Some(Arc::clone(&progress));
     app.spawn_job("Odin flash firmware .tar", JobOutput::OdinTar, move |tx| {
-        odin_flash_firmware_tar_job(&tx, device, request, dry_run, port);
+        odin_flash_firmware_tar_job(&tx, device, request, dry_run, port, progress);
     });
 }
 
@@ -1527,6 +1579,7 @@ fn odin_flash_firmware_tar_job(
     request: TarFlashRequest,
     dry_run: bool,
     port: Option<String>,
+    progress: Arc<Mutex<FlashProgress>>,
 ) {
     send_line(
         tx,
@@ -1585,6 +1638,10 @@ fn odin_flash_firmware_tar_job(
     };
     // Plan definitivo por archivo (mapeo al PIT) antes de escribir.
     let mut total_mapped = 0usize;
+    // Total en bytes del plan, para la barra de progreso: suma
+    // de los tamaños que se muestran arriba (el fichero para
+    // las crudas, el .lz4 para las comprimidas).
+    let mut total_bytes = 0u64;
     let mut any_userdata = false;
     send_line(
         tx,
@@ -1600,6 +1657,11 @@ fn odin_flash_firmware_tar_job(
     for (slot, file, plan) in &request.plan {
         let mapped = map_plan_to_pit(&mapping.pit, plan, request.erase, &request.selection);
         total_mapped += mapped.partitions.len();
+        total_bytes += mapped
+            .partitions
+            .iter()
+            .map(|entry| entry.planned.size_bytes)
+            .sum::<u64>();
         send_line(tx, &format!("  [{}] {}:", slot.label(), file));
         if let Some(pit_entry) = &mapped.pit {
             send_line(
@@ -1679,7 +1741,58 @@ fn odin_flash_firmware_tar_job(
         .iter()
         .map(|(slot, path)| (*slot, PathBuf::from(path)))
         .collect();
-    let report = flash_firmware_slots(
+    // Barra de progreso (solo flasheo real, no dry-run): el
+    // callback actualiza el estado compartido que lee el panel
+    // y escribe una línea de progreso cada 5% del total. Sin
+    // esto, un super de 2,5 GB no muestra nada durante minutos
+    // y parece trabado (log 2026-11-23 13:15 UTC).
+    if !dry_run {
+        let progress_state = Arc::clone(&progress);
+        let progress_tx = Arc::new(Mutex::new(tx.clone()));
+        let logged = Arc::new(Mutex::new((0u64, String::new())));
+        let callback: FlashProgressCallback = Arc::new(move |snapshot: &FlashProgress| {
+            if let Ok(mut state) = progress_state.lock() {
+                *state = snapshot.clone();
+            }
+            let percent = (snapshot.overall_fraction() * 100.0) as u64;
+            // Decidir si se registra, soltar el candado y luego
+            // mandar la línea: no anidar logged -> progress_tx
+            // (tres Mutex en el callback contendien con el hilo
+            // de UI, que lee progress_state en cada frame;
+            // Gemini tanda 8).
+            let should_log = match logged.lock() {
+                Ok(mut guard) => {
+                    if snapshot.partition != guard.1
+                        || percent >= guard.0.saturating_add(5)
+                        || percent == 100
+                    {
+                        guard.0 = percent;
+                        guard.1 = snapshot.partition.clone();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => return,
+            };
+            if should_log {
+                if let Ok(tx) = progress_tx.lock() {
+                    let _ = tx.send(format!(
+                        "  progress: {}: {} / {} ({:.0}%) — total {} / {} ({:.0}%)",
+                        snapshot.partition,
+                        human_size(snapshot.partition_done_bytes),
+                        human_size(snapshot.partition_total_bytes),
+                        snapshot.partition_fraction() * 100.0,
+                        human_size(snapshot.overall_done_bytes),
+                        human_size(snapshot.overall_total_bytes),
+                        snapshot.overall_fraction() * 100.0,
+                    ));
+                }
+            }
+        });
+        session.set_flash_progress(callback, total_bytes, total_mapped);
+    }
+    let mut report = flash_firmware_slots(
         &mut session,
         &mapping,
         &slots,
@@ -1687,15 +1800,39 @@ fn odin_flash_firmware_tar_job(
         &request.selection,
         &mut |line: &str| send_line(tx, line),
     );
-    send_block(tx, &report.display());
-    if dry_run {
-        send_line(tx, "Dry-run OK (nothing written):");
-        send_block(tx, &session.dry_run_plan());
-    } else if report.is_success() {
+    session.clear_flash_progress();
+    if crate::core::cancel::cancel_requested() {
+        // El informe marcaría la partición interrumpida como
+        // FAILED ("... failed: cancelled by user") y luego
+        // vendría la línea de parado: dos mensajes para lo
+        // mismo. Si el fallo ES la cancelación, se quita el
+        // FAILED y queda una sola línea clara; si el fallo es
+        // real (otro error con Stop pulsado a la vez), se
+        // conserva y la línea de parado va detrás (Gemini
+        // tanda 8).
+        if report
+            .failed
+            .as_ref()
+            .is_some_and(|error| error.contains("cancelled by user"))
+        {
+            report.failed = None;
+        }
+        send_block(tx, &report.display());
         send_line(
             tx,
-            "Flash OK. Reboot the phone by hand to apply the change.",
+            "Stopped by user: the flash was interrupted. The partitions listed above as flashed are already written; run the flash again for the rest (the partition selector lets you skip the ones already done).",
         );
+    } else {
+        send_block(tx, &report.display());
+        if dry_run {
+            send_line(tx, "Dry-run OK (nothing written):");
+            send_block(tx, &session.dry_run_plan());
+        } else if report.is_success() {
+            send_line(
+                tx,
+                "Flash OK. Reboot the phone by hand to apply the change.",
+            );
+        }
     }
     let _ = session.end_session();
 }

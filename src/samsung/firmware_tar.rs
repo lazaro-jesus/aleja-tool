@@ -757,7 +757,11 @@ pub fn flash_firmware_slots(
     // reinicia nada. Tras un fallo de flasheo no se borra nada.
     // En dry-run erase_userdata() solo anota el plan ("odin
     // erase userdata") y no envía nada.
-    if erase && report.failed.is_none() {
+    // Ni tras un fallo ni tras un Stop: si el usuario paró
+    // durante la última partición y el flasheo llegó a
+    // terminar, el borrado no debe arrancar igual (Gemini
+    // tanda 8).
+    if erase && report.failed.is_none() && !crate::core::cancel::cancel_requested() {
         log("  NandErase: erasing userdata (0x64/0x07) at the end of the flash — guaranteed wipe, even if neither CSC nor USERDATA was flashed.");
         match session.erase_userdata() {
             Ok(sectors) => {

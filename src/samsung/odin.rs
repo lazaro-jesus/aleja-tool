@@ -1202,6 +1202,154 @@ fn probe_download_info(transport: &mut Box<dyn OdinTransport>) -> Option<Downloa
 /// Los métodos toman &mut self; una sola operación a la vez.
 /// El transporte puede ser bulk USB o serie (COM): el protocolo
 /// es el mismo en los dos; solo cambia por dónde viajan los bytes.
+/// Progreso de un flasheo Odin en curso, para la barra de
+/// progreso de la GUI y las líneas de progreso del registro.
+///
+/// Los tamaños son los que se muestran en el plan (el tamaño
+/// del fichero para las imágenes crudas y el tamaño del .lz4
+/// para las comprimidas); la fracción de la partición es
+/// exacta en bytes escritos, y el total general suma esos
+/// mismos tamaños. `partitions_done`/`partitions_total`
+/// cuentan particiones completas (una partición que falla no
+/// suma).
+#[derive(Clone, Debug, Default)]
+pub struct FlashProgress {
+    /// Nombre de la partición que se está escribiendo ahora
+    /// (nombre del PIT, p. ej. "SUPER").
+    pub partition: String,
+    /// Bytes ya escritos de la partición actual (en las
+    /// unidades del total de la partición).
+    pub partition_done_bytes: u64,
+    /// Total de la partición actual (mismas unidades).
+    pub partition_total_bytes: u64,
+    /// Bytes ya escritos de todo el flasheo.
+    pub overall_done_bytes: u64,
+    /// Total de todo el flasheo (suma de los tamaños del plan).
+    pub overall_total_bytes: u64,
+    /// Particiones completadas.
+    pub partitions_done: usize,
+    /// Particiones que se van a flashear en total.
+    pub partitions_total: usize,
+}
+
+impl FlashProgress {
+    /// Fracción de la partición actual (0..=1; 0 si no hay total).
+    pub fn partition_fraction(&self) -> f32 {
+        if self.partition_total_bytes == 0 {
+            0.0
+        } else {
+            (self.partition_done_bytes as f64 / self.partition_total_bytes as f64)
+                .clamp(0.0, 1.0) as f32
+        }
+    }
+
+    /// Fracción de todo el flasheo (0..=1; 0 si no hay total).
+    pub fn overall_fraction(&self) -> f32 {
+        if self.overall_total_bytes == 0 {
+            0.0
+        } else {
+            (self.overall_done_bytes as f64 / self.overall_total_bytes as f64)
+                .clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// Callback de progreso de flasheo: el que llama lo pone en la
+/// sesión antes de flashear y la sesión lo llama por cada trozo
+/// escrito (1 MiB como mucho). Debe ser barato (guardar el
+/// estado y, como mucho, una línea de registro con limitación
+/// propia): se ejecuta en el hilo del trabajo.
+pub type FlashProgressCallback = std::sync::Arc<dyn Fn(&FlashProgress) + Send + Sync>;
+
+/// Estado interno del progreso: el callback y los contadores.
+/// Vive en la sesión para no cambiar la firma de flash() ni de
+/// flash_firmware_slots(); el que llama lo activa con
+/// set_flash_progress() antes de flashear y lo desactiva
+/// después (o lo deja: sin callback no se informa nada).
+struct FlashProgressTracker {
+    callback: FlashProgressCallback,
+    /// Total general en unidades de plan (ver FlashProgress).
+    overall_total_bytes: u64,
+    /// Particiones que se van a flashear en total.
+    partitions_total: usize,
+    /// Suma de los totales (en unidades de plan) de las
+    /// particiones ya completadas.
+    completed_bytes: u64,
+    /// Particiones completadas.
+    partitions_done: usize,
+    /// Partición actual (nombre del PIT).
+    partition: String,
+    /// Total a escribir de la partición actual, en bytes
+    /// reales (descomprimidos en el camino crudo, comprimidos
+    /// en passthrough LZ4).
+    written_total: u64,
+    /// Bytes reales ya escritos de la partición actual.
+    written_done: u64,
+    /// Total a mostrar de la partición actual (unidades del
+    /// plan: tamaño del .lz4 para las comprimidas, tamaño
+    /// real para las crudas).
+    display_total: u64,
+}
+
+impl FlashProgressTracker {
+    fn snapshot(&self) -> FlashProgress {
+        // Bytes mostrados de la partición actual: los escritos
+        // escalados al total del plan (en el camino crudo la
+        // descompresión en el host escribe más bytes que el
+        // .lz4 del plan; en passthrough es 1:1).
+        let display_done = if self.written_total == 0 {
+            0
+        } else {
+            (self.written_done as u128 * self.display_total as u128 / self.written_total as u128)
+                as u64
+        };
+        // Nunca por encima del 100%: si el fichero cambió entre
+        // el plan y el flasheo (o el escalado se pasa por un
+        // redondeo), la barra y el texto se saturan en el total,
+        // no lo superan (Gemini tanda 8: el texto podía pasar
+        // del 100% si el total general quedaba por debajo de la
+        // suma real; la contabilidad es exacta, pero el display
+        // no depende de ella).
+        let display_done = display_done.min(self.display_total);
+        let overall_done = self
+            .completed_bytes
+            .saturating_add(display_done)
+            .min(self.overall_total_bytes);
+        FlashProgress {
+            partition: self.partition.clone(),
+            partition_done_bytes: display_done,
+            partition_total_bytes: self.display_total,
+            overall_done_bytes: overall_done,
+            overall_total_bytes: self.overall_total_bytes,
+            partitions_done: self.partitions_done,
+            partitions_total: self.partitions_total,
+        }
+    }
+
+    fn report(&self) {
+        (self.callback)(&self.snapshot());
+    }
+
+    fn begin_partition(&mut self, partition: &str, written_total: u64, display_total: u64) {
+        self.partition = partition.to_string();
+        self.written_total = written_total;
+        self.written_done = 0;
+        self.display_total = display_total;
+        self.report();
+    }
+
+    fn add_written(&mut self, bytes: u64) {
+        self.written_done = self.written_done.saturating_add(bytes);
+        self.report();
+    }
+
+    fn finish_partition(&mut self) {
+        self.completed_bytes = self.completed_bytes.saturating_add(self.display_total);
+        self.partitions_done += 1;
+        self.report();
+    }
+}
+
 pub struct OdinSession {
     transport: Box<dyn OdinTransport>,
     /// Versión del protocolo negociada (1, 2, 3...). 0 antes de begin().
@@ -1218,6 +1366,10 @@ pub struct OdinSession {
     /// send_pit() validan y anotan sin tráfico USB. Nace
     /// DESACTIVADA (la sesión escribe de verdad por defecto).
     dry_run: DryRun,
+    /// Progreso del flasheo en curso (None = nadie lo pide):
+    /// el callback se llama por cada trozo escrito, con los
+    /// contadores del plan (ver FlashProgress).
+    flash_progress: Option<FlashProgressTracker>,
 }
 
 /// Hueco compartido para UNA sesión Odin entre el job de
@@ -1412,7 +1564,13 @@ impl OdinSession {
             }
             last_text = text;
             if attempt < ODIN_HANDSHAKE_MAX_ATTEMPTS {
-                thread::sleep(ODIN_OPEN_RETRY_DELAY);
+                // Stop durante la apertura: no agotar los 5
+                // intentos de 2 s si el usuario ya paró (la
+                // apertura del flasheo tarda hasta ~39 s en un
+                // teléfono en silencio; Gemini tanda 8).
+                if crate::core::cancel::sleep_or_cancel(ODIN_OPEN_RETRY_DELAY) {
+                    return Err(ChannelError::Cancelled);
+                }
             }
         }
         if !handshake_ok {
@@ -1446,6 +1604,9 @@ impl OdinSession {
             // Dry-run desactivado: la sesión nace escribiendo de
             // verdad; el que llama lo activa con set_dry_run(true).
             dry_run: DryRun::new(),
+            // Sin informe de progreso: lo activa el que llama con
+            // set_flash_progress() antes de flashear.
+            flash_progress: None,
         };
 
         // Iniciar sesión: 0x64/0x00, intData[0] = versión pedida.
@@ -1458,8 +1619,11 @@ impl OdinSession {
         session.protocol_version = if value == 0 { 1 } else { value >> 16 };
 
         // samloader espera 3 s tras iniciar la sesión, antes de
-        // configurarla.
-        thread::sleep(ODIN_SESSION_SETUP_DELAY);
+        // configurarla. Con Stop, se sale antes (sleep_or_cancel
+        // sondea el flag cada 100 ms; Gemini tanda 8).
+        if crate::core::cancel::sleep_or_cancel(ODIN_SESSION_SETUP_DELAY) {
+            return Err(ChannelError::Cancelled);
+        }
 
         if session.protocol_version >= 2 {
             session.lz4_supported = (value & 0x8000) != 0;
@@ -1592,7 +1756,11 @@ impl OdinSession {
                 Err(error) => {
                     last_error = Some(error);
                     if attempt < attempts {
-                        thread::sleep(ODIN_OPEN_RETRY_DELAY);
+                        // Stop entre intentos: no seguir abriendo
+                        // sesiones que el usuario ya no quiere.
+                        if crate::core::cancel::sleep_or_cancel(ODIN_OPEN_RETRY_DELAY) {
+                            return Err(ChannelError::Cancelled);
+                        }
                     }
                 }
             }
@@ -1811,6 +1979,12 @@ impl OdinSession {
             );
             return Ok(0);
         }
+        // Stop antes de mandar el borrado: una vez enviado el
+        // 0x64/0x07 no se puede interrumpir la espera (hasta
+        // 60 s), el teléfono ya está borrando (Gemini tanda 8).
+        if crate::core::cancel::cancel_requested() {
+            return Err(ChannelError::Cancelled);
+        }
         self.request_and_response(
             ODIN_CMD_SESSION,
             ODIN_SESSION_ERASE_USERDATA,
@@ -1965,6 +2139,13 @@ impl OdinSession {
         let port_reopened = self.reopen_transport()?;
         let mut overwritten: Vec<(String, u64)> = Vec::with_capacity(plan.len());
         for (entry, size) in &plan {
+            // Stop entre particiones y antes de asignar el búfer
+            // (hasta 256 MiB): sin esto, el Stop solo paraba
+            // dentro de cada partición, no entre ellas (Gemini
+            // tanda 8).
+            if crate::core::cancel::cancel_requested() {
+                return Err(ChannelError::Cancelled);
+            }
             // La imagen entera vive en RAM, como flash() ya
             // exige la imagen cruda entera; el límite de
             // 256 MiB acota el búfer.
@@ -2016,6 +2197,14 @@ impl OdinSession {
         let blocks = total.div_ceil(PIT_BLOCK_SIZE);
         let mut buffer = Vec::with_capacity(total);
         for i in 0..blocks {
+            // Stop entre bloques: el volcado es rápido (24
+            // bloques en un PIT típico), pero con el equipo
+            // trabado cada lectura puede tardar hasta el
+            // timeout; sin este chequeo el Stop no paraba el
+            // volcado (Gemini tanda 8).
+            if crate::core::cancel::cancel_requested() {
+                return Err(ChannelError::Cancelled);
+            }
             // Manda el comando sin esperar respuesta: la respuesta a
             // este subcomando SON los datos en bruto.
             self.send_command(ODIN_CMD_PIT, 0x02, &[i as u32], ODIN_COMMAND_TIMEOUT)?;
@@ -2085,6 +2274,37 @@ impl OdinSession {
         self.request_ok(ODIN_CMD_PIT, 0x03, &[size], ODIN_COMMAND_TIMEOUT)
     }
 
+    /// Activa el informe de progreso del flasheo: la sesión
+    /// llama a `callback` por cada trozo escrito, con el total
+    /// general y el número de particiones que el que llama ya
+    /// calculó del plan (los tamaños del plan: el fichero para
+    /// las crudas, el .lz4 para las comprimidas). Sin efecto
+    /// en dry-run (flash() vuelve antes de informar).
+    /// Desactivar con clear_flash_progress().
+    pub fn set_flash_progress(
+        &mut self,
+        callback: FlashProgressCallback,
+        overall_total_bytes: u64,
+        partitions_total: usize,
+    ) {
+        self.flash_progress = Some(FlashProgressTracker {
+            callback,
+            overall_total_bytes,
+            partitions_total,
+            completed_bytes: 0,
+            partitions_done: 0,
+            partition: String::new(),
+            written_total: 0,
+            written_done: 0,
+            display_total: 0,
+        });
+    }
+
+    /// Desactiva el informe de progreso del flasheo.
+    pub fn clear_flash_progress(&mut self) {
+        self.flash_progress = None;
+    }
+
     /// Flashea una partición entera: la parte en slices de como máximo
     /// 30 MiB y flashea cada slice (0x66/0x00, 0x66/0x02 con el tamaño
     /// anunciado, trozos, 0x66/0x03 para confirmar). Antes anuncia el
@@ -2092,6 +2312,21 @@ impl OdinSession {
     /// En dry-run valida el encaje en la partición y anota el plan,
     /// sin tráfico USB.
     pub fn flash(&mut self, entry: &PitEntry, data: &[u8]) -> Result<(), ChannelError> {
+        self.flash_with_display_total(entry, data, data.len() as u64)
+    }
+
+    /// Como flash(), pero el total que se muestra en el progreso
+    /// es `display_total` en vez del tamaño de `data`: para el
+    /// camino LZ4 con descompresión en el host, donde `data` es
+    /// la imagen descomprimida y el plan muestra el tamaño del
+    /// .lz4. La fracción es exacta en bytes escritos; solo la
+    /// cifra mostrada usa el total del plan.
+    fn flash_with_display_total(
+        &mut self,
+        entry: &PitEntry,
+        data: &[u8],
+        display_total: u64,
+    ) -> Result<(), ChannelError> {
         check_flash_bounds(entry, data.len() as u64)?;
         if self.dry_run.is_enabled() {
             self.dry_run.record(
@@ -2100,6 +2335,9 @@ impl OdinSession {
                 data.len() as u64,
             );
             return Ok(());
+        }
+        if let Some(tracker) = &mut self.flash_progress {
+            tracker.begin_partition(&entry.name, data.len() as u64, display_total);
         }
         self.set_total_bytes_with_reopen_retry(data.len() as u64)?;
         let mut offset = 0;
@@ -2112,6 +2350,9 @@ impl OdinSession {
                 break;
             }
             offset = end;
+        }
+        if let Some(tracker) = &mut self.flash_progress {
+            tracker.finish_partition();
         }
         Ok(())
     }
@@ -2196,7 +2437,9 @@ impl OdinSession {
             );
             return Ok(());
         }
-        self.flash(entry, &data)
+        // El progreso muestra el tamaño del .lz4 (el del plan),
+        // no el de la imagen descomprimida que se escribe.
+        self.flash_with_display_total(entry, &data, compressed.len() as u64)
     }
 
     /// True si este frame LZ4 puede mandarse comprimido con
@@ -2312,10 +2555,23 @@ impl OdinSession {
         }
         // Total DESCOMPRIMIDO, como en el camino crudo (samloader
         // anuncia image.uncompressed_size() también en passthrough).
+        // El progreso, en cambio, muestra el tamaño comprimido
+        // (el del plan): lo que se manda por el cable es el
+        // .lz4, trozo a trozo.
+        if let Some(tracker) = &mut self.flash_progress {
+            tracker.begin_partition(
+                &entry.name,
+                compressed.len() as u64,
+                compressed.len() as u64,
+            );
+        }
         self.set_total_bytes_with_reopen_retry(content_size)?;
         for (index, slice) in slices.iter().enumerate() {
             let is_last = index + 1 == slices.len();
             self.flash_lz4_slice(entry, slice, is_last)?;
+        }
+        if let Some(tracker) = &mut self.flash_progress {
+            tracker.finish_partition();
         }
         Ok(())
     }
@@ -2387,6 +2643,16 @@ impl OdinSession {
     /// ceros hasta packet_size. Igual para slices crudos y LZ4.
     fn send_slice_chunks(&mut self, data: &[u8]) -> Result<(), ChannelError> {
         for (index, chunk) in data.chunks(self.packet_size).enumerate() {
+            // Stop del usuario: se comprueba por trozo (1 MiB
+            // como mucho), no solo entre particiones: un super
+            // de 2,5 GB son miles de trozos y el Stop no puede
+            // esperar a que termine la partición (log
+            // 2026-11-23 13:15 UTC: 10 Stop sin efecto durante
+            // el super, y el cierre con error 31 en vez de una
+            // parada limpia).
+            if crate::core::cancel::cancel_requested() {
+                return Err(ChannelError::Cancelled);
+            }
             let mut padded = chunk.to_vec();
             padded.resize(self.packet_size, 0);
             self.transport.write(&padded, ODIN_COMMAND_TIMEOUT)?;
@@ -2409,6 +2675,12 @@ impl OdinSession {
                     "chunk index mismatch: expected {index}, got {}",
                     response.value
                 )));
+            }
+            // El trozo quedó confirmado por el equipo: suma al
+            // progreso (solo se cuentan los bytes reales, sin
+            // el relleno a packet_size).
+            if let Some(tracker) = &mut self.flash_progress {
+                tracker.add_written(chunk.len() as u64);
             }
         }
         Ok(())
@@ -3273,6 +3545,207 @@ mod tests {
         let (session, written, _) =
             super::fake_transport::session_with_replies(vec![b"LOKE".to_vec()], replies);
         (session, written)
+    }
+
+    /// Entrada PIT sintética para los tests de flasheo: AP,
+    /// sin límite de capacidad (device_type FAT no da
+    /// capacidad en partition_capacity), nombre SUPER.
+    fn super_entry() -> PitEntry {
+        PitEntry {
+            binary_type: 0,
+            device_type: 1,
+            partition_id: 7,
+            attributes: 0,
+            update_attributes: 0,
+            block_size: 0,
+            block_count: 100,
+            name: "SUPER".to_string(),
+            flash_filename: String::new(),
+            fota_filename: String::new(),
+        }
+    }
+
+    /// Respuestas exactas que consume un flash() de 300 B en
+    /// protocolo 2 (1 slice, 1 trozo de 1 MiB): set_total,
+    /// 0x66/0x00, 0x66/0x02, ACK del trozo 0, 0x66/0x03.
+    fn flash_300b_replies() -> Vec<Vec<u8>> {
+        vec![
+            odin_response(ODIN_CMD_SESSION, 0),
+            odin_response(ODIN_CMD_TRANSMIT, 0),
+            odin_response(ODIN_CMD_TRANSMIT, 0),
+            odin_response(ODIN_STREAMING_CHUNK_ACK, 0),
+            odin_response(ODIN_CMD_TRANSMIT, 0),
+        ]
+    }
+
+    #[test]
+    fn flash_progress_reports_partition_and_overall() {
+        // Un flasheo pequeño (300 B, 1 slice, 1 trozo): el
+        // callback ve la partición, llega al 100% y el total
+        // general coincide con el del plan.
+        let data = vec![0xABu8; 300];
+        let (mut session, _written) = fake_session_with_replies(flash_300b_replies());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_callback = std::sync::Arc::clone(&seen);
+        let callback: FlashProgressCallback =
+            std::sync::Arc::new(move |snapshot: &FlashProgress| {
+                if let Ok(mut guard) = seen_for_callback.lock() {
+                    guard.push(snapshot.clone());
+                }
+            });
+        session.set_flash_progress(callback, data.len() as u64, 1);
+        session
+            .flash(&super_entry(), &data)
+            .expect("fake flash must succeed");
+        let seen = seen.lock().expect("progress snapshots");
+        assert!(!seen.is_empty(), "the callback must fire during the flash");
+        let last = seen.last().expect("at least one snapshot");
+        assert_eq!(last.partition, "SUPER");
+        assert_eq!(last.partition_done_bytes, 300);
+        assert_eq!(last.partition_total_bytes, 300);
+        assert_eq!(last.overall_done_bytes, 300);
+        assert_eq!(last.overall_total_bytes, 300);
+        assert_eq!(last.partitions_done, 1);
+        assert_eq!(last.partitions_total, 1);
+        assert!((last.partition_fraction() - 1.0).abs() < f32::EPSILON);
+        assert!((last.overall_fraction() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn flash_stops_on_cancel_before_first_chunk() {
+        // Stop durante un flasheo: el primer trozo ya no se
+        // escribe y el error es Cancelled, no un fallo de
+        // transporte (log 2026-11-23 13:15 UTC: 10 Stop sin
+        // efecto durante el super).
+        crate::core::cancel::clear_cancel();
+        let data = vec![0xABu8; 300];
+        let (mut session, _written) = fake_session_with_replies(flash_300b_replies());
+        crate::core::cancel::request_cancel();
+        let result = session.flash(&super_entry(), &data);
+        // Limpiar el flag ANTES de afirmar: es global y un
+        // test que lo deja puesto envenena los demás.
+        crate::core::cancel::clear_cancel();
+        assert!(
+            matches!(result, Err(ChannelError::Cancelled)),
+            "expected Cancelled, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn flash_progress_fractions_handle_zero_total() {
+        let empty = FlashProgress::default();
+        assert_eq!(empty.partition_fraction(), 0.0);
+        assert_eq!(empty.overall_fraction(), 0.0);
+        let over = FlashProgress {
+            partition_done_bytes: 150,
+            partition_total_bytes: 100,
+            overall_done_bytes: 300,
+            overall_total_bytes: 200,
+            ..FlashProgress::default()
+        };
+        assert_eq!(over.partition_fraction(), 1.0);
+        assert_eq!(over.overall_fraction(), 1.0);
+    }
+
+    #[test]
+    fn flash_progress_snapshot_never_exceeds_total() {
+        // written_done por encima del total (fichero cambiado
+        // entre el plan y el flasheo): el display se satura en
+        // el total, la barra nunca pasa del 100%. Y con
+        // written_total 0 no hay división por cero.
+        let mut tracker = FlashProgressTracker {
+            callback: std::sync::Arc::new(|_| {}),
+            overall_total_bytes: 50,
+            partitions_total: 1,
+            completed_bytes: 0,
+            partitions_done: 0,
+            partition: "SUPER".to_string(),
+            written_total: 100,
+            written_done: 0,
+            display_total: 50,
+        };
+        tracker.add_written(200);
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.partition_done_bytes, 50);
+        assert_eq!(snapshot.overall_done_bytes, 50);
+        assert_eq!(snapshot.partition_fraction(), 1.0);
+        assert_eq!(snapshot.overall_fraction(), 1.0);
+        let zero = FlashProgressTracker {
+            callback: std::sync::Arc::new(|_| {}),
+            overall_total_bytes: 0,
+            partitions_total: 1,
+            completed_bytes: 0,
+            partitions_done: 0,
+            partition: "X".to_string(),
+            written_total: 0,
+            written_done: 0,
+            display_total: 0,
+        };
+        assert_eq!(zero.snapshot().partition_done_bytes, 0);
+        assert_eq!(zero.snapshot().overall_done_bytes, 0);
+    }
+
+    #[test]
+    fn dump_pit_respects_cancel_before_first_block() {
+        // Stop antes del volcado del PIT: no se lee ningún
+        // bloque del teléfono (Gemini tanda 8).
+        crate::core::cancel::clear_cancel();
+        let (mut session, _written) =
+            fake_session_with_replies(vec![odin_response(ODIN_CMD_PIT, 500)]);
+        crate::core::cancel::request_cancel();
+        let result = session.dump_pit();
+        // Limpiar el flag ANTES de afirmar: es global y un
+        // test que lo deja puesto envenena los demás.
+        crate::core::cancel::clear_cancel();
+        assert!(
+            matches!(result, Err(ChannelError::Cancelled)),
+            "expected Cancelled, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn overwrite_partitions_with_zeros_respects_cancel() {
+        // Stop antes de poner a cero: no se asigna el búfer
+        // ni se escribe nada (Gemini tanda 8).
+        crate::core::cancel::clear_cancel();
+        let (mut session, _written) = fake_session_with_replies(vec![]);
+        let entry = PitEntry {
+            binary_type: 0,
+            device_type: PIT_DEVICE_TYPE_MMC,
+            partition_id: 31,
+            attributes: 0,
+            update_attributes: 0,
+            block_size: 0,
+            block_count: 100,
+            name: "PERSISTENT".to_string(),
+            flash_filename: String::new(),
+            fota_filename: String::new(),
+        };
+        crate::core::cancel::request_cancel();
+        let result =
+            session.overwrite_partitions_with_zeros_and_reboot(std::slice::from_ref(&entry));
+        crate::core::cancel::clear_cancel();
+        assert!(
+            matches!(result, Err(ChannelError::Cancelled)),
+            "expected Cancelled, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn begin_with_transport_handshake_stops_on_cancel() {
+        // Con Stop pulsado, la apertura no agota los 5
+        // intentos de 2 s: sale en el primer reintento con
+        // Cancelled (el teléfono en silencio tardaba ~39 s
+        // en rendirse; Gemini tanda 8).
+        crate::core::cancel::clear_cancel();
+        let fake = FakeOdinTransport::new(vec![Vec::new()], vec![]);
+        crate::core::cancel::request_cancel();
+        let result = OdinSession::begin_with_transport(Box::new(fake));
+        crate::core::cancel::clear_cancel();
+        assert!(
+            matches!(result, Err(ChannelError::Cancelled)),
+            "expected Cancelled, got {result:?}"
+        );
     }
 
     #[test]

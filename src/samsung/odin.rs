@@ -1126,30 +1126,61 @@ pub fn parse_download_info(text: &str) -> Option<DownloadInfo> {
 }
 
 /// Intento best-effort de leer la información del equipo por
-/// DVIF: escribe "DVIF" (4 bytes ASCII, como "ODIN") y lee una
+/// DVIF: escribe "DVIF" (4 bytes ASCII, como "ODIN") y lee la
 /// respuesta con timeout corto. Devuelve Some(info) solo si la
 /// respuesta parsea como cadena @#...@#; en cualquier otro caso
 /// (error de escritura o lectura, respuesta vacía, otra
 /// respuesta) devuelve None y el llamador sigue con el
 /// handshake ODIN normal, sin error.
 ///
-/// Riesgo documentado: si un bootloader contesta DVIF con algo
-/// que no es la cadena @#...@# (p. ej. un error o un LOKE), esa
-/// respuesta se consume aquí y se ignora; el handshake ODIN
-/// siguiente lee la respuesta que le toca y decide, como antes.
+/// La respuesta puede llegar partida en varias lecturas (por
+/// serie, un read() devuelve lo que hay en el buffer): se
+/// acumula hasta ver el cierre "=@#" o agotar el plazo. Si el
+/// primer trozo no es el principio de una respuesta DVIF
+/// ("@#" o un prefijo suyo, por si llegó partida a medias),
+/// no es DVIF y no se sigue consumiendo: el handshake lee lo
+/// suyo. El bucle también drena los restos, así el handshake
+/// empieza con el buffer limpio (sin esto, el resto de la
+/// DVIF lo leía el handshake como si fuera el LOKE:
+/// "expected LOKE, got FWVER=..." en el flasheo del A115F
+/// por COM6, 2026-11-23).
 fn probe_download_info(transport: &mut Box<dyn OdinTransport>) -> Option<DownloadInfo> {
     if transport.write(b"DVIF", ODIN_DVIF_TIMEOUT).is_err() {
         return None;
     }
-    let reply = match transport.read_packet(ODIN_DVIF_TIMEOUT) {
-        Ok(reply) => reply,
-        Err(_) => return None,
-    };
-    if reply.is_empty() {
+    let deadline = Instant::now() + ODIN_DVIF_TIMEOUT;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match transport.read_packet(remaining) {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    break;
+                }
+                if buf.is_empty() {
+                    // Primer trozo: si no es el principio de
+                    // una DVIF, parar sin consumir más.
+                    let text = String::from_utf8_lossy(&chunk);
+                    let text = text.trim_start();
+                    if !text.starts_with("@#") && !"@#".starts_with(text) {
+                        return None;
+                    }
+                }
+                buf.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&buf).trim_end().ends_with("@#") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if buf.is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(&reply);
-    parse_download_info(&text)
+    parse_download_info(&String::from_utf8_lossy(&buf))
 }
 
 /// Sesión Odin con un equipo en Download Mode.
@@ -4163,6 +4194,39 @@ mod tests {
                 "unexpected error: {error}"
             ),
         }
+    }
+
+    #[test]
+    fn begin_with_transport_dvif_split_across_reads() {
+        // La respuesta DVIF partida en dos lecturas (lo que pasa
+        // por serie: un read() devuelve lo que hay en el buffer).
+        // El probe la acumula hasta el cierre "=@#", el handshake
+        // lee su LOKE y la sesión abre con la info DVIF. Sin el
+        // arreglo, el handshake leía el segundo trozo ("FWVER=...")
+        // y fallaba con "expected LOKE" (flasheo del A115F por
+        // COM6, 2026-11-23). Tarda ~3 s por la pausa de
+        // ODIN_SESSION_SETUP_DELAY (aceptable: es el flujo real).
+        let fake = FakeOdinTransport::new(
+            vec![
+                b"@#MODEL=SM-A115F;UN=00112233445566778899;CAPA=32;".to_vec(),
+                format!(
+                    "VENDOR=SAMSUNG;FWVER=3;PRODUCT=QX63AB;SALES=SER;VER=A115FXXS6CWK2;DID=000012345678;RAND={}=@#",
+                    "A".repeat(43)
+                )
+                .into_bytes(),
+                b"LOKE".to_vec(),
+            ],
+            vec![
+                odin_response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
+                odin_response(ODIN_CMD_SESSION, 0),
+            ],
+        );
+        let session = OdinSession::begin_with_transport(Box::new(fake)).unwrap();
+        assert_eq!(session.protocol_version, 2);
+        let info = session.download_info.expect("DVIF info must be present");
+        assert_eq!(info.model.as_deref(), Some("SM-A115F"));
+        assert_eq!(info.ver.as_deref(), Some("A115FXXS6CWK2"));
+        assert_eq!(info.vendor.as_deref(), Some("SAMSUNG"));
     }
 
     /// Cadena DVIF con la forma de la real (valores sintéticos):

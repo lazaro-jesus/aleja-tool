@@ -214,6 +214,14 @@ pub(crate) fn refresh_devices_with(app: &mut GuiApp, devices: Vec<UsbDevice>) {
         app.devices.iter().map(|device| device.identity()).collect();
     app.selected = crate::core::usb_monitor::reselect_index(previous.as_ref(), &current)
         .or_else(|| app.selection_memory.reselect(&current));
+    // Si no hay selección y hay un solo equipo, elegirlo
+    // automáticamente: con un único teléfono conectado no hay
+    // nada que decidir, y así no hay que ir al panel de
+    // dispositivos para poder usar los demás paneles (el
+    // usuario lo pedía: la selección no era automática).
+    if app.selected.is_none() && app.devices.len() == 1 {
+        app.selected = Some(0);
+    }
     if let Some(index) = app.selected {
         if let Some(device) = app.devices.get(index) {
             app.selection_memory.remember(device.identity());

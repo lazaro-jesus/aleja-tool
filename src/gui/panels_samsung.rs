@@ -1137,6 +1137,14 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .open(&mut window_open)
         .collapsible(false)
         .resizable(false)
+        // Red de seguridad para pantallas bajas o DPI alto: si
+        // el contenido fijo (avisos + botones) más el área de
+        // slots supera 640 px, la ventana entera hace scroll y
+        // los botones se alcanzan. Sin esto, en pantallas muy
+        // bajas los botones podían quedar fuera de la vista
+        // aunque la lista de slots ya tenga su propio scroll.
+        .max_height(640.0)
+        .vscroll(true)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,

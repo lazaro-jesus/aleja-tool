@@ -458,6 +458,13 @@ impl SelectionMemory {
         self.at = Some(Instant::now());
     }
 
+    /// Olvida la identidad recordada: la selección explícita
+    /// "ninguno" no debe resucitarla en el próximo refresco.
+    pub fn forget(&mut self) {
+        self.identity = None;
+        self.at = None;
+    }
+
     /// La identidad recordada, si sigue vigente (dentro del
     /// TTL); None si no hay nada recordado o si expiró.
     pub fn remembered(&self) -> Option<&DeviceIdentity> {

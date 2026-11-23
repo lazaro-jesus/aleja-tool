@@ -56,7 +56,10 @@ pub(crate) const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// alimenta el cálculo del ZLP tras las cajas de comando
 /// (1024 % 512 == 0) y el tamaño de los trozos de read_exact.
 pub(crate) const SERIAL_MAX_PACKET_SIZE: usize = 512;
-/// Tope de bytes que devuelve una read_packet serie (64).
+/// Tamaño del búfer de CADA read() serie (64): read_packet
+/// acumula varias lecturas hasta vaciar la respuesta, así que
+/// NO es un tope de lo que devuelve (una DVIF de 183 B llega
+/// entera). Solo alimenta el tamaño del búfer por lectura.
 pub(crate) const SERIAL_READ_PACKET_MAX: usize = 64;
 
 /// Convierte un error de serialport en ChannelError.
@@ -531,22 +534,45 @@ impl OdinTransport for SerialTransport {
     }
 
     fn read_packet(&mut self, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
-        // Espera hasta `timeout` por el PRIMER byte y devuelve
-        // lo que llegó (hasta 64 bytes). Esto preserva la lógica
-        // del handshake (FAIL/LOKE en una o dos lecturas) y los
-        // drenajes best-effort de reboot/dump_pit. Si no llega
-        // nada antes del deadline, devuelve vacío (no es error).
+        // Espera hasta `timeout` por el PRIMER byte y luego sigue
+        // leyendo hasta vaciar lo que llegó: por serie, un read()
+        // devuelve solo lo que hay en el buffer en ese momento y
+        // una respuesta de 183 B (DVIF) no cabe en un solo read()
+        // de 64 B. La lectura extra termina con el primer timeout
+        // del puerto (sin datos nuevos, ~100 ms como mucho): así
+        // el paquete llega entero a quien lo pidió. Sin esto, el
+        // resto de la respuesta quedaba en el buffer y lo leía el
+        // siguiente paso como si fuera su respuesta ("expected
+        // LOKE, got FWVER=..." en el flasheo del A115F por COM6,
+        // 2026-11-23). El arreglo vive aquí, en la base común:
+        // lo usan el handshake, el probe DVIF y los drenajes, así
+        // que vale para todos sin parchear cada llamada.
+        // request_and_response usa read_exact, así que el bucle
+        // de flasheo no paga el extra: solo lo pagan el
+        // handshake, el probe y los drenajes (pocas llamadas por
+        // sesión).
         let deadline = Instant::now() + timeout;
+        let mut out = Vec::new();
         let mut buf = [0u8; SERIAL_READ_PACKET_MAX];
         loop {
             match self.stream.read(&mut buf) {
-                Ok(0) => return Ok(Vec::new()),
-                Ok(n) => return Ok(buf[..n].to_vec()),
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                Ok(0) => return Ok(out),
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
                     if Instant::now() >= deadline {
-                        return Ok(Vec::new());
+                        return Ok(out);
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    if out.is_empty() {
+                        if Instant::now() >= deadline {
+                            return Ok(Vec::new());
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else {
+                        // Sin datos nuevos: el paquete terminó.
+                        return Ok(out);
+                    }
                 }
                 Err(error) => return Err(io_err(error)),
             }
@@ -825,12 +851,27 @@ mod tests {
     }
 
     #[test]
-    fn serial_read_packet_caps_at_64_bytes() {
+    fn serial_read_packet_accumulates_beyond_64_bytes() {
+        // Una respuesta de 100 bytes que llega en trozos de 64:
+        // read_packet la devuelve entera (antes se cortaba a 64
+        // y el resto envenenaba la siguiente lectura: "expected
+        // LOKE, got FWVER=..." en el flasheo del A115F por COM6).
         let data = vec![0xAAu8; 100];
         let mut transport =
-            SerialTransport::from_stream(Box::new(MemStream::with_data(&data, 100)), "COM6");
+            SerialTransport::from_stream(Box::new(MemStream::with_data(&data, 64)), "COM6");
         let out = transport.read_packet(Duration::from_secs(1)).unwrap();
-        assert_eq!(out.len(), 64);
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn serial_read_packet_accumulates_dvif_sized_reply() {
+        // Respuesta DVIF de 183 bytes en trozos de 32 (tamaño
+        // real de la cadena @#...@#): llega entera.
+        let data: Vec<u8> = (0..183).map(|i| (i % 251) as u8).collect();
+        let mut transport =
+            SerialTransport::from_stream(Box::new(MemStream::with_data(&data, 32)), "COM6");
+        let out = transport.read_packet(Duration::from_secs(1)).unwrap();
+        assert_eq!(out, data);
     }
 
     #[test]

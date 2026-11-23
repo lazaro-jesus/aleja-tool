@@ -762,6 +762,69 @@ impl GuiApp {
                     .show(ui, |ui| {
                         ui.heading("ALEJA Tool");
                         ui.separator();
+                        // Selector de dispositivo, visible en
+                        // cualquier sección: el mismo estado que
+                        // el panel de dispositivos (app.selected).
+                        // Sin esto había que cambiar de sección
+                        // para elegir el equipo antes de usar
+                        // los demás paneles.
+                        if app.devices.is_empty() {
+                            ui.label("Dispositivo: ninguno conectado");
+                        } else {
+                            // Las filas se preparan antes, como en
+                            // show_devices: mismo formato.
+                            let rows: Vec<String> = app
+                                .devices
+                                .iter()
+                                .map(|device| {
+                                    let serial = device
+                                        .serial_number
+                                        .clone()
+                                        .map(|serial| format!(" serie={serial}"))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "{:04x}:{:04x}  {}  {}{}",
+                                        device.vendor_id,
+                                        device.product_id,
+                                        device.mode.label(),
+                                        device.display_name(),
+                                        serial
+                                    )
+                                })
+                                .collect();
+                            let selected_text = match app.selected.and_then(|index| rows.get(index))
+                            {
+                                Some(row) => row.clone(),
+                                None => "Elegir dispositivo…".to_string(),
+                            };
+                            egui::ComboBox::from_id_salt("device_selector")
+                                .selected_text(selected_text)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(&mut app.selected, None, "Ninguno")
+                                        .changed()
+                                    {
+                                        // Quitar la selección es explícito:
+                                        // olvidar la memoria para que el
+                                        // próximo refresco no la resucite.
+                                        app.selection_memory.forget();
+                                    }
+                                    for (index, row) in rows.iter().enumerate() {
+                                        if ui
+                                            .selectable_value(&mut app.selected, Some(index), row)
+                                            .changed()
+                                        {
+                                            // El clic es la selección explícita:
+                                            // se recuerda para sobrevivir al
+                                            // hueco del reinicio a Download.
+                                            if let Some(device) = app.devices.get(index) {
+                                                app.selection_memory.remember(device.identity());
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                        ui.separator();
                         for section in Section::ALL {
                             let index = section.index();
                             // Cuerpo sin sangría extra: los

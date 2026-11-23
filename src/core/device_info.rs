@@ -1291,6 +1291,19 @@ fn is_valid_imei(value: &str) -> bool {
     (value.len() == 15 || value.len() == 16) && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Última línea con contenido de una respuesta AT, sin el eco
+/// del comando: es lo que dice el módem (p. ej. "+CME ERROR:
+/// 614") y es lo que cabe en un aviso de una línea. None si la
+/// respuesta solo trae el eco o está vacía.
+fn last_reply_line(reply: &str, command: &str) -> Option<String> {
+    reply
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case(command))
+        .last()
+        .map(str::to_string)
+}
+
 /// Manda un comando AT de información: el valor si el módem
 /// contestó bien, None con aviso si el comando falló o no trajo
 /// valor.
@@ -1308,12 +1321,15 @@ fn at_query(
                     // pasa con AT+CGSN en algunos módems Samsung.
                     warnings.push(format!("{command} failed: no reply from modem"));
                 } else if result.status == AtStatus::Indeterminate {
+                    let detail = last_reply_line(&result.reply, command)
+                        .unwrap_or_else(|| result.reply.trim().to_string());
                     warnings.push(format!(
-                        "{command} response was not confirmed: {}",
-                        result.reply.trim()
+                        "{command} response was not confirmed: {detail}"
                     ));
                 } else {
-                    warnings.push(format!("{command} failed: {}", result.reply.trim()));
+                    let detail = last_reply_line(&result.reply, command)
+                        .unwrap_or_else(|| result.reply.trim().to_string());
+                    warnings.push(format!("{command} failed: {detail}"));
                 }
                 return None;
             }
@@ -1390,6 +1406,15 @@ fn parse_sysscope(value: &str) -> Option<String> {
     } else {
         Some(status.to_string())
     }
+}
+
+/// True si el extra ya trae "software version" (AT+SWVER) con
+/// el mismo valor: el VER de DEVCONINFO no añade nada y no se
+/// repite la línea en el informe.
+fn has_same_software_version(extra: &[(String, String)], value: &str) -> bool {
+    extra
+        .iter()
+        .any(|(key, existing)| key == "software version" && existing == value)
 }
 
 /// Campos de `+DEVCONINFO: MN(...);BASE(...);VER(...);...`:
@@ -1473,6 +1498,8 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
                         info.imei = Some(field)
                     }
                     "model" | "serial" | "imei" => {}
+                    "software versions"
+                        if has_same_software_version(&info.extra, &field) => {}
                     _ => info.extra.push((label.to_string(), field)),
                 }
             }
@@ -2063,6 +2090,30 @@ mod tests {
         );
         assert_eq!(parse_devconinfo("SM-A505G"), Vec::new());
         assert_eq!(parse_devconinfo(""), Vec::new());
+    }
+
+    #[test]
+    fn last_reply_line_keeps_only_the_modem_error() {
+        // La respuesta real de AT+CGMI en un SM-A125U1: eco,
+        // líneas vacías y el error del módem.
+        assert_eq!(
+            last_reply_line("AT+CGMI\r\n\r\n+CME ERROR: 614\r\n", "AT+CGMI").as_deref(),
+            Some("+CME ERROR: 614")
+        );
+        assert_eq!(
+            last_reply_line("AT+CGMI\r\nOK\r\n", "AT+CGMI").as_deref(),
+            Some("OK")
+        );
+        assert_eq!(last_reply_line("AT+CGMI\r\n", "AT+CGMI"), None);
+        assert_eq!(last_reply_line("", "AT+CGMI"), None);
+    }
+
+    #[test]
+    fn same_software_version_dedups_devconinfo_ver() {
+        let extra = vec![("software version".to_string(), "A/B/C/D".to_string())];
+        assert!(has_same_software_version(&extra, "A/B/C/D"));
+        assert!(!has_same_software_version(&extra, "A/B/C/E"));
+        assert!(!has_same_software_version(&[], "A/B/C/D"));
     }
 
     #[test]

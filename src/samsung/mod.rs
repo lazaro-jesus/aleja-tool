@@ -35,7 +35,7 @@ pub use self::disable_updates::{
 };
 pub use self::firmware_tar::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    FirmwareSlot, PlannedEntry,
+    FirmwareSlot, FlashSelection, PlannedEntry,
 };
 pub use self::frp::frp14::{
     probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AdbReport,

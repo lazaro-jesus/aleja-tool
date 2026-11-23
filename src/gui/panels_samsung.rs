@@ -20,7 +20,7 @@ use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::mtk::da::partition_names::is_critical_partition_name;
 use crate::samsung::{
     disable_system_updates, flash_firmware_slots, inspect_firmware_file, map_plan_to_pit,
-    resolve_mapping_pit, restore_system_updates, FirmwareSlot, PlannedEntry,
+    resolve_mapping_pit, restore_system_updates, FirmwareSlot, FlashSelection, PlannedEntry,
     is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry, MTP_PARENT_ROOT,
     ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
@@ -108,6 +108,10 @@ pub struct SamsungState {
     /// cubre la repartición con el .pit que traiga el CSC y la
     /// imagen USERDATA del firmware. Por defecto apagada.
     pub tar_erase_userdata: bool,
+    /// Particiones desmarcadas por el usuario en la ventana de
+    /// confirmación del flasheo (checkboxes): no se flashean.
+    /// Se vacía al construir cada petición nueva.
+    pub tar_deselected: FlashSelection,
 }
 
 /// Una petición de flasheo Odin ya validada en el hilo de UI.
@@ -136,6 +140,9 @@ pub struct TarFlashRequest {
     /// incluyen la repartición con el .pit y la imagen userdata;
     /// apagada (por defecto), ambas se omiten del plan.
     pub erase: bool,
+    /// Particiones desmarcadas por el usuario (checkboxes de la
+    /// ventana de confirmación): no se flashean. Vacía = todo.
+    pub selection: FlashSelection,
 }
 
 /// Manda una línea al log (por el canal del job). Si el receptor
@@ -1081,7 +1088,11 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             slots,
             plan,
             erase: app.samsung_state.tar_erase_userdata,
+            // Plan nuevo = selección nueva: las desmarcadas de
+            // una petición anterior no se arrastran.
+            selection: FlashSelection::default(),
         };
+        app.samsung_state.tar_deselected = FlashSelection::default();
         if app.dry_run {
             // En dry-run no se escribe nada: no hace falta
             // confirmar, se lanza directo.
@@ -1107,7 +1118,7 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !app.samsung_state.confirm_tar_flash {
         return;
     }
-    let Some(request) = app.samsung_state.tar_pending.clone() else {
+    let Some(mut request) = app.samsung_state.tar_pending.clone() else {
         app.samsung_state.confirm_tar_flash = false;
         return;
     };
@@ -1139,6 +1150,10 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     "NO"
                 }
             ));
+            ui.label("Particiones a flashear (desmarca las que no quieras):");
+            if ui.button("Marcar todo").clicked() {
+                app.samsung_state.tar_deselected = FlashSelection::default();
+            }
             for (slot, file, entries) in &request.plan {
                 ui.label(format!("[{}] {}", slot.label(), file));
                 for entry in entries {
@@ -1163,14 +1178,70 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                             entry.entry_name
                         ));
                     } else {
-                        ui.label(format!(
+                        // Checkbox por partición: todo marcado por
+                        // defecto. El .pit y la imagen userdata
+                        // omitida no se ofrecen (los controla la
+                        // casilla de borrado).
+                        let mut checked = app
+                            .samsung_state
+                            .tar_deselected
+                            .is_selected_named(*slot, &entry.entry_name);
+                        let label = format!(
                             "    {} -> {} ({} bytes{})",
                             entry.entry_name,
                             entry.partition_base,
                             entry.size_bytes,
                             if entry.compressed { ", lz4" } else { "" },
-                        ));
+                        );
+                        if ui.checkbox(&mut checked, label).changed() {
+                            if checked {
+                                app.samsung_state.tar_deselected.select(*slot, &entry.entry_name);
+                            } else {
+                                app.samsung_state
+                                    .tar_deselected
+                                    .deselect(*slot, &entry.entry_name);
+                            }
+                        }
                     }
+                }
+            }
+            if !app.samsung_state.tar_deselected.is_empty() {
+                // AVB: boot y vbmeta van juntos; dejar uno viejo
+                // y el otro nuevo puede dejar el teléfono sin arrancar.
+                let deselected_avb = request.plan.iter().any(|(slot, _, entries)| {
+                    entries.iter().any(|entry| {
+                        !entry.is_pit
+                            && !(entry.is_userdata_image() && !request.erase)
+                            && !app
+                                .samsung_state
+                                .tar_deselected
+                                .is_selected_named(*slot, &entry.entry_name)
+                            && {
+                                let lower = entry.entry_name.to_lowercase();
+                                lower.contains("boot") || lower.contains("vbmeta")
+                            }
+                    })
+                });
+                if deselected_avb {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Desmarcaste boot o vbmeta: el arranque verificado (AVB) los ata; si uno queda viejo y el otro es nuevo, el teléfono puede no arrancar.",
+                    );
+                }
+                let deselected_userdata = request.plan.iter().any(|(slot, _, entries)| {
+                    entries.iter().any(|entry| {
+                        entry.is_userdata_image()
+                            && !app
+                                .samsung_state
+                                .tar_deselected
+                                .is_selected_named(*slot, &entry.entry_name)
+                    })
+                });
+                if deselected_userdata && request.erase {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "La imagen USERDATA no se flashea (desmarcada), pero el NandErase final sigue borrando todos los datos.",
+                    );
                 }
             }
             ui.label("Entries without a PIT match are skipped when the PIT is read.");
@@ -1205,6 +1276,9 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.samsung_state.confirm_tar_flash = false;
     }
     if confirmed {
+        // La selección de checkboxes se aplica al lanzar: la
+        // petición se construyó antes de abrir la ventana.
+        request.selection = app.samsung_state.tar_deselected.clone();
         // El equipo puede haber cambiado mientras la ventana
         // estaba abierta: se vuelve a resolver la selección.
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
@@ -1297,7 +1371,7 @@ fn odin_flash_firmware_tar_job(
         ),
     );
     for (slot, file, plan) in &request.plan {
-        let mapped = map_plan_to_pit(&mapping.pit, plan, request.erase);
+        let mapped = map_plan_to_pit(&mapping.pit, plan, request.erase, &request.selection);
         total_mapped += mapped.partitions.len();
         send_line(tx, &format!("  [{}] {}:", slot.label(), file));
         if let Some(pit_entry) = &mapped.pit {
@@ -1383,6 +1457,7 @@ fn odin_flash_firmware_tar_job(
         &mapping,
         &slots,
         request.erase,
+        &request.selection,
         &mut |line: &str| send_line(tx, line),
     );
     send_block(tx, &report.display());

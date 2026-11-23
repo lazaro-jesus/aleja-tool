@@ -58,7 +58,7 @@ use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    FirmwareSlot, PlannedEntry, is_userdata_partition, parse_partition_selection,
+    FirmwareSlot, FlashSelection, PlannedEntry, is_userdata_partition, parse_partition_selection,
     zeroable_partitions, MtpSession, OdinSession, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     MTP_PARENT_ROOT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
@@ -989,8 +989,10 @@ fn odin_flash_firmware(dry_run: bool) {
         }
     };
     // 4. Plan completo por archivo (mapeo definitivo al PIT).
-    let mut any_userdata = false;
     let mut total_mapped = 0usize;
+    // Entradas que se pueden flashear, en orden de muestra:
+    // (slot, nombre de entrada, es imagen userdata).
+    let mut flashable: Vec<(FirmwareSlot, String, bool)> = Vec::new();
     clog!(
         "  Borrar datos: {}",
         if erase {
@@ -1000,7 +1002,7 @@ fn odin_flash_firmware(dry_run: bool) {
         }
     );
     for (slot, file, plan) in &plans {
-        let mapped = map_plan_to_pit(&mapping.pit, plan, erase);
+        let mapped = map_plan_to_pit(&mapping.pit, plan, erase, &FlashSelection::default());
         total_mapped += mapped.partitions.len();
         clog!("  [{}] {}:", slot.label(), file);
         if let Some(pit_entry) = &mapped.pit {
@@ -1010,9 +1012,11 @@ fn odin_flash_firmware(dry_run: bool) {
             );
         }
         for entry in &mapped.partitions {
-            if is_userdata_partition(&entry.pit_entry) {
-                any_userdata = true;
-            }
+            flashable.push((
+                *slot,
+                entry.planned.entry_name.clone(),
+                entry.planned.is_userdata_image(),
+            ));
             clog!(
                 "    {} -> {} ({} bytes{})",
                 entry.planned.entry_name,
@@ -1039,6 +1043,68 @@ fn odin_flash_firmware(dry_run: bool) {
         let _ = session.end_session();
         return;
     }
+    // 4b. Selección por partición: la lista numerada son las
+    // entradas que se van a flashear; el usuario quita las que
+    // no quiera por número (vacío = flashear todo). El .pit no
+    // se ofrece: lo controla la casilla de borrado.
+    let mut selection = FlashSelection::default();
+    if !flashable.is_empty() {
+        clog!("  Particiones a flashear (número para quitar):");
+        for (index, (slot, name, _)) in flashable.iter().enumerate() {
+            clog!("    {}. [{}] {}", index + 1, slot.label(), name);
+        }
+        let answer = ask(
+            "¿Quitar alguna partición del flasheo? (números separados por comas, o vacío para flashear todo): ",
+        );
+        for token in answer.split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            match token.parse::<usize>() {
+                Ok(number) if number >= 1 && number <= flashable.len() => {
+                    let (slot, name, _) = &flashable[number - 1];
+                    selection.deselect(*slot, name);
+                }
+                _ => clog!("  Se ignora: {token:?} (no es un número de la lista)."),
+            }
+        }
+        if !selection.is_empty() {
+            clog!("  No se flashea (desmarcado):");
+            for (slot, name, _) in &flashable {
+                if !selection.is_selected_named(*slot, name) {
+                    clog!("    [{}] {}", slot.label(), name);
+                }
+            }
+            // AVB: boot y vbmeta van juntos; dejar uno viejo y
+            // el otro nuevo puede dejar el teléfono sin arrancar.
+            let deselected_avb = flashable.iter().any(|(slot, name, _)| {
+                !selection.is_selected_named(*slot, name)
+                    && {
+                        let lower = name.to_lowercase();
+                        lower.contains("boot") || lower.contains("vbmeta")
+                    }
+            });
+            if deselected_avb {
+                clog!("  ATENCIÓN: desmarcaste boot o vbmeta: el arranque verificado (AVB) los ata; si uno queda viejo y el otro es nuevo, el teléfono puede no arrancar.");
+            }
+            let deselected_userdata = flashable
+                .iter()
+                .any(|(slot, name, is_ud)| *is_ud && !selection.is_selected_named(*slot, name));
+            if deselected_userdata && erase {
+                clog!("  ATENCIÓN: la imagen USERDATA no se flashea (desmarcada), pero el NandErase final sigue borrando todos los datos.");
+            }
+            if selection.deselected_count() == flashable.len() && !has_pit && !erase {
+                clog!("Nada que flashear: todas las particiones están desmarcadas.");
+                let _ = session.end_session();
+                return;
+            }
+        }
+    }
+    // El aviso de USERDATA solo vale si su imagen se flashea.
+    let any_userdata = flashable
+        .iter()
+        .any(|(slot, name, is_ud)| *is_ud && selection.is_selected_named(*slot, name));
     // 5. Avisos honestos y UNA sola confirmación para todo.
     clog!("  Los md5 de los .tar.md5 NO se verifican (solo se quita el trailer): verificarlos demora como en Odin 3.");
     clog!("  ATENCIÓN: en Odin no hay backup del contenido original (no hay comando de lectura verificado); solo se respaldó el PIT.");
@@ -1071,6 +1137,7 @@ fn odin_flash_firmware(dry_run: bool) {
         &mapping,
         &slots,
         erase,
+        &selection,
         &mut |line: &str| clog!("{line}"),
     );
     clog!("{}", report.display());

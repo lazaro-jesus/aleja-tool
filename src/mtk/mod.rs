@@ -286,7 +286,7 @@ impl TargetConfig {
             format!(", {}", extra.join(", "))
         };
         format!(
-            "target config 0x{:08x} (secure boot: {}, SLA: {}, DAA: {}{})",
+            "0x{:08x} (secure boot: {}, SLA: {}, DAA: {}{})",
             self.raw, self.secure_boot, self.sla, self.daa, extra
         )
     }
@@ -331,7 +331,7 @@ impl ChipInfo {
             .unwrap_or_default();
         let config = self
             .target_config
-            .map(|c| format!(", {}", c.display()))
+            .map(|c| format!(", target config {}", c.display()))
             .unwrap_or_default();
         let brom = self
             .brom_version

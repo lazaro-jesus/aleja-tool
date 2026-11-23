@@ -2573,7 +2573,7 @@ mod tests {
             "display:\n{shown}"
         );
         assert!(
-            shown.contains("target config 0x000000e5"),
+            shown.contains("target config: 0x000000e5"),
             "display:\n{shown}"
         );
         assert!(

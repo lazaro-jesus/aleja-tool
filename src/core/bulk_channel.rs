@@ -71,6 +71,19 @@ pub enum ChannelError {
     Cancelled,
 }
 
+/// Convierte un error de serialport en ChannelError. Una sola
+/// copia para los tres transportes serie que la usan
+/// (samsung/transport.rs, samsung/frp/mod.rs, mtk/brom_serial.rs).
+pub(crate) fn serial_err(error: serialport::Error) -> ChannelError {
+    ChannelError::Usb(error.to_string())
+}
+
+/// Convierte un error de E/S (lectura/escritura del puerto) en
+/// ChannelError. Misma copia única que serial_err.
+pub(crate) fn io_err(error: std::io::Error) -> ChannelError {
+    ChannelError::Usb(error.to_string())
+}
+
 impl ChannelError {
     /// True si el error es un timeout: en transfer_blocking, un timeout
     /// se devuelve como TransferError::Cancelled.

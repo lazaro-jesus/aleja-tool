@@ -87,7 +87,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use crate::core::bulk_channel::{ChannelError, DEFAULT_TIMEOUT};
+use crate::core::bulk_channel::{io_err, serial_err, ChannelError, DEFAULT_TIMEOUT};
 use crate::core::usb_monitor::{is_phone_serial_port, DeviceMode};
 
 use super::{
@@ -125,17 +125,6 @@ pub const SERIAL_WRITE_CHUNK: usize = 512;
 /// trozos; a 115200 un trozo de 512 bytes ya tarda ~44 ms en
 /// salir, así que el coste es pequeño.
 pub const SERIAL_WRITE_SETTLE_DELAY: Duration = Duration::from_millis(5);
-
-/// Convierte un error de serialport en ChannelError.
-fn serial_err(error: serialport::Error) -> ChannelError {
-    ChannelError::Usb(error.to_string())
-}
-
-/// Convierte un error de E/S (lectura/escritura del puerto) en
-/// ChannelError.
-fn io_err(error: std::io::Error) -> ChannelError {
-    ChannelError::Usb(error.to_string())
-}
 
 /// Un puerto serie candidato a puerto BROM/Preloader de MediaTek.
 #[derive(Debug, Clone)]

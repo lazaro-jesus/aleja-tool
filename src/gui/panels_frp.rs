@@ -60,7 +60,8 @@ use crate::samsung::frp::{
     AtStatus, EnableAdbReport, FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
 };
 
-use super::panels_adb::open_adb_shell_for;
+use super::panels_adb::{open_adb_shell_for, send_block, send_line};
+use super::panels_devices::{selected_device, show_output};
 use crate::gui::app::{GuiApp, JobOutput};
 
 /// Estado propio de los paneles FRP. Vive en GuiApp::frp_state.
@@ -177,27 +178,6 @@ fn reset_frp_at(app: &mut GuiApp) {
     app.frp_state.at_waiting_for_adb = false;
 }
 
-/// Manda una línea al log (por el canal del job). Si el receptor
-/// ya no está, se ignora: el job sigue su curso.
-fn send_line(tx: &Sender<String>, line: &str) {
-    let _ = tx.send(line.to_string());
-}
-
-/// Manda un bloque de texto línea a línea, para que cada línea
-/// sea una entrada propia del log.
-fn send_block(tx: &Sender<String>, block: &str) {
-    for line in block.lines() {
-        send_line(tx, line);
-    }
-}
-
-/// El equipo seleccionado en la lista de la app, si hay alguno.
-fn selected_device(app: &GuiApp) -> Option<UsbDevice> {
-    app.selected
-        .and_then(|index| app.devices.get(index))
-        .cloned()
-}
-
 /// El equipo seleccionado, exigiendo que esté en modo ADB.
 /// Devuelve un mensaje de error legible si no lo está.
 fn selected_adb_device(app: &GuiApp) -> Result<UsbDevice, String> {
@@ -212,33 +192,6 @@ fn selected_adb_device(app: &GuiApp) -> Result<UsbDevice, String> {
         ));
     }
     Ok(device)
-}
-
-/// Muestra la salida propia del último job de este panel, en
-/// un área de solo lectura con scroll. Vacía: aún no se ha
-/// corrido nada (o el trabajo está en curso, si `running`).
-fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
-    ui.separator();
-    ui.label("Output:");
-    if output.is_empty() {
-        if running {
-            ui.label("Running...");
-        } else {
-            ui.label("Nothing run yet.");
-        }
-        return;
-    }
-    let text = output.join("\n");
-    egui::ScrollArea::vertical()
-        .max_height(220.0)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut text.clone())
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(10)
-                    .interactive(false),
-            );
-        });
 }
 
 /// FRP Samsung por AT, en UN SOLO flujo (sin fases): el

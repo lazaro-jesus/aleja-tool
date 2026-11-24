@@ -31,8 +31,9 @@ use crate::mtk::da::{
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
-    parse_u64, selected_device_in_modes, selected_device_line, show_output,
+    selected_device_in_modes, selected_device_line, show_output,
 };
+use crate::core::parse::parse_u64;
 use super::panels_mtk::{
     resolve_mtk_brom_session, run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest, MtkState,
     SeccfgBackupRecord, SeccfgCurrentInfo,

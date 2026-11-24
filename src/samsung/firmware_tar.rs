@@ -74,6 +74,7 @@ use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
 
+use crate::mtk::da::partition_names::is_userdata_name;
 use crate::samsung::odin::{
     is_userdata_partition, lz4_frame_content_size, parse_pit, OdinSession, PitData, PitEntry,
 };
@@ -371,10 +372,12 @@ pub struct PlannedEntry {
 }
 
 impl PlannedEntry {
-    /// True si es la imagen userdata (por nombre base): con el
-    /// borrado desactivado se omite del plan.
+    /// True si es la imagen userdata (por nombre base, sin
+    /// distinguir mayúsculas/minúsculas e incluida la grafía
+    /// PMT "USRDATA"): con el borrado desactivado se omite
+    /// del plan.
     pub fn is_userdata_image(&self) -> bool {
-        self.partition_base == "userdata"
+        is_userdata_name(&self.partition_base)
     }
 }
 
@@ -2097,6 +2100,30 @@ mod tests {
         assert_eq!(mapped.partitions.len(), 2);
         assert_eq!(mapped.partitions[0].pit_name, "userdata");
         assert!(mapped.skipped.is_empty());
+    }
+
+    #[test]
+    fn is_userdata_image_matches_usrdata_alias() {
+        // La grafía PMT "USRDATA" también es userdata: el
+        // partition_base llega en minúsculas ("usrdata").
+        assert!(planned(
+            "USRDATA.img.lz4",
+            "usrdata",
+            300,
+            true,
+            false,
+            FirmwareSlot::Userdata
+        )
+        .is_userdata_image());
+        assert!(!planned(
+            "boot.img.lz4",
+            "boot",
+            100,
+            true,
+            false,
+            FirmwareSlot::Ap
+        )
+        .is_userdata_image());
     }
 
     #[test]

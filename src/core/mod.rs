@@ -14,6 +14,7 @@ pub mod device_info;
 pub mod dry_run;
 pub mod file_log;
 pub mod gpt;
+pub mod parse;
 pub mod pmt;
 pub mod port_wait;
 pub mod tested_devices;

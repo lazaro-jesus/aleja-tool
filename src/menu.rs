@@ -30,6 +30,7 @@ use crate::core::device_info::{
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
 use crate::core::gpt::{parse_gpt, resolve_partition, GptTable};
+use crate::core::parse::parse_u32;
 use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
@@ -1642,16 +1643,6 @@ fn spd_partitions() {
     }
 }
 
-/// Parsea un u32 en hexadecimal (0x...) o decimal.
-fn parse_u32(text: &str) -> Option<u32> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
-    } else {
-        text.parse::<u32>().ok()
-    }
-}
-
 /// 12. Spreadtrum: borra una zona de flash por dirección y
 /// tamaño. Pide confirmación; con dry-run solo valida y anota
 /// el plan. No borra por nombre. Nunca borres el bootloader
@@ -2533,13 +2524,6 @@ fn mtk_partition_manager(dry_run: bool) {
     }
 }
 
-/// True si el nombre es la partición de datos de usuario en
-/// cualquiera de sus ortografías: "userdata" (GPT) o
-/// "USRDATA" (PMT de MTK, abreviatura sin la 'e').
-fn console_is_userdata(name: &str) -> bool {
-    is_userdata_name(name)
-}
-
 /// Copia de seguridad de una partición antes de borrarla
 /// (fase 1 del borrado en dos fases). Devuelve Ok(Some(resumen))
 /// si se guardó copia, Ok(None) si no tocaba copia (userdata
@@ -2680,7 +2664,7 @@ fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
         return;
     }
     clog!("Particiones a borrar (en orden): {}.", to_erase.join(", "));
-    let has_userdata = to_erase.iter().any(|name| console_is_userdata(name));
+    let has_userdata = to_erase.iter().any(|name| is_userdata_name(name));
     if has_userdata {
         clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");
     } else {
@@ -2801,7 +2785,7 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
             return;
         }
     }
-    if console_is_userdata(name) {
+    if is_userdata_name(name) {
         clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes.");
     } else {
         clog!("ATENCIÓN: esto borra la partición {name} del equipo. No hay vuelta atrás.");
@@ -2811,7 +2795,7 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
         let _ = chain.session.finish();
         return;
     }
-    let sparse_userdata = if console_is_userdata(name) {
+    let sparse_userdata = if is_userdata_name(name) {
         crate::ask_yes_no("¿Hacer backup sparse de userdata antes de borrar? (opcional: solo se guardan los bloques con datos)")
     } else {
         false

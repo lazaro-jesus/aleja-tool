@@ -34,8 +34,9 @@ use crate::spreadtrum::{SpdSession, SpdStage};
 
 use super::panels_adb::send_line;
 use super::panels_devices::{
-    parse_u32, selected_device_in_mode, selected_device_line, show_output,
+    selected_device_in_mode, selected_device_line, show_output,
 };
+use crate::core::parse::parse_u32;
 
 /// Lectura máxima de flash en un solo job (read_flash lee en
 /// trozos de 1 KiB y el resultado entero queda en RAM).

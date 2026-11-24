@@ -26,7 +26,7 @@ use nusb::DeviceInfo;
 use crate::core::bulk_channel::{find_first_device_info, ChannelError};
 use crate::core::dry_run::DryRun;
 use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
-use crate::mtk::da::partition_names::is_critical_partition_name;
+use crate::mtk::da::partition_names::{is_critical_partition_name, is_userdata_name};
 
 use super::transport::{
     find_unique_samsung_serial_port, BulkTransport, OdinTransport, SerialTransport, TransportKind,
@@ -228,9 +228,11 @@ impl PitData {
 }
 
 /// True si la entrada es la partición userdata (por nombre,
-/// sin distinguir mayúsculas: el PIT la trae en minúsculas).
+/// sin distinguir mayúsculas/minúsculas e incluida la grafía
+/// PMT "USRDATA": el PIT la trae en minúsculas, pero la tabla
+/// PMT usa el alias).
 pub fn is_userdata_partition(entry: &PitEntry) -> bool {
-    entry.name.eq_ignore_ascii_case("userdata")
+    is_userdata_name(&entry.name)
 }
 
 /// Particiones del PIT que se pueden seleccionar en el panel
@@ -1554,7 +1556,7 @@ impl OdinSession {
     /// intento DVIF (best-effort), handshake ODIN/LOKE, 0x64/0x00,
     /// pausa de 3 s y 0x64/0x05 si el protocolo es >= 2. Idéntico
     /// en los dos transportes.
-    fn begin_with_transport(mut transport: Box<dyn OdinTransport>) -> Result<Self, ChannelError> {
+    pub(crate) fn begin_with_transport(mut transport: Box<dyn OdinTransport>) -> Result<Self, ChannelError> {
         // Antes del handshake: intento best-effort de leer la
         // información del equipo por DVIF (ver probe_download_info).
         // Si el teléfono no contesta o contesta otra cosa, se
@@ -4337,6 +4339,39 @@ mod tests {
         assert!(zeroable.iter().all(|e| e.name != "userdata"));
         assert!(zeroable.iter().any(|e| e.name == "frp"));
         assert!(zeroable.iter().any(|e| e.name == "cache"));
+    }
+
+    #[test]
+    fn is_userdata_partition_matches_usrdata_alias() {
+        let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        let userdata = parsed.find_entry("userdata").unwrap();
+        assert!(is_userdata_partition(userdata));
+        let mut alias = userdata.clone();
+        alias.name = "USRDATA".to_string();
+        assert!(is_userdata_partition(&alias));
+        let mut upper = userdata.clone();
+        upper.name = "USERDATA".to_string();
+        assert!(is_userdata_partition(&upper));
+        let mut extra = userdata.clone();
+        extra.name = "USRDATA_EXTRA".to_string();
+        assert!(!is_userdata_partition(&extra));
+        let frp = parsed.find_entry("frp").unwrap();
+        assert!(!is_userdata_partition(frp));
+    }
+
+    #[test]
+    fn zeroable_partitions_excludes_usrdata_alias() {
+        let mut parsed = parse_pit(&a505g_pit_bytes()).unwrap();
+        parsed
+            .entries
+            .iter_mut()
+            .find(|e| e.name == "userdata")
+            .unwrap()
+            .name = "USRDATA".to_string();
+        let zeroable = zeroable_partitions(&parsed);
+        assert_eq!(zeroable.len(), 54);
+        assert!(zeroable.iter().all(|e| e.name != "USRDATA"));
+        assert!(zeroable.iter().any(|e| e.name == "frp"));
     }
 
     #[test]

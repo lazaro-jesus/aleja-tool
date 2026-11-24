@@ -83,7 +83,7 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use crate::adb::transport::AdbShell;
-use crate::core::bulk_channel::ChannelError;
+use crate::core::bulk_channel::{io_err, serial_err, ChannelError};
 use crate::core::device_info::{read_adb_info, DeviceInfo};
 use crate::core::usb_monitor::{is_phone_serial_port, list_devices, InterfaceSummary, UsbDevice};
 
@@ -145,17 +145,6 @@ pub const MANUAL_FRP_REBOOT_COMMAND: &str = "reboot";
 pub const MANUAL_FRP_WAIT_AFTER_COMMANDS: Duration = Duration::from_secs(5);
 /// Pausa tras abrir Ajustes, como el original (5 s).
 pub const MANUAL_FRP_WAIT_AFTER_SETTINGS: Duration = Duration::from_secs(5);
-
-/// Convierte un error de serialport en ChannelError.
-fn serial_err(error: serialport::Error) -> ChannelError {
-    ChannelError::Usb(error.to_string())
-}
-
-/// Convierte un error de E/S (lectura/escritura del puerto) en
-/// ChannelError.
-fn io_err(error: std::io::Error) -> ChannelError {
-    ChannelError::Usb(error.to_string())
-}
 
 /// Un puerto serie candidato a puerto módem Samsung.
 #[derive(Debug, Clone)]

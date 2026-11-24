@@ -34,8 +34,9 @@ use crate::qualcomm::{FirehoseConfig, FirehoseSession, SaharaMode, SaharaSession
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
-    parse_u32, selected_device_in_mode, selected_device_line, show_output,
+    selected_device_in_mode, selected_device_line, show_output,
 };
+use crate::core::parse::parse_u32;
 
 /// Estado propio de los paneles EDL. Vive en
 /// GuiApp::edl_state.

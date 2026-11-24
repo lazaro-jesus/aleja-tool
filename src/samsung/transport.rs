@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use nusb::DeviceInfo;
 
-use crate::core::bulk_channel::{BulkChannel, ChannelError};
+use crate::core::bulk_channel::{io_err, serial_err, BulkChannel, ChannelError};
 
 use super::frp::{find_samsung_ports, SerialCandidate};
 
@@ -61,17 +61,6 @@ pub(crate) const SERIAL_MAX_PACKET_SIZE: usize = 512;
 /// NO es un tope de lo que devuelve (una DVIF de 183 B llega
 /// entera). Solo alimenta el tamaño del búfer por lectura.
 pub(crate) const SERIAL_READ_PACKET_MAX: usize = 64;
-
-/// Convierte un error de serialport en ChannelError.
-fn serial_err(error: serialport::Error) -> ChannelError {
-    ChannelError::Usb(error.to_string())
-}
-
-/// Convierte un error de E/S (lectura/escritura del puerto) en
-/// ChannelError.
-fn io_err(error: std::io::Error) -> ChannelError {
-    ChannelError::Usb(error.to_string())
-}
 
 // =====================================================================
 // Transporte bulk local de Samsung (sobre core/bulk_channel.rs)

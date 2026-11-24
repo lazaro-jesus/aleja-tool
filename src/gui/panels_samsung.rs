@@ -31,7 +31,8 @@ use crate::samsung::{
 
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
-use super::panels_adb::open_adb_shell_for;
+use super::panels_adb::{open_adb_shell_for, send_block, send_line};
+use super::panels_devices::{selected_device, selected_device_in_mode, selected_device_line, show_output};
 
 /// Estado propio de los paneles Samsung. Vive en
 /// GuiApp::samsung_state.
@@ -268,44 +269,6 @@ pub struct TarFlashRequest {
     pub selection: FlashSelection,
 }
 
-/// Manda una línea al log (por el canal del job). Si el receptor
-/// ya no está, se ignora: el job sigue su curso.
-fn send_line(tx: &Sender<String>, line: &str) {
-    let _ = tx.send(line.to_string());
-}
-
-/// Manda un bloque de texto línea a línea, para que cada línea
-/// sea una entrada propia del log.
-fn send_block(tx: &Sender<String>, block: &str) {
-    for line in block.lines() {
-        send_line(tx, line);
-    }
-}
-
-/// El equipo seleccionado en la lista de la app, si hay alguno.
-fn selected_device(app: &GuiApp) -> Option<UsbDevice> {
-    app.selected
-        .and_then(|index| app.devices.get(index))
-        .cloned()
-}
-
-/// El equipo seleccionado, exigiendo que esté en el modo dado.
-/// Devuelve un mensaje de error legible si no lo está.
-fn selected_device_in_mode(app: &GuiApp, mode: DeviceMode) -> Result<UsbDevice, String> {
-    let Some(device) = selected_device(app) else {
-        return Err("No device selected: pick one in the device list first.".to_string());
-    };
-    if device.mode != mode {
-        return Err(format!(
-            "Selected device is in mode {} ({}), expected {}.",
-            device.mode.label(),
-            device.display(),
-            mode.label()
-        ));
-    }
-    Ok(device)
-}
-
 /// El equipo seleccionado, exigiendo que exponga MTP: o su modo
 /// es Mtp, o su resumen trae una interfaz de clase 0x06. Un
 /// Samsung compuesto AT+MTP+ADB ya no se clasifica Mtp
@@ -325,42 +288,6 @@ fn selected_device_with_mtp(app: &GuiApp) -> Result<UsbDevice, String> {
         ));
     }
     Ok(device)
-}
-
-/// Una línea con el equipo seleccionado (o su ausencia), para la
-/// cabecera de cada panel.
-fn selected_device_line(app: &GuiApp) -> String {
-    match selected_device(app) {
-        Some(device) => format!("Device: {}", device.display()),
-        None => "Device: none selected.".to_string(),
-    }
-}
-
-/// Muestra la salida propia del último job de este panel, en
-/// un área de solo lectura con scroll. Vacía: aún no se ha
-/// corrido nada (o el trabajo está en curso, si `running`).
-fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
-    ui.separator();
-    ui.label("Output:");
-    if output.is_empty() {
-        if running {
-            ui.label("Running...");
-        } else {
-            ui.label("Nothing run yet.");
-        }
-        return;
-    }
-    let text = output.join("\n");
-    egui::ScrollArea::vertical()
-        .max_height(220.0)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut text.clone())
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(10)
-                    .interactive(false),
-            );
-        });
 }
 
 /// MTP: lista la raíz del dispositivo seleccionado (storages +

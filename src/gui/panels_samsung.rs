@@ -1667,23 +1667,11 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     "OFF — the md5 of .tar.md5 files is not verified"
                 }
             ));
-            // Sin lista de particiones (2026-11-23, a petición
-            // de Lachi): la lista completa con checkboxes ya
-            // está en el panel, bajo cada selector, y aquí solo
-            // estorbaba. Solo los ficheros por slot.
-            ui.label("Archivos a flashear (las particiones se eligen en el panel, bajo cada selector):");
-            for (slot, file, entries) in &request.plan {
-                let name = std::path::Path::new(file)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| file.clone());
-                ui.label(format!(
-                    "[{}] {} ({} entradas en el fichero)",
-                    slot.label(),
-                    name,
-                    entries.len()
-                ));
-            }
+            // Sin lista de particiones ni de ficheros (2026-11-23,
+            // a petición de Lachi): las particiones ya se eligen
+            // en el panel, bajo cada selector, y los ficheros se
+            // ven ahí mismo; aquí solo estorbaban. Quedan solo
+            // las opciones y los avisos.
             if !app.samsung_state.tar_deselected.is_empty() {
                 // AVB: boot y vbmeta van juntos; dejar uno viejo
                 // y el otro nuevo puede dejar el teléfono sin arrancar.

@@ -228,13 +228,9 @@ impl Panel {
 /// ninguna línea real del equipo.
 pub const JOB_DONE: &str = "\0DONE";
 
-/// Máximo de líneas del registro: al superarlo se descartan
-/// las más antiguas para que el log no crezca sin límite.
-const MAX_LOG_LINES: usize = 5000;
-
 /// Máximo de líneas de la salida propia de un panel: al
 /// superarlo se descartan las más antiguas de ESE panel, sin
-/// tocar la salida de los demás ni el registro global.
+/// tocar la salida de los demás.
 const MAX_PANEL_OUTPUT_LINES: usize = 2000;
 
 /// Destino de la salida del trabajo en curso: el panel que lo
@@ -328,9 +324,6 @@ fn validate_port_selection(
 
 /// Estado de la aplicación GUI.
 pub struct GuiApp {
-    /// Registro visible en la parte inferior (también lo
-    /// alimenta cada trabajo con sus líneas).
-    pub log: Vec<String>,
     /// Con dry-run, las operaciones de escritura validan y
     /// anotan el plan sin escribir en el equipo.
     pub dry_run: bool,
@@ -402,7 +395,6 @@ impl GuiApp {
     pub fn new() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
-            log: Vec::new(),
             dry_run: false,
             busy: None,
             panel: Panel::default(),
@@ -552,10 +544,11 @@ impl GuiApp {
         }
     }
 
-    /// Añade una línea al registro y, si hay un trabajo en
-    /// curso, a la salida propia de su panel. Las líneas del
-    /// trabajo FRP por AT se registran además como centinelas
-    /// de fase al llegar, antes de cualquier truncado.
+    /// Añade una línea al archivo de registro de la sesión
+    /// y, si hay un trabajo en curso, a la salida propia de
+    /// su panel. Las líneas del trabajo FRP por AT se
+    /// registran además como centinelas de fase al llegar,
+    /// antes de cualquier truncado.
     fn log_job_line(&mut self, line: String) {
         let target = self.job_output;
         self.log_line(line.clone());
@@ -590,21 +583,16 @@ impl GuiApp {
         }
     }
 
-    /// Añade una línea al registro (descarta las más antiguas
-    /// al pasar de MAX_LOG_LINES). Es el embudo único de todo
-    /// lo que llega al panel Registro — líneas de trabajos
-    /// (vía log_job_line) y mensajes directos de los paneles
-    /// (app.log_line) — así que aquí mismo se escribe también
-    /// al archivo de registro de la sesión (file_log): el
-    /// archivo recibe exactamente las mismas líneas que la
-    /// pantalla, una sola vez cada una.
+    /// Escribe una línea al archivo de registro de la sesión
+    /// (file_log). Es el embudo único de todo lo que se
+    /// registra — líneas de trabajos (vía log_job_line) y
+    /// mensajes directos de los paneles (app.log_line) — así
+    /// que el archivo recibe cada línea una sola vez. El
+    /// panel Registro inferior ya no existe (quitado
+    /// 2026-11-23: el registro vive en los archivos de log);
+    /// cada panel muestra su propia salida.
     pub fn log_line(&mut self, line: String) {
         crate::core::file_log::write_global_line(&line);
-        self.log.push(line);
-        if self.log.len() > MAX_LOG_LINES {
-            let excess = self.log.len() - MAX_LOG_LINES;
-            self.log.drain(..excess);
-        }
     }
 
     /// ¿Hay un trabajo en curso?
@@ -883,35 +871,6 @@ impl GuiApp {
             });
     }
 
-    /// Registro inferior desplazable, con Limpiar y Copiar.
-    fn show_log_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("log_panel")
-            .resizable(true)
-            .default_size(180.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Registro");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Copiar").clicked() {
-                            let text = self.log.join("\n");
-                            ui.ctx().copy_text(text);
-                        }
-                        if ui.button("Limpiar").clicked() {
-                            self.log.clear();
-                        }
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.monospace(line);
-                        }
-                    });
-            });
-    }
 }
 
 impl eframe::App for GuiApp {
@@ -975,7 +934,6 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show_top_bar(ui);
         self.show_side_panel(ui);
-        self.show_log_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(self.panel)

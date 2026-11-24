@@ -50,7 +50,8 @@ use core::device_info::{
     read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
     read_samsung_device_info, read_samsung_mtp_info, read_spd_info,
 };
-use core::gpt::parse_gpt;
+use core::gpt::{read_gpt_table_with_reader, GptReadEvent};
+use core::pmt::{read_pmt_table_with_reader, PmtReadEvent};
 use core::usb_monitor::{
     find_device_info, format_table, list_devices, spawn_usb_watcher, DeviceMode, UsbDevice,
     UsbEvent,
@@ -456,34 +457,31 @@ fn probe_gpt(da: &mut DaSession, flash_info: &FlashInfo) {
     let Some(total) = flash_info.total_size_bytes else {
         return;
     };
-    for sector_size in [512usize, 4096usize] {
-        let bytes_needed = 34 * sector_size;
-        if bytes_needed as u64 > total {
-            continue;
-        }
-        match da.read_flash(0, bytes_needed as u32) {
-            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
-                Ok(table) => {
-                    clog!(
-                        "    GPT ({} partitions, sector {}):",
-                        table.partitions.len(),
-                        sector_size
-                    );
-                    for partition in &table.partitions {
-                        clog!("      {}", partition.display());
-                    }
-                    return;
-                }
-                Err(error) => {
-                    clog!("    GPT parse failed (sector {sector_size}): {error}");
-                }
-            },
-            Err(error) => {
-                clog!("    GPT read failed (sector {sector_size}): {error}");
-                return;
+    let _ = read_gpt_table_with_reader(
+        total,
+        &mut |bytes_needed| da.read_flash(0, bytes_needed),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => {
+                clog!(
+                    "    GPT ({} partitions, sector {}):",
+                    partition_count,
+                    sector_size
+                );
             }
-        }
-    }
+            GptReadEvent::Partition(display) => {
+                clog!("      {display}");
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                clog!("    GPT parse failed (sector {sector_size}): {error}");
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
+                clog!("    GPT read failed (sector {sector_size}): {error}");
+            }
+        },
+    );
 }
 
 /// Lee la GPT del equipo por la DA XFlash (espejo de
@@ -498,49 +496,51 @@ fn probe_gpt_xflash(xf: &mut XFlashSession, flash_info: &FlashInfo) {
         clog!("    XFlash GPT: unknown flash kind, no user-area params");
         return;
     };
-    for sector_size in [512usize, 4096usize] {
-        let bytes_needed = 34 * sector_size;
-        if bytes_needed as u64 > total {
-            continue;
-        }
-        match xf.read_data(storage, parttype, 0, bytes_needed as u64) {
-            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
-                Ok(table) => {
-                    clog!(
-                        "    GPT ({} partitions, sector {}):",
-                        table.partitions.len(),
-                        sector_size
-                    );
-                    for partition in &table.partitions {
-                        clog!("      {}", partition.display());
-                    }
-                    return;
-                }
-                Err(error) => {
-                    clog!("    GPT parse failed (sector {sector_size}): {error}");
-                }
-            },
-            Err(error) => {
-                clog!("    GPT read failed (sector {sector_size}): {error}");
-                return;
+    let _ = read_gpt_table_with_reader(
+        total,
+        &mut |bytes_needed| xf.read_data(storage, parttype, 0, bytes_needed as u64),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => {
+                clog!(
+                    "    GPT ({} partitions, sector {}):",
+                    partition_count,
+                    sector_size
+                );
             }
-        }
-    }
+            GptReadEvent::Partition(display) => {
+                clog!("      {display}");
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                clog!("    GPT parse failed (sector {sector_size}): {error}");
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
+                clog!("    GPT read failed (sector {sector_size}): {error}");
+            }
+        },
+    );
 }
 
 /// Lee la PMT del equipo (tabla de particiones MTK, fase DA2) y
 /// la imprime. Solo tiene sentido en NAND, donde no hay GPT: en
 /// eMMC/UFS la tabla es la GPT de probe_gpt.
 fn probe_pmt(da: &mut DaSession) {
-    match da.read_pmt() {
-        Ok(table) => {
-            clog!("    PMT ({} partitions):", table.partitions.len());
-            for partition in &table.partitions {
-                clog!("      {}", partition.display());
+    let _ = read_pmt_table_with_reader(
+        || da.read_pmt(),
+        &mut |event| match event {
+            PmtReadEvent::Found { partition_count } => {
+                clog!("    PMT ({} partitions):", partition_count);
             }
-        }
-        Err(error) => clog!("    PMT read failed: {error}"),
-    }
+            PmtReadEvent::Partition(display) => {
+                clog!("      {display}");
+            }
+            PmtReadEvent::ReadFailed { error } => {
+                clog!("    PMT read failed: {error}");
+            }
+        },
+    );
 }
 
 /// Flujo DA tras el BROM: lee el fichero DA de la ruta que se le

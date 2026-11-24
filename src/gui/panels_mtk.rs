@@ -32,8 +32,8 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::device_info::read_mtk_info;
-use crate::core::gpt::{parse_gpt, GptTable};
-use crate::core::pmt::PmtTable;
+use crate::core::gpt::{read_gpt_table_with_reader, GptReadEvent, GptTable};
+use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput, Panel};
@@ -849,52 +849,50 @@ fn read_gpt_table(
     da: &mut DaSession,
     total_size_bytes: u64,
 ) -> Option<GptTable> {
-    for sector_size in [512usize, 4096usize] {
-        let bytes_needed = 34 * sector_size;
-        if bytes_needed as u64 > total_size_bytes {
-            continue;
-        }
-        match da.read_flash(0, bytes_needed as u32) {
-            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
-                Ok(table) => {
-                    send_line(
-                        tx,
-                        &format!(
-                            "GPT ({} partitions, sector {}):",
-                            table.partitions.len(),
-                            sector_size
-                        ),
-                    );
-                    for partition in &table.partitions {
-                        send_line(tx, &format!("  {}", partition.display()));
-                    }
-                    // Centinela con los nombres, para el
-                    // desplegable del panel de borrado.
-                    let names: Vec<String> = table
-                        .partitions
-                        .iter()
-                        .map(|partition| partition.name.clone())
-                        .collect();
-                    send_line(tx, &format!("MTK-GPT: {}", names.join(", ")));
-                    return Some(table);
-                }
-                Err(error) => {
-                    send_line(
-                        tx,
-                        &format!("GPT parse failed (sector {sector_size}): {error}"),
-                    );
-                }
-            },
-            Err(error) => {
+    let table = read_gpt_table_with_reader(
+        total_size_bytes,
+        &mut |bytes_needed| da.read_flash(0, bytes_needed),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => {
+                send_line(
+                    tx,
+                    &format!(
+                        "GPT ({} partitions, sector {}):",
+                        partition_count, sector_size
+                    ),
+                );
+            }
+            GptReadEvent::Partition(display) => {
+                send_line(tx, &format!("  {display}"));
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                send_line(
+                    tx,
+                    &format!("GPT parse failed (sector {sector_size}): {error}"),
+                );
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
                 send_line(
                     tx,
                     &format!("GPT read failed (sector {sector_size}): {error}"),
                 );
-                return None;
             }
-        }
+        },
+    );
+    if let Some(table) = &table {
+        // Centinela con los nombres, para el desplegable del
+        // panel de borrado.
+        let names: Vec<String> = table
+            .partitions
+            .iter()
+            .map(|partition| partition.name.clone())
+            .collect();
+        send_line(tx, &format!("MTK-GPT: {}", names.join(", ")));
     }
-    None
+    table
 }
 
 /// Lee la GPT por la DA XFlash (espejo de read_gpt_table):
@@ -911,53 +909,50 @@ fn read_gpt_table_xflash(
         send_line(tx, "XFlash GPT: unknown flash kind, no user-area params");
         return None;
     };
-    for sector_size in [512usize, 4096usize] {
-        let bytes_needed = 34 * sector_size;
-        if bytes_needed as u64 > total_size_bytes {
-            continue;
-        }
-        match xf.read_data(storage, parttype, 0, bytes_needed as u64) {
-            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
-                Ok(table) => {
-                    send_line(
-                        tx,
-                        &format!(
-                            "GPT ({} partitions, sector {}):",
-                            table.partitions.len(),
-                            sector_size
-                        ),
-                    );
-                    for partition in &table.partitions {
-                        send_line(tx, &format!("  {}", partition.display()));
-                    }
-                    // Centinela con los nombres, para el
-                    // desplegable del panel de borrado (igual
-                    // que la GPT legacy).
-                    let names: Vec<String> = table
-                        .partitions
-                        .iter()
-                        .map(|partition| partition.name.clone())
-                        .collect();
-                    send_line(tx, &format!("MTK-GPT: {}", names.join(", ")));
-                    return Some(table);
-                }
-                Err(error) => {
-                    send_line(
-                        tx,
-                        &format!("GPT parse failed (sector {sector_size}): {error}"),
-                    );
-                }
-            },
-            Err(error) => {
+    let table = read_gpt_table_with_reader(
+        total_size_bytes,
+        &mut |bytes_needed| xf.read_data(storage, parttype, 0, bytes_needed as u64),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => {
+                send_line(
+                    tx,
+                    &format!(
+                        "GPT ({} partitions, sector {}):",
+                        partition_count, sector_size
+                    ),
+                );
+            }
+            GptReadEvent::Partition(display) => {
+                send_line(tx, &format!("  {display}"));
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                send_line(
+                    tx,
+                    &format!("GPT parse failed (sector {sector_size}): {error}"),
+                );
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
                 send_line(
                     tx,
                     &format!("GPT read failed (sector {sector_size}): {error}"),
                 );
-                return None;
             }
-        }
+        },
+    );
+    if let Some(table) = &table {
+        // Centinela con los nombres, para el desplegable del
+        // panel de borrado (igual que la GPT legacy).
+        let names: Vec<String> = table
+            .partitions
+            .iter()
+            .map(|partition| partition.name.clone())
+            .collect();
+        send_line(tx, &format!("MTK-GPT: {}", names.join(", ")));
     }
-    None
+    table
 }
 
 /// Valida los ficheros de extensión (da_x.bin / da_xml.bin)
@@ -1232,28 +1227,35 @@ pub(crate) fn run_da_chain(
                         // es la que resuelve particiones por
                         // nombre.
                         if matches!(flash_info.kind, FlashKind::Nand) {
-                            match da_session.read_pmt() {
-                                Ok(table) => {
-                                    send_line(
-                                        tx,
-                                        &format!("PMT ({} partitions):", table.partitions.len()),
-                                    );
-                                    for partition in &table.partitions {
-                                        send_line(tx, &format!("  {}", partition.display()));
+                            let table = read_pmt_table_with_reader(
+                                || da_session.read_pmt(),
+                                &mut |event| match event {
+                                    PmtReadEvent::Found { partition_count } => {
+                                        send_line(
+                                            tx,
+                                            &format!("PMT ({} partitions):", partition_count),
+                                        );
                                     }
-                                    // Centinela con los nombres,
-                                    // para el desplegable del panel
-                                    // de borrado (igual que la GPT).
-                                    let names: Vec<String> = table
-                                        .partitions
-                                        .iter()
-                                        .map(|partition| partition.name.clone())
-                                        .collect();
-                                    send_line(tx, &format!("MTK-PMT: {}", names.join(", ")));
-                                    pmt = Some(table);
-                                }
-                                Err(error) => send_line(tx, &format!("PMT read failed: {error}")),
+                                    PmtReadEvent::Partition(display) => {
+                                        send_line(tx, &format!("  {display}"));
+                                    }
+                                    PmtReadEvent::ReadFailed { error } => {
+                                        send_line(tx, &format!("PMT read failed: {error}"));
+                                    }
+                                },
+                            );
+                            if let Some(table) = &table {
+                                // Centinela con los nombres,
+                                // para el desplegable del panel
+                                // de borrado (igual que la GPT).
+                                let names: Vec<String> = table
+                                    .partitions
+                                    .iter()
+                                    .map(|partition| partition.name.clone())
+                                    .collect();
+                                send_line(tx, &format!("MTK-PMT: {}", names.join(", ")));
                             }
+                            pmt = table;
                         }
                     }
                     Err(error) => {

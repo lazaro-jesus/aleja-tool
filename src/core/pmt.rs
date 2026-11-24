@@ -353,6 +353,46 @@ pub fn parse_pmt(data: &[u8]) -> Result<PmtTable, PmtError> {
     Ok(tables.swap_remove(0))
 }
 
+/// Eventos de la lectura PMT: el núcleo emite uno por
+/// partición; cada llamador les da su texto, su idioma y su
+/// sumidero (clog! o send_line). Así las 3 lecturas PMT
+/// (main, consola, GUI) comparten el núcleo sin compartir
+/// el texto.
+#[derive(Debug)]
+pub enum PmtReadEvent {
+    /// Tabla leída (nº de particiones).
+    Found { partition_count: usize },
+    /// Una partición de la tabla leída (línea display()).
+    Partition(String),
+    /// La lectura falló.
+    ReadFailed { error: super::bulk_channel::ChannelError },
+}
+
+/// Núcleo único de lectura PMT (P0-6): lee la tabla con el
+/// lector que se le pasa (DaSession::read_pmt) y emite un
+/// evento por partición. Solo tiene sentido en NAND, donde
+/// no hay GPT.
+pub fn read_pmt_table_with_reader(
+    read: impl FnOnce() -> Result<PmtTable, super::bulk_channel::ChannelError>,
+    on_event: &mut dyn FnMut(PmtReadEvent),
+) -> Option<PmtTable> {
+    match read() {
+        Ok(table) => {
+            on_event(PmtReadEvent::Found {
+                partition_count: table.partitions.len(),
+            });
+            for partition in &table.partitions {
+                on_event(PmtReadEvent::Partition(partition.display()));
+            }
+            Some(table)
+        }
+        Err(error) => {
+            on_event(PmtReadEvent::ReadFailed { error });
+            None
+        }
+    }
+}
+
 /// Parsea los datos con una variante fija, con validación
 /// estricta por entrada. Las entradas todo-cero se saltan
 /// (huecos sin uso); cualquier otra entrada inválida es error
@@ -622,5 +662,68 @@ mod tests {
             resolve_pmt_partition("system", &table),
             Err(PmtError::PartitionNotFound("system".to_string()))
         );
+    }
+
+    /// Recoge los eventos del núcleo como líneas legibles.
+    fn push_pmt_event(event: PmtReadEvent, events: &mut Vec<String>) {
+        match event {
+            PmtReadEvent::Found { partition_count } => {
+                events.push(format!("found {partition_count}"));
+            }
+            PmtReadEvent::Partition(display) => {
+                events.push(format!("partition {display}"));
+            }
+            PmtReadEvent::ReadFailed { .. } => {
+                events.push("read-failed".to_string());
+            }
+        }
+    }
+
+    fn pmt_table_with_one_partition() -> PmtTable {
+        PmtTable {
+            variant: PmtVariant::Entry60,
+            partitions: vec![PmtPartition {
+                name: "boot".to_string(),
+                offset_bytes: 0x1000,
+                size_bytes: 0x2000,
+                flags: 0,
+                extra: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn read_pmt_table_with_reader_returns_table() {
+        let fixture = pmt_table_with_one_partition();
+        let mut events = Vec::new();
+        let table = read_pmt_table_with_reader(
+            || Ok(fixture.clone()),
+            &mut |event| push_pmt_event(event, &mut events),
+        );
+        let table = table.expect("PMT");
+        assert_eq!(table.partitions.len(), 1);
+        assert_eq!(table.partitions[0].name, "boot");
+        assert_eq!(
+            events,
+            vec![
+                "found 1",
+                "partition boot (offset 0x1000, size 8192 bytes)"
+            ]
+        );
+    }
+
+    #[test]
+    fn read_pmt_table_with_reader_returns_none_on_error() {
+        let mut events = Vec::new();
+        let table = read_pmt_table_with_reader(
+            || {
+                Err(crate::core::bulk_channel::ChannelError::Protocol(
+                    "boom".to_string(),
+                ))
+            },
+            &mut |event| push_pmt_event(event, &mut events),
+        );
+        assert!(table.is_none());
+        assert_eq!(events, vec!["read-failed"]);
     }
 }

@@ -356,6 +356,72 @@ pub fn parse_gpt_lenient(data: &[u8], sector_size: usize) -> Result<GptTable, Gp
     parse_gpt_with(data, sector_size, GptParseOptions::LENIENT)
 }
 
+/// Eventos del bucle de lectura GPT: el núcleo emite uno por
+/// intento y por partición; cada llamador les da su texto, su
+/// idioma y su sumidero (clog! o send_line). Así las 6
+/// lecturas GPT (main, consola, GUI × legacy/XFlash) comparten
+/// el bucle sin compartir el texto.
+#[derive(Debug)]
+pub enum GptReadEvent {
+    /// Tabla encontrada (nº de particiones, tamaño de sector).
+    Found {
+        partition_count: usize,
+        sector_size: usize,
+    },
+    /// Una partición de la tabla encontrada (línea display()).
+    Partition(String),
+    /// parse_gpt falló con este tamaño de sector: se prueba
+    /// el siguiente.
+    ParseFailed { sector_size: usize, error: GptError },
+    /// La lectura falló con este tamaño de sector: se para.
+    ReadFailed { sector_size: usize, error: super::bulk_channel::ChannelError },
+}
+
+/// Núcleo único de lectura GPT (P0-6): prueba los tamaños de
+/// sector [512, 4096] con el lector que se le pasa (DA legacy
+/// o XFlash), parsea los primeros 34 sectores y emite un
+/// evento por intento. No cambia ni un byte leído ni el orden
+/// de intentos: un fallo de lectura para (como antes) y un
+/// fallo de parseo prueba el siguiente tamaño.
+pub fn read_gpt_table_with_reader(
+    total_size_bytes: u64,
+    read: &mut dyn FnMut(u32) -> Result<Vec<u8>, super::bulk_channel::ChannelError>,
+    on_event: &mut dyn FnMut(GptReadEvent),
+) -> Option<GptTable> {
+    for sector_size in [512usize, 4096usize] {
+        let bytes_needed = 34 * sector_size;
+        if bytes_needed as u64 > total_size_bytes {
+            continue;
+        }
+        // El lector toma u32: si algún día crece el tamaño de
+        // sector, se salta ese tamaño en vez de leer con un
+        // tamaño truncado en silencio (DeepSeek/Gemini).
+        let Ok(bytes_needed) = u32::try_from(bytes_needed) else {
+            continue;
+        };
+        match read(bytes_needed) {
+            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
+                Ok(table) => {
+                    on_event(GptReadEvent::Found {
+                        partition_count: table.partitions.len(),
+                        sector_size,
+                    });
+                    for partition in &table.partitions {
+                        on_event(GptReadEvent::Partition(partition.display()));
+                    }
+                    return Some(table);
+                }
+                Err(error) => on_event(GptReadEvent::ParseFailed { sector_size, error }),
+            },
+            Err(error) => {
+                on_event(GptReadEvent::ReadFailed { sector_size, error });
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// Opciones internas del parseo GPT. Las dos variantes públicas
 /// (parse_gpt y parse_gpt_lenient) son la misma implementación
 /// con opciones distintas; así no hay dos parseos que mantener.
@@ -673,5 +739,203 @@ mod tests {
         assert!(!is_safe_backup_name("a\0b"));
         assert!(!is_safe_backup_name("a\tb"));
         assert!(!is_safe_backup_name("a\nb"));
+    }
+
+    /// 34 sectores con una GPT estricta válida: cabecera en
+    /// LBA1, array de 128 entradas de 128 B en LBA2, una
+    /// entrada "boot" y el resto a cero (o ninguna entrada si
+    /// `with_boot` es false). Los CRC32 son los que parse_gpt
+    /// exige.
+    fn gpt_bytes_with_one_partition(sector_size: usize, with_boot: bool) -> Vec<u8> {
+        let mut data = vec![0u8; 34 * sector_size];
+        let entry_size = 128usize;
+        let num_entries = 128u32;
+        let entries_start = 2 * sector_size;
+        if with_boot {
+            let entry = &mut data[entries_start..entries_start + entry_size];
+            entry[0..16].copy_from_slice(&[1u8; 16]); // type GUID
+            entry[16..32].copy_from_slice(&[2u8; 16]); // unique GUID
+            entry[32..40].copy_from_slice(&34u64.to_le_bytes()); // first_lba
+            entry[40..48].copy_from_slice(&100u64.to_le_bytes()); // last_lba
+            for (i, unit) in "boot".encode_utf16().enumerate() {
+                entry[56 + i * 2..58 + i * 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+        let entries_crc =
+            crc32_ieee(&data[entries_start..entries_start + num_entries as usize * entry_size]);
+        let header = sector_size;
+        data[header..header + 8].copy_from_slice(GPT_SIGNATURE);
+        data[header + 8..header + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        data[header + 12..header + 16].copy_from_slice(&92u32.to_le_bytes());
+        data[header + 24..header + 32].copy_from_slice(&1u64.to_le_bytes());
+        data[header + 32..header + 40].copy_from_slice(&33u64.to_le_bytes());
+        data[header + 40..header + 48].copy_from_slice(&34u64.to_le_bytes());
+        data[header + 48..header + 56].copy_from_slice(&1000u64.to_le_bytes());
+        data[header + 72..header + 80].copy_from_slice(&2u64.to_le_bytes());
+        data[header + 80..header + 84].copy_from_slice(&num_entries.to_le_bytes());
+        data[header + 84..header + 88].copy_from_slice(&128u32.to_le_bytes());
+        data[header + 88..header + 92].copy_from_slice(&entries_crc.to_le_bytes());
+        let mut header_bytes = [0u8; GPT_HEADER_SIZE];
+        header_bytes.copy_from_slice(&data[header..header + GPT_HEADER_SIZE]);
+        let header_crc = crc32_ieee(&header_bytes);
+        data[header + 16..header + 20].copy_from_slice(&header_crc.to_le_bytes());
+        data
+    }
+
+    /// Recoge los eventos del núcleo como líneas legibles.
+    fn push_gpt_event(event: GptReadEvent, events: &mut Vec<String>) {
+        match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => events.push(format!("found {partition_count} {sector_size}")),
+            GptReadEvent::Partition(display) => events.push(format!("partition {display}")),
+            GptReadEvent::ParseFailed { sector_size, .. } => {
+                events.push(format!("parse-failed {sector_size}"));
+            }
+            GptReadEvent::ReadFailed { sector_size, .. } => {
+                events.push(format!("read-failed {sector_size}"));
+            }
+        }
+    }
+
+    #[test]
+    fn read_gpt_table_with_reader_finds_gpt_at_512() {
+        let fixture = gpt_bytes_with_one_partition(512, true);
+        let mut events = Vec::new();
+        let mut calls = Vec::new();
+        let table = read_gpt_table_with_reader(
+            30_000_000_000,
+            &mut |bytes_needed| {
+                calls.push(bytes_needed);
+                Ok(fixture.clone())
+            },
+            &mut |event| push_gpt_event(event, &mut events),
+        );
+        let table = table.expect("GPT at 512");
+        assert_eq!(table.sector_size, 512);
+        assert_eq!(table.partitions.len(), 1);
+        assert_eq!(table.partitions[0].name, "boot");
+        assert_eq!(calls, vec![34 * 512]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], "found 1 512");
+        assert!(events[1].starts_with("partition boot "));
+    }
+
+    #[test]
+    fn read_gpt_table_with_reader_falls_back_to_4096_on_parse_failure() {
+        let fixture_4096 = gpt_bytes_with_one_partition(4096, true);
+        let mut events = Vec::new();
+        let mut calls = Vec::new();
+        let table = read_gpt_table_with_reader(
+            30_000_000_000,
+            &mut |bytes_needed| {
+                calls.push(bytes_needed);
+                if bytes_needed == 34 * 512 {
+                    Ok(vec![0u8; 34 * 512]) // Sin firma: parseo fallido.
+                } else {
+                    Ok(fixture_4096.clone())
+                }
+            },
+            &mut |event| push_gpt_event(event, &mut events),
+        );
+        let table = table.expect("GPT at 4096");
+        assert_eq!(table.sector_size, 4096);
+        assert_eq!(table.partitions.len(), 1);
+        assert_eq!(table.partitions[0].name, "boot");
+        assert_eq!(calls, vec![34 * 512, 34 * 4096]);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], "parse-failed 512");
+        assert_eq!(events[1], "found 1 4096");
+        assert!(events[2].starts_with("partition boot "));
+    }
+
+    #[test]
+    fn read_gpt_table_with_reader_stops_on_read_failure() {
+        let mut events = Vec::new();
+        let mut calls = Vec::new();
+        let table = read_gpt_table_with_reader(
+            30_000_000_000,
+            &mut |bytes_needed| {
+                calls.push(bytes_needed);
+                Err(crate::core::bulk_channel::ChannelError::Protocol(
+                    "boom".to_string(),
+                ))
+            },
+            &mut |event| push_gpt_event(event, &mut events),
+        );
+        assert!(table.is_none());
+        assert_eq!(calls, vec![34 * 512]); // Para: no prueba 4096.
+        assert_eq!(events, vec!["read-failed 512"]);
+    }
+
+    #[test]
+    fn read_gpt_table_with_reader_returns_none_when_both_sizes_fail_to_parse() {
+        let mut events = Vec::new();
+        let mut calls = Vec::new();
+        let table = read_gpt_table_with_reader(
+            30_000_000_000,
+            &mut |bytes_needed| {
+                calls.push(bytes_needed);
+                Ok(vec![0u8; bytes_needed as usize]) // Sin firma en ningún tamaño.
+            },
+            &mut |event| push_gpt_event(event, &mut events),
+        );
+        assert!(table.is_none());
+        assert_eq!(calls, vec![34 * 512, 34 * 4096]);
+        assert_eq!(events, vec!["parse-failed 512", "parse-failed 4096"]);
+    }
+
+    #[test]
+    fn read_gpt_table_with_reader_finds_empty_table() {
+        // Cabecera válida con el array de entradas todo a cero:
+        // parse_gpt la acepta con 0 particiones.
+        let fixture = gpt_bytes_with_one_partition(512, false);
+        let mut events = Vec::new();
+        let mut calls = Vec::new();
+        let table = read_gpt_table_with_reader(
+            30_000_000_000,
+            &mut |bytes_needed| {
+                calls.push(bytes_needed);
+                Ok(fixture.clone())
+            },
+            &mut |event| push_gpt_event(event, &mut events),
+        );
+        let table = table.expect("GPT vacía");
+        assert_eq!(table.sector_size, 512);
+        assert!(table.partitions.is_empty());
+        assert_eq!(calls, vec![34 * 512]);
+        assert_eq!(events, vec!["found 0 512"]); // Sin eventos Partition.
+    }
+
+    #[test]
+    fn read_gpt_table_with_reader_skips_sector_larger_than_total() {
+        // Total menor que 34 sectores de 512: ni se lee.
+        let mut events = Vec::new();
+        let mut calls = Vec::new();
+        let table = read_gpt_table_with_reader(
+            100,
+            &mut |bytes_needed| {
+                calls.push(bytes_needed);
+                Ok(vec![0u8; bytes_needed as usize])
+            },
+            &mut |event| push_gpt_event(event, &mut events),
+        );
+        assert!(table.is_none());
+        assert!(calls.is_empty());
+        assert!(events.is_empty());
+        // Total exacto de 34 sectores de 512: solo se prueba 512.
+        let fixture = gpt_bytes_with_one_partition(512, true);
+        let mut calls = Vec::new();
+        let table = read_gpt_table_with_reader(
+            34 * 512,
+            &mut |bytes_needed| {
+                calls.push(bytes_needed);
+                Ok(fixture.clone())
+            },
+            &mut |_| {},
+        );
+        assert!(table.is_some());
+        assert_eq!(calls, vec![34 * 512]);
     }
 }

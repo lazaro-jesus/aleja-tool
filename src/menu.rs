@@ -29,9 +29,9 @@ use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
-use crate::core::gpt::{parse_gpt, resolve_partition, GptTable};
+use crate::core::gpt::{read_gpt_table_with_reader, resolve_partition, GptReadEvent, GptTable};
 use crate::core::parse::parse_u32;
-use crate::core::pmt::PmtTable;
+use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
 };
@@ -2324,35 +2324,31 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
 /// sectores, con sector de 512 bytes primero y 4096 si no hay
 /// GPT. Solo se llama con el tamaño del flash ya conocido.
 fn console_read_gpt(da: &mut DaSession, total_size_bytes: u64) -> Option<GptTable> {
-    for sector_size in [512usize, 4096usize] {
-        let bytes_needed = 34 * sector_size;
-        if bytes_needed as u64 > total_size_bytes {
-            continue;
-        }
-        match da.read_flash(0, bytes_needed as u32) {
-            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
-                Ok(table) => {
-                    clog!(
-                        "    GPT ({} particiones, sector {}):",
-                        table.partitions.len(),
-                        sector_size
-                    );
-                    for partition in &table.partitions {
-                        clog!("      {}", partition.display());
-                    }
-                    return Some(table);
-                }
-                Err(error) => {
-                    clog!("    GPT parse falló (sector {sector_size}): {error}");
-                }
-            },
-            Err(error) => {
-                clog!("    GPT read falló (sector {sector_size}): {error}");
-                return None;
+    read_gpt_table_with_reader(
+        total_size_bytes,
+        &mut |bytes_needed| da.read_flash(0, bytes_needed),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => {
+                clog!(
+                    "    GPT ({} particiones, sector {}):",
+                    partition_count,
+                    sector_size
+                );
             }
-        }
-    }
-    None
+            GptReadEvent::Partition(display) => {
+                clog!("      {display}");
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                clog!("    GPT parse falló (sector {sector_size}): {error}");
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
+                clog!("    GPT read falló (sector {sector_size}): {error}");
+            }
+        },
+    )
 }
 
 /// Lee la GPT del equipo por la DA XFlash (espejo de
@@ -2369,54 +2365,51 @@ fn console_read_gpt_xflash(
         clog!("XFlash GPT: tipo de flash desconocido, sin parámetros de área de usuario");
         return None;
     };
-    for sector_size in [512usize, 4096usize] {
-        let bytes_needed = 34 * sector_size;
-        if bytes_needed as u64 > total_size_bytes {
-            continue;
-        }
-        match xf.read_data(storage, parttype, 0, bytes_needed as u64) {
-            Ok(bytes) => match parse_gpt(&bytes, sector_size) {
-                Ok(table) => {
-                    clog!(
-                        "    GPT ({} particiones, sector {}):",
-                        table.partitions.len(),
-                        sector_size
-                    );
-                    for partition in &table.partitions {
-                        clog!("      {}", partition.display());
-                    }
-                    return Some(table);
-                }
-                Err(error) => {
-                    clog!("    GPT parse falló (sector {sector_size}): {error}");
-                }
-            },
-            Err(error) => {
-                clog!("    GPT read falló (sector {sector_size}): {error}");
-                return None;
+    read_gpt_table_with_reader(
+        total_size_bytes,
+        &mut |bytes_needed| xf.read_data(storage, parttype, 0, bytes_needed as u64),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => {
+                clog!(
+                    "    GPT ({} particiones, sector {}):",
+                    partition_count,
+                    sector_size
+                );
             }
-        }
-    }
-    None
+            GptReadEvent::Partition(display) => {
+                clog!("      {display}");
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                clog!("    GPT parse falló (sector {sector_size}): {error}");
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
+                clog!("    GPT read falló (sector {sector_size}): {error}");
+            }
+        },
+    )
 }
 
 /// Lee la PMT del equipo por la DA (espejo de
 /// main.rs::probe_pmt, pero devuelve la tabla): solo tiene
 /// sentido en NAND, donde no hay GPT.
 fn console_read_pmt(da: &mut DaSession) -> Option<PmtTable> {
-    match da.read_pmt() {
-        Ok(table) => {
-            clog!("    PMT ({} particiones):", table.partitions.len());
-            for partition in &table.partitions {
-                clog!("      {}", partition.display());
+    read_pmt_table_with_reader(
+        || da.read_pmt(),
+        &mut |event| match event {
+            PmtReadEvent::Found { partition_count } => {
+                clog!("    PMT ({} particiones):", partition_count);
             }
-            Some(table)
-        }
-        Err(error) => {
-            clog!("    PMT read falló: {error}");
-            None
-        }
-    }
+            PmtReadEvent::Partition(display) => {
+                clog!("      {display}");
+            }
+            PmtReadEvent::ReadFailed { error } => {
+                clog!("    PMT read falló: {error}");
+            }
+        },
+    )
 }
 
 /// (dirección, tamaño) de una partición por nombre: por GPT

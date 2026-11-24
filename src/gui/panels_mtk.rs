@@ -77,6 +77,10 @@ pub struct MtkState {
     /// (contenedor v6 con variantes ARM y ARM64); ningún job
     /// la usa todavía.
     pub da_xml_path: String,
+    /// Ruta del fichero de autenticación (.auth, opcional): se
+    /// envía con SEND_AUTH antes de la DA cuando el BROM tiene
+    /// DAA activo; sin él, la DA se rechaza con 0x7017.
+    pub auth_path: String,
     /// Puerto serie a mano para el BROM por COM (p. ej. COM3);
     /// vacío = solo auto-detección.
     pub serial_port: String,
@@ -199,6 +203,7 @@ impl Default for MtkState {
             da_x_path: default_da_x_path(),
             da_xml_path: default_da_xml_path(),
             preloader_path: String::new(),
+            auth_path: String::new(),
             serial_port: String::new(),
             catalog_device: None,
             procedures_output: Vec::new(),
@@ -556,6 +561,13 @@ pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
         None,
     );
     ui.label("EMI: se extrae del preloader cuando la DA pide configuración DRAM (errorcode 0xBC3); no es un fichero aparte.");
+    ui.label("Auth file (optional, for DAA — sent with SEND_AUTH before the DA):");
+    pickers::open_file_field(
+        ui,
+        &mut app.mtk_state.auth_path,
+        pickers::AUTH_FILTERS,
+        None,
+    );
     ui.label("DA extension for XFlash (da_x.bin, optional — checked on the host when the job runs; no job uses it yet):");
     pickers::da_x_file_field(ui, &mut app.mtk_state.da_x_path);
     ui.label("DA extension for XML (da_xml.bin, optional — checked on the host when the job runs; no job uses it yet):");
@@ -605,6 +617,7 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
             let preloader_path = app.mtk_state.preloader_path.trim().to_string();
             let da_x_path = app.mtk_state.da_x_path.trim().to_string();
             let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
+            let auth_path = app.mtk_state.auth_path.trim().to_string();
             app.spawn_job(
                 "MTK Read partitions",
                 JobOutput::MtkProcedures,
@@ -619,6 +632,7 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
                         &preloader_path,
                         &da_x_path,
                         &da_xml_path,
+                        &auth_path,
                     ) else {
                         return;
                     };
@@ -989,6 +1003,16 @@ fn validate_extension_paths(tx: &Sender<String>, da_x_path: &str, da_xml_path: &
 /// `da_x_path` / `da_xml_path` solo se validan en el host al
 /// inicio (sin USB, sin bloquear); los jobs legacy pasan
 /// cadenas vacías (extensiones no configuradas).
+/// `auth_path` es el fichero .auth (vacío = sin auth): si se
+/// da uno y el BROM tiene DAA activo, se envía con SEND_AUTH
+/// antes de la DA; sin él, la DA se rechaza con 0x7017.
+/// El fail-open es deliberado: si target_config() no se puede
+/// leer, el fichero se envía igual (es una petición explícita
+/// del usuario y el BROM es la autoridad final sobre si el auth
+/// es válido). Los jobs legacy (erase/seccfg) pasan ""
+/// deliberadamente: el auth solo está cableado en la cadena DA
+/// principal; si un job legacy necesita DAA, se añadirá en un
+/// lote posterior.
 pub(crate) fn run_da_chain(
     tx: &Sender<String>,
     mut session: MtkBromSession,
@@ -996,6 +1020,7 @@ pub(crate) fn run_da_chain(
     preloader_path: &str,
     da_x_path: &str,
     da_xml_path: &str,
+    auth_path: &str,
 ) -> Option<DaChain> {
     // Validación de las extensiones en el host, sin USB y
     // antes de tocar el equipo (véase validate_extension_paths).
@@ -1070,6 +1095,50 @@ pub(crate) fn run_da_chain(
     };
     let da2 = da.da2_bytes(&da_file, entry);
     let da2_region = entry.regions.get(entry.da2_index());
+    // Auth de DAA (SEND_AUTH 0xE2), solo si se dio un fichero:
+    // con DAA activo el BROM rechaza la DA sin auth previo
+    // (0x7017). Si el target_config no se puede leer, se envía
+    // igual: el fichero es una petición explícita del usuario y
+    // el BROM es la autoridad final sobre si el auth es válido.
+    // Si dice DAA off, no se envía. Sin fichero, el flujo sigue
+    // como antes.
+    if !auth_path.is_empty() {
+        let send = match session.target_config() {
+            Ok(config) => {
+                if config.daa {
+                    true
+                } else {
+                    send_line(tx, "DAA off, auth file not sent.");
+                    false
+                }
+            }
+            Err(error) => {
+                send_line(
+                    tx,
+                    &format!("target config read failed: {error} (sending the auth file anyway)"),
+                );
+                true
+            }
+        };
+        if send {
+            match crate::mtk::read_auth_file(auth_path) {
+                Ok(auth_data) => {
+                    if let Err(error) = session.send_auth(&auth_data) {
+                        send_line(tx, &format!("send_auth failed: {error}"));
+                        return None;
+                    }
+                    send_line(tx, "auth accepted (SEND_AUTH OK)");
+                }
+                Err(error) => {
+                    send_line(
+                        tx,
+                        &format!("Could not read auth file {auth_path}: {error}"),
+                    );
+                    return None;
+                }
+            }
+        }
+    }
     if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
         send_line(tx, &format!("send_da failed: {error}"));
         return None;
@@ -1427,6 +1496,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         let preloader_path = app.mtk_state.preloader_path.trim().to_string();
         let da_x_path = app.mtk_state.da_x_path.trim().to_string();
         let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
+        let auth_path = app.mtk_state.auth_path.trim().to_string();
         app.spawn_job("MTK upload DA", JobOutput::MtkDa, move |tx| {
             let Some(session) = resolve_mtk_brom_session(&tx, selected) else {
                 return;
@@ -1438,6 +1508,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
                 &preloader_path,
                 &da_x_path,
                 &da_xml_path,
+                &auth_path,
             ) else {
                 return;
             };

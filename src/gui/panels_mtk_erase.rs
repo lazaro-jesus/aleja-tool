@@ -325,7 +325,7 @@ fn mtk_restore_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
     else {
         return;
     };
@@ -776,7 +776,7 @@ fn mtk_erase_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkE
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
     else {
         return;
     };
@@ -875,7 +875,7 @@ fn mtk_erase_modes_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
     else {
         return;
     };

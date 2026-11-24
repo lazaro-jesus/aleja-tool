@@ -2018,6 +2018,13 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
         return None;
     };
     let preloader_path = preloader_path.trim().to_string();
+    let Some(auth_path) = ask_or_cancel(
+        "Ruta del fichero auth (vacío = sin auth, sin SEND_AUTH)",
+        "",
+    ) else {
+        return None;
+    };
+    let auth_path = auth_path.trim().to_string();
     let mut session = session;
     if let Err(error) = session.handshake() {
         clog!("Handshake BROM falló: {error}");
@@ -2081,6 +2088,44 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
     };
     let da2 = da.da2_bytes(&da_file, entry);
     let da2_region = entry.regions.get(entry.da2_index());
+    // Auth de DAA (SEND_AUTH 0xE2), solo si se dio un fichero:
+    // con DAA activo el BROM rechaza la DA sin auth previo
+    // (0x7017). Si el target_config no se puede leer, se envía
+    // igual: el fichero es una petición explícita del usuario y
+    // el BROM es la autoridad final sobre si el auth es válido.
+    // Si dice DAA off, no se envía. Sin fichero, el flujo sigue
+    // como antes.
+    if !auth_path.is_empty() {
+        let send = match session.target_config() {
+            Ok(config) => {
+                if config.daa {
+                    true
+                } else {
+                    clog!("DAA off, no se envía el auth.");
+                    false
+                }
+            }
+            Err(error) => {
+                clog!("target config falló: {error} (se envía el auth igual)");
+                true
+            }
+        };
+        if send {
+            match crate::mtk::read_auth_file(&auth_path) {
+                Ok(auth_data) => {
+                    if let Err(error) = session.send_auth(&auth_data) {
+                        clog!("send_auth falló: {error}");
+                        return None;
+                    }
+                    clog!("auth aceptado (SEND_AUTH OK)");
+                }
+                Err(error) => {
+                    clog!("No se pudo leer el auth {auth_path}: {error}");
+                    return None;
+                }
+            }
+        }
+    }
     if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
         clog!("send_da falló: {error}");
         return None;

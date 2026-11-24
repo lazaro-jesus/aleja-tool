@@ -769,7 +769,7 @@ fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: Mt
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
     else {
         return;
     };
@@ -853,7 +853,7 @@ fn seccfg_backup_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: 
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
     else {
         return;
     };
@@ -898,7 +898,7 @@ fn seccfg_restore_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
     else {
         return;
     };
@@ -970,7 +970,7 @@ fn seccfg_write_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
     else {
         return;
     };

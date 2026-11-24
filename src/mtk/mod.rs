@@ -712,6 +712,30 @@ pub(crate) struct BromProto<'a> {
     command_echo: bool,
 }
 
+/// Tamaño máximo de un fichero .auth (1 MiB; un auth real son
+/// unos pocos KB). Sin el límite, un fichero gigante por error
+/// del usuario se cargaría entero en RAM antes de enviarse.
+const MAX_AUTH_FILE_BYTES: u64 = 1_048_576;
+
+/// Lee un fichero .auth de disco con límite de tamaño (ver
+/// MAX_AUTH_FILE_BYTES). Lo usan la cadena DA de la GUI y la
+/// de consola antes de send_auth().
+pub(crate) fn read_auth_file(path: &str) -> Result<Vec<u8>, ChannelError> {
+    let size = std::fs::metadata(path)
+        .map_err(|error| {
+            ChannelError::Protocol(format!("cannot stat auth file {path}: {error}"))
+        })?
+        .len();
+    if size > MAX_AUTH_FILE_BYTES {
+        return Err(ChannelError::Protocol(format!(
+            "auth file too large: {size} bytes (max {MAX_AUTH_FILE_BYTES})"
+        )));
+    }
+    std::fs::read(path).map_err(|error| {
+        ChannelError::Protocol(format!("cannot read auth file {path}: {error}"))
+    })
+}
+
 impl<'a> BromProto<'a> {
     pub(crate) fn new(transport: &'a mut dyn BromTransport, command_echo: bool) -> Self {
         Self {
@@ -1002,6 +1026,43 @@ impl<'a> BromProto<'a> {
         }
         self.read_status()?;
         Ok(out)
+    }
+
+    /// Envía el archivo de autenticación (SEND_AUTH 0xE2) al
+    /// BROM. Debe llamarse ANTES de send_da() si el
+    /// target_config tiene DAA activo: sin auth previo el BROM
+    /// rechaza la DA con el status final 0x7017
+    /// (DAA_Security_Error).
+    ///
+    /// Flujo: opcode 0xE2, tamaño del fichero BE u32 con eco,
+    /// los bytes del fichero, y status final u16 (0 =
+    /// aceptado). Un status distinto de 0 significa que el
+    /// fichero no es válido para este equipo (p. ej. 0x7017).
+    /// TODO: verificar en hardware si el MT6765 ecoa la
+    /// longitud de SEND_AUTH; si no lo hace, sustituir
+    /// write_u32_be_echo por una escritura sin eco (una línea).
+    /// El eco ausente no cuelga el hilo: read_exact ya lleva
+    /// timeout en los tres transportes (5 s por defecto).
+    pub(crate) fn send_auth(&mut self, auth_data: &[u8]) -> Result<(), ChannelError> {
+        if auth_data.is_empty() {
+            return Err(ChannelError::Protocol("empty auth file".to_string()));
+        }
+        self.send_opcode(CMD_SEND_AUTH)?;
+        let len = u32::try_from(auth_data.len()).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "auth file too large: {} bytes",
+                auth_data.len()
+            ))
+        })?;
+        self.write_u32_be_echo(len)?;
+        self.transport.write(auth_data)?;
+        let status = self.read_u16_be()?;
+        if status != 0 {
+            return Err(ChannelError::Auth(format!(
+                "SEND_AUTH failed with status 0x{status:04x}"
+            )));
+        }
+        Ok(())
     }
 
     /// Sube un Download Agent (SEND_DA 0xD7).
@@ -1326,6 +1387,13 @@ impl BromSession {
         self.proto().send_da(address, da, sig_len)
     }
 
+    /// Envía el archivo de autenticación (SEND_AUTH 0xE2).
+    /// Debe llamarse ANTES de send_da() si el target_config
+    /// tiene DAA activo.
+    pub fn send_auth(&mut self, auth_data: &[u8]) -> Result<(), ChannelError> {
+        self.proto().send_auth(auth_data)
+    }
+
     /// Salta a ejecutar el DA subido (JUMP_DA 0xD5): dirección BE
     /// u32 con eco + status u16. Tras esto el equipo ya no habla el
     /// protocolo BROM: habla el protocolo del DA (DA1Setup con sync
@@ -1405,6 +1473,16 @@ impl MtkBromSession {
         match self {
             MtkBromSession::Usb(session) => session.send_da(address, da, sig_len),
             MtkBromSession::Serial(session) => session.send_da(address, da, sig_len),
+        }
+    }
+
+    /// Envía el archivo de autenticación (SEND_AUTH 0xE2).
+    /// Debe llamarse ANTES de send_da() si el target_config
+    /// tiene DAA activo.
+    pub fn send_auth(&mut self, auth_data: &[u8]) -> Result<(), ChannelError> {
+        match self {
+            MtkBromSession::Usb(session) => session.send_auth(auth_data),
+            MtkBromSession::Serial(session) => session.send_auth(auth_data),
         }
     }
 
@@ -1661,6 +1739,15 @@ mod tests {
         /// bytes de ID detrás) en vez de 32: para probar que
         /// soc_id rechaza longitudes cortas.
         soc_id_short_len: Option<u32>,
+        /// Flujo SEND_AUTH: 0 = inactivo, 1 = visto el opcode
+        /// 0xE2 (la próxima escritura es la longitud, con eco),
+        /// 2 = la próxima escritura son los datos del auth (sin
+        /// eco; se contesta el status final).
+        auth_stage: u8,
+        /// Si se pone, SEND_AUTH contesta este status en vez de
+        /// 0: para probar que send_auth rechaza un status
+        /// distinto de 0 (p. ej. 0x7017).
+        auth_status: Option<u16>,
     }
 
     impl FakeEchoBrom {
@@ -1669,6 +1756,8 @@ mod tests {
                 rx: VecDeque::new(),
                 read32_stage: 0,
                 soc_id_short_len: None,
+                auth_stage: 0,
+                auth_status: None,
             }
         }
 
@@ -1709,6 +1798,9 @@ mod tests {
                 if opcode == CMD_READ32 {
                     self.read32_stage = 1;
                 }
+                if opcode == CMD_SEND_AUTH {
+                    self.auth_stage = 1;
+                }
                 if opcode == CMD_GET_SOC_ID {
                     if let Some(short) = self.soc_id_short_len {
                         self.rx.extend(short.to_be_bytes());
@@ -1720,6 +1812,17 @@ mod tests {
                 } else {
                     self.rx.extend(Self::response(opcode));
                 }
+            } else if self.auth_stage == 1 {
+                // Longitud del auth: eco íntegro, como un
+                // parámetro; la próxima escritura son los datos.
+                self.rx.extend(data);
+                self.auth_stage = 2;
+            } else if self.auth_stage == 2 {
+                // Datos del auth: no se ecoan; el BROM contesta
+                // el status final (0, o el forzado por el test).
+                let status = self.auth_status.unwrap_or(0);
+                self.rx.extend(status.to_be_bytes());
+                self.auth_stage = 0;
             } else {
                 // Parámetros (SEND_DA/JUMP_DA): eco íntegro.
                 self.rx.extend(data);
@@ -1790,6 +1893,46 @@ mod tests {
         // Sin dwords no se habla con el equipo.
         let empty = proto.read32(0x1000_0000, 0).expect("read32 vacio");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn send_auth_sends_opcode_length_data_and_status() {
+        // SEND_AUTH 0xE2: eco del opcode, eco de la longitud,
+        // datos sin eco, status final 0. Cualquier lectura de
+        // más o de menos desalinea la cola y el status sale mal,
+        // así que este test fija el flujo.
+        let mut fake = FakeEchoBrom::new();
+        let mut proto = BromProto::new(&mut fake, true);
+        proto
+            .send_auth(&[0x01, 0x02, 0x03, 0x04])
+            .expect("send_auth");
+    }
+
+    #[test]
+    fn send_auth_rejects_empty_auth() {
+        let mut fake = FakeEchoBrom::new();
+        let mut proto = BromProto::new(&mut fake, true);
+        let error = proto.send_auth(&[]).expect_err("empty auth must fail");
+        assert!(
+            error.to_string().contains("empty auth file"),
+            "error inesperado: {error}"
+        );
+    }
+
+    #[test]
+    fn send_auth_reports_nonzero_status() {
+        // Un auth no válido para el equipo: el BROM contesta
+        // status 0x7017 y send_auth debe fallar con ese valor.
+        let mut fake = FakeEchoBrom::new();
+        fake.auth_status = Some(0x7017);
+        let mut proto = BromProto::new(&mut fake, true);
+        let error = proto
+            .send_auth(&[0x01, 0x02])
+            .expect_err("0x7017 must fail");
+        assert!(
+            error.to_string().contains("0x7017"),
+            "error inesperado: {error}"
+        );
     }
 
     #[test]

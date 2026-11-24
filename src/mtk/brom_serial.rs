@@ -656,6 +656,13 @@ impl BromSerialSession {
         self.proto().send_da(address, da, sig_len)
     }
 
+    /// Envía el archivo de autenticación (SEND_AUTH 0xE2).
+    /// Debe llamarse ANTES de send_da() si el target_config
+    /// tiene DAA activo.
+    pub fn send_auth(&mut self, auth_data: &[u8]) -> Result<(), ChannelError> {
+        self.proto().send_auth(auth_data)
+    }
+
     /// Salta a ejecutar el DA subido (JUMP_DA 0xD5): dirección BE
     /// u32 con eco + status u16. Tras esto el equipo ya no habla el
     /// protocolo BROM: habla el protocolo del DA. El canal serie se

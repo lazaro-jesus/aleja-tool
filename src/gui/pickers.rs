@@ -33,6 +33,13 @@ pub const BIN_FILTERS: FileFilters<'static> = &[
     ("All files", &["*"]),
 ];
 
+/// Archivo de autenticación MTK (.auth): se envía con
+/// SEND_AUTH antes de la DA cuando el BROM tiene DAA activo.
+pub const AUTH_FILTERS: FileFilters<'static> = &[
+    ("Auth files", &["auth"]),
+    ("All files", &["*"]),
+];
+
 /// Firmware Samsung (.lz4).
 pub const LZ4_FILTERS: FileFilters<'static> = &[
     ("LZ4 firmware", &["lz4"]),

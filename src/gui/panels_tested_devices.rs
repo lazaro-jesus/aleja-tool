@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::core::tested_devices::{self, TestedDevice};
-use crate::gui::app::GuiApp;
+use crate::core::tested_devices::{self, TestMethod, TestedDevice};
+use crate::gui::app::{GuiApp, Panel};
 
 pub struct TestedDevicesState {
     devices: Vec<TestedDevice>,
@@ -104,7 +104,7 @@ pub fn show_tested_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
                             detail_row(ui, "Android version", &device.android_version);
                             detail_row(ui, "Build / fingerprint", &device.build);
                             detail_row(ui, "Security patch", &device.security_patch);
-                            detail_row(ui, "Method", device.method.label());
+                            method_row(app, ui, &device.method);
                             detail_row(ui, "Result", device.outcome.label());
                             if !device.notes.is_empty() {
                                 detail_row(ui, "Notes", &device.notes);
@@ -142,6 +142,42 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.end_row();
 }
 
+/// Fila del método: el nombre es un enlace que lleva al panel
+/// donde vive ese procedimiento (al tocarlo, la GUI cambia a
+/// ese panel y abre su sección). Los métodos sin panel conocido
+/// quedan como texto plano.
+fn method_row(app: &mut GuiApp, ui: &mut egui::Ui, method: &TestMethod) {
+    ui.strong("Method");
+    match method_panel(method) {
+        Some(panel) => {
+            if ui.link(method.label()).clicked() {
+                app.go_to_panel(panel);
+            }
+        }
+        None => {
+            ui.label(method.label());
+        }
+    }
+    ui.end_row();
+}
+
+/// Panel donde vive el procedimiento del método. `None` para
+/// los métodos que aún no tienen panel en la GUI.
+fn method_panel(method: &TestMethod) -> Option<Panel> {
+    Some(match method {
+        TestMethod::SamsungFrpEnableAdbMtpTestMode | TestMethod::SamsungFrpAdbBypass => {
+            Panel::FrpAt
+        }
+        TestMethod::Frp14TalkbackChrome => Panel::Frp14,
+        TestMethod::OdinDumpPit => Panel::OdinPit,
+        TestMethod::OdinEraseUserdata => Panel::OdinErase,
+        TestMethod::OdinZeroFillPartitions => Panel::OdinZeroPartitions,
+        TestMethod::AdbReadInfo => Panel::Info,
+        TestMethod::AdbTest => Panel::Devices,
+        TestMethod::Other(_) => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +208,36 @@ mod tests {
         assert!(model_matches(&record, "sm-a505g"));
         assert!(!model_matches(&record, "Galaxy S21"));
         assert!(model_matches(&record, ""));
+    }
+
+    #[test]
+    fn method_panel_maps_each_known_method_to_its_panel() {
+        assert_eq!(
+            method_panel(&TestMethod::SamsungFrpEnableAdbMtpTestMode),
+            Some(Panel::FrpAt)
+        );
+        assert_eq!(
+            method_panel(&TestMethod::SamsungFrpAdbBypass),
+            Some(Panel::FrpAt)
+        );
+        assert_eq!(
+            method_panel(&TestMethod::Frp14TalkbackChrome),
+            Some(Panel::Frp14)
+        );
+        assert_eq!(method_panel(&TestMethod::OdinDumpPit), Some(Panel::OdinPit));
+        assert_eq!(
+            method_panel(&TestMethod::OdinEraseUserdata),
+            Some(Panel::OdinErase)
+        );
+        assert_eq!(
+            method_panel(&TestMethod::OdinZeroFillPartitions),
+            Some(Panel::OdinZeroPartitions)
+        );
+        assert_eq!(method_panel(&TestMethod::AdbReadInfo), Some(Panel::Info));
+        assert_eq!(method_panel(&TestMethod::AdbTest), Some(Panel::Devices));
+        assert_eq!(
+            method_panel(&TestMethod::Other("algo nuevo".to_string())),
+            None
+        );
     }
 }

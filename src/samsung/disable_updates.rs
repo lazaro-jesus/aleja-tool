@@ -28,7 +28,7 @@ pub fn disable_system_updates(shell: &mut impl AdbShell, log: &mut dyn FnMut(&st
         match shell.shell(&format!("pm uninstall -k --user 0 {package}")) {
             Ok(output) => {
                 let text = output.trim();
-                if pm_output_succeeded(text) {
+                if pm_uninstall_succeeded(text) {
                     log(&format!("{package}: {text}"));
                 } else {
                     log(&format!("{package}: no se pudo desinstalar ({text})"));
@@ -50,7 +50,7 @@ pub fn restore_system_updates(shell: &mut impl AdbShell, log: &mut dyn FnMut(&st
         match shell.shell(&format!("pm install-existing --user 0 {package}")) {
             Ok(output) => {
                 let text = output.trim();
-                if pm_output_succeeded(text) {
+                if pm_install_existing_succeeded(text) {
                     log(&format!("{package}: {text}"));
                 } else {
                     log(&format!("{package}: no se pudo restaurar ({text})"));
@@ -61,11 +61,20 @@ pub fn restore_system_updates(shell: &mut impl AdbShell, log: &mut dyn FnMut(&st
     }
 }
 
-/// La salida de `pm` en caso de éxito es "Success"; en caso de
-/// fallo es "Failure [...]" pero sigue llegando como Ok. Solo
-/// el prefijo "Success" (tras quitar espacios) cuenta como éxito.
-fn pm_output_succeeded(output: &str) -> bool {
+/// La salida de `pm uninstall` en caso de éxito es "Success";
+/// en caso de fallo es "Failure [...]" pero sigue llegando
+/// como Ok. Solo el prefijo "Success" cuenta como éxito.
+fn pm_uninstall_succeeded(output: &str) -> bool {
     output.trim_start().starts_with("Success")
+}
+
+/// La salida de `pm install-existing` en caso de éxito NO es
+/// "Success": es "Package <paquete> installed for user: 0"
+/// (comprobado en un equipo real, log 2026-11-23 20:24 UTC).
+/// En caso de fallo es "Failure [...]" como Ok. Solo la
+/// frase "installed for user: 0" cuenta como restaurado.
+fn pm_install_existing_succeeded(output: &str) -> bool {
+    output.contains("installed for user: 0")
 }
 
 #[cfg(test)]
@@ -119,6 +128,12 @@ mod tests {
                     return Ok("Failure [not installed for 0]".to_string());
                 }
             }
+            if command.contains("install-existing") {
+                // La salida real de `pm install-existing` en caso
+                // de éxito (log 2026-11-23 20:24 UTC).
+                let package = command.split_whitespace().last().unwrap_or("?");
+                return Ok(format!("Package {package} installed for user: 0"));
+            }
             Ok("Success".to_string())
         }
 
@@ -165,6 +180,11 @@ mod tests {
                 "pm install-existing --user 0 com.wssyncmldm".to_string(),
             ]
         );
+        // La salida real de un restore con éxito NO es "Success"
+        // sino "Package ... installed for user: 0", y debe
+        // registrarse como éxito, no como fallo.
+        assert!(lines.iter().all(|line| line.contains("installed for user: 0")));
+        assert!(lines.iter().all(|line| !line.contains("no se pudo restaurar")));
     }
 
     #[test]
@@ -203,7 +223,7 @@ mod tests {
         restore_system_updates(&mut shell, &mut |line| lines.push(line.to_string()));
         assert_eq!(shell.commands().len(), 2);
         assert!(lines.iter().any(|line| line.contains("com.sec.android.soagent")
-            && line.contains("Success")));
+            && line.contains("installed for user: 0")));
         assert!(lines.iter().any(|line| line.contains("com.wssyncmldm")
             && line.contains("no se pudo restaurar")
             && line.contains("Failure [not installed for 0]")));

@@ -735,6 +735,15 @@ impl GuiApp {
         });
     }
 
+    /// Cambia al panel dado y abre su sección en la barra
+    /// lateral, para que el destino quede visible. Lo usan
+    /// los enlaces (por ejemplo, el "Método" de un registro
+    /// en Tested Devices, que lleva al panel del método).
+    pub fn go_to_panel(&mut self, panel: Panel) {
+        self.sections_open[panel.section().index()] = true;
+        self.panel = panel;
+    }
+
     /// Barra lateral AGRUPADA por sección (navigation.rs):
     /// cada sección es un acordeón (CollapsingHeader) con
     /// sus paneles dentro, y todo el contenido va en un

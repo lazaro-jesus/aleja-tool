@@ -57,6 +57,13 @@ const ODIN_HANDSHAKE_MAX_ATTEMPTS: u32 = 5;
 const ODIN_DVIF_TIMEOUT: Duration = Duration::from_millis(500);
 /// Tiempo de espera de la mayoría de comandos Odin (3 s, como samloader).
 const ODIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// Tiempo de espera SOLO para la lectura del ACK tras los datos
+/// del PIT (5 s): el teléfono valida el PIT antes de contestar y
+/// esa validación puede tardar más que un comando normal (Gemini,
+/// revisión 2026-11-24). Acotado a ese read_response, no se toca
+/// el timeout general de 3 s. No resuelve un cuelgue real del
+/// bootloader, solo da margen a una validación lenta.
+const ODIN_PIT_DATA_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Tiempo de espera del borrado de userdata (60 s, como
 /// samloader-rs: session.rs nand_erase usa 60 s; borrar toda
 /// la partición de usuario tarda mucho más que un comando).
@@ -2314,8 +2321,28 @@ impl OdinSession {
     /// 0x65/0x01 con el tamaño de su PIT actual (12.288 en el
     /// A115F, observado 2026-11-23) y exigir 0 ahí rompía la
     /// subida ("returned 12288 (expected 0)").
+    /// Añade el paso de send_pit al error, sin duplicar el
+    /// prefijo "protocol error:" cuando el error ya es de
+    /// protocolo: el reintento 2026-11-24 04:04 UTC falló con
+    /// "short read: got 0 of 8 bytes" sin decir en qué paso, y
+    /// no se pudo saber si el teléfono se quedó mudo en
+    /// 0x65/0x00, en 0x65/0x01, en el ACK de los datos o en
+    /// 0x65/0x02. Con esto, el próximo log lo dice.
+    fn pit_step_error(step: &str, error: ChannelError) -> ChannelError {
+        match error {
+            ChannelError::Protocol(message) => {
+                ChannelError::Protocol(format!("{step}: {message}"))
+            }
+            other => ChannelError::Protocol(format!("{step}: {other}")),
+        }
+    }
+
     pub fn send_pit(&mut self, pit_bytes: &[u8]) -> Result<(), ChannelError> {
-        let pit = parse_pit(pit_bytes)?;
+        // parse_pit también lleva el nombre del paso: es previo
+        // al transporte, pero uniforma que TODO error de send_pit
+        // diga de dónde sale (Gemini, revisión 2026-11-24).
+        let pit = parse_pit(pit_bytes)
+            .map_err(|error| Self::pit_step_error("send_pit parse PIT", error))?;
         let size = pit.raw.len() as u32;
 
         // En dry-run: el PIT ya está validado arriba; se anota y
@@ -2334,32 +2361,50 @@ impl OdinSession {
         // 0x65 o el valor es negativo), NO request_ok: el teléfono
         // contesta 0x65/0x01 con el tamaño de su PIT actual
         // (12.288 en el A115F) y exigir 0 ahí rompía la subida.
-        let _ = self.request_and_response(ODIN_CMD_PIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
+        let _ = self
+            .request_and_response(ODIN_CMD_PIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)
+            .map_err(|error| Self::pit_step_error("send_pit 0x65/0x00", error))?;
         // Subcomando 0x01 con el tamaño (odin4 odin_send_pit:
         // "PitSendStart"). No es 0x02: ese es el bloque en el
         // volcado y el fin en la subida.
-        let _ = self.request_and_response(ODIN_CMD_PIT, 0x01, &[size], ODIN_COMMAND_TIMEOUT)?;
+        let _ = self
+            .request_and_response(ODIN_CMD_PIT, 0x01, &[size], ODIN_COMMAND_TIMEOUT)
+            .map_err(|error| {
+                Self::pit_step_error("send_pit 0x65/0x01 (PitSendStart)", error)
+            })?;
 
-        // Los datos van en trozos de 1024 bytes (ODIN_REQUEST_SIZE):
-        // un solo write con todo el PIT puede superar el límite de
-        // una transferencia bulk en algunos drivers USB (Gemini +
-        // DeepSeek, revisión 2026-11-24). El ACK se lee una sola
-        // vez al final, no por trozo: el flujo de bytes es el mismo.
+        // Los datos van en UN SOLO write (odin4 odin_send_pit:
+        // bulk_write_all con todo el PIT). La versión anterior
+        // los troceaba en 1024 B por sugerencia de DeepSeek
+        // (límite bulk en algunos drivers USB) y el reintento
+        // 2026-11-24 04:04 UTC se quedó sin ACK del teléfono
+        // tras los trozos; el intento 2026-11-24 03:33 UTC con
+        // un solo write SÍ recibió el ACK (falló después, en el
+        // subcomando, por la numeración vieja). El troceado es
+        // la única diferencia del paso de datos entre ambos
+        // intentos, así que se vuelve al write único,
+        // odin4-exacto. El ACK se lee una sola vez al final.
         // Stop: si ya se pidió antes de empezar, no se sube nada;
         // una vez enviados los datos, el 0x65/0x02 final se manda
         // siempre (dejar el PIT a medias sería peor que terminar).
         if crate::core::cancel::cancel_requested() {
             return Err(ChannelError::Cancelled);
         }
-        for chunk in pit.raw.chunks(ODIN_REQUEST_SIZE) {
-            self.transport.write(chunk, ODIN_COMMAND_TIMEOUT)?;
-        }
+        self.transport
+            .write(&pit.raw, ODIN_COMMAND_TIMEOUT)
+            .map_err(|error| {
+                Self::pit_step_error("send_pit PIT data (single write)", error)
+            })?;
         // Tras los datos, el equipo responde con un ACK de trozo
         // (tipo 0x00) o con una respuesta 0x65 (samloader acepta las dos).
-        let response = self.read_response(ODIN_COMMAND_TIMEOUT)?;
+        // La lectura usa el timeout largo (5 s, solo aquí): el
+        // teléfono valida el PIT antes de contestar.
+        let response = self
+            .read_response(ODIN_PIT_DATA_ACK_TIMEOUT)
+            .map_err(|error| Self::pit_step_error("send_pit data ACK", error))?;
         if response.is_fail() || response.signed_value() < 0 {
             return Err(ChannelError::Protocol(format!(
-                "PIT data rejected by LOKE: {} ({})",
+                "send_pit data ACK: PIT data rejected by LOKE: {} ({})",
                 response.signed_value(),
                 odin_loke_error_name(response.signed_value())
             )));
@@ -2368,14 +2413,18 @@ impl OdinSession {
             && response.response_type != ODIN_CMD_PIT
         {
             return Err(ChannelError::Protocol(format!(
-                "PIT data response type mismatch: expected 0x00 or 0x65, got 0x{:x}",
+                "send_pit data ACK: PIT data response type mismatch: expected 0x00 or 0x65, got 0x{:x}",
                 response.response_type
             )));
         }
 
         // Fin de la subida (odin4 "PitSendComplete"): 0x02 con
         // el tamaño. No es 0x03: ese es el fin del volcado.
-        let _ = self.request_and_response(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)?;
+        let _ = self
+            .request_and_response(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)
+            .map_err(|error| {
+                Self::pit_step_error("send_pit 0x65/0x02 (PitSendComplete)", error)
+            })?;
         Ok(())
     }
 
@@ -3703,17 +3752,9 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn send_pit_uses_odin4_subcommands_not_dump_ones() {
-        // La subida del PIT usa 0x65/0x01 con el tamaño y 0x65/0x02
-        // con el tamaño (odin4 odin_send_pit). La versión anterior
-        // mandaba 0x02 / 0x03 (copiado del volcado: 0x01 tamaño /
-        // 0x02 bloque / 0x03 fin) y el A115F lo rechazó en hardware
-        // (2026-11-23): LOKE error en 0x65/0x03 y "SECURE CHECK
-        // FAIL : PIT" en pantalla, sin escribir nada.
-        // PIT de 9 entradas (28 + 9*132 = 1216 bytes): más de un
-        // trozo de 1024, para fijar que la escritura va troceada
-        // y el ACK se lee una sola vez al final.
+    /// PIT de 9 entradas (28 + 9*132 = 1216 bytes) para los
+    /// tests de send_pit.
+    fn nine_entry_pit() -> Vec<u8> {
         let mut pit = vec![0u8; 28 + 9 * 132];
         pit[0..4].copy_from_slice(&0x1234_9876u32.to_le_bytes());
         pit[4..8].copy_from_slice(&9u32.to_le_bytes());
@@ -3723,6 +3764,22 @@ mod tests {
             let name = format!("P{i}");
             pit[base + 36..base + 36 + name.len()].copy_from_slice(name.as_bytes());
         }
+        pit
+    }
+
+    #[test]
+    fn send_pit_uses_odin4_subcommands_not_dump_ones() {
+        // La subida del PIT usa 0x65/0x01 con el tamaño y 0x65/0x02
+        // con el tamaño (odin4 odin_send_pit). La versión anterior
+        // mandaba 0x02 / 0x03 (copiado del volcado: 0x01 tamaño /
+        // 0x02 bloque / 0x03 fin) y el A115F lo rechazó en hardware
+        // (2026-11-23): LOKE error en 0x65/0x03 y "SECURE CHECK
+        // FAIL : PIT" en pantalla, sin escribir nada.
+        // PIT de 9 entradas (28 + 9*132 = 1216 bytes): más de
+        // 1024, para fijar que un PIT mayor que el trozo viejo
+        // va en UN SOLO write (odin4-exacto) y el ACK se lee
+        // una sola vez al final.
+        let pit = nine_entry_pit();
         let size = pit.len() as u32;
         // La respuesta a 0x65/0x01 es 12.288 (el tamaño del PIT
         // actual del A115F, observado en hardware 2026-11-23),
@@ -3747,6 +3804,63 @@ mod tests {
         let end_at = data_at + pit.len();
         assert_eq!(box_at(&bytes, end_at), (ODIN_CMD_PIT, 0x02));
         assert_eq!(int_data_at(&bytes, end_at, 0), size);
+    }
+
+    #[test]
+    fn send_pit_error_names_the_failing_step() {
+        // El reintento 2026-11-24 04:04 UTC falló con "short
+        // read: got 0 of 8 bytes" sin decir en qué paso de
+        // send_pit se quedó mudo el teléfono. Cada paso lleva
+        // su nombre en el error: aquí se acaban las respuestas
+        // tras 0x65/0x01, así que el fallo debe decir
+        // "send_pit data ACK".
+        let pit = nine_entry_pit();
+        let replies = vec![
+            odin_response(ODIN_CMD_PIT, 0),
+            odin_response(ODIN_CMD_PIT, 12288),
+        ];
+        let (mut session, _written) = fake_session_with_replies(replies);
+        let error = session
+            .send_pit(&pit)
+            .expect_err("send_pit must fail without an ACK reply");
+        assert!(
+            error.to_string().contains("send_pit data ACK"),
+            "error must name the step, got: {error}"
+        );
+    }
+
+    #[test]
+    fn send_pit_error_names_first_step_when_no_reply() {
+        // Sin respuestas: el fallo debe decir "send_pit 0x65/0x00".
+        let pit = nine_entry_pit();
+        let (mut session, _written) = fake_session_with_replies(vec![]);
+        let error = session
+            .send_pit(&pit)
+            .expect_err("send_pit must fail without any PIT reply");
+        assert!(
+            error.to_string().contains("send_pit 0x65/0x00"),
+            "error must name the step, got: {error}"
+        );
+    }
+
+    #[test]
+    fn send_pit_error_names_final_step_when_no_reply() {
+        // Respuestas hasta el ACK: el fallo debe decir
+        // "send_pit 0x65/0x02 (PitSendComplete)".
+        let pit = nine_entry_pit();
+        let replies = vec![
+            odin_response(ODIN_CMD_PIT, 0),
+            odin_response(ODIN_CMD_PIT, 12288),
+            odin_response(ODIN_STREAMING_CHUNK_ACK, 0),
+        ];
+        let (mut session, _written) = fake_session_with_replies(replies);
+        let error = session
+            .send_pit(&pit)
+            .expect_err("send_pit must fail without a PitSendComplete reply");
+        assert!(
+            error.to_string().contains("send_pit 0x65/0x02"),
+            "error must name the step, got: {error}"
+        );
     }
 
     #[test]

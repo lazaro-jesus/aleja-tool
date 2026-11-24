@@ -58,10 +58,10 @@ use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    FirmwareSlot, FlashProgress, FlashProgressCallback, FlashSelection, PlannedEntry,
-    is_userdata_partition, parse_partition_selection, zeroable_partitions, MtpSession,
-    OdinSession, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, MTP_PARENT_ROOT,
-    ZERO_OVERWRITE_NOT_AN_ERASE,
+    should_reboot_after_flash, FirmwareSlot, FlashProgress, FlashProgressCallback,
+    FlashSelection, PlannedEntry, is_userdata_partition, parse_partition_selection,
+    zeroable_partitions, MtpSession, OdinSession, ODIN_OPEN_MAX_ATTEMPTS,
+    ODIN_REAPPEAR_TIMEOUT, MTP_PARENT_ROOT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
@@ -872,13 +872,30 @@ fn odin_flash_lz4(dry_run: bool) {
             if dry_run {
                 clog!("Dry-run OK (nada escrito):");
                 clog!("{}", session.dry_run_plan());
+                let _ = session.end_session();
             } else {
-                clog!("Flasheo OK. Reinicia el teléfono a mano para aplicar el cambio.");
+                // Una sola partición flasheada: éxito con
+                // trabajo, sin dry-run. Cerrar (0x67/0x00) y
+                // pedir el reinicio (0x67/0x01); el Ok solo
+                // dice que la orden se envió, no que el
+                // teléfono reinició.
+                match session.finish(true) {
+                    Ok(()) => {
+                        clog!("Flasheo OK. Orden de reinicio enviada al teléfono.")
+                    }
+                    Err(error) => {
+                        clog!("Flasheo OK, pero falló la orden de reinicio: {error}")
+                    }
+                }
             }
         }
-        Err(error) => clog!("Flasheo falló: {error}"),
+        Err(error) => {
+            // Error (un Stop llega como Err(Cancelled)): se
+            // cierra sin reiniciar.
+            clog!("Flasheo falló: {error}");
+            let _ = session.end_session();
+        }
     }
-    let _ = session.end_session();
 }
 
 /// 7d. Download/Odin: flashea firmware Samsung en .tar/.tar.md5
@@ -1179,16 +1196,42 @@ fn odin_flash_firmware(dry_run: bool) {
         }
         clog!("{}", report.display());
         clog!("Stopped by user: el flasheo se interrumpió. Las particiones listadas arriba como flasheadas ya están escritas; vuelve a flashear para el resto (el selector de particiones permite saltar las ya hechas).");
+        // Cancelado: se cierra sin reiniciar.
+        let _ = session.end_session();
     } else {
         clog!("{}", report.display());
         if dry_run {
             clog!("Dry-run OK (nada escrito):");
             clog!("{}", session.dry_run_plan());
+            let _ = session.end_session();
         } else if report.is_success() {
-            clog!("Flasheo OK. Reinicia el teléfono a mano para aplicar el cambio.");
+            if should_reboot_after_flash(
+                &report,
+                dry_run,
+                crate::core::cancel::cancel_requested(),
+            ) {
+                // Éxito con trabajo: cerrar (0x67/0x00) y pedir
+                // el reinicio (0x67/0x01). El Ok solo dice que
+                // la orden se envió, no que el teléfono reinició.
+                match session.finish(true) {
+                    Ok(()) => {
+                        clog!("Flasheo OK. Orden de reinicio enviada al teléfono.")
+                    }
+                    Err(error) => {
+                        clog!("Flasheo OK, pero falló la orden de reinicio: {error}")
+                    }
+                }
+            } else {
+                // Éxito sin trabajo (todo saltado): nada cambió,
+                // no hay nada que reiniciar.
+                let _ = session.end_session();
+                clog!("Flasheo OK: no se escribió nada (todo saltado).");
+            }
+        } else {
+            // Fallo real: se cierra sin reiniciar.
+            let _ = session.end_session();
         }
     }
-    let _ = session.end_session();
 }
 
 /// 7c. Download/Odin: borra TODOS los datos de usuario

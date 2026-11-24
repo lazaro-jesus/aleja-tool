@@ -21,10 +21,11 @@ use crate::mtk::da::human_size;
 use crate::mtk::da::partition_names::is_critical_partition_name;
 use crate::samsung::{
     disable_system_updates, flash_firmware_slots, inspect_firmware_file, map_plan_to_pit,
-    resolve_mapping_pit, restore_system_updates, FirmwareSlot, FlashProgress,
-    FlashProgressCallback, FlashSelection, PlannedEntry, is_userdata_partition, MtpSession,
-    OdinSession, OdinSessionSlot, PitEntry, MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS,
-    ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
+    resolve_mapping_pit, restore_system_updates, should_reboot_after_flash, FirmwareSlot,
+    FlashProgress, FlashProgressCallback, FlashSelection, PlannedEntry,
+    is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry,
+    MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
@@ -842,7 +843,7 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .show(ui.ctx(), |ui| {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                "This writes to the device for real. Reboot the phone by hand afterwards.",
+                "This writes to the device for real. After a successful flash, the reboot order is sent to the phone.",
             );
             ui.label(format!("Partition: {}", request.partition));
             ui.label(format!("File: {}", request.path));
@@ -975,16 +976,29 @@ fn odin_flash_lz4_job(
             if dry_run {
                 send_line(tx, "Dry-run OK (nothing written):");
                 send_block(tx, &session.dry_run_plan());
+                let _ = session.end_session();
             } else {
-                send_line(
-                    tx,
-                    "Flash OK. Reboot the phone by hand to apply the change.",
-                );
+                // Una sola partición flasheada: éxito con
+                // trabajo, sin dry-run. Cerrar (0x67/0x00) y
+                // pedir el reinicio (0x67/0x01); el Ok solo
+                // dice que la orden se envió, no que el
+                // teléfono reinició.
+                match session.finish(true) {
+                    Ok(()) => send_line(tx, "Flash OK. Reboot order sent to the phone."),
+                    Err(error) => send_line(
+                        tx,
+                        &format!("Flash OK, but the reboot order failed: {error}"),
+                    ),
+                }
             }
         }
-        Err(error) => send_line(tx, &format!("Flash failed: {error}")),
+        Err(error) => {
+            // Error (un Stop llega como Err(Cancelled)): se
+            // cierra sin reiniciar.
+            send_line(tx, &format!("Flash failed: {error}"));
+            let _ = session.end_session();
+        }
     }
-    let _ = session.end_session();
 }
 
 /// Download/Odin: flashea firmware Samsung en .tar/.tar.md5
@@ -1396,7 +1410,7 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .show(ui.ctx(), |ui| {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                "This writes to the device for real. Reboot the phone by hand afterwards.",
+                "This writes to the device for real. After a successful flash, the reboot order is sent to the phone.",
             );
             ui.label(format!(
                 "Erase user data: {}",
@@ -1775,19 +1789,41 @@ fn odin_flash_firmware_tar_job(
             tx,
             "Stopped by user: the flash was interrupted. The partitions listed above as flashed are already written; run the flash again for the rest (the partition selector lets you skip the ones already done).",
         );
+        // Cancelado: se cierra sin reiniciar.
+        let _ = session.end_session();
     } else {
         send_block(tx, &report.display());
         if dry_run {
             send_line(tx, "Dry-run OK (nothing written):");
             send_block(tx, &session.dry_run_plan());
+            let _ = session.end_session();
         } else if report.is_success() {
-            send_line(
-                tx,
-                "Flash OK. Reboot the phone by hand to apply the change.",
-            );
+            if should_reboot_after_flash(
+                &report,
+                dry_run,
+                crate::core::cancel::cancel_requested(),
+            ) {
+                // Éxito con trabajo: cerrar (0x67/0x00) y pedir
+                // el reinicio (0x67/0x01). El Ok solo dice que
+                // la orden se envió, no que el teléfono reinició.
+                match session.finish(true) {
+                    Ok(()) => send_line(tx, "Flash OK. Reboot order sent to the phone."),
+                    Err(error) => send_line(
+                        tx,
+                        &format!("Flash OK, but the reboot order failed: {error}"),
+                    ),
+                }
+            } else {
+                // Éxito sin trabajo (todo saltado): nada cambió,
+                // no hay nada que reiniciar.
+                let _ = session.end_session();
+                send_line(tx, "Flash OK: nothing was written (all entries skipped).");
+            }
+        } else {
+            // Fallo real: se cierra sin reiniciar.
+            let _ = session.end_session();
         }
     }
-    let _ = session.end_session();
 }
 
 /// Centinelas del job de limpieza con ceros (ver

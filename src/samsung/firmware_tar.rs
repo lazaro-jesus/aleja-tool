@@ -65,7 +65,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::samsung::odin::{
-    is_userdata_partition, parse_pit, OdinSession, PitData, PitEntry,
+    is_userdata_partition, lz4_frame_content_size, parse_pit, OdinSession, PitData, PitEntry,
 };
 
 /// Slot de firmware Samsung, en el orden de flasheo de Odin.
@@ -347,6 +347,23 @@ impl FirmwareFlashReport {
         }
         out
     }
+}
+
+/// ¿Debe reiniciar el equipo tras el flasheo? Una sola decisión
+/// para la GUI y la consola (bases sólidas): solo tras un éxito
+/// real con trabajo, sin dry-run ni cancelación. Un informe
+/// vacío (todo saltado) es "éxito" según is_success(), pero no
+/// cambió nada: no reinicia. Un NandErase garantizado ejecutado
+/// SÍ es trabajo: el teléfono cambió y debe reiniciar.
+pub fn should_reboot_after_flash(
+    report: &FirmwareFlashReport,
+    dry_run: bool,
+    cancelled: bool,
+) -> bool {
+    if dry_run || cancelled || report.failed.is_some() {
+        return false;
+    }
+    !report.flashed.is_empty() || report.pit_flashed.is_some() || report.userdata_erased
 }
 
 /// PIT con el que mapear el plan: el del equipo, o el nuevo que
@@ -683,6 +700,136 @@ fn inspect_tar(slot: FirmwareSlot, path: &Path) -> Result<Vec<PlannedEntry>, Str
     Ok(planned)
 }
 
+/// Cabecera máxima de un frame LZ4 (magic 4 + FLG 1 + BD 1 +
+/// content size 8 + dict id 4 + checksum 1): con estos bytes
+/// basta para leer el tamaño descomprimido que anuncia la
+/// cabecera, sin descomprimir nada.
+const LZ4_HEADER_PREFIX_LEN: usize = 19;
+
+/// Primeros bytes de una entrada de un tar, por nombre (la
+/// primera gana si el tar trae el mismo nombre dos veces, como
+/// en flash_tar_data). Solo cabecera + inicio de la entrada: el
+/// resto del tar se SALTA con seek (entries_with_seek), sin
+/// leerlo — con entries() normal, saltar el super de 2,5 GB
+/// leería el fichero entero del disco. None si el fichero no se
+/// puede abrir/leer o la entrada no está.
+fn tar_entry_prefix(path: &Path, entry_name: &str, len: usize) -> Option<Vec<u8>> {
+    let effective = firmware_tar_effective_len(path).ok()?;
+    let file = File::open(path).ok()?;
+    let mut archive = tar::Archive::new(file.take(effective));
+    let entries = archive.entries_with_seek().ok()?;
+    for entry in entries {
+        let mut entry = entry.ok()?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let entry_path = entry.path().ok()?;
+        let Some(file_name) = entry_path.file_name() else {
+            continue;
+        };
+        if file_name.to_string_lossy() != entry_name {
+            continue;
+        }
+        let mut buf = vec![0u8; len];
+        let mut read = 0usize;
+        while read < len {
+            match entry.read(&mut buf[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(_) => return None,
+            }
+        }
+        buf.truncate(read);
+        return Some(buf);
+    }
+    None
+}
+
+/// Tamaño DESCOMPRIMIDO de una entrada ya mapeada: .lz4 -> el
+/// content size de su cabecera (sin descomprimir); cruda -> su
+/// tamaño en el fichero. Ok(None) si no se puede saber (un .lz4
+/// sin content size en la cabecera, o sin poder leer su inicio:
+/// el flasheo lo dirá con su propio error al leerlo). Err si la
+/// cabecera LZ4 es inválida o truncada: eso NO es "sin content
+/// size", es un fichero corrupto que el flasheo va a rechazar
+/// igual (Gemini tanda 10: tragar ese error con .ok().flatten()
+/// lo disfrazaba de total desconocido).
+fn mapped_entry_decompressed_size(
+    path: &Path,
+    mapped: &MappedEntry,
+) -> Result<Option<u64>, String> {
+    if !mapped.planned.compressed {
+        return Ok(Some(mapped.planned.size_bytes));
+    }
+    let prefix = match firmware_kind_of(path) {
+        FirmwareFileKind::Tar => {
+            tar_entry_prefix(path, &mapped.planned.entry_name, LZ4_HEADER_PREFIX_LEN)
+        }
+        FirmwareFileKind::SingleImage => {
+            let Ok(file) = File::open(path) else {
+                return Ok(None);
+            };
+            let mut buf = Vec::new();
+            if file
+                .take(LZ4_HEADER_PREFIX_LEN as u64)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            Some(buf)
+        }
+    };
+    let Some(prefix) = prefix else {
+        return Ok(None);
+    };
+    lz4_frame_content_size(&prefix).map_err(|error| {
+        format!(
+            "invalid LZ4 header in {}: {error}",
+            mapped.planned.entry_name
+        )
+    })
+}
+
+/// Total DESCOMPRIMIDO de las particiones que se van a flashear
+/// en esta sesión (suma de los tamaños descomprimidos de las
+/// entradas mapeadas, con la selección y el borrado aplicados):
+/// es el total que se anuncia UNA sola vez al equipo con
+/// 0x64/0x02 para que su barra de progreso siga el flasheo
+/// completo. Ok(None) si no se puede saber con exactitud (algún
+/// .lz4 sin content size en la cabecera, o total 0): el que
+/// llama sigue con el anuncio por partición de siempre. Err si
+/// no se puede leer o inspeccionar algún fichero, o si alguna
+/// cabecera LZ4 es inválida: el que llama lo registra y sigue
+/// igual. El .pit NO se cuenta (se envía por 0x65, no es una
+/// partición flasheada).
+fn planned_session_total_bytes(
+    slots: &[(FirmwareSlot, PathBuf)],
+    pit: &PitData,
+    erase: bool,
+    selection: &FlashSelection,
+) -> Result<Option<u64>, String> {
+    let mut ordered: Vec<&(FirmwareSlot, PathBuf)> = slots.iter().collect();
+    ordered.sort_by_key(|(slot, _)| slot.order());
+    let mut total: u64 = 0;
+    for (slot, path) in ordered {
+        let plan = inspect_firmware_file(*slot, path)?;
+        let mapped = map_plan_to_pit(pit, &plan, erase, selection);
+        for entry in &mapped.partitions {
+            let Some(size) = mapped_entry_decompressed_size(path, entry)? else {
+                return Ok(None);
+            };
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| "session total overflows u64".to_string())?;
+        }
+    }
+    if total == 0 {
+        return Ok(None);
+    }
+    Ok(Some(total))
+}
+
 /// Flashea los ficheros de firmware dados en una sola sesión Odin
 /// ya abierta: si el plan trae un .pit (borrado encendido), se
 /// envía PRIMERO por 0x65 (repartición, como samloader-rs) y
@@ -723,6 +870,34 @@ pub fn flash_firmware_slots(
                 report.failed = Some(format!("sending PIT {source} failed: {error}"));
                 return report;
             }
+        }
+    }
+    // Total de la sesión, UNA sola vez (0x64/0x02): el teléfono
+    // muestra su barra con el total de TODAS las particiones
+    // (descomprimido), no por partición — antes se re-anunciaba
+    // en cada partición y la barra del teléfono no reflejaba el
+    // flasheo completo (log 2026-11-23 20:40 EST). Si el total
+    // no se puede calcular (algún .lz4 sin content size, o
+    // error leyendo un fichero), se sigue con el anuncio por
+    // partición de siempre: el pre-pase nunca bloquea el flasheo.
+    match planned_session_total_bytes(slots, &mapping.pit, erase, selection) {
+        Ok(Some(total)) => {
+            log(&format!(
+                "  Session total: {total} bytes (decompressed) announced once for the phone progress bar."
+            ));
+            if let Err(error) = session.announce_session_total_bytes(total) {
+                log(&format!(
+                    "  WARNING: could not announce session total ({error}); falling back to per-partition totals."
+                ));
+            }
+        }
+        Ok(None) => {
+            log("  Session total unknown (some .lz4 without content size, or nothing to flash): per-partition totals as before.");
+        }
+        Err(error) => {
+            log(&format!(
+                "  WARNING: could not compute session total ({error}); per-partition totals as before."
+            ));
         }
     }
     // Slots en orden BL, AP, CP, CSC, USERDATA, venga como venga
@@ -1276,6 +1451,178 @@ mod tests {
         let mapped = map_plan_to_pit(&pit, &pit_plan, true, &selection);
         assert!(mapped.pit.is_some());
         assert_eq!(mapped.partitions.len(), 1);
+    }
+
+    /// Cabecera mínima de un frame LZ4 con content size (15
+    /// bytes: magic + FLG con content size + BD + content size
+    /// + checksum de cabecera). Sin bloques: solo vale para
+    /// leer la cabecera, no para descomprimir.
+    fn lz4_frame_header_with_content_size(size: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x184D2204u32.to_le_bytes());
+        out.push(0x68); // versión 01 + content size + bloques independientes
+        out.push(0x60); // bloque máximo 1 MiB
+        out.extend_from_slice(&size.to_le_bytes());
+        out.push(0); // checksum de cabecera (no se verifica)
+        out
+    }
+
+    /// Cabecera mínima sin content size (7 bytes).
+    fn lz4_frame_header_without_content_size() -> Vec<u8> {
+        vec![0x04, 0x22, 0x4D, 0x18, 0x60, 0x60, 0]
+    }
+
+    #[test]
+    fn session_total_sums_decompressed_sizes_and_skips_the_rest() {
+        // AP con boot.img.lz4 (descomprimido 100), boot.img
+        // crudo (50 B), fota.zip (sin partición en el PIT) y un
+        // .pit (omitido con el borrado apagado): el total es
+        // 100 + 50 = 150 — el .pit no se cuenta y lo saltado
+        // tampoco. Desmarcando boot.img, el total es solo 100.
+        let header = lz4_frame_header_with_content_size(100);
+        let tar = ustar_archive(&[
+            ("boot.img.lz4", header.as_slice()),
+            ("boot.img", &[0u8; 50]),
+            ("fota.zip", &[0u8; 10]),
+            ("A11Q_EUR_OPEN.pit", &[0u8; 20]),
+        ]);
+        let path = temp_file("total", "AP.tar.md5", &tar);
+        let pit = test_pit();
+        let slots = vec![(FirmwareSlot::Ap, path.clone())];
+        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default())
+            .expect("total computation must not fail");
+        assert_eq!(total, Some(150));
+        let mut selection = FlashSelection::default();
+        selection.deselect(FirmwareSlot::Ap, "boot.img");
+        let total = planned_session_total_bytes(&slots, &pit, false, &selection)
+            .expect("total computation must not fail");
+        assert_eq!(total, Some(100));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn session_total_is_none_without_lz4_content_size() {
+        // Un .lz4 sin content size en la cabecera no deja saber
+        // su tamaño descomprimido: el total es None y el flasheo
+        // sigue con el anuncio por partición de siempre.
+        let header = lz4_frame_header_without_content_size();
+        let tar = ustar_archive(&[("boot.img.lz4", header.as_slice())]);
+        let path = temp_file("total-none", "AP.tar.md5", &tar);
+        let pit = test_pit();
+        let slots = vec![(FirmwareSlot::Ap, path.clone())];
+        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default())
+            .expect("total computation must not fail");
+        assert_eq!(total, None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn session_total_errors_on_corrupt_lz4_header() {
+        // Una cabecera LZ4 inválida (magic malo) NO es "sin
+        // content size": es un error, para que el informe lo
+        // diga y el flasheo lo rechace con su propio error
+        // (Gemini tanda 10).
+        let tar = ustar_archive(&[("boot.img.lz4", b"not-an-lz4-frame-at-all")]);
+        let path = temp_file("total-corrupt", "AP.tar.md5", &tar);
+        let pit = test_pit();
+        let slots = vec![(FirmwareSlot::Ap, path.clone())];
+        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default());
+        assert!(total.is_err());
+        assert!(total.unwrap_err().contains("invalid LZ4 header"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Una entrada flasheada mínima para los tests de
+    /// should_reboot_after_flash.
+    fn flashed_entry() -> FlashedEntry {
+        FlashedEntry {
+            slot: FirmwareSlot::Ap,
+            partition: "BOOT".to_string(),
+            entry_name: "boot.img.lz4".to_string(),
+            source_file: "AP.tar.md5".to_string(),
+            size_bytes: 100,
+            compressed: true,
+        }
+    }
+
+    #[test]
+    fn reboot_decision_empty_report_is_false() {
+        // Informe vacío (todo saltado): is_success() es true,
+        // pero no hubo trabajo: no reinicia.
+        let report = FirmwareFlashReport::default();
+        assert!(report.is_success());
+        assert!(!should_reboot_after_flash(&report, false, false));
+    }
+
+    #[test]
+    fn reboot_decision_success_with_partitions_is_true() {
+        let report = FirmwareFlashReport {
+            flashed: vec![flashed_entry()],
+            ..Default::default()
+        };
+        assert!(should_reboot_after_flash(&report, false, false));
+    }
+
+    #[test]
+    fn reboot_decision_success_with_pit_only_is_true() {
+        let report = FirmwareFlashReport {
+            pit_flashed: Some("[CSC] A125U1.pit".to_string()),
+            ..Default::default()
+        };
+        assert!(should_reboot_after_flash(&report, false, false));
+    }
+
+    #[test]
+    fn reboot_decision_success_with_erase_only_is_true() {
+        // Solo el NandErase garantizado ejecutado: el teléfono
+        // cambió y debe reiniciar.
+        let report = FirmwareFlashReport {
+            userdata_erased: true,
+            ..Default::default()
+        };
+        assert!(should_reboot_after_flash(&report, false, false));
+    }
+
+    #[test]
+    fn reboot_decision_failed_report_is_false() {
+        let report = FirmwareFlashReport {
+            flashed: vec![flashed_entry()],
+            failed: Some("flash failed".to_string()),
+            ..Default::default()
+        };
+        assert!(!should_reboot_after_flash(&report, false, false));
+    }
+
+    #[test]
+    fn reboot_decision_dry_run_is_false() {
+        let report = FirmwareFlashReport {
+            flashed: vec![flashed_entry()],
+            ..Default::default()
+        };
+        assert!(!should_reboot_after_flash(&report, true, false));
+    }
+
+    #[test]
+    fn reboot_decision_cancelled_is_false() {
+        let report = FirmwareFlashReport {
+            flashed: vec![flashed_entry()],
+            ..Default::default()
+        };
+        assert!(!should_reboot_after_flash(&report, false, true));
+    }
+
+    #[test]
+    fn session_total_counts_single_lz4_image() {
+        // Una imagen .lz4 suelta (no un tar): su content size
+        // es su tamaño descomprimido.
+        let header = lz4_frame_header_with_content_size(777);
+        let path = temp_file("total-single", "boot.img.lz4", &header);
+        let pit = test_pit();
+        let slots = vec![(FirmwareSlot::Ap, path.clone())];
+        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default())
+            .expect("total computation must not fail");
+        assert_eq!(total, Some(777));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

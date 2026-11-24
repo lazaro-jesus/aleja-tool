@@ -1370,6 +1370,10 @@ pub struct OdinSession {
     /// el callback se llama por cada trozo escrito, con los
     /// contadores del plan (ver FlashProgress).
     flash_progress: Option<FlashProgressTracker>,
+    /// Total de la sesión ya anunciado al equipo con 0x64/0x02
+    /// (None = aún no se anunció): cuando está puesto, los
+    /// flasheos de partición ya no anuncian su propio total.
+    announced_session_total: Option<u64>,
 }
 
 /// Hueco compartido para UNA sesión Odin entre el job de
@@ -1607,6 +1611,11 @@ impl OdinSession {
             // Sin informe de progreso: lo activa el que llama con
             // set_flash_progress() antes de flashear.
             flash_progress: None,
+            // Sin total de sesión anunciado: lo anuncia el que
+            // llama con announce_session_total_bytes() antes de
+            // flashear varias particiones, o cada flasheo anuncia
+            // su propio total si nadie lo anunció.
+            announced_session_total: None,
         };
 
         // Iniciar sesión: 0x64/0x00, intData[0] = versión pedida.
@@ -1896,7 +1905,11 @@ impl OdinSession {
 
     /// Informa al equipo del total de bytes a flashear en la sesión
     /// (0x64/0x02, tamaño de 64 bits). Solo actualiza el indicador de
-    /// progreso del equipo.
+    /// progreso del equipo. Para un flasheo de varias particiones,
+    /// el que llama anuncia el total de TODAS con
+    /// announce_session_total_bytes() una sola vez antes de
+    /// flashear; este método queda como anuncio por partición
+    /// (flasheos de una sola partición) y como envío de bajo nivel.
     pub fn set_total_bytes(&mut self, total_bytes: u64) -> Result<(), ChannelError> {
         self.request_ok(
             ODIN_CMD_SESSION,
@@ -1956,6 +1969,45 @@ impl OdinSession {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Anuncia UNA sola vez el total de bytes a flashear en la
+    /// sesión (0x64/0x02, tamaño de 64 bits, DESCOMPRIMIDO): el
+    /// total de TODAS las particiones del plan, no el de una.
+    /// Con el total anunciado, los flasheos de partición ya no
+    /// re-anuncian su propio total y la barra de progreso del
+    /// teléfono sigue el flasheo completo en vez de reiniciarse
+    /// en cada partición (log 2026-11-23 20:40 EST: la barra del
+    /// teléfono no mostraba nada mientras la herramienta marcaba
+    /// SUPER al 63%). odin4 tuvo el mismo bug — set_total_bytes
+    /// por fichero en modo legacy — y lo arregló igual: total
+    /// global una sola vez antes de flashear (PR #20, v5.1.0);
+    /// el doc THOR_PROTOCOL.md §4.1.3 lo define como "total
+    /// firmware size to be transferred". Un total 0 no se
+    /// anuncia (no hay nada que flashear) y anunciar dos veces
+    /// el mismo total no reenvía nada. En dry-run solo anota el
+    /// plan, sin tráfico.
+    pub fn announce_session_total_bytes(
+        &mut self,
+        total_bytes: u64,
+    ) -> Result<(), ChannelError> {
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        if self.announced_session_total == Some(total_bytes) {
+            return Ok(());
+        }
+        if self.dry_run.is_enabled() {
+            self.dry_run.record(
+                "odin set session total bytes",
+                format!("session total {total_bytes} bytes (decompressed)"),
+                total_bytes,
+            );
+        } else {
+            self.set_total_bytes_with_reopen_retry(total_bytes)?;
+        }
+        self.announced_session_total = Some(total_bytes);
+        Ok(())
     }
 
     /// Borra TODOS los datos de usuario (factory reset) con el
@@ -2307,8 +2359,11 @@ impl OdinSession {
 
     /// Flashea una partición entera: la parte en slices de como máximo
     /// 30 MiB y flashea cada slice (0x66/0x00, 0x66/0x02 con el tamaño
-    /// anunciado, trozos, 0x66/0x03 para confirmar). Antes anuncia el
-    /// total de bytes de la sesión con set_total_bytes().
+    /// anunciado, trozos, 0x66/0x03 para confirmar). Si la sesión no
+    /// tiene ya un total anunciado (announce_session_total_bytes),
+    /// antes anuncia el tamaño de esta partición con
+    /// set_total_bytes(); si ya hay total de sesión, no se
+    /// re-anuncia por partición.
     /// En dry-run valida el encaje en la partición y anota el plan,
     /// sin tráfico USB.
     pub fn flash(&mut self, entry: &PitEntry, data: &[u8]) -> Result<(), ChannelError> {
@@ -2339,7 +2394,15 @@ impl OdinSession {
         if let Some(tracker) = &mut self.flash_progress {
             tracker.begin_partition(&entry.name, data.len() as u64, display_total);
         }
-        self.set_total_bytes_with_reopen_retry(data.len() as u64)?;
+        // Total de sesión ya anunciado (flash_firmware_slots):
+        // no se re-anuncia por partición (odin4 tuvo el mismo
+        // bug: set_total_bytes por fichero; lo arregló
+        // anunciando el total global una sola vez antes de
+        // flashear). Sin total de sesión, se anuncia el tamaño
+        // de esta partición, como siempre.
+        if self.announced_session_total.is_none() {
+            self.set_total_bytes_with_reopen_retry(data.len() as u64)?;
+        }
         let mut offset = 0;
         loop {
             let end = (offset + ODIN_MAX_SLICE_SIZE).min(data.len());
@@ -2557,7 +2620,8 @@ impl OdinSession {
         // anuncia image.uncompressed_size() también en passthrough).
         // El progreso, en cambio, muestra el tamaño comprimido
         // (el del plan): lo que se manda por el cable es el
-        // .lz4, trozo a trozo.
+        // .lz4, trozo a trozo. Con total de sesión ya anunciado
+        // no se re-anuncia por partición (ver flash()).
         if let Some(tracker) = &mut self.flash_progress {
             tracker.begin_partition(
                 &entry.name,
@@ -2565,7 +2629,9 @@ impl OdinSession {
                 compressed.len() as u64,
             );
         }
-        self.set_total_bytes_with_reopen_retry(content_size)?;
+        if self.announced_session_total.is_none() {
+            self.set_total_bytes_with_reopen_retry(content_size)?;
+        }
         for (index, slice) in slices.iter().enumerate() {
             let is_last = index + 1 == slices.len();
             self.flash_lz4_slice(entry, slice, is_last)?;
@@ -2743,12 +2809,17 @@ impl OdinSession {
     /// con reboot=true reinicia el equipo de verdad aunque el
     /// flasheo previo fuera en dry-run. Tras un dry-run, no se
     /// debe pedir reinicio: basta con end_session() (o nada).
+    /// Si el cierre falla, NO se envía el reinicio: el error del
+    /// cierre se devuelve tal cual. El éxito de finish(true)
+    /// significa solo que la orden de reinicio se envió, nunca
+    /// que el teléfono reinició (reboot_device() ignora la
+    /// respuesta, best-effort: el equipo se va al reiniciar).
     pub fn finish(&mut self, reboot: bool) -> Result<(), ChannelError> {
-        let ended = self.end_session();
+        self.end_session()?;
         if reboot {
             self.reboot_device()?;
         }
-        ended
+        Ok(())
     }
 
     /// Termina la sesión y devuelve el equipo a Download Mode.
@@ -3609,6 +3680,103 @@ mod tests {
         assert_eq!(last.partitions_total, 1);
         assert!((last.partition_fraction() - 1.0).abs() < f32::EPSILON);
         assert!((last.overall_fraction() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn announce_session_total_sent_once_not_per_partition() {
+        // Total de sesión anunciado una sola vez (0x64/0x02 con
+        // el total del plan) y no re-anunciado en cada partición:
+        // la barra del teléfono sigue el flasheo completo
+        // (log 2026-11-23 20:40 EST; odin4 arregló el mismo bug
+        // en su PR #20). Dos flasheos de 300 B con total 10 000:
+        // una sola caja 0x64/0x02, con el total de sesión.
+        let mut replies = vec![odin_response(ODIN_CMD_SESSION, 0)];
+        replies.extend(flash_300b_replies());
+        replies.extend(flash_300b_replies());
+        let (mut session, written) = fake_session_with_replies(replies);
+        session
+            .announce_session_total_bytes(10_000)
+            .expect("announce must succeed");
+        session
+            .announce_session_total_bytes(10_000)
+            .expect("re-announcing the same total is a no-op");
+        let data = vec![0xABu8; 300];
+        session
+            .flash(&super_entry(), &data)
+            .expect("flash 1 must succeed");
+        session
+            .flash(&super_entry(), &data)
+            .expect("flash 2 must succeed");
+        let bytes = written_bytes(&written);
+        // "ODIN" + inicio (2 cajas) + anuncio (1 caja) + 2
+        // flasheos (0x66/0x00, 0x66/0x02, trozo de 1 MiB,
+        // 0x66/0x03 cada uno): 9 cajas + 2 MiB de datos.
+        assert_eq!(bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
+        // La única caja 0x64/0x02 es el anuncio, con el total
+        // de sesión (10 000), no el tamaño de la partición.
+        assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+        assert_eq!(written_int_data(&bytes, 2, 0), 10_000);
+        assert_eq!(written_int_data(&bytes, 2, 1), 0);
+        // Primer flasheo: 0x66/0x00 directo, sin 0x64/0x02.
+        assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
+        assert_eq!(written_box(&bytes, 4), (0x66, 0x02));
+        // Segundo flasheo: 0x66/0x00 directo, sin 0x64/0x02.
+        let second = 4 + 6 * ODIN_REQUEST_SIZE + 1_048_576;
+        assert_eq!(box_at(&bytes, second), (0x66, 0x00));
+        assert_eq!(box_at(&bytes, second + ODIN_REQUEST_SIZE), (0x66, 0x02));
+    }
+
+    #[test]
+    fn announce_session_total_zero_is_noop() {
+        // Un total 0 no se anuncia: no hay nada que flashear.
+        let (mut session, written) = fake_session_with_replies(vec![]);
+        session
+            .announce_session_total_bytes(0)
+            .expect("zero total is a no-op");
+        let bytes = written_bytes(&written);
+        // Solo el inicio: "ODIN" + 2 cajas, sin 0x64/0x02.
+        assert_eq!(bytes.len(), 4 + 2 * ODIN_REQUEST_SIZE);
+    }
+
+    #[test]
+    fn finish_with_reboot_closes_then_reboots_in_order() {
+        // finish(true): primero el cierre (0x67/0x00) y luego
+        // el reinicio (0x67/0x01), en ese orden. El éxito solo
+        // dice que la orden se envió, no que el teléfono reinició.
+        let (mut session, written) =
+            fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
+        session.finish(true).expect("finish must succeed");
+        let bytes = written_bytes(&written);
+        // "ODIN" + inicio (2 cajas) + cierre + reinicio.
+        assert_eq!(bytes.len(), 4 + 4 * ODIN_REQUEST_SIZE);
+        assert_eq!(written_box(&bytes, 2), (0x67, 0x00));
+        assert_eq!(written_box(&bytes, 3), (0x67, 0x01));
+    }
+
+    #[test]
+    fn finish_with_reboot_skips_reboot_when_close_fails() {
+        // Si el cierre (0x67/0x00) falla (ack no cero), NO se
+        // envía el reinicio y el error del cierre se propaga
+        // (bug real: finish() lo enviaba igual).
+        let (mut session, written) =
+            fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 1)]);
+        let result = session.finish(true);
+        assert!(result.is_err(), "a failed close must fail finish");
+        let bytes = written_bytes(&written);
+        // "ODIN" + inicio (2 cajas) + cierre: sin 0x67/0x01.
+        assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+        assert_eq!(written_box(&bytes, 2), (0x67, 0x00));
+    }
+
+    #[test]
+    fn finish_without_reboot_sends_close_only() {
+        // finish(false): solo el cierre, sin reinicio.
+        let (mut session, written) =
+            fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
+        session.finish(false).expect("finish must succeed");
+        let bytes = written_bytes(&written);
+        assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+        assert_eq!(written_box(&bytes, 2), (0x67, 0x00));
     }
 
     #[test]

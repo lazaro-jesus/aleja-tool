@@ -4,6 +4,12 @@
 //! satisfactory tests. A record whose outcome is not `Passed` is
 //! dropped when a catalog is loaded, so a failed, partial or
 //! inconclusive test can never appear in the list.
+//!
+//! Rule (2026-11-23, Lachi): same device (same model code) tested
+//! with the same method keeps ONE record: the one with the highest
+//! security patch, and if the patches tie, the highest build
+//! (firmware binary). The same device tested with a different
+//! method keeps a separate record for each method.
 
 use std::fmt;
 use std::fs;
@@ -198,9 +204,7 @@ pub fn load(path: &Path) -> Result<Vec<TestedDevice>, String> {
 pub fn load_catalog(path: &Path) -> Result<Vec<TestedDevice>, String> {
     let mut devices = load_embedded()?;
     for device in load(path)? {
-        if !devices.contains(&device) {
-            devices.push(device);
-        }
+        upsert_newest(&mut devices, device);
     }
     if devices.len() > MAX_RECORDS {
         return Err(format!(
@@ -208,6 +212,35 @@ pub fn load_catalog(path: &Path) -> Result<Vec<TestedDevice>, String> {
         ));
     }
     Ok(devices)
+}
+
+/// Inserta un registro en la lista aplicando la regla de
+/// duplicados (2026-11-23, Lachi): mismo equipo (mismo
+/// model_code) y mismo método = un solo registro, el de mayor
+/// parche de seguridad (y, si empatan, el de mayor build).
+/// Mismo equipo con método distinto = registros separados, se
+/// documentan ambos.
+fn upsert_newest(devices: &mut Vec<TestedDevice>, device: TestedDevice) {
+    if let Some(existing) = devices.iter_mut().find(|existing| {
+        existing.model_code == device.model_code && existing.method == device.method
+    }) {
+        if is_newer_than(&device, existing) {
+            *existing = device;
+        }
+    } else {
+        devices.push(device);
+    }
+}
+
+/// True si el registro candidato es más nuevo que el guardado:
+/// mayor parche de seguridad primero (fecha ISO YYYY-MM-DD, la
+/// comparación lexicográfica es cronológica) y, si empatan, mayor
+/// build (versión del firmware). Un campo vacío ordena por debajo
+/// de cualquier valor.
+fn is_newer_than(candidate: &TestedDevice, existing: &TestedDevice) -> bool {
+    candidate.security_patch > existing.security_patch
+        || (candidate.security_patch == existing.security_patch
+            && candidate.build > existing.build)
 }
 
 fn parse_store(bytes: &[u8]) -> Result<Vec<TestedDevice>, String> {
@@ -229,6 +262,14 @@ fn parse_store(bytes: &[u8]) -> Result<Vec<TestedDevice>, String> {
     store
         .devices
         .retain(|device| device.outcome == TestOutcome::Passed);
+    // Same device + same method = one record, the newest (see
+    // upsert_newest): a re-test on a newer patch or build replaces
+    // the older record instead of duplicating it.
+    let mut deduped: Vec<TestedDevice> = Vec::with_capacity(store.devices.len());
+    for device in store.devices {
+        upsert_newest(&mut deduped, device);
+    }
+    store.devices = deduped;
     if store.devices.len() > MAX_RECORDS {
         return Err(format!(
             "tested devices file exceeds the {MAX_RECORDS}-record limit"
@@ -403,6 +444,110 @@ mod tests {
         let devices = parse_store(&serde_json::to_vec(&store).unwrap()).unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].model_code, "PASSED-1");
+    }
+
+    #[test]
+    fn same_device_same_method_keeps_the_newer_patch() {
+        // Rule (2026-11-23): a re-test of the same device with the
+        // same method replaces the record instead of duplicating it.
+        let mut older = sample_device();
+        older.model_code = "SAME-1".to_string();
+        older.security_patch = "2021-05-01".to_string();
+        older.build = "A125FXXU1BUF9".to_string();
+        let mut newer = sample_device();
+        newer.model_code = "SAME-1".to_string();
+        newer.security_patch = "2023-12-01".to_string();
+        newer.build = "A125FXXU2CWL1".to_string();
+        let store = Store {
+            version: STORE_VERSION,
+            devices: vec![older, newer],
+        };
+        let devices = parse_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].security_patch, "2023-12-01");
+        assert_eq!(devices[0].build, "A125FXXU2CWL1");
+    }
+
+    #[test]
+    fn same_device_same_method_tie_on_patch_keeps_the_newer_build() {
+        let mut older = sample_device();
+        older.model_code = "SAME-1".to_string();
+        older.security_patch = "2023-12-01".to_string();
+        older.build = "A125FXXU1BUF9".to_string();
+        let mut newer = sample_device();
+        newer.model_code = "SAME-1".to_string();
+        newer.security_patch = "2023-12-01".to_string();
+        newer.build = "A125FXXU2CWL1".to_string();
+        let store = Store {
+            version: STORE_VERSION,
+            devices: vec![newer, older],
+        };
+        let devices = parse_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].build, "A125FXXU2CWL1");
+    }
+
+    #[test]
+    fn same_device_different_method_keeps_both_records() {
+        let mut frp = sample_device();
+        frp.model_code = "SAME-1".to_string();
+        frp.method = TestMethod::SamsungFrpEnableAdbMtpTestMode;
+        let mut pit = sample_device();
+        pit.model_code = "SAME-1".to_string();
+        pit.method = TestMethod::OdinDumpPit;
+        let store = Store {
+            version: STORE_VERSION,
+            devices: vec![frp, pit],
+        };
+        let devices = parse_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(devices.len(), 2);
+    }
+
+    #[test]
+    fn older_duplicate_does_not_replace_the_newer() {
+        let mut newer = sample_device();
+        newer.model_code = "SAME-1".to_string();
+        newer.security_patch = "2023-12-01".to_string();
+        let mut older = sample_device();
+        older.model_code = "SAME-1".to_string();
+        older.security_patch = "2021-05-01".to_string();
+        let store = Store {
+            version: STORE_VERSION,
+            devices: vec![newer, older],
+        };
+        let devices = parse_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].security_patch, "2023-12-01");
+    }
+
+    #[test]
+    fn catalog_merge_keeps_the_newer_duplicate() {
+        // The external catalog re-tests the embedded A505G with the
+        // same method on a newer patch: the merge keeps one A505G,
+        // the newer one.
+        let directory = temp_dir();
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("tested-devices.json");
+        let mut retest = sample_device();
+        retest.model_code = "SM-A505G".to_string();
+        retest.method = TestMethod::SamsungFrpEnableAdbMtpTestMode;
+        retest.security_patch = "2099-01-01".to_string();
+        let store = Store {
+            version: STORE_VERSION,
+            devices: vec![retest],
+        };
+        fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+
+        let devices = load_catalog(&path).unwrap();
+        let a505g: Vec<_> = devices
+            .iter()
+            .filter(|device| device.model_code == "SM-A505G")
+            .collect();
+        assert_eq!(a505g.len(), 1);
+        assert_eq!(a505g[0].security_patch, "2099-01-01");
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

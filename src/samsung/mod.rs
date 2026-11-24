@@ -53,3 +53,7 @@ pub use self::odin::{
     MAX_ZERO_OVERWRITE_BYTES, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     USERDATA_NOT_ZEROABLE_HERE, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
+// pub(crate): el constructor de progreso solo lo usan el tar
+// de la GUI y el tar de la consola (DeepSeek, revisión del
+// lote 3: pub use no puede re-exportar un pub(crate)).
+pub(crate) use self::odin::{progress_callback, ProgressCallbackConfig};

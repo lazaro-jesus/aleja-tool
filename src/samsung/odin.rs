@@ -1270,6 +1270,117 @@ impl FlashProgress {
 /// propia): se ejecuta en el hilo del trabajo.
 pub type FlashProgressCallback = std::sync::Arc<dyn Fn(&FlashProgress) + Send + Sync>;
 
+/// Sink de las líneas de progreso: recibe una línea ya
+/// formateada (sin salto final). La GUI la manda por su canal
+/// del trabajo; la consola la registra con clog!.
+pub type ProgressLineSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Qué registra un callback de progreso. El trabajo tar de la
+/// GUI y el de la consola comparten el núcleo de deduplicación
+/// y difieren solo en estos ajustes.
+pub struct ProgressCallbackConfig {
+    /// Avance mínimo del porcentaje entre líneas registradas:
+    /// 5 en el tar de la GUI, 10 en el tar de la consola.
+    pub step_percent: u64,
+    /// El porcentaje y el formato usan los totales generales
+    /// (tar GUI: true) en vez de solo la partición actual
+    /// (tar consola: false).
+    pub show_overall: bool,
+    /// Registrar el primer snapshot de una partición nueva
+    /// aunque quede por debajo del paso (tar GUI: true); false
+    /// conserva el comportamiento exacto de la consola.
+    pub log_on_partition_change: bool,
+    /// A dónde va cada línea formateada.
+    pub sink: ProgressLineSink,
+    /// Estado compartido opcional que se actualiza en cada
+    /// snapshot (la barra de progreso de la GUI lo lee en
+    /// cada frame).
+    pub progress_state: Option<std::sync::Arc<std::sync::Mutex<FlashProgress>>>,
+}
+
+/// Construye un FlashProgressCallback con la lógica de
+/// deduplicación compartida: recuerda la última tupla
+/// registrada (porcentaje, partición, hecho, hecho general)
+/// y solo emite una línea cuando el snapshot difiere del
+/// último Y (el porcentaje avanzó al menos `step_percent`
+/// desde la última línea registrada, la partición cambió —
+/// solo con `log_on_partition_change` — o el porcentaje llegó
+/// a 100). La línea del 100% no se duplica: finish_partition
+/// re-emite el snapshot que el último trozo ya registró.
+pub(crate) fn progress_callback(config: ProgressCallbackConfig) -> FlashProgressCallback {
+    let ProgressCallbackConfig {
+        step_percent,
+        show_overall,
+        log_on_partition_change,
+        sink,
+        progress_state,
+    } = config;
+    let logged = std::sync::Arc::new(std::sync::Mutex::new((
+        0u64,
+        String::new(),
+        0u64,
+        0u64,
+    )));
+    std::sync::Arc::new(move |snapshot: &FlashProgress| {
+        if let Some(state) = &progress_state {
+            if let Ok(mut guard) = state.lock() {
+                *guard = snapshot.clone();
+            }
+        }
+        let percent = if show_overall {
+            (snapshot.overall_fraction() * 100.0) as u64
+        } else {
+            (snapshot.partition_fraction() * 100.0) as u64
+        };
+        // Decidir si se registra y soltar el candado antes de
+        // mandar la línea: no anidar logged -> sink (el sink de
+        // la GUI bloquea su propio canal; Gemini tanda 8).
+        let should_log = match logged.lock() {
+            Ok(mut guard) => {
+                let same_line = snapshot.partition == guard.1
+                    && snapshot.partition_done_bytes == guard.2
+                    && snapshot.overall_done_bytes == guard.3;
+                if !same_line
+                    && (log_on_partition_change && snapshot.partition != guard.1
+                        || percent >= guard.0.saturating_add(step_percent)
+                        || percent == 100)
+                {
+                    guard.0 = percent;
+                    guard.1 = snapshot.partition.clone();
+                    guard.2 = snapshot.partition_done_bytes;
+                    guard.3 = snapshot.overall_done_bytes;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => return,
+        };
+        if should_log {
+            if show_overall {
+                sink(&format!(
+                    "  progress: {}: {} / {} ({:.0}%) — total {} / {} ({:.0}%)",
+                    snapshot.partition,
+                    crate::mtk::da::human_size(snapshot.partition_done_bytes),
+                    crate::mtk::da::human_size(snapshot.partition_total_bytes),
+                    snapshot.partition_fraction() * 100.0,
+                    crate::mtk::da::human_size(snapshot.overall_done_bytes),
+                    crate::mtk::da::human_size(snapshot.overall_total_bytes),
+                    snapshot.overall_fraction() * 100.0,
+                ));
+            } else {
+                sink(&format!(
+                    "  progress: {}: {} / {} ({:.0}%)",
+                    snapshot.partition,
+                    crate::mtk::da::human_size(snapshot.partition_done_bytes),
+                    crate::mtk::da::human_size(snapshot.partition_total_bytes),
+                    snapshot.partition_fraction() * 100.0,
+                ));
+            }
+        }
+    })
+}
+
 /// Estado interno del progreso: el callback y los contadores.
 /// Vive en la sesión para no cambiar la firma de flash() ni de
 /// flash_firmware_slots(); el que llama lo activa con
@@ -3896,6 +4007,124 @@ mod tests {
         assert_eq!(last.partitions_total, 1);
         assert!((last.partition_fraction() - 1.0).abs() < f32::EPSILON);
         assert!((last.overall_fraction() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn progress_callback_dedups_and_steps() {
+        // Constructor compartido, modo consola (paso 10, solo
+        // partición, sin registrar el primer trozo de una
+        // partición nueva): por debajo del paso no hay línea,
+        // el mismo snapshot no se repite, el 100% sale una
+        // sola vez aunque finish_partition lo re-emita, y el
+        // 100% también sale una vez cuando el último trozo
+        // quedó por debajo del 100% (97% -> 100%).
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_lines = std::sync::Arc::clone(&lines);
+        let callback = progress_callback(ProgressCallbackConfig {
+            step_percent: 10,
+            show_overall: false,
+            log_on_partition_change: false,
+            sink: std::sync::Arc::new(move |line: &str| {
+                if let Ok(mut guard) = sink_lines.lock() {
+                    guard.push(line.to_string());
+                }
+            }),
+            progress_state: None,
+        });
+        let mut snap = FlashProgress {
+            partition: "BOOT".to_string(),
+            partition_total_bytes: 100,
+            ..Default::default()
+        };
+        snap.partition_done_bytes = 5; // 5% < 10: nada.
+        callback(&snap);
+        callback(&snap); // mismo snapshot: nada.
+        snap.partition_done_bytes = 10; // 10%: una línea.
+        callback(&snap);
+        callback(&snap); // duplicado: nada.
+        snap.partition_done_bytes = 97; // 97%: una línea.
+        callback(&snap);
+        snap.partition_done_bytes = 100; // 100%: una línea.
+        callback(&snap);
+        callback(&snap); // 100% repetido: nada.
+        let lines = lines.lock().expect("progress lines");
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("BOOT") && lines[0].contains("(10%)"));
+        assert!(lines[1].contains("BOOT") && lines[1].contains("(97%)"));
+        assert!(lines[2].contains("BOOT") && lines[2].contains("(100%)"));
+        // show_overall: false: ninguna línea lleva el total.
+        assert!(lines.iter().all(|line| !line.contains("total")));
+    }
+
+    #[test]
+    fn progress_callback_does_not_log_new_partition_first_chunk_when_disabled() {
+        // Modo consola (log_on_partition_change: false): el
+        // primer snapshot de una partición nueva no se
+        // registra si el paso no avanzó, ni siquiera al
+        // cambiar de partición.
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_lines = std::sync::Arc::clone(&lines);
+        let callback = progress_callback(ProgressCallbackConfig {
+            step_percent: 10,
+            show_overall: false,
+            log_on_partition_change: false,
+            sink: std::sync::Arc::new(move |line: &str| {
+                if let Ok(mut guard) = sink_lines.lock() {
+                    guard.push(line.to_string());
+                }
+            }),
+            progress_state: None,
+        });
+        let mut snap = FlashProgress {
+            partition: "BOOT".to_string(),
+            partition_total_bytes: 100,
+            ..Default::default()
+        };
+        snap.partition_done_bytes = 5; // 5% < 10: nada.
+        callback(&snap);
+        snap.partition = "SUPER".to_string(); // Cambio de partición...
+        snap.partition_done_bytes = 3; // ...al 3%: tampoco nada.
+        callback(&snap);
+        snap.partition_done_bytes = 10; // 10%: una línea.
+        callback(&snap);
+        let lines = lines.lock().expect("progress lines");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("SUPER") && lines[0].contains("(10%)"));
+    }
+
+    #[test]
+    fn progress_callback_logs_first_chunk_of_new_partition_when_configured() {
+        // Modo GUI (paso 5, total general, primer trozo de
+        // partición nueva): el primer snapshot se registra
+        // aunque quede por debajo del paso, y el estado
+        // compartido se actualiza en cada snapshot.
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_lines = std::sync::Arc::clone(&lines);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FlashProgress::default()));
+        let callback = progress_callback(ProgressCallbackConfig {
+            step_percent: 5,
+            show_overall: true,
+            log_on_partition_change: true,
+            sink: std::sync::Arc::new(move |line: &str| {
+                if let Ok(mut guard) = sink_lines.lock() {
+                    guard.push(line.to_string());
+                }
+            }),
+            progress_state: Some(std::sync::Arc::clone(&state)),
+        });
+        let snap = FlashProgress {
+            partition: "BOOT".to_string(),
+            partition_done_bytes: 1,
+            partition_total_bytes: 100,
+            overall_done_bytes: 1,
+            overall_total_bytes: 200,
+            ..Default::default()
+        };
+        callback(&snap);
+        let lines = lines.lock().expect("progress lines");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("total"));
+        assert_eq!(state.lock().expect("progress state").partition, "BOOT");
     }
 
     #[test]

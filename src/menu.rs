@@ -60,8 +60,9 @@ use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    should_reboot_after_flash, FirmwareSlot, FlashProgress, FlashProgressCallback,
+    should_reboot_after_flash, FirmwareSlot,
     FlashSelection, PlannedEntry, is_userdata_partition, parse_partition_selection,
+    progress_callback, ProgressCallbackConfig,
     zeroable_partitions, MtpSession, OdinSession, ODIN_OPEN_MAX_ATTEMPTS,
     ODIN_REAPPEAR_TIMEOUT, MTP_PARENT_ROOT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
@@ -1183,34 +1184,13 @@ fn odin_flash_firmware(dry_run: bool) {
     // (sin total general: la consola no suma el plan aquí).
     // La sesión informa por trozo, igual que en la GUI.
     if !dry_run {
-        let logged = std::sync::Arc::new(std::sync::Mutex::new((
-            0u64,
-            String::new(),
-            0u64,
-        )));
-        let callback: FlashProgressCallback =
-            std::sync::Arc::new(move |snapshot: &FlashProgress| {
-                let percent = (snapshot.partition_fraction() * 100.0) as u64;
-                if let Ok(mut last) = logged.lock() {
-                    // Misma línea que la última registrada (el
-                    // informe de finish_partition repite el 100%
-                    // del último trozo): no se registra dos veces.
-                    let same_line = snapshot.partition == last.1
-                        && snapshot.partition_done_bytes == last.2;
-                    if !same_line && (percent >= last.0.saturating_add(10) || percent == 100) {
-                        last.0 = percent;
-                        last.1 = snapshot.partition.clone();
-                        last.2 = snapshot.partition_done_bytes;
-                        clog!(
-                            "  progress: {}: {} / {} ({:.0}%)",
-                            snapshot.partition,
-                            crate::mtk::da::human_size(snapshot.partition_done_bytes),
-                            crate::mtk::da::human_size(snapshot.partition_total_bytes),
-                            snapshot.partition_fraction() * 100.0
-                        );
-                    }
-                }
-            });
+        let callback = progress_callback(ProgressCallbackConfig {
+            step_percent: 10,
+            show_overall: false,
+            log_on_partition_change: false,
+            sink: std::sync::Arc::new(|line: &str| clog!("{line}")),
+            progress_state: None,
+        });
         session.set_flash_progress(callback, 0, 0);
     }
     let mut report = flash_firmware_slots(

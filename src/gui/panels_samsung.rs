@@ -23,7 +23,7 @@ use crate::samsung::{
     autofill_slots, collect_enabled_slots, disable_system_updates,
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
     restore_system_updates, should_reboot_after_flash, verify_tar_md5, FirmwareSlot,
-    FlashProgress, FlashProgressCallback, FlashSelection, PlannedEntry,
+    FlashProgress, FlashSelection, PlannedEntry, progress_callback, ProgressCallbackConfig,
     is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry,
     MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     ZERO_OVERWRITE_NOT_AN_ERASE,
@@ -1956,57 +1956,19 @@ fn odin_flash_firmware_tar_job(
     // esto, un super de 2,5 GB no muestra nada durante minutos
     // y parece trabado (log 2026-11-23 13:15 UTC).
     if !dry_run {
-        let progress_state = Arc::clone(&progress);
-        let progress_tx = Arc::new(Mutex::new(tx.clone()));
-        let logged = Arc::new(Mutex::new((0u64, String::new(), 0u64, 0u64)));
-        let callback: FlashProgressCallback = Arc::new(move |snapshot: &FlashProgress| {
-            if let Ok(mut state) = progress_state.lock() {
-                *state = snapshot.clone();
-            }
-            let percent = (snapshot.overall_fraction() * 100.0) as u64;
-            // Decidir si se registra, soltar el candado y luego
-            // mandar la línea: no anidar logged -> progress_tx
-            // (tres Mutex en el callback contendien con el hilo
-            // de UI, que lee progress_state en cada frame;
-            // Gemini tanda 8). Además no se registra dos veces
-            // la misma línea: finish_partition re-emite el
-            // snapshot que el último trozo ya registró (100%),
-            // y sin esto la línea 100% salía duplicada.
-            let should_log = match logged.lock() {
-                Ok(mut guard) => {
-                    let same_line = snapshot.partition == guard.1
-                        && snapshot.partition_done_bytes == guard.2
-                        && snapshot.overall_done_bytes == guard.3;
-                    if !same_line
-                        && (snapshot.partition != guard.1
-                            || percent >= guard.0.saturating_add(5)
-                            || percent == 100)
-                    {
-                        guard.0 = percent;
-                        guard.1 = snapshot.partition.clone();
-                        guard.2 = snapshot.partition_done_bytes;
-                        guard.3 = snapshot.overall_done_bytes;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                Err(_) => return,
-            };
-            if should_log {
-                if let Ok(tx) = progress_tx.lock() {
-                    let _ = tx.send(format!(
-                        "  progress: {}: {} / {} ({:.0}%) — total {} / {} ({:.0}%)",
-                        snapshot.partition,
-                        human_size(snapshot.partition_done_bytes),
-                        human_size(snapshot.partition_total_bytes),
-                        snapshot.partition_fraction() * 100.0,
-                        human_size(snapshot.overall_done_bytes),
-                        human_size(snapshot.overall_total_bytes),
-                        snapshot.overall_fraction() * 100.0,
-                    ));
-                }
-            }
+        let callback = progress_callback(ProgressCallbackConfig {
+            step_percent: 5,
+            show_overall: true,
+            log_on_partition_change: true,
+            sink: {
+                // Sender ya es Clone + Send: sin Arc<Mutex> de
+                // por medio (Gemini, revisión del lote 3).
+                let tx = tx.clone();
+                Arc::new(move |line: &str| {
+                    let _ = tx.send(line.to_string());
+                })
+            },
+            progress_state: Some(Arc::clone(&progress)),
         });
         session.set_flash_progress(callback, total_bytes, total_mapped);
     }

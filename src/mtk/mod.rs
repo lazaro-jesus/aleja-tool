@@ -1034,30 +1034,54 @@ impl<'a> BromProto<'a> {
     /// rechaza la DA con el status final 0x7017
     /// (DAA_Security_Error).
     ///
-    /// Flujo: opcode 0xE2, tamaño del fichero BE u32 con eco,
-    /// los bytes del fichero, y status final u16 (0 =
-    /// aceptado). Un status distinto de 0 significa que el
-    /// fichero no es válido para este equipo (p. ej. 0x7017).
-    /// TODO: verificar en hardware si el MT6765 ecoa la
-    /// longitud de SEND_AUTH; si no lo hace, sustituir
-    /// write_u32_be_echo por una escritura sin eco (una línea).
-    /// El eco ausente no cuelga el hilo: read_exact ya lleva
-    /// timeout en los tres transportes (5 s por defecto).
+    /// Flujo (mtkclient, mtk_preloader.py send_auth): opcode
+    /// 0xE2 con eco, tamaño del fichero BE u32 con eco, status
+    /// intermedio u16 (se sigue solo si es < 0xFF), los bytes del
+    /// fichero (con un 0x00 de relleno si la longitud es impar),
+    /// ZLP, pausa de 35 ms, palabra CRC u16 (se lee y se descarta)
+    /// y status final u16 (0x00-0xFF = aceptado). Un status
+    /// mayor (p. ej. 0x7017) significa que el fichero no es
+    /// válido para este equipo.
+    /// Las dos lecturas intermedias son obligatorias: el BROM las
+    /// manda siempre y si no se leen el flujo queda desalineado 4
+    /// bytes — en hardware (2026-11-24) eso rompía el eco del
+    /// 0xD7 de send_da con 0x1e/0x1d. El eco de la longitud quedó
+    /// verificado en ese mismo hardware (el auth fue aceptado).
     pub(crate) fn send_auth(&mut self, auth_data: &[u8]) -> Result<(), ChannelError> {
         if auth_data.is_empty() {
             return Err(ChannelError::Protocol("empty auth file".to_string()));
         }
+        // mtkclient rellena con un 0x00 si la longitud es impar;
+        // el tamaño enviado es el del fichero ya rellenado.
+        let mut data = auth_data.to_vec();
+        if data.len() % 2 == 1 {
+            data.push(0);
+        }
         self.send_opcode(CMD_SEND_AUTH)?;
-        let len = u32::try_from(auth_data.len()).map_err(|_| {
+        let len = u32::try_from(data.len()).map_err(|_| {
             ChannelError::Protocol(format!(
                 "auth file too large: {} bytes",
-                auth_data.len()
+                data.len()
             ))
         })?;
         self.write_u32_be_echo(len)?;
-        self.transport.write(auth_data)?;
+        // Status intermedio: el BROM lo manda antes de recibir
+        // los datos; solo se sigue si es < 0xFF (mtkclient).
         let status = self.read_u16_be()?;
-        if status != 0 {
+        if status >= 0xFF {
+            return Err(ChannelError::Auth(format!(
+                "SEND_AUTH refused before upload with status 0x{status:04x}"
+            )));
+        }
+        self.transport.write(&data)?;
+        self.transport.write_zlp()?;
+        std::thread::sleep(Duration::from_millis(35));
+        // Palabra CRC del BROM: se lee y se descarta (mtkclient
+        // la ignora); sin esta lectura el flujo queda desalineado
+        // y el eco del 0xD7 de send_da lee bytes viejos.
+        let _crc = self.read_u16_be()?;
+        let status = self.read_u16_be()?;
+        if status > 0xFF {
             return Err(ChannelError::Auth(format!(
                 "SEND_AUTH failed with status 0x{status:04x}"
             )));
@@ -1740,14 +1764,27 @@ mod tests {
         /// soc_id rechaza longitudes cortas.
         soc_id_short_len: Option<u32>,
         /// Flujo SEND_AUTH: 0 = inactivo, 1 = visto el opcode
-        /// 0xE2 (la próxima escritura es la longitud, con eco),
-        /// 2 = la próxima escritura son los datos del auth (sin
-        /// eco; se contesta el status final).
+        /// 0xE2 (la próxima escritura es la longitud, con eco,
+        /// y detrás el status intermedio), 2 = la próxima
+        /// escritura son los datos del auth (sin eco; se
+        /// contestan la palabra CRC y el status final).
         auth_stage: u8,
         /// Si se pone, SEND_AUTH contesta este status en vez de
         /// 0: para probar que send_auth rechaza un status
         /// distinto de 0 (p. ej. 0x7017).
         auth_status: Option<u16>,
+        /// Si se pone, SEND_AUTH contesta este status intermedio
+        /// (tras el eco de la longitud) en vez de 0: para probar
+        /// que send_auth no sube los datos si es >= 0xFF.
+        auth_mid_status: Option<u16>,
+        /// Última longitud de auth recibida (con el relleno a par
+        /// ya aplicado): para probar que un auth de longitud impar
+        /// se envía rellenado.
+        last_auth_len: Option<u32>,
+        /// Últimos bytes de auth recibidos (con el relleno a par
+        /// ya aplicado): para probar que el byte de relleno es
+        /// 0x00 y que un fallo del status intermedio no sube nada.
+        last_auth_data: Option<Vec<u8>>,
     }
 
     impl FakeEchoBrom {
@@ -1758,6 +1795,9 @@ mod tests {
                 soc_id_short_len: None,
                 auth_stage: 0,
                 auth_status: None,
+                auth_mid_status: None,
+                last_auth_len: None,
+                last_auth_data: None,
             }
         }
 
@@ -1814,12 +1854,23 @@ mod tests {
                 }
             } else if self.auth_stage == 1 {
                 // Longitud del auth: eco íntegro, como un
-                // parámetro; la próxima escritura son los datos.
+                // parámetro; detrás va el status intermedio (0,
+                // o el forzado por el test). La próxima
+                // escritura son los datos.
+                assert_eq!(data.len(), 4, "la longitud son 4 bytes BE");
+                self.last_auth_len = Some(u32::from_be_bytes([
+                    data[0], data[1], data[2], data[3],
+                ]));
                 self.rx.extend(data);
+                let mid = self.auth_mid_status.unwrap_or(0);
+                self.rx.extend(mid.to_be_bytes());
                 self.auth_stage = 2;
             } else if self.auth_stage == 2 {
                 // Datos del auth: no se ecoan; el BROM contesta
-                // el status final (0, o el forzado por el test).
+                // la palabra CRC (0 aquí) y el status final (0,
+                // o el forzado por el test).
+                self.last_auth_data = Some(data.to_vec());
+                self.rx.extend([0x00, 0x00]);
                 let status = self.auth_status.unwrap_or(0);
                 self.rx.extend(status.to_be_bytes());
                 self.auth_stage = 0;
@@ -1897,15 +1948,18 @@ mod tests {
 
     #[test]
     fn send_auth_sends_opcode_length_data_and_status() {
-        // SEND_AUTH 0xE2: eco del opcode, eco de la longitud,
-        // datos sin eco, status final 0. Cualquier lectura de
-        // más o de menos desalinea la cola y el status sale mal,
-        // así que este test fija el flujo.
+        // SEND_AUTH 0xE2 (mtkclient): eco del opcode, eco de la
+        // longitud, status intermedio, datos sin eco, ZLP,
+        // palabra CRC y status final 0. Cualquier lectura de más
+        // o de menos desalinea la cola y el status sale mal, así
+        // que este test fija el flujo.
         let mut fake = FakeEchoBrom::new();
         let mut proto = BromProto::new(&mut fake, true);
         proto
             .send_auth(&[0x01, 0x02, 0x03, 0x04])
             .expect("send_auth");
+        // La cola quedó vacía: todo lo que el BROM mandó se leyó.
+        assert!(fake.rx.is_empty(), "quedaron bytes sin leer");
     }
 
     #[test]
@@ -1933,6 +1987,38 @@ mod tests {
             error.to_string().contains("0x7017"),
             "error inesperado: {error}"
         );
+    }
+
+    #[test]
+    fn send_auth_refuses_when_mid_status_is_error() {
+        // Status intermedio >= 0xFF: el BROM no quiere los datos
+        // y send_auth debe fallar antes de subir nada.
+        let mut fake = FakeEchoBrom::new();
+        fake.auth_mid_status = Some(0x1D0C);
+        let mut proto = BromProto::new(&mut fake, true);
+        let error = proto
+            .send_auth(&[0x01, 0x02])
+            .expect_err("mid status 0x1D0C must fail");
+        assert!(
+            error.to_string().contains("0x1d0c"),
+            "error inesperado: {error}"
+        );
+        // No se subió ningún byte del auth.
+        assert!(fake.last_auth_data.is_none(), "subió datos pese al fallo");
+    }
+
+    #[test]
+    fn send_auth_pads_odd_length_auth() {
+        // mtkclient rellena con un 0x00 si la longitud es impar;
+        // la longitud enviada es la ya rellenada (3 -> 4).
+        let mut fake = FakeEchoBrom::new();
+        let mut proto = BromProto::new(&mut fake, true);
+        proto
+            .send_auth(&[0x01, 0x02, 0x03])
+            .expect("send_auth impar");
+        assert_eq!(fake.last_auth_len, Some(4));
+        // El byte de relleno es 0x00.
+        assert_eq!(fake.last_auth_data, Some(vec![0x01, 0x02, 0x03, 0x00]));
     }
 
     #[test]

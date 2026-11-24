@@ -1322,7 +1322,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     let current_folder = app.samsung_state.tar_autofill_folder.clone();
     let mut refill_from: Option<String> = None;
     ui.horizontal(|ui| {
-        ui.label("Autocompletar");
+        ui.label("Autocompletar").on_hover_text("Pick any of the five firmware files (BL_/AP_/CP_/CSC_/USERDATA_): the 5 slots are filled from its folder. The combo remembers the folders used in this session.");
         egui::ComboBox::from_id_salt("tar_autofill_folder")
             .selected_text(if current_folder.is_empty() {
                 "Elegir carpeta…"
@@ -1414,10 +1414,14 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     let busy = app.is_busy();
     let mut flash_clicked = false;
     ui.horizontal(|ui| {
-        ui.checkbox(&mut app.samsung_state.tar_reboot, "Reboot");
-        ui.checkbox(&mut app.samsung_state.tar_check_md5, "Check MD5");
-        ui.checkbox(&mut app.samsung_state.tar_repartition, "Re-partition");
-        ui.checkbox(&mut app.samsung_state.tar_erase_userdata, "NAND erase");
+        ui.checkbox(&mut app.samsung_state.tar_reboot, "Reboot")
+            .on_hover_text("After a successful flash, send the reboot order (0x67/0x01). OFF: the session only closes and you reboot the phone by hand.");
+        ui.checkbox(&mut app.samsung_state.tar_check_md5, "Check MD5")
+            .on_hover_text("Verify every .tar.md5 before flashing. Slow on big AP files (the whole file is hashed); OFF by default, like Odin 3.");
+        ui.checkbox(&mut app.samsung_state.tar_repartition, "Re-partition")
+            .on_hover_text("Send the .pit from the CSC file first (0x65) so the phone re-partitions. OFF: no PIT is sent; the phone keeps its current partition table (HOME_CSC-style, no repartition).");
+        ui.checkbox(&mut app.samsung_state.tar_erase_userdata, "NAND erase")
+            .on_hover_text("Flash the USERDATA factory image AND run NandErase (0x64/0x07) at the end. Erases all user data (factory reset); cannot be undone. The wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
         if ui.add_enabled(!busy, egui::Button::new("FLASH")).clicked() {
             flash_clicked = true;
         }
@@ -1425,7 +1429,26 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             clear_tar_form(&mut app.samsung_state);
         }
     });
-    ui.label("NAND erase covers the USERDATA firmware image and the NandErase at the end of the flash. OFF (default): the userdata image is omitted from the plan and no NandErase runs. ON: the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed. Re-partition is separate: OFF (default) the .pit is omitted and the flash uses the phone's current PIT table (like HOME_CSC); ON the .pit from the CSC file is sent first (0x65).");
+    // Aviso destructivo SIEMPRE visible (no solo en el
+    // tooltip ni en la ayuda plegada): el borrado y la
+    // repartición quitan datos del teléfono (DeepSeek,
+    // revisión del diseño).
+    ui.colored_label(
+        egui::Color32::LIGHT_RED,
+        "NAND erase erases all user data (factory reset) and cannot be undone; re-partition sends the CSC .pit and can also wipe data.",
+    );
+    // La ayuda larga vivía aquí como un párrafo enorme bajo
+    // las opciones; ahora va plegada (cada opción lleva su
+    // resumen en el tooltip). El texto se conserva tal cual.
+    egui::CollapsingHeader::new("Help: what each option does")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label("Reboot: after a successful flash, the session closes (0x67/0x00) and sends the reboot order (0x67/0x01). OFF: the session only closes and you reboot the phone by hand.");
+            ui.label("Check MD5: every .tar.md5 is verified before flashing (slow on big AP files). OFF by default: the md5 is only stripped, like Odin 3.");
+            ui.label("Re-partition is separate: OFF (default) the .pit is omitted and the flash uses the phone's current PIT table (HOME_CSC-style, no repartition); ON the .pit from the CSC file is sent first (0x65).");
+            ui.label("NAND erase covers the USERDATA firmware image and the NandErase at the end of the flash. OFF (default): the userdata image is omitted from the plan and no NandErase runs. ON: the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed. Erases all user data (factory reset); cannot be undone.");
+            ui.label("Odin cannot read partition contents back, so there is no backup of the original content — only the PIT is backed up.");
+        });
     if !app.samsung_state.tar_error.is_empty() {
         ui.colored_label(
             egui::Color32::LIGHT_RED,

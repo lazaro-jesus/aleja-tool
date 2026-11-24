@@ -135,6 +135,53 @@ pub(crate) fn selected_device_line(app: &GuiApp) -> String {
 /// Muestra la salida propia del último job de este panel, en
 /// un área de solo lectura con scroll. Vacía: aún no se ha
 /// corrido nada (o el trabajo está en curso, si `running`).
+/// Color de una línea del registro según su contenido (None =
+/// color de texto por defecto). El fallo manda sobre el éxito:
+/// "Flash OK, but the reboot order failed" es roja, no verde.
+/// Las formas negadas o en cero NO colorean ("MD5 check: not
+/// ok" no es verde; "Check completed: 0 errors" no es roja;
+/// "0 warnings" no es amarilla) — DeepSeek, revisión del
+/// diseño.
+pub(crate) fn output_line_color(line: &str) -> Option<egui::Color32> {
+    let lower = line.to_lowercase();
+    let has_error = lower.contains("error")
+        && !lower.contains("0 error")
+        && !lower.contains("no error")
+        && !lower.contains("error: 0")
+        && !lower.contains("errors: 0")
+        && !lower.contains("error count: 0");
+    if has_error
+        || lower.contains("failed")
+        || lower.contains("could not")
+        || lower.contains("no se pudo")
+    {
+        Some(egui::Color32::LIGHT_RED)
+    } else if (lower.contains("warning")
+        && !lower.contains("0 warning")
+        && !lower.contains("no warning")
+        && !lower.contains("warning: 0")
+        && !lower.contains("warnings: 0"))
+        || lower.contains("atención:")
+        || lower.contains("atencion:")
+        || lower.contains("advertencia:")
+        || lower.contains("stopped by user")
+    {
+        Some(egui::Color32::YELLOW)
+    } else if lower.contains("flash ok")
+        || lower.contains("dry-run ok")
+        || lower.contains("erase ok")
+        || lower.contains("bypass ok")
+        || lower.contains("check ok")
+    {
+        Some(egui::Color32::LIGHT_GREEN)
+    } else if lower.contains("skipped") || lower.contains("omitido") || lower.contains("omitted")
+    {
+        Some(egui::Color32::GRAY)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
     ui.separator();
     ui.label("Output:");
@@ -146,16 +193,24 @@ pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
         }
         return;
     }
-    let text = output.join("\n");
+    // Una etiqueta por línea (no un TextEdit único): cada
+    // línea lleva su color según su contenido (éxito, fallo,
+    // aviso, omitido) y el área sigue al final mientras el
+    // trabajo escribe.
     egui::ScrollArea::vertical()
         .max_height(220.0)
+        .stick_to_bottom(true)
         .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut text.clone())
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(10)
-                    .interactive(false),
-            );
+            for line in output {
+                match output_line_color(line) {
+                    Some(color) => {
+                        ui.colored_label(color, line);
+                    }
+                    None => {
+                        ui.label(line);
+                    }
+                }
+            }
         });
 }
 
@@ -532,4 +587,76 @@ pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.monospace(event);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_line_color_failure_beats_success() {
+        // "Flash OK, but the reboot order failed" es roja: el
+        // fallo manda sobre el éxito.
+        assert_eq!(
+            output_line_color(
+                "Flash OK, but the reboot order failed: USB error: A device attached to the system is not functioning. (os error 31)"
+            ),
+            Some(egui::Color32::LIGHT_RED)
+        );
+        assert_eq!(
+            output_line_color("Flash OK. Reboot order sent to the phone."),
+            Some(egui::Color32::LIGHT_GREEN)
+        );
+        assert_eq!(
+            output_line_color("Erase OK (device erase sector size: 11814912)"),
+            Some(egui::Color32::LIGHT_GREEN)
+        );
+        assert_eq!(
+            output_line_color("[frp-at] bypass OK: manual FRP bypass delivered"),
+            Some(egui::Color32::LIGHT_GREEN)
+        );
+        assert_eq!(
+            output_line_color(
+                "  WARNING: flashing USERDATA (factory image) erases all user data."
+            ),
+            Some(egui::Color32::YELLOW)
+        );
+        assert_eq!(
+            output_line_color("Stopped by user: the flash was interrupted."),
+            Some(egui::Color32::YELLOW)
+        );
+        assert_eq!(
+            output_line_color("skipped 7 entrie(s)."),
+            Some(egui::Color32::GRAY)
+        );
+        assert_eq!(
+            output_line_color("  progress: SUPER: 1.5 GB / 2.5 GB (63%)"),
+            None
+        );
+        assert_eq!(
+            output_line_color("[BL] boot.img.lz4: no partition 'boot.img' in the PIT"),
+            None
+        );
+        assert_eq!(
+            output_line_color("Could not read BL: file not found"),
+            Some(egui::Color32::LIGHT_RED)
+        );
+        // Formas negadas o en cero: no colorean (DeepSeek).
+        assert_eq!(output_line_color("MD5 check: not ok"), None);
+        assert_eq!(output_line_color("Check completed: 0 errors"), None);
+        assert_eq!(output_line_color("no errors"), None);
+        assert_eq!(output_line_color("0 warnings"), None);
+        assert_eq!(output_line_color(""), None);
+        // El caso no importa: la comparación es en minúsculas.
+        assert_eq!(
+            output_line_color("FLASH OK"),
+            Some(egui::Color32::LIGHT_GREEN)
+        );
+        // "not skipped" sale gris: aceptado (raro, no merece
+        // un caso especial).
+        assert_eq!(
+            output_line_color("not skipped"),
+            Some(egui::Color32::GRAY)
+        );
+    }
 }

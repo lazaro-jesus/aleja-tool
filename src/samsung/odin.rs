@@ -2309,6 +2309,11 @@ impl OdinSession {
     /// / 0x03 fin (copiado del volcado) y el A115F lo rechazó en
     /// hardware (2026-11-23): LOKE error en 0x65/0x03 y "SECURE
     /// CHECK FAIL : PIT" en pantalla, sin escribir nada.
+    /// Los tres pasos aceptan cualquier valor no negativo
+    /// (odin_fail_check), no solo 0: el teléfono contesta
+    /// 0x65/0x01 con el tamaño de su PIT actual (12.288 en el
+    /// A115F, observado 2026-11-23) y exigir 0 ahí rompía la
+    /// subida ("returned 12288 (expected 0)").
     pub fn send_pit(&mut self, pit_bytes: &[u8]) -> Result<(), ChannelError> {
         let pit = parse_pit(pit_bytes)?;
         let size = pit.raw.len() as u32;
@@ -2324,14 +2329,31 @@ impl OdinSession {
             return Ok(());
         }
 
-        self.request_ok(ODIN_CMD_PIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
+        // Los tres pasos usan request_and_response (la comprobación
+        // de odin4 odin_fail_check: falla solo si el tipo no es
+        // 0x65 o el valor es negativo), NO request_ok: el teléfono
+        // contesta 0x65/0x01 con el tamaño de su PIT actual
+        // (12.288 en el A115F) y exigir 0 ahí rompía la subida.
+        let _ = self.request_and_response(ODIN_CMD_PIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
         // Subcomando 0x01 con el tamaño (odin4 odin_send_pit:
         // "PitSendStart"). No es 0x02: ese es el bloque en el
         // volcado y el fin en la subida.
-        self.request_ok(ODIN_CMD_PIT, 0x01, &[size], ODIN_COMMAND_TIMEOUT)?;
+        let _ = self.request_and_response(ODIN_CMD_PIT, 0x01, &[size], ODIN_COMMAND_TIMEOUT)?;
 
-        // Datos en bruto, tal cual (sin rellenar a packet_size).
-        self.transport.write(&pit.raw, ODIN_COMMAND_TIMEOUT)?;
+        // Los datos van en trozos de 1024 bytes (ODIN_REQUEST_SIZE):
+        // un solo write con todo el PIT puede superar el límite de
+        // una transferencia bulk en algunos drivers USB (Gemini +
+        // DeepSeek, revisión 2026-11-24). El ACK se lee una sola
+        // vez al final, no por trozo: el flujo de bytes es el mismo.
+        // Stop: si ya se pidió antes de empezar, no se sube nada;
+        // una vez enviados los datos, el 0x65/0x02 final se manda
+        // siempre (dejar el PIT a medias sería peor que terminar).
+        if crate::core::cancel::cancel_requested() {
+            return Err(ChannelError::Cancelled);
+        }
+        for chunk in pit.raw.chunks(ODIN_REQUEST_SIZE) {
+            self.transport.write(chunk, ODIN_COMMAND_TIMEOUT)?;
+        }
         // Tras los datos, el equipo responde con un ACK de trozo
         // (tipo 0x00) o con una respuesta 0x65 (samloader acepta las dos).
         let response = self.read_response(ODIN_COMMAND_TIMEOUT)?;
@@ -2353,7 +2375,8 @@ impl OdinSession {
 
         // Fin de la subida (odin4 "PitSendComplete"): 0x02 con
         // el tamaño. No es 0x03: ese es el fin del volcado.
-        self.request_ok(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)
+        let _ = self.request_and_response(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)?;
+        Ok(())
     }
 
     /// Activa el informe de progreso del flasheo: la sesión
@@ -3688,15 +3711,26 @@ mod tests {
         // 0x02 bloque / 0x03 fin) y el A115F lo rechazó en hardware
         // (2026-11-23): LOKE error en 0x65/0x03 y "SECURE CHECK
         // FAIL : PIT" en pantalla, sin escribir nada.
-        let mut pit = vec![0u8; 28 + 132];
+        // PIT de 9 entradas (28 + 9*132 = 1216 bytes): más de un
+        // trozo de 1024, para fijar que la escritura va troceada
+        // y el ACK se lee una sola vez al final.
+        let mut pit = vec![0u8; 28 + 9 * 132];
         pit[0..4].copy_from_slice(&0x1234_9876u32.to_le_bytes());
-        pit[4..8].copy_from_slice(&1u32.to_le_bytes());
-        pit[36..40].copy_from_slice(&7u32.to_le_bytes());
-        pit[64..68].copy_from_slice(b"BOOT");
+        pit[4..8].copy_from_slice(&9u32.to_le_bytes());
+        for i in 0..9 {
+            let base = 28 + i * 132;
+            pit[base + 8..base + 12].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            let name = format!("P{i}");
+            pit[base + 36..base + 36 + name.len()].copy_from_slice(name.as_bytes());
+        }
         let size = pit.len() as u32;
+        // La respuesta a 0x65/0x01 es 12.288 (el tamaño del PIT
+        // actual del A115F, observado en hardware 2026-11-23),
+        // no 0: el paso debe aceptarla (odin_fail_check), no
+        // exigir 0 como request_ok.
         let replies = vec![
             odin_response(ODIN_CMD_PIT, 0),
-            odin_response(ODIN_CMD_PIT, 0),
+            odin_response(ODIN_CMD_PIT, 12288),
             odin_response(ODIN_STREAMING_CHUNK_ACK, 0),
             odin_response(ODIN_CMD_PIT, 0),
         ];

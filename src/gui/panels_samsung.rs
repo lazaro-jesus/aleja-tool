@@ -168,8 +168,8 @@ pub struct TarFlashRequest {
     /// incluyen la repartición con el .pit y la imagen userdata;
     /// apagada (por defecto), ambas se omiten del plan.
     pub erase: bool,
-    /// Particiones desmarcadas por el usuario (checkboxes de la
-    /// ventana de confirmación): no se flashean. Vacía = todo.
+    /// Particiones desmarcadas por el usuario (checkboxes del
+    /// panel, bajo cada selector): no se flashean. Vacía = todo.
     pub selection: FlashSelection,
 }
 
@@ -993,9 +993,10 @@ fn odin_flash_lz4_job(
 /// slots de Odin 3: si solo se da uno, flashea solo ese. CSC
 /// puede venir como CSC o HOME_CSC: se flashea lo que traiga el
 /// archivo. Con dry-run solo valida y anota el plan. Sin dry-run,
-/// pide confirmación en una ventana con la lista completa de
-/// particiones antes de flashear de verdad: nunca se escribe en
-/// el equipo sin confirmar. El borrado es opcional (casilla por
+/// pide confirmación en una ventana (ficheros por slot, borrado
+/// y avisos; sin la lista de particiones, que ya está en el
+/// panel bajo cada selector) antes de flashear de verdad: nunca
+/// se escribe en el equipo sin confirmar. El borrado es opcional (casilla por
 /// defecto apagada): cubre la repartición con el .pit que traiga
 /// el CSC y la imagen USERDATA del firmware; apagado, ambas se
 /// omiten y se flashea con la tabla PIT actual del teléfono
@@ -1357,14 +1358,12 @@ fn show_flash_progress_bar(ui: &mut egui::Ui, app: &GuiApp) {
     }
 }
 
-/// Ventana de confirmación del flasheo de firmware: solo
-/// RESUMEN de lo que se va a escribir, por archivo (nombres
-/// derivados de los ficheros; el mapeo definitivo al PIT lo
-/// hace el job y las entradas sin partición en el PIT se
-/// saltan). La selección se hace en el panel, bajo cada
-/// selector BL/AP/CP/CSC/USERDATA — aquí no hay checkboxes.
-/// La decisión se recoge en variables locales y el job se
-/// lanza fuera de la ventana.
+/// Ventana de confirmación del flasheo de firmware: solo los
+/// ficheros por slot, el borrado y los avisos — SIN la lista
+/// de particiones (a petición de Lachi, 2026-11-23: la lista
+/// completa con checkboxes ya está en el panel, bajo cada
+/// selector BL/AP/CP/CSC/USERDATA). La decisión se recoge en
+/// variables locales y el job se lanza fuera de la ventana.
 fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !app.samsung_state.confirm_tar_flash {
         return;
@@ -1389,11 +1388,9 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .collapsible(false)
         .resizable(false)
         // Red de seguridad para pantallas bajas o DPI alto: si
-        // el contenido fijo (avisos + botones) más el área de
-        // slots supera 640 px, la ventana entera hace scroll y
-        // los botones se alcanzan. Sin esto, en pantallas muy
-        // bajas los botones podían quedar fuera de la vista
-        // aunque la lista de slots ya tenga su propio scroll.
+        // el contenido (avisos + ficheros + botones) supera
+        // 640 px, la ventana entera hace scroll y los botones
+        // se alcanzan.
         .max_height(640.0)
         .vscroll(true)
         .show(ui.ctx(), |ui| {
@@ -1409,67 +1406,23 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     "NO"
                 }
             ));
-            ui.label("Particiones a flashear (la selección se hace en el panel, bajo cada selector BL/AP/CP/CSC/USERDATA):");
-            // La lista puede ser larga (20+ particiones): con
-            // área de scroll y cada slot plegable, la ventana
-            // cabe en pantalla y los botones de abajo siempre
-            // se ven. Sin esto, en pantallas bajas el botón
-            // "Flash for real" quedaba fuera de la vista.
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    for (slot, file, entries) in &request.plan {
-                        egui::CollapsingHeader::new(format!("[{}] {}", slot.label(), file))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for entry in entries {
-                                    if entry.is_pit {
-                                        if request.erase {
-                                            ui.colored_label(
-                                                egui::Color32::LIGHT_RED,
-                                                format!(
-                                                    "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
-                                                    entry.entry_name
-                                                ),
-                                            );
-                                        } else {
-                                            ui.label(format!(
-                                                "    {}: omitted (erase is OFF — repartition with the .pit wipes data)",
-                                                entry.entry_name
-                                            ));
-                                        }
-                                    } else if entry.is_userdata_image() && !request.erase {
-                                        ui.label(format!(
-                                            "    {}: omitted (erase is OFF — the USERDATA image erases user data)",
-                                            entry.entry_name
-                                        ));
-                                    } else {
-                                        // Solo resumen: la selección se
-                                        // hace en línea, en el panel, bajo
-                                        // cada selector. Aquí se muestra
-                                        // qué se flashea y qué se omitió.
-                                        let selected = app
-                                            .samsung_state
-                                            .tar_deselected
-                                            .is_selected_named(*slot, &entry.entry_name);
-                                        let marker = if selected {
-                                            "✓"
-                                        } else {
-                                            "✗ omitido"
-                                        };
-                                        ui.label(format!(
-                                            "    {} {} -> {} ({} bytes{})",
-                                            marker,
-                                            entry.entry_name,
-                                            entry.partition_base,
-                                            entry.size_bytes,
-                                            if entry.compressed { ", lz4" } else { "" },
-                                        ));
-                                    }
-                                }
-                            });
-                    }
-                });
+            // Sin lista de particiones (2026-11-23, a petición
+            // de Lachi): la lista completa con checkboxes ya
+            // está en el panel, bajo cada selector, y aquí solo
+            // estorbaba. Solo los ficheros por slot.
+            ui.label("Archivos a flashear (las particiones se eligen en el panel, bajo cada selector):");
+            for (slot, file, entries) in &request.plan {
+                let name = std::path::Path::new(file)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.clone());
+                ui.label(format!(
+                    "[{}] {} ({} entradas en el fichero)",
+                    slot.label(),
+                    name,
+                    entries.len()
+                ));
+            }
             if !app.samsung_state.tar_deselected.is_empty() {
                 // AVB: boot y vbmeta van juntos; dejar uno viejo
                 // y el otro nuevo puede dejar el teléfono sin arrancar.

@@ -1716,7 +1716,7 @@ fn odin_flash_firmware_tar_job(
     if !dry_run {
         let progress_state = Arc::clone(&progress);
         let progress_tx = Arc::new(Mutex::new(tx.clone()));
-        let logged = Arc::new(Mutex::new((0u64, String::new())));
+        let logged = Arc::new(Mutex::new((0u64, String::new(), 0u64, 0u64)));
         let callback: FlashProgressCallback = Arc::new(move |snapshot: &FlashProgress| {
             if let Ok(mut state) = progress_state.lock() {
                 *state = snapshot.clone();
@@ -1726,15 +1726,24 @@ fn odin_flash_firmware_tar_job(
             // mandar la línea: no anidar logged -> progress_tx
             // (tres Mutex en el callback contendien con el hilo
             // de UI, que lee progress_state en cada frame;
-            // Gemini tanda 8).
+            // Gemini tanda 8). Además no se registra dos veces
+            // la misma línea: finish_partition re-emite el
+            // snapshot que el último trozo ya registró (100%),
+            // y sin esto la línea 100% salía duplicada.
             let should_log = match logged.lock() {
                 Ok(mut guard) => {
-                    if snapshot.partition != guard.1
-                        || percent >= guard.0.saturating_add(5)
-                        || percent == 100
+                    let same_line = snapshot.partition == guard.1
+                        && snapshot.partition_done_bytes == guard.2
+                        && snapshot.overall_done_bytes == guard.3;
+                    if !same_line
+                        && (snapshot.partition != guard.1
+                            || percent >= guard.0.saturating_add(5)
+                            || percent == 100)
                     {
                         guard.0 = percent;
                         guard.1 = snapshot.partition.clone();
+                        guard.2 = snapshot.partition_done_bytes;
+                        guard.3 = snapshot.overall_done_bytes;
                         true
                     } else {
                         false

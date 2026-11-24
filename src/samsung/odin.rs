@@ -1289,6 +1289,14 @@ struct FlashProgressTracker {
     /// plan: tamaño del .lz4 para las comprimidas, tamaño
     /// real para las crudas).
     display_total: u64,
+    /// True cuando la partición actual ya terminó (su total
+    /// está en completed_bytes): el snapshot sigue mostrando
+    /// su display_done al 100%, pero el total general ya NO
+    /// lo vuelve a sumar — sin esto, tras terminar una
+    /// partición grande el total llegaba al 100% y al empezar
+    /// la siguiente bajaba (bache 100%→96% tras el super,
+    /// 2026-11-23).
+    current_partition_finished: bool,
 }
 
 impl FlashProgressTracker {
@@ -1311,9 +1319,17 @@ impl FlashProgressTracker {
         // suma real; la contabilidad es exacta, pero el display
         // no depende de ella).
         let display_done = display_done.min(self.display_total);
+        // El total general suma las particiones terminadas más
+        // la actual EN CURSO; una partición ya terminada no se
+        // vuelve a sumar (su total vive en completed_bytes).
+        let current_done = if self.current_partition_finished {
+            0
+        } else {
+            display_done
+        };
         let overall_done = self
             .completed_bytes
-            .saturating_add(display_done)
+            .saturating_add(current_done)
             .min(self.overall_total_bytes);
         FlashProgress {
             partition: self.partition.clone(),
@@ -1335,6 +1351,7 @@ impl FlashProgressTracker {
         self.written_total = written_total;
         self.written_done = 0;
         self.display_total = display_total;
+        self.current_partition_finished = false;
         self.report();
     }
 
@@ -1346,6 +1363,10 @@ impl FlashProgressTracker {
     fn finish_partition(&mut self) {
         self.completed_bytes = self.completed_bytes.saturating_add(self.display_total);
         self.partitions_done += 1;
+        // La partición queda al 100% en pantalla, pero su total
+        // ya vive en completed_bytes: el snapshot no la vuelve
+        // a sumar al total general (ver el campo).
+        self.current_partition_finished = true;
         self.report();
     }
 }
@@ -2349,6 +2370,7 @@ impl OdinSession {
             written_total: 0,
             written_done: 0,
             display_total: 0,
+            current_partition_finished: false,
         });
     }
 
@@ -3831,6 +3853,7 @@ mod tests {
             written_total: 100,
             written_done: 0,
             display_total: 50,
+            current_partition_finished: false,
         };
         tracker.add_written(200);
         let snapshot = tracker.snapshot();
@@ -3848,9 +3871,52 @@ mod tests {
             written_total: 0,
             written_done: 0,
             display_total: 0,
+            current_partition_finished: false,
         };
         assert_eq!(zero.snapshot().partition_done_bytes, 0);
         assert_eq!(zero.snapshot().overall_done_bytes, 0);
+    }
+
+    #[test]
+    fn flash_progress_overall_never_dips_after_finish_partition() {
+        // Regresión del bache 2026-11-23 (log del A115F): al
+        // terminar el super el total general llegaba al 100%
+        // (la partición terminada se sumaba dos veces) y al
+        // empezar vbmeta bajaba al 96%. El total general nunca
+        // baja: tras terminar una partición vale exactamente
+        // lo completado, y la partición terminada sigue al
+        // 100% en pantalla.
+        let mut tracker = FlashProgressTracker {
+            callback: std::sync::Arc::new(|_| {}),
+            overall_total_bytes: 400,
+            partitions_total: 2,
+            completed_bytes: 0,
+            partitions_done: 0,
+            partition: String::new(),
+            written_total: 0,
+            written_done: 0,
+            display_total: 0,
+            current_partition_finished: false,
+        };
+        tracker.begin_partition("A", 100, 100);
+        tracker.add_written(100);
+        assert_eq!(tracker.snapshot().overall_done_bytes, 100);
+        tracker.finish_partition();
+        let after_finish = tracker.snapshot();
+        assert_eq!(after_finish.overall_done_bytes, 100);
+        assert_eq!(after_finish.partition_done_bytes, 100);
+        assert_eq!(after_finish.partitions_done, 1);
+        tracker.begin_partition("B", 300, 300);
+        assert_eq!(tracker.snapshot().overall_done_bytes, 100);
+        tracker.add_written(150);
+        assert_eq!(tracker.snapshot().overall_done_bytes, 250);
+        tracker.add_written(150);
+        assert_eq!(tracker.snapshot().overall_done_bytes, 400);
+        tracker.finish_partition();
+        let done = tracker.snapshot();
+        assert_eq!(done.overall_done_bytes, 400);
+        assert_eq!(done.partition_done_bytes, 300);
+        assert_eq!(done.partitions_done, 2);
     }
 
     #[test]

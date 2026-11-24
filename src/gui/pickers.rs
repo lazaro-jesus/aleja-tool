@@ -135,6 +135,14 @@ fn file_field_row(
     });
 }
 
+/// Abre el diálogo (abrir) con los filtros y la carpeta inicial;
+/// None si se cancela. Lo usa "Autocompletar" del panel de
+/// firmware (el fichero elegido dice de qué carpeta rellenar).
+pub fn pick_file(filters: FileFilters<'_>, fallback_dir: Option<PathBuf>) -> Option<PathBuf> {
+    let start = fallback_dir.filter(|dir| dir.is_dir());
+    pick(filters, start, None, false)
+}
+
 /// Campo de ruta para abrir un fichero + "Browse…".
 pub fn open_file_field(
     ui: &mut Ui,

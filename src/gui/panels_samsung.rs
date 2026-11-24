@@ -20,8 +20,9 @@ use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::mtk::da::human_size;
 use crate::mtk::da::partition_names::is_critical_partition_name;
 use crate::samsung::{
-    disable_system_updates, flash_firmware_slots, inspect_firmware_file, map_plan_to_pit,
-    resolve_mapping_pit, restore_system_updates, should_reboot_after_flash, FirmwareSlot,
+    autofill_slots, collect_enabled_slots, disable_system_updates,
+    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
+    restore_system_updates, should_reboot_after_flash, verify_tar_md5, FirmwareSlot,
     FlashProgress, FlashProgressCallback, FlashSelection, PlannedEntry,
     is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry,
     MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
@@ -34,7 +35,6 @@ use super::panels_adb::open_adb_shell_for;
 
 /// Estado propio de los paneles Samsung. Vive en
 /// GuiApp::samsung_state.
-#[derive(Default)]
 pub struct SamsungState {
     /// Salida propia del último listado MTP (vacía = aún no se
     /// ha corrido nada).
@@ -98,6 +98,30 @@ pub struct SamsungState {
     pub tar_cp_path: String,
     pub tar_csc_path: String,
     pub tar_userdata_path: String,
+    /// Slots activados para el flasheo, por orden de slot
+    /// (FirmwareSlot::order): un slot desactivado se excluye
+    /// del plan aunque tenga fichero, y su desplegable de
+    /// particiones no se muestra. La ruta se conserva por si
+    /// se reactiva. Todo activado por defecto.
+    pub tar_slot_enabled: [bool; 5],
+    /// Casilla "Reboot": con ella encendida, tras un flasheo
+    /// con éxito y trabajo se envía la orden de reinicio al
+    /// teléfono (finish(true)); apagada, solo se cierra la
+    /// sesión y hay que reiniciar a mano. Por defecto ON.
+    pub tar_reboot: bool,
+    /// Casilla "Check MD5": con ella encendida, cada .tar.md5
+    /// se verifica antes de flashear (verify_tar_md5); un md5
+    /// que no coincide rechaza el fichero. Por defecto OFF:
+    /// hashear un AP de 2,5 GB cuesta tiempo, que sea opt-in.
+    pub tar_check_md5: bool,
+    /// Carpeta del último "Autocompletar" (la que se muestra
+    /// en el combo); vacía si aún no se usó.
+    pub tar_autofill_folder: String,
+    /// Carpetas usadas por "Autocompletar" en esta sesión (la
+    /// más reciente primero, sin duplicados, como mucho 10):
+    /// el combo permite rellenar de nuevo desde una de ellas
+    /// sin abrir el diálogo. Solo sesión, sin persistencia.
+    pub tar_autofill_folders: Vec<String>,
     /// Error de validación del formulario de firmware, para
     /// mostrarlo en el panel sin tocar el log.
     pub tar_error: String,
@@ -107,7 +131,7 @@ pub struct SamsungState {
     /// Petición de flasheo de firmware ya validada, esperando
     /// confirmación (o lista para lanzar en dry-run).
     pub tar_pending: Option<TarFlashRequest>,
-    /// Casilla "Borrar datos del usuario" del panel de firmware:
+    /// Casilla "NAND erase" del panel de firmware:
     /// cubre la repartición con el .pit que traiga el CSC y la
     /// imagen USERDATA del firmware. Por defecto apagada.
     pub tar_erase_userdata: bool,
@@ -128,7 +152,7 @@ pub struct SamsungState {
     /// también se guarda: un fichero que falla no se
     /// reinspecciona en cada frame, solo cuando cambia su
     /// tamaño o su fecha. La petición de flasheo se construye
-    /// aparte al pulsar "Flash firmware".
+    /// aparte al pulsar "FLASH".
     pub tar_slot_plan: Vec<(
         FirmwareSlot,
         String,
@@ -141,6 +165,53 @@ pub struct SamsungState {
     /// de la sesión y lo lee el panel cada frame. None fuera
     /// de un flasheo (cada lanzamiento crea un estado nuevo).
     pub tar_flash_progress: Option<Arc<Mutex<FlashProgress>>>,
+}
+
+impl Default for SamsungState {
+    /// Default a mano (no derive): dos campos no empiezan en
+    /// su cero — "Reboot" va encendido (es el comportamiento
+    /// actual aprobado en b18bf554) y los 5 slots activados.
+    /// El resto es su Default (vacío / false / None).
+    fn default() -> Self {
+        Self {
+            mtp_output: Default::default(),
+            pit_output: Default::default(),
+            reboot_download_output: Default::default(),
+            lz4_output: Default::default(),
+            erase_output: Default::default(),
+            partitions_output: Default::default(),
+            disable_updates_output: Default::default(),
+            pit_partitions: Default::default(),
+            pit_selected: Default::default(),
+            confirm_zero_partitions: Default::default(),
+            odin_zero_session: Default::default(),
+            lz4_partition: Default::default(),
+            lz4_path: Default::default(),
+            lz4_expected_size: Default::default(),
+            lz4_error: Default::default(),
+            confirm_flash: Default::default(),
+            confirm_erase: Default::default(),
+            lz4_pending: Default::default(),
+            tar_output: Default::default(),
+            tar_bl_path: Default::default(),
+            tar_ap_path: Default::default(),
+            tar_cp_path: Default::default(),
+            tar_csc_path: Default::default(),
+            tar_userdata_path: Default::default(),
+            tar_slot_enabled: [true; 5],
+            tar_reboot: true,
+            tar_check_md5: Default::default(),
+            tar_autofill_folder: Default::default(),
+            tar_autofill_folders: Default::default(),
+            tar_error: Default::default(),
+            confirm_tar_flash: Default::default(),
+            tar_pending: Default::default(),
+            tar_erase_userdata: Default::default(),
+            tar_deselected: Default::default(),
+            tar_slot_plan: Default::default(),
+            tar_flash_progress: Default::default(),
+        }
+    }
 }
 
 /// Una petición de flasheo Odin ya validada en el hilo de UI.
@@ -165,10 +236,19 @@ pub struct TarFlashRequest {
     /// El mapeo definitivo al PIT lo hace el job al leer el PIT;
     /// aquí van las entradas tal cual vienen en cada fichero.
     pub plan: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)>,
-    /// Casilla "Borrar datos del usuario": con ella encendida se
+    /// Casilla "NAND erase": con ella encendida se
     /// incluyen la repartición con el .pit y la imagen userdata;
     /// apagada (por defecto), ambas se omiten del plan.
     pub erase: bool,
+    /// Casilla "Reboot": con ella encendida, tras un flasheo con
+    /// éxito y trabajo se envía la orden de reinicio al teléfono
+    /// (finish(true)); apagada, solo se cierra la sesión y hay
+    /// que reiniciar a mano. Por defecto ON.
+    pub reboot: bool,
+    /// Casilla "Check MD5": con ella encendida, cada .tar.md5 se
+    /// verificó en el panel antes de construir la petición.
+    /// Por defecto OFF (sin verificación, regla vigente).
+    pub check_md5: bool,
     /// Particiones desmarcadas por el usuario (checkboxes del
     /// panel, bajo cada selector): no se flashean. Vacía = todo.
     pub selection: FlashSelection,
@@ -1108,6 +1188,11 @@ fn show_tar_slot_selectors(app: &mut GuiApp, ui: &mut egui::Ui) {
     // los checkboxes mutan tar_deselected mientras se itera.
     let plan = app.samsung_state.tar_slot_plan.clone();
     for (slot, file, _len, _mtime, inspected) in &plan {
+        // Un slot desactivado no muestra su desplegable
+        // (tampoco entra en el plan aunque tenga fichero).
+        if !app.samsung_state.tar_slot_enabled[slot.order()] {
+            continue;
+        }
         match inspected {
             Err(error) => {
                 ui.colored_label(
@@ -1187,6 +1272,66 @@ fn show_tar_slot_selectors(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Ruta del slot en el estado (lectura).
+fn tar_slot_path(state: &SamsungState, slot: FirmwareSlot) -> &str {
+    match slot {
+        FirmwareSlot::Bl => &state.tar_bl_path,
+        FirmwareSlot::Ap => &state.tar_ap_path,
+        FirmwareSlot::Cp => &state.tar_cp_path,
+        FirmwareSlot::Csc => &state.tar_csc_path,
+        FirmwareSlot::Userdata => &state.tar_userdata_path,
+    }
+}
+
+/// Ruta del slot en el estado (escritura).
+fn tar_slot_path_mut(state: &mut SamsungState, slot: FirmwareSlot) -> &mut String {
+    match slot {
+        FirmwareSlot::Bl => &mut state.tar_bl_path,
+        FirmwareSlot::Ap => &mut state.tar_ap_path,
+        FirmwareSlot::Cp => &mut state.tar_cp_path,
+        FirmwareSlot::Csc => &mut state.tar_csc_path,
+        FirmwareSlot::Userdata => &mut state.tar_userdata_path,
+    }
+}
+
+/// "Autocompletar": rellena los 5 slots desde una carpeta de
+/// firmware (ver autofill_slots). La carpeta ES el conjunto:
+/// los slots con fichero en ella se ponen y los que no aparecen
+/// se vacían, para no mezclar firmwares de carpetas distintas.
+/// Solo toca las rutas (los slots desactivados siguen
+/// desactivados). La carpeta queda en el historial de la sesión
+/// (la más reciente primero, sin duplicados, como mucho 10).
+fn apply_autofill(state: &mut SamsungState, dir: &std::path::Path) {
+    let found = autofill_slots(dir);
+    for slot in FirmwareSlot::ALL {
+        let path = found
+            .iter()
+            .find(|(found_slot, _)| *found_slot == slot)
+            .map(|(_, path)| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        *tar_slot_path_mut(state, slot) = path;
+    }
+    let dir_text = dir.to_string_lossy().into_owned();
+    state.tar_autofill_folder = dir_text.clone();
+    state.tar_autofill_folders.retain(|folder| folder != &dir_text);
+    state.tar_autofill_folders.insert(0, dir_text);
+    state.tar_autofill_folders.truncate(10);
+}
+
+/// "Clear": vacía las 5 rutas de slot + el campo de
+/// Autocompletar y reactiva los 5 slots. No toca el resto del
+/// estado (selección de particiones, salida, progreso...). El
+/// historial de carpetas de Autocompletar se conserva: es un
+/// atajo de la sesión, no parte del formulario.
+fn clear_tar_form(state: &mut SamsungState) {
+    for slot in FirmwareSlot::ALL {
+        *tar_slot_path_mut(state, slot) = String::new();
+    }
+    state.tar_slot_enabled = [true; 5];
+    state.tar_autofill_folder = String::new();
+    state.tar_error = String::new();
+}
+
 pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Download / Odin: flash firmware .tar/.tar.md5");
     ui.label(selected_device_line(app));
@@ -1201,54 +1346,117 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             "Dry-run is OFF: flashing writes to the device for real. Confirmation is required.",
         );
     }
-    ui.label("Odin cannot read partition contents back, so there is no backup of the original content — only the PIT is backed up. The md5 of .tar.md5 files is NOT verified (only stripped).");
-    ui.label("BL file (.tar/.tar.md5):");
-    pickers::open_file_field(
-        ui,
-        &mut app.samsung_state.tar_bl_path,
-        pickers::TAR_FILTERS,
-        None,
-    );
-    ui.label("AP file (.tar/.tar.md5):");
-    pickers::open_file_field(
-        ui,
-        &mut app.samsung_state.tar_ap_path,
-        pickers::TAR_FILTERS,
-        None,
-    );
-    ui.label("CP file (.tar/.tar.md5):");
-    pickers::open_file_field(
-        ui,
-        &mut app.samsung_state.tar_cp_path,
-        pickers::TAR_FILTERS,
-        None,
-    );
-    ui.label("CSC file (.tar/.tar.md5, CSC or HOME_CSC):");
-    pickers::open_file_field(
-        ui,
-        &mut app.samsung_state.tar_csc_path,
-        pickers::TAR_FILTERS,
-        None,
-    );
-    ui.colored_label(
-        egui::Color32::LIGHT_RED,
-        "USERDATA file (.tar/.tar.md5, optional): flashing the factory USERDATA image erases all user data.",
-    );
-    pickers::open_file_field(
-        ui,
-        &mut app.samsung_state.tar_userdata_path,
-        pickers::TAR_FILTERS,
-        None,
-    );
+    if app.samsung_state.tar_check_md5 {
+        ui.label("Odin cannot read partition contents back, so there is no backup of the original content — only the PIT is backed up. Check MD5 is ON: every .tar.md5 is verified before flashing (slow on big AP files).");
+    } else {
+        ui.label("Odin cannot read partition contents back, so there is no backup of the original content — only the PIT is backed up. The md5 of .tar.md5 files is NOT verified (only stripped) — turn on Check MD5 to verify them.");
+    }
+    // "Autocompletar" (el "Recent" de otras tools, con mejor
+    // nombre): se elige un fichero cualquiera y se rellenan
+    // los 5 slots con los correspondientes de su carpeta
+    // (BL_/AP_/CP_/CSC_/USERDATA_). El combo recuerda las
+    // carpetas usadas en esta sesión para rellenar de nuevo
+    // desde una de ellas sin abrir el diálogo.
+    let folders = app.samsung_state.tar_autofill_folders.clone();
+    let current_folder = app.samsung_state.tar_autofill_folder.clone();
+    let mut refill_from: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.label("Autocompletar");
+        egui::ComboBox::from_id_salt("tar_autofill_folder")
+            .selected_text(if current_folder.is_empty() {
+                "Elegir carpeta…"
+            } else {
+                &current_folder
+            })
+            .width(320.0)
+            .show_ui(ui, |ui| {
+                for folder in &folders {
+                    if ui
+                        .selectable_label(current_folder == *folder, folder)
+                        .clicked()
+                    {
+                        refill_from = Some(folder.clone());
+                    }
+                }
+            });
+        if ui.button("Open").clicked() {
+            // Carpeta inicial: la última de Autocompletar, o la
+            // del primer slot con fichero.
+            let fallback = {
+                let current = app.samsung_state.tar_autofill_folder.trim().to_string();
+                if !current.is_empty() {
+                    Some(PathBuf::from(current))
+                } else {
+                    FirmwareSlot::ALL.iter().find_map(|slot| {
+                        let path = tar_slot_path(&app.samsung_state, *slot);
+                        let path = std::path::Path::new(path.trim());
+                        path.parent().map(PathBuf::from).filter(|dir| dir.is_dir())
+                    })
+                }
+            };
+            if let Some(picked) = pickers::pick_file(pickers::TAR_FILTERS, fallback) {
+                if let Some(dir) = picked.parent() {
+                    let dir = dir.to_path_buf();
+                    apply_autofill(&mut app.samsung_state, &dir);
+                }
+            }
+        }
+    });
+    if let Some(folder) = refill_from {
+        apply_autofill(&mut app.samsung_state, std::path::Path::new(&folder));
+    }
+    // Filas de slot: checkbox de activación + campo de ruta +
+    // "Browse…". Un slot desactivado se excluye del plan aunque
+    // tenga fichero (y su desplegable no se muestra); la ruta
+    // se conserva por si se reactiva.
+    for slot in FirmwareSlot::ALL {
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut app.samsung_state.tar_slot_enabled[slot.order()],
+                slot.label(),
+            );
+            let enabled = app.samsung_state.tar_slot_enabled[slot.order()];
+            ui.add_enabled_ui(enabled, |ui| {
+                pickers::open_file_field(
+                    ui,
+                    tar_slot_path_mut(&mut app.samsung_state, slot),
+                    pickers::TAR_FILTERS,
+                    None,
+                );
+            });
+        });
+        if slot == FirmwareSlot::Userdata {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "USERDATA file (.tar/.tar.md5, optional): flashing the factory USERDATA image erases all user data.",
+            );
+        }
+    }
     // Refrescar la caché de entradas por slot (solo cabeceras):
     // los desplegables de particiones de abajo se alimentan de
     // ella, sin releer el tar en cada frame.
     refresh_tar_slot_plan(app);
-    ui.checkbox(
-        &mut app.samsung_state.tar_erase_userdata,
-        "Borrar datos del usuario",
-    );
-    ui.label("Covers both wipes this flash can cause: repartition with the .pit from the CSC file, and the USERDATA firmware image. OFF (default): the .pit and the userdata image are omitted from the plan and the flash uses the phone's current PIT table (like HOME_CSC). ON: the .pit is sent first (0x65), the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
+    // Fila de opciones + botones: Reboot ON por defecto
+    // (comportamiento actual), Check MD5 OFF (opt-in: hashear
+    // un AP de 2,5 GB cuesta tiempo), NAND erase OFF
+    // (destructivo). FLASH lanza la validación de abajo; Clear
+    // vacía el formulario. El clic se recoge en una variable:
+    // el `return` del handler sale de show_odin_tar, y dentro
+    // del horizontal solo saldría del horizontal.
+    let busy = app.is_busy();
+    let mut flash_clicked = false;
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut app.samsung_state.tar_reboot, "Reboot");
+        ui.checkbox(&mut app.samsung_state.tar_check_md5, "Check MD5");
+        ui.checkbox(&mut app.samsung_state.tar_erase_userdata, "NAND erase");
+        if ui.add_enabled(!busy, egui::Button::new("FLASH")).clicked() {
+            flash_clicked = true;
+        }
+        if ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
+            clear_tar_form(&mut app.samsung_state);
+        }
+    });
+    ui.label("NAND erase covers both wipes this flash can cause: repartition with the .pit from the CSC file, and the USERDATA firmware image. OFF (default): the .pit and the userdata image are omitted from the plan and the flash uses the phone's current PIT table (like HOME_CSC). ON: the .pit is sent first (0x65), the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
     // Desplegables de particiones, bajo los mismos selectores
     // BL/AP/CP/CSC/USERDATA (no es una ventana ni una pestaña
     // nueva): cada slot con fichero muestra sus entradas con
@@ -1260,8 +1468,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             app.samsung_state.tar_error.clone(),
         );
     }
-    let busy = app.is_busy();
-    if ui.add_enabled(!busy, egui::Button::new("Flash firmware")).clicked() {
+    if flash_clicked {
         // Validación en el hilo de UI: sin USB, sin bloqueo.
         // Solo cabeceras de los tars (host-only).
         app.samsung_state.tar_error.clear();
@@ -1272,21 +1479,36 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
                 return;
             }
         };
-        let paths = [
-            (FirmwareSlot::Bl, app.samsung_state.tar_bl_path.trim().to_string()),
-            (FirmwareSlot::Ap, app.samsung_state.tar_ap_path.trim().to_string()),
-            (FirmwareSlot::Cp, app.samsung_state.tar_cp_path.trim().to_string()),
-            (FirmwareSlot::Csc, app.samsung_state.tar_csc_path.trim().to_string()),
-            (
-                FirmwareSlot::Userdata,
-                app.samsung_state.tar_userdata_path.trim().to_string(),
-            ),
-        ];
+        // Solo los slots activados y con fichero (en orden
+        // BL/AP/CP/CSC/USERDATA): un slot desactivado no entra
+        // en el plan aunque tenga ruta.
+        let paths = collect_enabled_slots(
+            FirmwareSlot::ALL
+                .iter()
+                .map(|slot| {
+                    (
+                        *slot,
+                        tar_slot_path(&app.samsung_state, *slot).trim().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            app.samsung_state.tar_slot_enabled,
+        );
         let mut slots: Vec<(FirmwareSlot, String)> = Vec::new();
         let mut plan: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)> = Vec::new();
         for (slot, path) in paths {
             if path.is_empty() {
                 continue;
+            }
+            // Check MD5 opt-in: el .tar.md5 entero se verifica
+            // antes de flashear (lento en un AP de 2,5 GB); un
+            // md5 que no coincide rechaza el fichero.
+            if app.samsung_state.tar_check_md5 {
+                if let Err(error) = verify_tar_md5(std::path::Path::new(&path)) {
+                    app.samsung_state.tar_error =
+                        format!("MD5 check failed for {}: {error}", slot.label());
+                    return;
+                }
             }
             match inspect_firmware_file(slot, PathBuf::from(&path).as_path()) {
                 Ok(entries) => {
@@ -1310,6 +1532,8 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             slots,
             plan,
             erase: app.samsung_state.tar_erase_userdata,
+            reboot: app.samsung_state.tar_reboot,
+            check_md5: app.samsung_state.tar_check_md5,
             // La selección ya se hizo en línea, bajo cada
             // selector del panel: no se reinicia aquí (antes se
             // vaciaba al construir cada petición nueva, cuando
@@ -1408,16 +1632,39 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .max_height(640.0)
         .vscroll(true)
         .show(ui.ctx(), |ui| {
-            ui.colored_label(
-                egui::Color32::LIGHT_RED,
-                "This writes to the device for real. After a successful flash, the reboot order is sent to the phone.",
-            );
+            if request.reboot {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "This writes to the device for real. After a successful flash, the reboot order is sent to the phone.",
+                );
+            } else {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "This writes to the device for real. The phone will NOT reboot after the flash: reboot it by hand to apply the change.",
+                );
+            }
             ui.label(format!(
                 "Erase user data: {}",
                 if request.erase {
                     "YES — userdata erase (NandErase) will run at the end of the flash, even if neither CSC nor USERDATA is flashed"
                 } else {
                     "NO"
+                }
+            ));
+            ui.label(format!(
+                "Reboot after flash: {}",
+                if request.reboot {
+                    "YES — the reboot order is sent after a successful flash"
+                } else {
+                    "NO — reboot the phone by hand"
+                }
+            ));
+            ui.label(format!(
+                "Check MD5: {}",
+                if request.check_md5 {
+                    "ON — the .tar.md5 files were verified before flashing"
+                } else {
+                    "OFF — the md5 of .tar.md5 files is not verified"
                 }
             ));
             // Sin lista de particiones (2026-11-23, a petición
@@ -1677,10 +1924,17 @@ fn odin_flash_firmware_tar_job(
         let _ = session.end_session();
         return;
     }
-    send_line(
-        tx,
-        "  The md5 of .tar.md5 files is NOT verified (only stripped).",
-    );
+    if request.check_md5 {
+        send_line(
+            tx,
+            "  The md5 of .tar.md5 files was verified before flashing.",
+        );
+    } else {
+        send_line(
+            tx,
+            "  The md5 of .tar.md5 files is NOT verified (only stripped).",
+        );
+    }
     send_line(
         tx,
         "  Odin cannot read partition contents back: no backup of the original content, only the PIT was backed up.",
@@ -1812,15 +2066,26 @@ fn odin_flash_firmware_tar_job(
                 dry_run,
                 crate::core::cancel::cancel_requested(),
             ) {
-                // Éxito con trabajo: cerrar (0x67/0x00) y pedir
-                // el reinicio (0x67/0x01). El Ok solo dice que
-                // la orden se envió, no que el teléfono reinició.
-                match session.finish(true) {
-                    Ok(()) => send_line(tx, "Flash OK. Reboot order sent to the phone."),
-                    Err(error) => send_line(
+                // Éxito con trabajo: con Reboot ON, cerrar
+                // (0x67/0x00) y pedir el reinicio (0x67/0x01).
+                // El Ok solo dice que la orden se envió, no que
+                // el teléfono reinició. Con Reboot OFF, solo se
+                // cierra la sesión (comportamiento anterior a
+                // b18bf554) y hay que reiniciar a mano.
+                if request.reboot {
+                    match session.finish(true) {
+                        Ok(()) => send_line(tx, "Flash OK. Reboot order sent to the phone."),
+                        Err(error) => send_line(
+                            tx,
+                            &format!("Flash OK, but the reboot order failed: {error}"),
+                        ),
+                    }
+                } else {
+                    let _ = session.end_session();
+                    send_line(
                         tx,
-                        &format!("Flash OK, but the reboot order failed: {error}"),
-                    ),
+                        "Flash OK. Reboot the phone by hand to apply the change.",
+                    );
                 }
             } else {
                 // Éxito sin trabajo (todo saltado): nada cambió,

@@ -34,8 +34,9 @@ pub use self::disable_updates::{
     disable_system_updates, restore_system_updates, DISABLE_UPDATES_PACKAGES,
 };
 pub use self::firmware_tar::{
-    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    should_reboot_after_flash, FirmwareSlot, FlashSelection, PlannedEntry,
+    autofill_slots, classify_firmware_file, collect_enabled_slots, flash_firmware_slots,
+    inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit, should_reboot_after_flash,
+    verify_tar_md5, FirmwareSlot, FlashSelection, PlannedEntry,
 };
 pub use self::frp::frp14::{
     probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AdbReport,

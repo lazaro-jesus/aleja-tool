@@ -56,6 +56,17 @@ dialoguer = "0.12.0"
 # NO está en Cargo.lock todavía; la primera compilación lo
 # resuelve y actualiza el lock automáticamente (cargo lo hace solo).
 lz4_flex = { version = "0.14", features = ["frame"] }
+# MD5 para verificar los .tar.md5 de Samsung cuando el usuario
+# activa "Check MD5" en el panel de flasheo (samsung/firmware_tar.rs):
+# el trailer del .tar.md5 trae el md5 del tar, y verificarlo
+# exige hashear el fichero entero (lento en un AP de 2,5 GB, por
+# eso es opt-in y por defecto OFF). md-5 0.11.0 es la última
+# estable (crates.io, RustCrypto; el crate se llama md-5 pero
+# dentro se usa como `md5`). MD5 está roto criptográficamente y
+# aquí NO protege nada: solo comprueba que el fichero no se
+# descargó corrupto, que es para lo que Samsung lo pone.
+# Usa digest 0.11; sha2 0.11 sigue con digest 0.10, sin conflicto.
+md-5 = "0.11"
 # Tar (ustar) para el flasheo Odin de firmware Samsung .tar/.tar.md5
 # (samsung/firmware_tar.rs): el crate estándar para leer tars
 # (ustar, GNU longname y pax), solo lectura de cabeceras en la

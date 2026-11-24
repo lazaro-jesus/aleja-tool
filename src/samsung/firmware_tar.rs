@@ -9,15 +9,21 @@
 // en una sola sesión y en orden de slot: BL, AP, CP, CSC, USERDATA.
 //
 // Reglas (órdenes del usuario y reglas del repo):
-// - El md5 de los .tar.md5 NUNCA se verifica: verificarlo demora
-//   como en Odin 3. Solo se quita el trailer (los 32 caracteres
-//   hex del final) para que el parser del tar no lo vea. No hay
-//   dependencia md5 ni verificación en ningún sitio.
+// - El md5 de los .tar.md5 NO se verifica por defecto (regla del
+//   usuario; verificarlo demora como en Odin 3: hay que hashear
+//   el fichero entero, y un AP pesa 2,5 GB). El panel trae
+//   "Check MD5" (opt-in, OFF por defecto): con él encendido,
+//   cada .tar.md5 se verifica antes de flashear (verify_tar_md5:
+//   md5 del cuerpo contra el hex del trailer final). Sin él, el
+//   trailer solo se quita para que el parser del tar no lo vea.
+//   MD5 está roto criptográficamente: aquí solo comprueba que el
+//   fichero no se descargó corrupto, que es para lo que Samsung
+//   lo pone.
 // - Cada entrada del tar se mapea a su partición por nombre en el
 //   PIT (nombre de partición o flash_filename, sin distinguir
 //   mayúsculas). Las entradas sin partición en el PIT se saltan
 //   con mensaje, nunca se flashean a ciegas.
-// - Borrado OPCIONAL (casilla "Borrar datos del usuario", por
+// - Borrado OPCIONAL (casilla "NAND erase", por
 //   defecto NO): cubre los dos borrados que el flasheo por tar
 //   puede provocar: (a) la repartición con el .pit que traiga el
 //   CSC, y (b) la imagen USERDATA del firmware. Con el borrado
@@ -61,8 +67,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+use md5::{Digest, Md5};
 
 use crate::samsung::odin::{
     is_userdata_partition, lz4_frame_content_size, parse_pit, OdinSession, PitData, PitEntry,
@@ -111,6 +119,91 @@ impl FirmwareSlot {
     }
 }
 
+/// Clasifica un fichero de firmware Samsung por su nombre:
+/// prefijo BL_/AP_/CP_/CSC_/HOME_CSC_/USERDATA_ (sin
+/// distinguir mayúsculas) y extensión .tar o .tar.md5.
+/// None si no es un fichero de firmware de slot conocido.
+/// Es la base de "Autocompletar" del panel de firmware: los 5
+/// archivos de un firmware van juntos en una carpeta y se
+/// reconocen por el prefijo, como en Odin 3.
+pub fn classify_firmware_file(file_name: &str) -> Option<FirmwareSlot> {
+    let lower = file_name.to_lowercase();
+    if !(lower.ends_with(".tar") || lower.ends_with(".tar.md5")) {
+        return None;
+    }
+    let upper = file_name.to_uppercase();
+    if upper.starts_with("BL_") {
+        Some(FirmwareSlot::Bl)
+    } else if upper.starts_with("AP_") {
+        Some(FirmwareSlot::Ap)
+    } else if upper.starts_with("CP_") {
+        Some(FirmwareSlot::Cp)
+    } else if upper.starts_with("CSC_") || upper.starts_with("HOME_CSC_") {
+        Some(FirmwareSlot::Csc)
+    } else if upper.starts_with("USERDATA_") {
+        Some(FirmwareSlot::Userdata)
+    } else {
+        None
+    }
+}
+
+/// Escanea una carpeta de firmware y devuelve, por slot y en
+/// orden de slot, el fichero que le corresponde (el primero en
+/// orden alfabético si hay varios). Solo se miran ficheros
+/// regulares con nombre de firmware (ver classify_firmware_file);
+/// las carpetas y el resto de ficheros se ignoran. Si la carpeta
+/// no se puede leer, devuelve vacío (el panel no tiene nada que
+/// rellenar). La carpeta ES el conjunto del firmware: el que
+/// llama pone estos ficheros en los slots y vacía los que no
+/// aparecen, para no mezclar firmwares de carpetas distintas.
+pub fn autofill_slots(dir: &Path) -> Vec<(FirmwareSlot, PathBuf)> {
+    let mut found: Vec<(String, FirmwareSlot, PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(slot) = classify_firmware_file(&name) {
+            found.push((name.to_lowercase(), slot, entry.path()));
+        }
+    }
+    // Orden alfabético por nombre (sin distinguir mayúsculas):
+    // si hay dos BL_ en la carpeta, gana el primero.
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<(FirmwareSlot, PathBuf)> = Vec::new();
+    for slot in FirmwareSlot::ALL {
+        if let Some((_, _, path)) = found.iter().find(|(_, found_slot, _)| *found_slot == slot)
+        {
+            out.push((slot, path.clone()));
+        }
+    }
+    out
+}
+
+/// Slots con fichero y activados, en orden de slot: lo que entra
+/// en TarFlashRequest. Un slot desactivado se excluye aunque tenga
+/// fichero (su desplegable tampoco se muestra); un slot vacío
+/// también. `paths` va en orden de slot (FirmwareSlot::ALL) y
+/// `enabled` se indexa con slot.order(). Acepta array o Vec: el
+/// panel pasa un Vec construido desde el estado, los tests un
+/// array literal.
+pub fn collect_enabled_slots(
+    paths: impl IntoIterator<Item = (FirmwareSlot, String)>,
+    enabled: [bool; 5],
+) -> Vec<(FirmwareSlot, String)> {
+    paths
+        .into_iter()
+        .filter(|(slot, path)| enabled[slot.order()] && !path.trim().is_empty())
+        .map(|(slot, path)| (slot, path.trim().to_string()))
+        .collect()
+}
+
 /// Longitud del trailer md5 de un .tar.md5: 32 caracteres hex
 /// (el hash, sin verificar jamás) al final del fichero.
 pub const MD5_TRAILER_LEN: usize = 32;
@@ -138,7 +231,8 @@ pub fn md5_trailer_len(tail: &[u8]) -> usize {
 
 /// Longitud efectiva del fichero para el parser del tar: el tamaño
 /// en disco menos el trailer md5 (solo en *.tar.md5; en un .tar
-/// puro es el tamaño entero). El md5 no se verifica, solo se quita.
+/// puro es el tamaño entero). Por defecto el md5 no se verifica,
+/// solo se quita (ver verify_tar_md5 para la comprobación opt-in).
 pub fn firmware_tar_effective_len(path: &Path) -> std::io::Result<u64> {
     let len = std::fs::metadata(path)?.len();
     let name = path
@@ -156,6 +250,102 @@ pub fn firmware_tar_effective_len(path: &Path) -> std::io::Result<u64> {
     file.read_exact(&mut tail)?;
     let trailer = md5_trailer_len(&tail);
     Ok(len.saturating_sub(trailer as u64))
+}
+
+/// md5 de `data` en hex minúsculas (32 caracteres). A mano
+/// (byte a byte) porque el digest de md-5 0.11 no implementa
+/// LowerHex en este árbol. Solo tests: el verificador hashea en
+/// streaming y convierte el digest en línea.
+#[cfg(test)]
+fn md5_hex(data: &[u8]) -> String {
+    let digest = Md5::digest(data);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verifica el md5 de un fichero .tar.md5 (solo cuando el usuario
+/// activa "Check MD5" en el panel): lee el md5 esperado del trailer
+/// final y hashea el cuerpo (todo menos el trailer) en streaming,
+/// sin cargar el fichero entero en RAM (un AP pesa 2,5 GB). El
+/// trailer real de Samsung es `<32 hex>  <nombre>.tar` (dos espacios
+/// y el nombre, verificado con un BL .tar.md5 real: el md5 del
+/// cuerpo hasta esa línea coincide con el hex); también se acepta
+/// solo `<32 hex>` (formato md5sum).
+/// Decisión documentada: un .tar puro (sin .md5) se ACEPTA sin
+/// verificar — no trae md5 con el que comparar —; un .tar.md5 sin
+/// trailer válido se RECHAZA (dice traer md5 y no lo trae). Los
+/// errores son texto claro para tar_error del panel.
+pub fn verify_tar_md5(path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !name.to_lowercase().ends_with(".md5") {
+        // .tar puro: no hay nada que verificar.
+        return Ok(());
+    }
+    let mut file = File::open(path).map_err(|error| format!("Could not open {name}: {error}"))?;
+    let len = file
+        .metadata()
+        .map_err(|error| format!("Could not stat {name}: {error}"))?
+        .len();
+    if len == 0 {
+        return Err(format!("{name} is empty: no md5 trailer to check"));
+    }
+    // Solo se lee la cola: el trailer va al final (la línea puede
+    // llevar el nombre del fichero: 1024 bytes sobran).
+    let take = len.min(1024);
+    file.seek(SeekFrom::End(-(take as i64)))
+        .map_err(|error| format!("Could not seek {name}: {error}"))?;
+    let mut tail = vec![0u8; take as usize];
+    file.read_exact(&mut tail)
+        .map_err(|error| format!("Could not read {name}: {error}"))?;
+    let mut end = tail.len();
+    while end > 0 && (tail[end - 1] == b'\n' || tail[end - 1] == b'\r') {
+        end -= 1;
+    }
+    let line_start = tail[..end]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |pos| pos + 1);
+    let line = &tail[line_start..end];
+    let token = line
+        .split(|byte| *byte == b' ' || *byte == b'\t')
+        .next()
+        .unwrap_or_default();
+    if token.len() != MD5_TRAILER_LEN || !token.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{name} has no valid md5 trailer (last line is not '<32 hex> [name]')"
+        ));
+    }
+    let expected = String::from_utf8_lossy(token).to_lowercase();
+    let trailer_start = len - (tail.len() as u64 - line_start as u64);
+    // Hasheo en streaming del cuerpo (sin el trailer).
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("Could not seek {name}: {error}"))?;
+    let mut reader = BufReader::new(file.take(trailer_start));
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 1024 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buf)
+            .map_err(|error| format!("Could not read {name}: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let digest = hasher.finalize();
+    let actual: String = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "md5 mismatch in {name}: expected {expected}, got {actual} (the file may be corrupt or incomplete)"
+        ))
+    }
 }
 
 /// Una entrada de firmware lista para flashear (host-only, sin USB).
@@ -1268,6 +1458,185 @@ mod tests {
         );
         let _ = std::fs::remove_file(tar_path);
         let _ = std::fs::remove_file(md5_path);
+    }
+
+    #[test]
+    fn classify_firmware_file_recognizes_slots_by_prefix() {
+        assert_eq!(
+            classify_firmware_file("BL_A115FXXS6CWK2.tar.md5"),
+            Some(FirmwareSlot::Bl)
+        );
+        assert_eq!(
+            classify_firmware_file("ap_a115f.tar"),
+            Some(FirmwareSlot::Ap)
+        );
+        assert_eq!(
+            classify_firmware_file("CP_A115FXXS6CWK1.tar.md5"),
+            Some(FirmwareSlot::Cp)
+        );
+        assert_eq!(
+            classify_firmware_file("CSC_OJM_A115FOJM6CWK1.tar.md5"),
+            Some(FirmwareSlot::Csc)
+        );
+        assert_eq!(
+            classify_firmware_file("HOME_CSC_OJM_A115F.tar.md5"),
+            Some(FirmwareSlot::Csc)
+        );
+        assert_eq!(
+            classify_firmware_file("USERDATA_A115F.tar.md5"),
+            Some(FirmwareSlot::Userdata)
+        );
+        assert_eq!(
+            classify_firmware_file("userdata_a115f.tar"),
+            Some(FirmwareSlot::Userdata)
+        );
+    }
+
+    #[test]
+    fn classify_firmware_file_rejects_non_firmware_names() {
+        assert_eq!(classify_firmware_file("boot.img.lz4"), None);
+        assert_eq!(classify_firmware_file("BL_A115F.zip"), None);
+        assert_eq!(classify_firmware_file("random.tar.md5"), None);
+        assert_eq!(classify_firmware_file("BLA_A115F.tar.md5"), None);
+        assert_eq!(classify_firmware_file("BL.tar"), None);
+        assert_eq!(classify_firmware_file(""), None);
+    }
+
+    #[test]
+    fn autofill_slots_picks_first_alphabetical_per_slot() {
+        // Dos BL_: gana el primero en orden alfabético. Una
+        // carpeta llamada BL_... se ignora (no es fichero) y
+        // boot.img.lz4 también (no es firmware de slot).
+        let dir = std::env::temp_dir().join(format!(
+            "aleja-firmware-tar-test-{}-autofill",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("BL_subdir")).unwrap();
+        for name in [
+            "BL_B.tar.md5",
+            "BL_A.tar.md5",
+            "AP_A115F.tar.md5",
+            "CP_A115F.tar.md5",
+            "HOME_CSC_OJM.tar.md5",
+            "USERDATA_A115F.tar",
+            "boot.img.lz4",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found = autofill_slots(&dir);
+        assert_eq!(found.len(), 5);
+        assert_eq!(found[0].0, FirmwareSlot::Bl);
+        assert!(found[0].1.ends_with("BL_A.tar.md5"));
+        assert_eq!(found[1].0, FirmwareSlot::Ap);
+        assert_eq!(found[2].0, FirmwareSlot::Cp);
+        assert_eq!(found[3].0, FirmwareSlot::Csc);
+        assert_eq!(found[4].0, FirmwareSlot::Userdata);
+        // Carpeta vacía o que no se puede leer: nada.
+        let empty = dir.join("vacia");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(autofill_slots(&empty).is_empty());
+        assert!(autofill_slots(&dir.join("no-existe")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_enabled_slots_excludes_disabled_and_empty() {
+        let paths = [
+            (FirmwareSlot::Bl, "bl.tar".to_string()),
+            (FirmwareSlot::Ap, "ap.tar".to_string()),
+            (FirmwareSlot::Cp, String::new()),
+            (FirmwareSlot::Csc, "csc.tar".to_string()),
+            (FirmwareSlot::Userdata, "userdata.tar".to_string()),
+        ];
+        let enabled = [true, false, true, true, false];
+        let out = collect_enabled_slots(paths, enabled);
+        assert_eq!(
+            out,
+            vec![
+                (FirmwareSlot::Bl, "bl.tar".to_string()),
+                (FirmwareSlot::Csc, "csc.tar".to_string()),
+            ]
+        );
+        // Todo activado y con fichero: los 5, en orden.
+        let all = collect_enabled_slots(
+            [
+                (FirmwareSlot::Bl, " bl.tar ".to_string()),
+                (FirmwareSlot::Ap, "ap.tar".to_string()),
+                (FirmwareSlot::Cp, "cp.tar".to_string()),
+                (FirmwareSlot::Csc, "csc.tar".to_string()),
+                (FirmwareSlot::Userdata, "ud.tar".to_string()),
+            ],
+            [true; 5],
+        );
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0].1, "bl.tar");
+    }
+
+    /// Un .tar.md5 en memoria: cuerpo + trailer
+    /// `<hex>  <nombre>.tar\n` (formato real de Samsung).
+    fn tar_md5_fixture(body: &[u8], file_name: &str, hex: &str) -> Vec<u8> {
+        let mut out = body.to_vec();
+        out.extend_from_slice(format!("{hex}  {file_name}\n").as_bytes());
+        out
+    }
+
+    #[test]
+    fn verify_tar_md5_accepts_samsung_trailer() {
+        let body = ustar_archive(&[("boot.img", b"1234")]);
+        let hex = md5_hex(&body);
+        let bytes = tar_md5_fixture(&body, "AP_A115F.tar", &hex);
+        let path = temp_file("verify-ok", "AP_A115F.tar.md5", &bytes);
+        assert_eq!(verify_tar_md5(&path), Ok(()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn verify_tar_md5_accepts_bare_hex_trailer() {
+        // Formato md5sum: solo el hex + salto de línea.
+        let body = b"hello";
+        let hex = md5_hex(body);
+        let mut bytes = body.to_vec();
+        bytes.extend_from_slice(format!("{hex}\n").as_bytes());
+        let path = temp_file("verify-bare", "AP_X.tar.md5", &bytes);
+        assert_eq!(verify_tar_md5(&path), Ok(()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn verify_tar_md5_rejects_wrong_md5() {
+        let body = ustar_archive(&[("boot.img", b"1234")]);
+        let bytes = tar_md5_fixture(&body, "AP_A115F.tar", &"0".repeat(32));
+        let path = temp_file("verify-bad", "AP_A115F.tar.md5", &bytes);
+        let error = verify_tar_md5(&path).expect_err("wrong md5 must fail");
+        assert!(error.contains("md5 mismatch"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn verify_tar_md5_accepts_plain_tar_without_checking() {
+        // .tar puro: no trae md5, se acepta sin verificar.
+        let body = ustar_archive(&[("boot.img", b"1234")]);
+        let path = temp_file("verify-plain", "AP_A115F.tar", &body);
+        assert_eq!(verify_tar_md5(&path), Ok(()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn verify_tar_md5_rejects_md5_file_without_trailer() {
+        // .tar.md5 sin línea final válida: dice traer md5 y no
+        // lo trae. El cuerpo de un tar termina en ceros, nunca
+        // en 32 hex: no hay falsos positivos.
+        let body = ustar_archive(&[("boot.img", b"1234")]);
+        let path = temp_file("verify-notrailer", "AP_A115F.tar.md5", &body);
+        assert!(verify_tar_md5(&path).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        // Fichero vacío: tampoco hay trailer.
+        let empty = temp_file("verify-empty", "AP_A115F.tar.md5", b"");
+        assert!(verify_tar_md5(&empty).is_err());
+        let _ = std::fs::remove_dir_all(empty.parent().unwrap());
     }
 
     #[test]

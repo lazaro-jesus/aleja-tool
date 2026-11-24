@@ -6,7 +6,7 @@ rem Compila primero (cargo build --release; build.rs descarga
 rem los assets la primera vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 rem   aleja-tool.exe
 rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
-rem   mtk-da\...         (11 archivos: da\ + payloads\)
+rem   mtk-da\...         (78 archivos: da\ + payloads\)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
 rem El zip se crea con 7z si esta instalado (se busca en PATH y en
 rem C:\Program Files\7-Zip\7z.exe); si no hay 7z, con Compress-Archive.
@@ -57,8 +57,8 @@ set MTKCOUNT=0
 for /R "%MTKDIR%" %%F in (*) do (
   if /I not "%%~nxF"==".ok" set /A MTKCOUNT+=1
 )
-if not "%MTKCOUNT%"=="11" (
-  echo mtk-da/ trae %MTKCOUNT% ficheros, se esperaban 11 - borra assets\mtk-da y recompila para que build.rs los vuelva a bajar
+if not "%MTKCOUNT%"=="78" (
+  echo mtk-da/ trae %MTKCOUNT% ficheros, se esperaban 78 - borra assets\mtk-da y recompila para que build.rs los vuelva a bajar
   exit /b 1
 )
 set PTCOUNT=0
@@ -112,4 +112,4 @@ rmdir /S /Q "%STAGE%"
 
 for %%F in ("%OUTZIP%") do set ZSIZE=%%~zF
 echo Listo: %OUTZIP% (%ZSIZE% bytes)
-echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (11 archivos) + platform-tools/ (4 archivos)
+echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (78 archivos) + platform-tools/ (4 archivos)

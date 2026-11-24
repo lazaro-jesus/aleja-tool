@@ -8,7 +8,7 @@
 # los assets la primera vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 #   aleja-tool.exe
 #   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
-#   mtk-da\...         (11 archivos: da\ + payloads\)
+#   mtk-da\...         (78 archivos: da\ + payloads\)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
 # El zip se crea con 7z si está instalado (se busca en PATH y en
 # C:\Program Files\7-Zip\7z.exe y C:\Program Files (x86)\7-Zip\7z.exe);
@@ -56,8 +56,8 @@ if (-not (Test-Path $ptDir)) {
 }
 
 $mtkFiles = Get-ChildItem -Recurse -File $mtkDir | Where-Object { $_.Name -ne ".ok" }
-if ($mtkFiles.Count -ne 11) {
-    throw "mtk-da/ trae $($mtkFiles.Count) ficheros, se esperaban 11 — borra assets\mtk-da y recompila para que build.rs los vuelva a bajar"
+if ($mtkFiles.Count -ne 78) {
+    throw "mtk-da/ trae $($mtkFiles.Count) ficheros, se esperaban 78 — borra assets\mtk-da y recompila para que build.rs los vuelva a bajar"
 }
 $ptFiles = Get-ChildItem -Recurse -File $ptDir | Where-Object { $_.Name -ne ".ok" }
 if ($ptFiles.Count -ne 4) {
@@ -110,4 +110,4 @@ Remove-Item -Recurse -Force $stage
 
 $zip = Get-Item $outPath
 Write-Host "Listo: $outPath ($([math]::Round($zip.Length / 1MB, 1)) MB)"
-Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (11 archivos) + platform-tools/ (4 archivos)"
+Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (78 archivos) + platform-tools/ (4 archivos)"

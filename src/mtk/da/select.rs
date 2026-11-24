@@ -16,9 +16,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::assets::{asset_dirs, asset_path, MtkAsset};
+use super::assets::{asset_dirs, asset_entry_for_rel, asset_path, MtkAsset};
 use super::chips::dacode_for_brom_hw_code;
 use super::parser::{parse_da_file, DaFile};
+use crate::core::assets::verify_file;
 
 /// Un DA elegido para el equipo: ruta + bytes + parseado.
 #[derive(Debug)]
@@ -109,8 +110,9 @@ pub fn select_da_for_hw_code(brom_hw_code: u16, hint_path: &str) -> Result<DaSel
     }
     // 3. Cualquier *.bin de la carpeta mtk-da/ (da/ o la raíz):
     // DA sueltos que se copien ahí, como el AllInOne de
-    // Telegram. Solo se parsea; no se verifica hash (no están
-    // en la tabla de assets).
+    // Telegram. Solo se parsea; si el fichero está en la tabla
+    // de assets, se verifica además tamaño + SHA-256 antes de
+    // aceptarlo (solo el elegido, no los 67).
     for base in asset_dirs() {
         for sub in ["da", ""] {
             let dir = if sub.is_empty() {
@@ -135,9 +137,22 @@ pub fn select_da_for_hw_code(brom_hw_code: u16, hint_path: &str) -> Result<DaSel
                 if tried_names.contains(&name) {
                     continue;
                 }
-                tried_names.insert(name);
+                tried_names.insert(name.clone());
                 tried.push(path.to_string_lossy().into_owned());
                 if let Some((data, file)) = load_da_with_entry(&path, dacode) {
+                    // En la tabla: verificar antes de aceptar.
+                    // Un fichero en tabla pero cambiado/corrupto
+                    // se salta y se sigue con el siguiente.
+                    let rel = if sub.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("da/{name}")
+                    };
+                    if let Some((_, size, sha)) = asset_entry_for_rel(&rel) {
+                        if verify_file(&path, size, sha).is_err() {
+                            continue;
+                        }
+                    }
                     return Ok(DaSelection {
                         path: path.to_string_lossy().into_owned(),
                         data,

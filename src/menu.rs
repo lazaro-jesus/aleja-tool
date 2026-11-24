@@ -215,6 +215,7 @@ fn run_section_action(
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
         (Section::Spreadtrum, 2) => spd_erase(dry_run),
+        (Section::Spreadtrum, 3) => spd_write(dry_run),
         (Section::Mtk, 0) => mtk_brom_info(),
         (Section::Mtk, 1) => mtk_list_partitions(),
         (Section::Mtk, 2) => mtk_partition_manager(dry_run),
@@ -1635,6 +1636,125 @@ fn spd_erase(dry_run: bool) {
             }
         }
         Err(error) => clog!("Borrado falló: {error}"),
+    }
+}
+
+/// 13. Spreadtrum: escribe un fichero en flash por dirección.
+/// Necesita FDL1 o FDL2 corriendo. Antes de escribir lee la zona
+/// y la guarda como backup (<fichero>.bak): si la lectura del
+/// backup falla, no se escribe nada. Tras escribir lee la zona
+/// de vuelta y la compara con lo escrito. Con dry-run solo
+/// valida y anota el plan.
+fn spd_write(dry_run: bool) {
+    let Some(device) = pick_device_by_mode(DeviceMode::Spreadtrum) else {
+        return;
+    };
+    let Some(info) = find_device_info(device.id) else {
+        clog!("El dispositivo se desconectó.");
+        return;
+    };
+    let mut session = match SpdSession::connect(&info) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo conectar a Spreadtrum: {error}");
+            return;
+        }
+    };
+    session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
+    }
+    let path = ask("Fichero a escribir: ");
+    if path.is_empty() {
+        return;
+    }
+    let data = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            clog!("No se pudo leer {path}: {error}");
+            return;
+        }
+    };
+    if data.is_empty() || data.len() > 64 * 1024 * 1024 {
+        clog!("El fichero debe tener entre 1 y 64 MiB.");
+        return;
+    }
+    let address_text = ask("Dirección (hex 0x... o decimal): ");
+    if address_text.is_empty() {
+        return;
+    }
+    let address = match parse_u32(&address_text) {
+        Some(value) => value,
+        None => {
+            clog!("Dirección no válida: {address_text}");
+            return;
+        }
+    };
+    let feature_answer = ask(
+        "¿FDL de feature phone (SC6531E), ignorar el error 0xA4 tras END_DATA? (s para sí): ",
+    );
+    let feature_phone = matches!(
+        feature_answer.to_lowercase().as_str(),
+        "s" | "si" | "sí"
+    );
+    clog!(
+        "  escribir {} bytes en 0x{address:08x} (backup en {path}.bak) {}",
+        data.len(),
+        if dry_run { "(dry-run)" } else { "DE VERDAD" }
+    );
+    let answer = ask("¿Escribir? (s para sí): ");
+    if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
+        clog!("Cancelado.");
+        return;
+    }
+    session.set_ignore_flash_cfg_error(feature_phone);
+    if !dry_run {
+        let backup_path = format!("{path}.bak");
+        match session.read_flash(address, 0, data.len()) {
+            Ok(backup) => match std::fs::write(&backup_path, &backup) {
+                Ok(()) => clog!(
+                    "Backup de 0x{address:08x} ({} bytes) guardado en {backup_path}.",
+                    backup.len()
+                ),
+                Err(error) => {
+                    clog!("No se pudo guardar el backup {backup_path}: {error}");
+                    return;
+                }
+            },
+            Err(error) => {
+                clog!("La lectura del backup falló, no se escribe nada: {error}");
+                return;
+            }
+        }
+    }
+    match session.write_flash(address, &data) {
+        Ok(()) => {
+            if dry_run {
+                clog!("Dry-run OK (nada escrito):");
+                clog!("{}", session.dry_run_plan());
+            } else {
+                match session.read_flash(address, 0, data.len()) {
+                    Ok(back) => {
+                        if back == data {
+                            clog!(
+                                "Escritura OK ({} bytes en 0x{address:08x}), readback coincide.",
+                                data.len()
+                            );
+                        } else {
+                            clog!(
+                                "Escritura hecha ({} bytes en 0x{address:08x}) pero el readback DIFIERE: no reinicies, restaura el backup.",
+                                data.len()
+                            );
+                        }
+                    }
+                    Err(error) => clog!(
+                        "Escritura OK ({} bytes en 0x{address:08x}), pero el readback falló: {error}",
+                        data.len()
+                    ),
+                }
+            }
+        }
+        Err(error) => clog!("La escritura falló: {error}"),
     }
 }
 

@@ -21,7 +21,7 @@
 //   Samsung:        MTP, respaldo Odin PIT, Odin LZ4, Odin erase userdata,
 //                   Odin leer PIT y limpiar particiones con ceros, FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
-//   Spreadtrum:     versión, particiones, borrar
+//   Spreadtrum:     versión, particiones, borrar, escribir
 //   MTK:            procedimientos (Read Info, Read
 //                   partitions, Partition manager, seccfg,
 //                   BROM por serie)
@@ -124,6 +124,7 @@ impl Section {
                 "Spreadtrum: pedir versión",
                 "Spreadtrum: listar particiones",
                 "Spreadtrum: borrar zona flash",
+                "Spreadtrum: escribir zona flash (con backup)",
             ],
             Section::Mtk => &[
                 "MTK: Read Info",
@@ -159,14 +160,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_31() {
+    fn console_action_count_is_32() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 2 ADB/Fastboot + 13 Samsung + 1 EDL +
-        // 3 Spreadtrum + 6 MTK + 3 Xiaomi = 31.
-        assert_eq!(total, 31);
+        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 32.
+        assert_eq!(total, 32);
     }
 
     #[test]

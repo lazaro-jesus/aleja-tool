@@ -1,5 +1,6 @@
 // Paneles Spreadtrum de la GUI (egui): versión, subida de
-// FDL1/FDL2, lista de particiones, leer flash y borrar.
+// FDL1/FDL2, lista de particiones, leer flash, borrar y
+// escribir flash.
 //
 // Espejo de menu.rs (spd_version, spd_partitions, spd_erase):
 // llaman a las MISMAS APIs de spreadtrum/ (SpdSession),
@@ -82,6 +83,23 @@ pub struct SpdState {
     pub confirm_erase: bool,
     /// Petición de borrar ya validada, esperando confirmación.
     pub erase_pending: Option<SpdEraseRequest>,
+    /// Fichero con los datos a escribir.
+    pub write_path: String,
+    /// Dirección donde escribir (hex 0x... o decimal).
+    pub write_address: String,
+    /// True si el FDL es de feature phone (SC6531E): ignorar
+    /// el error 0xA4 tras END_DATA (ver SpdSession::
+    /// set_ignore_flash_cfg_error).
+    pub write_feature_phone: bool,
+    /// Salida propia del último job de este panel (vacía = aún no se ha corrido nada).
+    pub write_output: Vec<String>,
+    /// Error de validación del formulario de escritura.
+    pub write_error: String,
+    /// True mientras la ventana de confirmación de escritura está
+    /// abierta.
+    pub confirm_write: bool,
+    /// Petición de escribir ya validada, esperando confirmación.
+    pub write_pending: Option<SpdWriteRequest>,
 }
 
 impl Default for SpdState {
@@ -106,8 +124,29 @@ impl Default for SpdState {
             erase_error: String::new(),
             confirm_erase: false,
             erase_pending: None,
+            write_path: String::new(),
+            write_address: String::new(),
+            write_feature_phone: false,
+            write_output: Vec::new(),
+            write_error: String::new(),
+            confirm_write: false,
+            write_pending: None,
         }
     }
+}
+
+/// Una petición de escribir ya validada en el hilo de UI.
+#[derive(Debug, Clone)]
+pub struct SpdWriteRequest {
+    /// Fichero con los datos a escribir.
+    pub path: String,
+    /// Dirección donde escribir.
+    pub address: u32,
+    /// Tamaño de los datos en bytes.
+    pub size: u64,
+    /// True si el FDL es de feature phone (SC6531E): ignorar
+    /// el error 0xA4 tras END_DATA.
+    pub feature_phone: bool,
 }
 
 /// Una petición de borrar ya validada en el hilo de UI.
@@ -627,6 +666,237 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseReques
                 }
             }
             Err(error) => send_line(&tx, &format!("Erase failed: {error}")),
+        }
+    });
+}
+
+/// Spreadtrum: escribe un fichero en flash por dirección,
+/// como menu.rs::spd_write. Necesita FDL1 o FDL2 corriendo.
+/// Antes de escribir lee la zona y la guarda como backup
+/// (<fichero>.bak): si la lectura del backup falla, no se
+/// escribe nada. Tras escribir lee la zona de vuelta y la
+/// compara con lo escrito.
+pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("Spreadtrum: write flash");
+    ui.label(selected_device_line(app));
+    if app.dry_run {
+        ui.colored_label(
+            egui::Color32::LIGHT_GREEN,
+            "DRY-RUN enabled: the write is only validated and planned, nothing is written.",
+        );
+    } else {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Dry-run is OFF: writing changes the device for real. A backup of the target area is saved first (<file>.bak). Confirmation is required. Never write the bootloader (splloader/uboot).",
+        );
+    }
+    ui.label("File to write:");
+    pickers::open_file_field(ui, &mut app.spd_state.write_path, pickers::BIN_FILTERS, None);
+    ui.label("Address (hex 0x... or decimal):");
+    ui.text_edit_singleline(&mut app.spd_state.write_address);
+    ui.checkbox(
+        &mut app.spd_state.write_feature_phone,
+        "Feature-phone FDL (SC6531E): ignore the 0xA4 error after END_DATA",
+    );
+    ui.label("Only for feature-phone FDLs, where END_DATA can return 0xA4 even though the write landed. On any other chip 0xA4 is an error and the write is reported as failed.");
+    if !app.spd_state.write_error.is_empty() {
+        ui.colored_label(egui::Color32::LIGHT_RED, app.spd_state.write_error.clone());
+    }
+    let busy = app.is_busy();
+    if ui.add_enabled(!busy, egui::Button::new("Write flash")).clicked() {
+        app.spd_state.write_error.clear();
+        let device = match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
+            Ok(device) => device,
+            Err(message) => {
+                app.spd_state.write_error = message;
+                return;
+            }
+        };
+        let path = app.spd_state.write_path.trim().to_string();
+        if path.is_empty() {
+            app.spd_state.write_error = "File is empty.".to_string();
+            return;
+        }
+        let size = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) => {
+                app.spd_state.write_error = format!("Could not read {path}: {error}");
+                return;
+            }
+        };
+        if size == 0 || size > MAX_SPD_READ_BYTES {
+            app.spd_state.write_error =
+                format!("File must be between 1 and {MAX_SPD_READ_BYTES} bytes.");
+            return;
+        }
+        let address = match parse_u32(app.spd_state.write_address.trim()) {
+            Some(address) => address,
+            None => {
+                app.spd_state.write_error = format!(
+                    "Address is not a number: {}",
+                    app.spd_state.write_address.trim()
+                );
+                return;
+            }
+        };
+        let request = SpdWriteRequest {
+            path,
+            address,
+            size,
+            feature_phone: app.spd_state.write_feature_phone,
+        };
+        if app.dry_run {
+            launch_write_job(app, device, request);
+        } else {
+            app.spd_state.write_pending = Some(request);
+            app.spd_state.confirm_write = true;
+        }
+    }
+    show_write_confirm_window(app, ui);
+    show_output(ui, &app.spd_state.write_output, app.is_busy());
+}
+
+/// Ventana de confirmación de la escritura real. La decisión se
+/// recoge en variables locales y el job se lanza fuera de la
+/// ventana, para no prestar `app` dentro de su propio cierre.
+fn show_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.spd_state.confirm_write {
+        return;
+    }
+    let Some(request) = app.spd_state.write_pending.clone() else {
+        app.spd_state.confirm_write = false;
+        return;
+    };
+    let mut window_open = true;
+    let mut confirmed = false;
+    let mut cancelled = false;
+    egui::Window::new("Confirm Spreadtrum write")
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .open(&mut window_open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "This writes a file to flash on the device for real. A backup of the target area is saved first. Never write the bootloader (splloader/uboot).",
+            );
+            ui.label(format!("File: {}", request.path));
+            ui.label(format!("Address: 0x{:08x}", request.address));
+            ui.label(format!("Size: {} bytes", request.size));
+            ui.label(format!("Backup: {}.bak", request.path));
+            ui.label(format!(
+                "Feature-phone FDL (ignore 0xA4): {}",
+                if request.feature_phone { "yes" } else { "no" }
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Write for real").clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if confirmed || cancelled || !window_open {
+        app.spd_state.confirm_write = false;
+    }
+    if confirmed {
+        match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
+            Ok(device) => launch_write_job(app, device, request),
+            Err(message) => app.log_line(message),
+        }
+    }
+}
+
+/// Lanza el job de escribir (hilo de trabajo, nunca UI):
+/// backup primero, luego la escritura, luego readback.
+fn launch_write_job(app: &mut GuiApp, device: UsbDevice, request: SpdWriteRequest) {
+    app.spd_state.write_pending = None;
+    let dry_run = app.dry_run;
+    app.spawn_job("Spreadtrum write flash", JobOutput::SpdWrite, move |tx| {
+        let data = match std::fs::read(&request.path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                send_line(&tx, &format!("Could not read {}: {error}", request.path));
+                return;
+            }
+        };
+        let Some(mut session) = connect_spd(&tx, &device) else {
+            return;
+        };
+        if !require_fdl(&tx, &session) {
+            return;
+        }
+        session.set_dry_run(dry_run);
+        session.set_ignore_flash_cfg_error(request.feature_phone);
+        if dry_run {
+            send_line(&tx, "DRY-RUN enabled: nothing is written to the device.");
+        }
+        if !dry_run {
+            // Backup primero: si no se puede leer la zona, no
+            // se escribe nada (fail-closed).
+            let backup_path = format!("{}.bak", request.path);
+            match session.read_flash(request.address, 0, data.len()) {
+                Ok(backup) => match std::fs::write(&backup_path, &backup) {
+                    Ok(()) => send_line(
+                        &tx,
+                        &format!(
+                            "Backup of 0x{:08x} ({} bytes) saved to {backup_path}.",
+                            request.address,
+                            backup.len()
+                        ),
+                    ),
+                    Err(error) => {
+                        send_line(&tx, &format!("Could not save backup {backup_path}: {error}"));
+                        return;
+                    }
+                },
+                Err(error) => {
+                    send_line(&tx, &format!("Backup read failed, not writing: {error}"));
+                    return;
+                }
+            }
+        }
+        match session.write_flash(request.address, &data) {
+            Ok(()) => {
+                if dry_run {
+                    send_line(&tx, "Dry-run OK (nothing written):");
+                    send_line(&tx, &session.dry_run_plan());
+                } else {
+                    match session.read_flash(request.address, 0, data.len()) {
+                        Ok(back) => {
+                            if back == data {
+                                send_line(
+                                    &tx,
+                                    &format!(
+                                        "Wrote {} bytes at 0x{:08x} OK, readback matches.",
+                                        data.len(),
+                                        request.address
+                                    ),
+                                );
+                            } else {
+                                send_line(
+                                    &tx,
+                                    &format!(
+                                        "Wrote {} bytes at 0x{:08x} but the readback DIFFERS: do not reboot, restore the backup.",
+                                        data.len(),
+                                        request.address
+                                    ),
+                                );
+                            }
+                        }
+                        Err(error) => send_line(
+                            &tx,
+                            &format!(
+                                "Wrote {} bytes at 0x{:08x} OK, but the readback failed: {error}",
+                                data.len(),
+                                request.address
+                            ),
+                        ),
+                    }
+                }
+            }
+            Err(error) => send_line(&tx, &format!("Write flash failed: {error}")),
         }
     });
 }

@@ -17,7 +17,7 @@
 //                   show_edl_erase.
 //   panels_spd:     SpdState, show_spd_version, show_spd_fdl,
 //                   show_spd_partitions, show_spd_read,
-//                   show_spd_erase
+//                   show_spd_erase, show_spd_write
 //   panels_mtk:     MtkState, show_mtk_brom, show_mtk_serial,
 //                   show_mtk_da (run_da_chain compartido).
 //   panels_mtk_seccfg: show_mtk_seccfg.
@@ -84,6 +84,7 @@ pub enum Panel {
     SpdPartitions,
     SpdRead,
     SpdErase,
+    SpdWrite,
     MtkProcedures,
     MtkBrom,
     MtkSerial,
@@ -102,7 +103,7 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 34] = [
+    pub const ALL: [Panel; 35] = [
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
@@ -124,6 +125,7 @@ impl Panel {
         Panel::SpdPartitions,
         Panel::SpdRead,
         Panel::SpdErase,
+        Panel::SpdWrite,
         Panel::MtkProcedures,
         Panel::MtkBrom,
         Panel::MtkSerial,
@@ -166,7 +168,8 @@ impl Panel {
             | Panel::SpdFdl
             | Panel::SpdPartitions
             | Panel::SpdRead
-            | Panel::SpdErase => Section::Spreadtrum,
+            | Panel::SpdErase
+            | Panel::SpdWrite => Section::Spreadtrum,
             Panel::MtkProcedures
             | Panel::MtkBrom
             | Panel::MtkSerial
@@ -201,6 +204,7 @@ impl Panel {
             Panel::SpdPartitions => "Spreadtrum: particiones",
             Panel::SpdRead => "Spreadtrum: leer flash",
             Panel::SpdErase => "Spreadtrum: borrar flash",
+            Panel::SpdWrite => "Spreadtrum: escribir flash",
             Panel::MtkProcedures => "MTK: procedimientos",
             Panel::MtkBrom => "MTK: BROM + chip info",
             Panel::MtkSerial => "MTK: BROM por serie (COM)",
@@ -264,6 +268,7 @@ pub enum JobOutput {
     SpdPartitions,
     SpdRead,
     SpdErase,
+    SpdWrite,
     MtkProcedures,
     MtkBrom,
     MtkSerial,
@@ -529,6 +534,7 @@ impl GuiApp {
             JobOutput::SpdPartitions => &mut self.spd_state.partitions_output,
             JobOutput::SpdRead => &mut self.spd_state.read_output,
             JobOutput::SpdErase => &mut self.spd_state.erase_output,
+            JobOutput::SpdWrite => &mut self.spd_state.write_output,
             JobOutput::MtkProcedures => &mut self.mtk_state.procedures_output,
             JobOutput::MtkBrom => &mut self.mtk_state.brom_output,
             JobOutput::MtkSerial => &mut self.mtk_state.serial_output,
@@ -647,6 +653,7 @@ impl GuiApp {
             Panel::SpdPartitions => panels_spd::show_spd_partitions(self, ui),
             Panel::SpdRead => panels_spd::show_spd_read(self, ui),
             Panel::SpdErase => panels_spd::show_spd_erase(self, ui),
+            Panel::SpdWrite => panels_spd::show_spd_write(self, ui),
             Panel::MtkProcedures => panels_mtk::show_mtk_procedures(self, ui),
             Panel::MtkBrom => panels_mtk::show_mtk_brom(self, ui),
             Panel::MtkSerial => panels_mtk::show_mtk_serial(self, ui),
@@ -1044,7 +1051,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 34);
+        assert_eq!(Panel::ALL.len(), 35);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -1058,12 +1065,12 @@ mod tests {
     #[test]
     fn panel_distribution_matches_sections() {
         // General 4, ADB/Fastboot 2, Samsung 9, Qualcomm 5,
-        // Spreadtrum 5, MTK 6, Xiaomi 3 = 34.
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 35.
         assert_eq!(panels_in(Section::General).len(), 4);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
         assert_eq!(panels_in(Section::Samsung).len(), 9);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
-        assert_eq!(panels_in(Section::Spreadtrum).len(), 5);
+        assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
         assert_eq!(panels_in(Section::Xiaomi).len(), 3);
     }

@@ -56,7 +56,10 @@ pub(crate) const BSL_REP_READ_PARTITION: u16 = 0x00ba;
 /// campo; no siempre es un problema de tamaño, pese al nombre).
 pub(crate) const BSL_REP_DOWN_SIZE_ERROR: u16 = 0x008a;
 /// Error de configuración de flash tras END_DATA en FDLs de feature
-/// phone (SC6531E): la escritura salió bien igualmente, se ignora.
+/// phone (SC6531E): en esos FDL la escritura salió bien igualmente.
+/// NO se ignora por defecto: sin confirmación de que el chip es ese
+/// (ver SpdSession::set_ignore_flash_cfg_error), 0xA4 es un error —
+/// la escritura puede no haber caído.
 pub(crate) const BSL_FLASH_CFG_ERROR: u16 = 0x00a4;
 
 /// Error del módulo Spreadtrum. Los mensajes van en inglés.
@@ -103,18 +106,20 @@ impl From<ChannelError> for SpdError {
     /// Mapeo de los errores de apertura de BulkChannel a SpdError.
     /// Conserva el mensaje y el tipo de cada fallo: Usb y Transfer
     /// llegan tal cual, y NotFound ("no bulk endpoints found") es
-    /// Protocol, como lo era en la apertura local anterior. WrongMode,
-    /// Auth y Cancelled no pueden salir de la apertura y caen
-    /// también a Protocol por exhaustividad (SpdError no tiene
-    /// variante de cancelación y los flujos SPD no usan el token
-    /// de Stop).
+    /// Protocol, como lo era en la apertura local anterior.
+    /// WrongMode es un error de etapa, no de protocolo: va a
+    /// WrongStage para que no se reintente como si fuera un fallo
+    /// transitorio de protocolo. Auth y Cancelled no pueden salir
+    /// de la apertura y caen también a Protocol por exhaustividad
+    /// (SpdError no tiene variante de cancelación y los flujos SPD
+    /// no usan el token de Stop).
     fn from(error: ChannelError) -> Self {
         match error {
             ChannelError::Usb(message) => SpdError::Usb(message),
             ChannelError::Transfer(error) => SpdError::Transfer(error),
             ChannelError::NotFound(message) => SpdError::Protocol(message),
             ChannelError::Protocol(message) => SpdError::Protocol(message),
-            ChannelError::WrongMode(message) => SpdError::Protocol(message),
+            ChannelError::WrongMode(message) => SpdError::WrongStage(message),
             ChannelError::Auth(message) => SpdError::Protocol(message),
             ChannelError::Cancelled => SpdError::Protocol("cancelled by user".to_string()),
         }
@@ -270,8 +275,10 @@ pub(crate) fn build_packet(command: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Desmonta un paquete BSL en (tipo, payload). La longitud declarada
-/// tiene que caber en lo recibido; si el payload trae más bytes, se
-/// recorta a lo declarado.
+/// tiene que coincidir EXACTAMENTE con lo recibido: si faltan bytes
+/// o sobran, es un error de protocolo. Antes, los bytes de más se
+/// recortaban en silencio y una trama desincronizada (o con la
+/// longitud mal declarada) pasaba por válida.
 pub(crate) fn parse_packet(packet: &[u8]) -> Result<(u16, Vec<u8>), SpdError> {
     if packet.len() < 4 {
         return Err(SpdError::Protocol("packet too short".to_string()));
@@ -285,6 +292,12 @@ pub(crate) fn parse_packet(packet: &[u8]) -> Result<(u16, Vec<u8>), SpdError> {
             payload.len()
         )));
     }
+    if length < payload.len() {
+        return Err(SpdError::Protocol(format!(
+            "packet length {length} is shorter than payload {} (trailing bytes)",
+            payload.len()
+        )));
+    }
     Ok((kind, payload[..length].to_vec()))
 }
 
@@ -292,4 +305,55 @@ pub(crate) fn parse_packet(packet: &[u8]) -> Result<(u16, Vec<u8>), SpdError> {
 pub(crate) struct SpdReply {
     pub(crate) code: u16,
     pub(crate) data: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_packet_accepts_exact_length() {
+        let packet = [0x00, 0x80, 0x00, 0x02, 0xaa, 0xbb];
+        let (kind, payload) = parse_packet(&packet).expect("exact length must parse");
+        assert_eq!(kind, 0x80);
+        assert_eq!(payload, vec![0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn parse_packet_rejects_short_payload() {
+        // Declara 4 bytes de payload pero solo trae 2.
+        let packet = [0x00, 0x80, 0x00, 0x04, 0xaa, 0xbb];
+        let error = parse_packet(&packet).expect_err("short payload must fail");
+        assert!(matches!(error, SpdError::Protocol(_)));
+    }
+
+    #[test]
+    fn parse_packet_rejects_trailing_bytes() {
+        // Declara 2 bytes de payload pero trae 4: antes se
+        // recortaban en silencio y la trama pasaba por válida.
+        let packet = [0x00, 0x80, 0x00, 0x02, 0xaa, 0xbb, 0xcc, 0xdd];
+        let error = parse_packet(&packet).expect_err("trailing bytes must fail");
+        match error {
+            SpdError::Protocol(message) => assert!(message.contains("trailing bytes")),
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn channel_error_wrong_mode_maps_to_wrong_stage() {
+        let error = SpdError::from(ChannelError::WrongMode("not in download".to_string()));
+        match error {
+            SpdError::WrongStage(message) => assert_eq!(message, "not in download"),
+            other => panic!("expected WrongStage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn channel_error_cancelled_still_maps_to_protocol() {
+        let error = SpdError::from(ChannelError::Cancelled);
+        match error {
+            SpdError::Protocol(message) => assert_eq!(message, "cancelled by user"),
+            other => panic!("expected Protocol, got {other:?}"),
+        }
+    }
 }

@@ -102,6 +102,11 @@ pub struct SpdSession {
     /// escribe de verdad cuando el que llama pone
     /// set_dry_run(false) a conciencia.
     dry_run: DryRun,
+    /// Permite ignorar BSL_FLASH_CFG_ERROR (0xA4) tras END_DATA en
+    /// write_flash(). Solo para FDLs de feature phone (SC6531E).
+    /// Nace en false: sin confirmación de que el chip es ese, 0xA4
+    /// es un error (ver set_ignore_flash_cfg_error).
+    ignore_flash_cfg_error: bool,
 }
 
 impl SpdSession {
@@ -118,6 +123,7 @@ impl SpdSession {
             version: None,
             timeout: SPD_DEFAULT_TIMEOUT,
             dry_run: DryRun::new(),
+            ignore_flash_cfg_error: false,
         };
         session.check_baud()?;
         session.send_connect()?;
@@ -169,6 +175,17 @@ impl SpdSession {
     /// para escribir de verdad (§13.4).
     pub fn set_dry_run(&mut self, enabled: bool) {
         self.dry_run.set_enabled(enabled);
+    }
+
+    /// Permite ignorar BSL_FLASH_CFG_ERROR (0xA4) tras END_DATA en
+    /// write_flash(). Solo para FDLs de feature phone (SC6531E),
+    /// donde END_DATA puede devolver 0xA4 aunque la escritura
+    /// salió bien. Por defecto NO se ignora: sin confirmación de
+    /// que el chip es ese, 0xA4 es un error (la escritura puede
+    /// no haber caído y seguir con EXEC_DATA/RESET dejaría el
+    /// equipo en mal estado).
+    pub fn set_ignore_flash_cfg_error(&mut self, allow: bool) {
+        self.ignore_flash_cfg_error = allow;
     }
 
     /// La guardia de dry-run: su plan es lo que se habría
@@ -467,9 +484,16 @@ impl SpdSession {
         match reply.code {
             BSL_REP_ACK => Ok(()),
             BSL_FLASH_CFG_ERROR => {
-                // En FDLs de feature phone, END_DATA puede devolver
-                // 0xa4 aunque la escritura salió bien; se ignora.
-                Ok(())
+                if self.ignore_flash_cfg_error {
+                    // Solo FDLs de feature phone (ver
+                    // set_ignore_flash_cfg_error): END_DATA puede
+                    // devolver 0xa4 aunque la escritura salió bien.
+                    Ok(())
+                } else {
+                    Err(SpdError::Protocol(
+                        "END_DATA returned BSL_FLASH_CFG_ERROR (0x00a4): flash config rejected, write may not have landed".to_string(),
+                    ))
+                }
             }
             code => Err(SpdError::Protocol(format!(
                 "unexpected reply to END_DATA: 0x{code:04x}"

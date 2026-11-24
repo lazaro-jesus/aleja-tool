@@ -1176,37 +1176,46 @@ fn refresh_tar_slot_plan(app: &mut GuiApp) {
     }
 }
 
-/// Desplegables de particiones bajo los selectores de
-/// firmware: cada slot con fichero muestra sus entradas con
+/// Desplegable de particiones de UN slot, bajo su propio
+/// selector de fichero (2026-11-23, a petición de Lachi: el
+/// desplegable estaba en una sección aparte, debajo de todos
+/// los selectores, y se perdía de vista; ahora va pegado a su
+/// fichero). El slot con fichero muestra sus entradas con
 /// checkbox (todo marcado por defecto). No es una ventana ni
-/// una pestaña nueva: la selección sale de los mismos
-/// selectores BL/AP/CP/CSC/USERDATA. El .pit y la imagen
-/// userdata omitida (borrado OFF) no se ofrecen: los controla
-/// la casilla de borrado, como en la ventana de confirmación.
-fn show_tar_slot_selectors(app: &mut GuiApp, ui: &mut egui::Ui) {
-    // La petición se clona como en la ventana de confirmación:
-    // los checkboxes mutan tar_deselected mientras se itera.
-    let plan = app.samsung_state.tar_slot_plan.clone();
-    for (slot, file, _len, _mtime, inspected) in &plan {
-        // Un slot desactivado no muestra su desplegable
-        // (tampoco entra en el plan aunque tenga fichero).
-        if !app.samsung_state.tar_slot_enabled[slot.order()] {
-            continue;
+/// una pestaña nueva. El .pit y la imagen userdata omitida
+/// (borrado OFF) no se ofrecen: los controla la casilla de
+/// borrado, como en la ventana de confirmación. La entrada de
+/// la caché se clona: los checkboxes mutan tar_deselected
+/// mientras se itera. El título ya no repite la ruta: está en
+/// la fila de arriba.
+fn show_tar_slot_selector(app: &mut GuiApp, ui: &mut egui::Ui, slot: FirmwareSlot) {
+    // Un slot desactivado no muestra su desplegable (tampoco
+    // entra en el plan aunque tenga fichero).
+    if !app.samsung_state.tar_slot_enabled[slot.order()] {
+        return;
+    }
+    let Some((_, _, _, _, inspected)) = app
+        .samsung_state
+        .tar_slot_plan
+        .iter()
+        .find(|(cached_slot, _, _, _, _)| *cached_slot == slot)
+        .cloned()
+    else {
+        return;
+    };
+    match &inspected {
+        Err(error) => {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                format!("No se pudo leer {}: {error}", slot.label()),
+            );
         }
-        match inspected {
-            Err(error) => {
-                ui.colored_label(
-                    egui::Color32::LIGHT_RED,
-                    format!("No se pudo leer {}: {error}", slot.label()),
-                );
-            }
-            Ok(entries) => {
-                egui::CollapsingHeader::new(format!(
-                    "[{}] particiones ({}) — {}",
-                    slot.label(),
-                    entries.len(),
-                    file
-                ))
+        Ok(entries) => {
+            egui::CollapsingHeader::new(format!(
+                "[{}] particiones ({})",
+                slot.label(),
+                entries.len()
+            ))
                 .default_open(false)
                 .show(ui, |ui| {
                     // "Marcar todo" del slot: olvida sus
@@ -1214,7 +1223,7 @@ fn show_tar_slot_selectors(app: &mut GuiApp, ui: &mut egui::Ui) {
                     // borra selección; cambiar el fichero no
                     // la borra).
                     if ui.button("Marcar todo").clicked() {
-                        app.samsung_state.tar_deselected.clear_slot(*slot);
+                        app.samsung_state.tar_deselected.clear_slot(slot);
                     }
                     for entry in entries {
                 if entry.is_pit {
@@ -1245,7 +1254,7 @@ fn show_tar_slot_selectors(app: &mut GuiApp, ui: &mut egui::Ui) {
                     let mut checked = app
                         .samsung_state
                         .tar_deselected
-                        .is_selected_named(*slot, &entry.entry_name);
+                        .is_selected_named(slot, &entry.entry_name);
                     let label = format!(
                         "    {} -> {} ({} bytes{})",
                         entry.entry_name,
@@ -1257,17 +1266,16 @@ fn show_tar_slot_selectors(app: &mut GuiApp, ui: &mut egui::Ui) {
                         if checked {
                             app.samsung_state
                                 .tar_deselected
-                                .select(*slot, &entry.entry_name);
+                                .select(slot, &entry.entry_name);
                         } else {
                             app.samsung_state
                                 .tar_deselected
-                                .deselect(*slot, &entry.entry_name);
+                                .deselect(slot, &entry.entry_name);
                         }
                     }
                 }
             }
         });
-            }
         }
     }
 }
@@ -1405,10 +1413,18 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     if let Some(folder) = refill_from {
         apply_autofill(&mut app.samsung_state, std::path::Path::new(&folder));
     }
+    // Refrescar la caché de entradas por slot (solo cabeceras)
+    // ANTES de las filas: los desplegables de particiones ya
+    // van pegados a su slot, dentro del bucle, y se alimentan
+    // de esta caché sin releer el tar en cada frame. Una ruta
+    // tecleada en este frame se refleja en el desplegable en
+    // el siguiente (la caché se refresca una vez por frame).
+    refresh_tar_slot_plan(app);
     // Filas de slot: checkbox de activación + campo de ruta +
-    // "Browse…". Un slot desactivado se excluye del plan aunque
-    // tenga fichero (y su desplegable no se muestra); la ruta
-    // se conserva por si se reactiva.
+    // "Browse…", con su desplegable de particiones debajo.
+    // Un slot desactivado se excluye del plan aunque tenga
+    // fichero (y su desplegable no se muestra); la ruta se
+    // conserva por si se reactiva.
     for slot in FirmwareSlot::ALL {
         ui.horizontal(|ui| {
             ui.checkbox(
@@ -1431,11 +1447,8 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
                 "USERDATA file (.tar/.tar.md5, optional): flashing the factory USERDATA image erases all user data.",
             );
         }
+        show_tar_slot_selector(app, ui, slot);
     }
-    // Refrescar la caché de entradas por slot (solo cabeceras):
-    // los desplegables de particiones de abajo se alimentan de
-    // ella, sin releer el tar en cada frame.
-    refresh_tar_slot_plan(app);
     // Fila de opciones + botones: Reboot ON por defecto
     // (comportamiento actual), Check MD5 OFF (opt-in: hashear
     // un AP de 2,5 GB cuesta tiempo), NAND erase OFF
@@ -1457,11 +1470,6 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     });
     ui.label("NAND erase covers both wipes this flash can cause: repartition with the .pit from the CSC file, and the USERDATA firmware image. OFF (default): the .pit and the userdata image are omitted from the plan and the flash uses the phone's current PIT table (like HOME_CSC). ON: the .pit is sent first (0x65), the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
-    // Desplegables de particiones, bajo los mismos selectores
-    // BL/AP/CP/CSC/USERDATA (no es una ventana ni una pestaña
-    // nueva): cada slot con fichero muestra sus entradas con
-    // checkbox, todo marcado por defecto.
-    show_tar_slot_selectors(app, ui);
     if !app.samsung_state.tar_error.is_empty() {
         ui.colored_label(
             egui::Color32::LIGHT_RED,

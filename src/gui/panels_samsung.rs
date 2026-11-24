@@ -131,10 +131,16 @@ pub struct SamsungState {
     /// Petición de flasheo de firmware ya validada, esperando
     /// confirmación (o lista para lanzar en dry-run).
     pub tar_pending: Option<TarFlashRequest>,
-    /// Casilla "NAND erase" del panel de firmware:
-    /// cubre la repartición con el .pit que traiga el CSC y la
-    /// imagen USERDATA del firmware. Por defecto apagada.
+    /// Casilla "NAND erase" del panel de firmware: cubre la
+    /// imagen USERDATA del firmware y el NandErase garantizado
+    /// al final del flasheo. Por defecto apagada.
     pub tar_erase_userdata: bool,
+    /// Casilla "Re-partition" del panel de firmware: con ella
+    /// encendida se envía el .pit que traiga el CSC por 0x65
+    /// antes de las particiones. Por defecto apagada; separada
+    /// del borrado (se puede reparticionar sin borrar, y borrar
+    /// sin reparticionar).
+    pub tar_repartition: bool,
     /// Particiones desmarcadas por el usuario en el panel de
     /// firmware (checkboxes bajo cada selector BL/AP/CP/CSC/
     /// USERDATA): no se flashean. Persisten entre flasheos; se
@@ -207,6 +213,7 @@ impl Default for SamsungState {
             confirm_tar_flash: Default::default(),
             tar_pending: Default::default(),
             tar_erase_userdata: Default::default(),
+            tar_repartition: Default::default(),
             tar_deselected: Default::default(),
             tar_slot_plan: Default::default(),
             tar_flash_progress: Default::default(),
@@ -236,10 +243,17 @@ pub struct TarFlashRequest {
     /// El mapeo definitivo al PIT lo hace el job al leer el PIT;
     /// aquí van las entradas tal cual vienen en cada fichero.
     pub plan: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)>,
-    /// Casilla "NAND erase": con ella encendida se
-    /// incluyen la repartición con el .pit y la imagen userdata;
-    /// apagada (por defecto), ambas se omiten del plan.
+    /// Casilla "NAND erase": con ella encendida se incluye la
+    /// imagen userdata y se ejecuta NandErase al final del
+    /// flasheo; apagada (por defecto), la imagen se omite y no
+    /// hay NandErase. Ya NO cubre la repartición (eso es la
+    /// casilla "Re-partition").
     pub erase: bool,
+    /// Casilla "Re-partition": con ella encendida se envía el
+    /// .pit que traiga el CSC por 0x65 antes de las particiones;
+    /// apagada (por defecto), el .pit se omite del plan y el
+    /// flasheo usa la tabla PIT actual del teléfono.
+    pub repartition: bool,
     /// Casilla "Reboot": con ella encendida, tras un flasheo con
     /// éxito y trabajo se envía la orden de reinicio al teléfono
     /// (finish(true)); apagada, solo se cierra la sesión y hay
@@ -1091,9 +1105,12 @@ fn odin_flash_lz4_job(
 /// y avisos; sin la lista de particiones, que ya está en el
 /// panel bajo cada selector) antes de flashear de verdad: nunca
 /// se escribe en el equipo sin confirmar. El borrado es opcional (casilla por
-/// defecto apagada): cubre la repartición con el .pit que traiga
-/// el CSC y la imagen USERDATA del firmware; apagado, ambas se
-/// omiten y se flashea con la tabla PIT actual del teléfono
+/// defecto apagada): cubre la imagen USERDATA del firmware y el
+/// NandErase garantizado al final; apagada, la imagen userdata se
+/// omite y no hay NandErase. La repartición con el .pit es otra
+/// casilla aparte (por defecto apagada): encendida, el .pit del CSC
+/// se envía por 0x65 antes que las particiones; apagada, el .pit se
+/// omite y se flashea con la tabla PIT actual del teléfono
 /// (como HOME_CSC). El md5 de los .tar.md5 NO se verifica (solo
 /// se quita el trailer) y en Odin no hay backup del contenido
 /// original (solo se respalda el PIT).
@@ -1227,7 +1244,7 @@ fn show_tar_slot_selector(app: &mut GuiApp, ui: &mut egui::Ui, slot: FirmwareSlo
                     }
                     for entry in entries {
                 if entry.is_pit {
-                    if app.samsung_state.tar_erase_userdata {
+                    if app.samsung_state.tar_repartition {
                         ui.colored_label(
                             egui::Color32::LIGHT_RED,
                             format!(
@@ -1237,7 +1254,7 @@ fn show_tar_slot_selector(app: &mut GuiApp, ui: &mut egui::Ui, slot: FirmwareSlo
                         );
                     } else {
                         ui.label(format!(
-                            "    {}: omitted (erase is OFF — repartition with the .pit wipes data)",
+                            "    {}: omitted (repartition is OFF — repartition with the .pit wipes data)",
                             entry.entry_name
                         ));
                     }
@@ -1249,8 +1266,9 @@ fn show_tar_slot_selector(app: &mut GuiApp, ui: &mut egui::Ui, slot: FirmwareSlo
                 } else {
                     // Checkbox por partición: todo marcado por
                     // defecto. El .pit y la imagen userdata
-                    // omitida no se ofrecen (los controla la
-                    // casilla de borrado).
+                    // omitida no se ofrecen (el .pit lo controla
+                    // la casilla de repartition; la imagen
+                    // userdata, la de borrado).
                     let mut checked = app
                         .samsung_state
                         .tar_deselected
@@ -1459,9 +1477,11 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     // Fila de opciones + botones: Reboot ON por defecto
     // (comportamiento actual), Check MD5 OFF (opt-in: hashear
-    // un AP de 2,5 GB cuesta tiempo), NAND erase OFF
-    // (destructivo). FLASH lanza la validación de abajo; Clear
-    // vacía el formulario. El clic se recoge en una variable:
+    // un AP de 2,5 GB cuesta tiempo), Re-partition OFF y NAND
+    // erase OFF (destructivos, y separados: se puede
+    // reparticionar sin borrar, y borrar sin reparticionar).
+    // FLASH lanza la validación de abajo; Clear vacía el
+    // formulario. El clic se recoge en una variable:
     // el `return` del handler sale de show_odin_tar, y dentro
     // del horizontal solo saldría del horizontal.
     let busy = app.is_busy();
@@ -1469,6 +1489,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut app.samsung_state.tar_reboot, "Reboot");
         ui.checkbox(&mut app.samsung_state.tar_check_md5, "Check MD5");
+        ui.checkbox(&mut app.samsung_state.tar_repartition, "Re-partition");
         ui.checkbox(&mut app.samsung_state.tar_erase_userdata, "NAND erase");
         if ui.add_enabled(!busy, egui::Button::new("FLASH")).clicked() {
             flash_clicked = true;
@@ -1477,7 +1498,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             clear_tar_form(&mut app.samsung_state);
         }
     });
-    ui.label("NAND erase covers both wipes this flash can cause: repartition with the .pit from the CSC file, and the USERDATA firmware image. OFF (default): the .pit and the userdata image are omitted from the plan and the flash uses the phone's current PIT table (like HOME_CSC). ON: the .pit is sent first (0x65), the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
+    ui.label("NAND erase covers the USERDATA firmware image and the NandErase at the end of the flash. OFF (default): the userdata image is omitted from the plan and no NandErase runs. ON: the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed. Re-partition is separate: OFF (default) the .pit is omitted and the flash uses the phone's current PIT table (like HOME_CSC); ON the .pit from the CSC file is sent first (0x65).");
     if !app.samsung_state.tar_error.is_empty() {
         ui.colored_label(
             egui::Color32::LIGHT_RED,
@@ -1548,6 +1569,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             slots,
             plan,
             erase: app.samsung_state.tar_erase_userdata,
+            repartition: app.samsung_state.tar_repartition,
             reboot: app.samsung_state.tar_reboot,
             check_md5: app.samsung_state.tar_check_md5,
             // La selección ya se hizo en línea, bajo cada
@@ -1668,6 +1690,14 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
             ));
             ui.label(format!(
+                "Re-partition: {}",
+                if request.repartition {
+                    "YES — the .pit from the CSC file will be sent first (0x65), before the partitions"
+                } else {
+                    "NO — the flash uses the phone's current PIT table"
+                }
+            ));
+            ui.label(format!(
                 "Reboot after flash: {}",
                 if request.reboot {
                     "YES — the reboot order is sent after a successful flash"
@@ -1728,10 +1758,16 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
             }
             ui.label("Entries without a PIT match are skipped when the PIT is read.");
-            if has_pit && request.erase {
+            if has_pit && request.repartition {
                 ui.colored_label(
                     egui::Color32::LIGHT_RED,
                     "The plan includes repartition with the .pit: ALL DATA WILL BE WIPED.",
+                );
+            }
+            if request.repartition && !has_pit {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Re-partition is ON but no .pit was found in the CSC file: the flash will proceed WITHOUT repartition.",
                 );
             }
             if has_userdata_image && request.erase {
@@ -1843,10 +1879,10 @@ fn odin_flash_firmware_tar_job(
         Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
         Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
     }
-    // PIT de mapeo: si el borrado está encendido y algún tar trae
-    // un .pit, ese es el PIT con el que se mapea y el que se
-    // envía por 0x65. Un .pit corrupto aborta antes de escribir.
-    let mapping = match resolve_mapping_pit(&pit, &request.plan, request.erase) {
+    // PIT de mapeo: si repartition está encendido y algún tar
+    // trae un .pit, ese es el PIT con el que se mapea y el que
+    // se envía por 0x65. Un .pit corrupto aborta antes de escribir.
+    let mapping = match resolve_mapping_pit(&pit, &request.plan, request.repartition) {
         Ok(mapping) => mapping,
         Err(error) => {
             send_line(tx, &error);
@@ -1872,8 +1908,19 @@ fn odin_flash_firmware_tar_job(
             }
         ),
     );
+    send_line(
+        tx,
+        &format!(
+            "  Re-partition: {}",
+            if request.repartition {
+                "YES — the .pit from the CSC file will be sent first (0x65), before the partitions"
+            } else {
+                "NO — the flash uses the phone's current PIT table"
+            }
+        ),
+    );
     for (slot, file, plan) in &request.plan {
-        let mapped = map_plan_to_pit(&mapping.pit, plan, request.erase, &request.selection);
+        let mapped = map_plan_to_pit(&mapping.pit, plan, request.erase, request.repartition, &request.selection);
         total_mapped += mapped.partitions.len();
         total_bytes += mapped
             .partitions
@@ -1923,7 +1970,11 @@ fn odin_flash_firmware_tar_job(
     if total_mapped == 0 && !has_pit && !request.erase {
         send_line(
             tx,
-            "Nothing to flash: no entry has a partition in the PIT.",
+            if request.repartition {
+                "Nothing to flash: no entry has a partition in the PIT, and no .pit was found for the requested repartition."
+            } else {
+                "Nothing to flash: no entry has a partition in the PIT."
+            },
         );
         let _ = session.end_session();
         return;
@@ -1947,6 +1998,12 @@ fn odin_flash_firmware_tar_job(
         send_line(
             tx,
             "  WARNING: the plan includes repartition with the .pit: ALL DATA WILL BE WIPED.",
+        );
+    }
+    if request.repartition && !has_pit {
+        send_line(
+            tx,
+            "  WARNING: repartition requested but no .pit was found in the CSC file — flashing WITHOUT repartition.",
         );
     }
     if any_userdata {
@@ -2031,6 +2088,7 @@ fn odin_flash_firmware_tar_job(
         &mapping,
         &slots,
         request.erase,
+        request.repartition,
         &request.selection,
         &mut |line: &str| send_line(tx, line),
     );

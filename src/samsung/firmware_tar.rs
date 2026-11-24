@@ -23,22 +23,24 @@
 //   PIT (nombre de partición o flash_filename, sin distinguir
 //   mayúsculas). Las entradas sin partición en el PIT se saltan
 //   con mensaje, nunca se flashean a ciegas.
-// - Borrado OPCIONAL (casilla "NAND erase", por
-//   defecto NO): cubre los dos borrados que el flasheo por tar
-//   puede provocar: (a) la repartición con el .pit que traiga el
-//   CSC, y (b) la imagen USERDATA del firmware. Con el borrado
-//   apagado, el .pit y la imagen userdata se omiten del plan
-//   ("omitido: borrado desactivado") y el flasheo sigue con el
-//   resto de particiones y la tabla PIT actual del teléfono
-//   (comportamiento tipo HOME_CSC). Con el borrado encendido,
-//   el .pit se envía por 0x65 (como samloader-rs) ANTES que las
-//   particiones, y la imagen userdata se flashea como una más.
-//   Y el borrado es GARANTIZADO: aunque no se flasheen CSC ni
-//   USERDATA, con la casilla encendida se ejecuta al final del
-//   flasheo de las particiones, dentro de la misma sesión y
+// - Repartición OPCIONAL (casilla "Re-partition", por defecto
+//   NO): con ella encendida, el .pit que traiga el CSC se envía
+//   por 0x65 (como samloader-rs) ANTES que las particiones, y
+//   el mapeo se hace contra ese PIT nuevo. Apagada, el .pit se
+//   omite del plan ("omitido: repartition desactivado") y el
+//   flasheo usa la tabla PIT actual del teléfono
+//   (comportamiento tipo HOME_CSC). Separada del borrado: se
+//   puede reparticionar sin borrar, y borrar sin reparticionar.
+// - Borrado OPCIONAL (casilla "NAND erase", por defecto NO):
+//   cubre la imagen USERDATA del firmware y GARANTIZA el borrado
+//   con NandErase 0x64/0x07 al final del flasheo: aunque no se
+//   flasheen CSC ni USERDATA, con la casilla encendida se ejecuta
+//   al final de las particiones, dentro de la misma sesión y
 //   antes del reinicio final, el borrado de userdata con el
 //   comando verificado NandErase 0x64/0x07 (el mismo de
 //   OdinSession::erase_userdata(), reutilizado, no duplicado).
+//   Con el borrado apagado, la imagen userdata se omite del plan
+//   ("omitido: borrado desactivado") y no hay NandErase.
 //   La acción separada "Erase userdata" (NandErase 0x64/0x07) no
 //   cambia: ya es opt-in por sí misma.
 // - En Odin NO se puede respaldar el contenido antes de escribir
@@ -53,7 +55,7 @@
 //   entradas desmarcadas se saltan con motivo "deselected by
 //   user", tanto en el plan que se muestra como en el flasheo
 //   (map_plan_to_pit es el único filtro). El .pit no se puede
-//   desmarcar: la repartición la controla la casilla de borrado.
+//   desmarcar: la repartición la controla la casilla de repartition.
 // - El flasheo se detiene en el primer fallo: tras una partición
 //   fallida (o un PIT rechazado) no se sigue escribiendo.
 // - La imagen de cada entrada vive entera en RAM al flashearla,
@@ -382,7 +384,7 @@ impl PlannedEntry {
 /// marcado por defecto: solo se guarda lo DESMARCADO (slot +
 /// nombre de entrada del tar), así que vacía significa
 /// "flashear todo". El .pit NO pasa por aquí: la repartición la
-/// controla la casilla de borrado (resolve_mapping_pit), nunca
+/// controla la casilla de repartition (resolve_mapping_pit), nunca
 /// un checkbox de partición.
 #[derive(Debug, Clone, Default)]
 pub struct FlashSelection {
@@ -575,14 +577,14 @@ pub struct MappingPit {
 /// que se mapea el plan y el que se envía por 0x65 (como
 /// samloader-rs). Si el .pit no se puede parsear, Err ANTES de
 /// escribir nada: un PIT corrupto no se flashea ni se usa para
-/// mapear. Sin borrado o sin .pit, se mapea con el PIT del equipo
+/// mapear. Sin repartition o sin .pit, se mapea con el PIT del equipo
 /// y no se envía ningún PIT.
 pub fn resolve_mapping_pit(
     device_pit: &PitData,
     plans: &[(FirmwareSlot, String, Vec<PlannedEntry>)],
-    erase: bool,
+    repartition: bool,
 ) -> Result<MappingPit, String> {
-    if !erase {
+    if !repartition {
         return Ok(MappingPit {
             pit: device_pit.clone(),
             pit_bytes: None,
@@ -705,10 +707,11 @@ pub fn find_pit_entry_for<'a>(pit: &'a PitData, base: &str) -> Option<&'a PitEnt
     })
 }
 
-/// Mapea un plan al PIT, aplicando la política de borrado:
-/// - Las entradas .pit van a `pit` (la primera) solo con el
-///   borrado encendido; con el borrado apagado se omiten
-///   ("omitido: borrado desactivado") y se flashea con la
+/// Mapea un plan al PIT, aplicando la política de borrado y
+/// repartición:
+/// - Las entradas .pit van a `pit` (la primera) solo con
+///   repartition encendido; con repartition apagado se omiten
+///   ("omitido: repartition desactivado") y se flashea con la
 ///   tabla PIT actual del teléfono (como HOME_CSC).
 /// - La imagen userdata se mapea solo con el borrado encendido;
 ///   con el borrado apagado se omite igual.
@@ -722,17 +725,18 @@ pub fn find_pit_entry_for<'a>(pit: &'a PitData, base: &str) -> Option<&'a PitEnt
 /// "deselected by user" y no se flashea en ningún camino (ni en
 /// el plan que se muestra ni en flash_one_firmware_file, que
 /// vuelve a mapear). El .pit nunca pasa por la selección: lo
-/// controla la casilla de borrado (ver resolve_mapping_pit).
+/// controla la casilla de repartition (ver resolve_mapping_pit).
 pub fn map_plan_to_pit(
     pit: &PitData,
     plan: &[PlannedEntry],
     erase: bool,
+    repartition: bool,
     selection: &FlashSelection,
 ) -> MappedPlan {
     let mut mapped = MappedPlan::default();
     for planned in plan {
         if planned.is_pit {
-            if erase {
+            if repartition {
                 if mapped.pit.is_none() {
                     mapped.pit = Some(planned.clone());
                 } else {
@@ -744,7 +748,7 @@ pub fn map_plan_to_pit(
             } else {
                 mapped.skipped.push(SkippedEntry {
                     planned: planned.clone(),
-                    reason: "omitido: borrado desactivado (la repartición con el .pit borra los datos)"
+                    reason: "omitido: repartition desactivado (la repartición con el .pit borra los datos)"
                         .to_string(),
                 });
             }
@@ -997,6 +1001,7 @@ fn planned_session_total_bytes(
     slots: &[(FirmwareSlot, PathBuf)],
     pit: &PitData,
     erase: bool,
+    repartition: bool,
     selection: &FlashSelection,
 ) -> Result<Option<u64>, String> {
     let mut ordered: Vec<&(FirmwareSlot, PathBuf)> = slots.iter().collect();
@@ -1004,7 +1009,7 @@ fn planned_session_total_bytes(
     let mut total: u64 = 0;
     for (slot, path) in ordered {
         let plan = inspect_firmware_file(*slot, path)?;
-        let mapped = map_plan_to_pit(pit, &plan, erase, selection);
+        let mapped = map_plan_to_pit(pit, &plan, erase, repartition, selection);
         for entry in &mapped.partitions {
             let Some(size) = mapped_entry_decompressed_size(path, entry)? else {
                 return Ok(None);
@@ -1021,7 +1026,7 @@ fn planned_session_total_bytes(
 }
 
 /// Flashea los ficheros de firmware dados en una sola sesión Odin
-/// ya abierta: si el plan trae un .pit (borrado encendido), se
+/// ya abierta: si el plan trae un .pit (repartition encendido), se
 /// envía PRIMERO por 0x65 (repartición, como samloader-rs) y
 /// luego se flashean las particiones en orden de slot (BL, AP,
 /// CP, CSC, USERDATA) y, dentro de cada tar, en el orden del
@@ -1036,6 +1041,7 @@ pub fn flash_firmware_slots(
     mapping: &MappingPit,
     slots: &[(FirmwareSlot, PathBuf)],
     erase: bool,
+    repartition: bool,
     selection: &FlashSelection,
     log: &mut dyn FnMut(&str),
 ) -> FirmwareFlashReport {
@@ -1070,7 +1076,7 @@ pub fn flash_firmware_slots(
     // no se puede calcular (algún .lz4 sin content size, o
     // error leyendo un fichero), se sigue con el anuncio por
     // partición de siempre: el pre-pase nunca bloquea el flasheo.
-    match planned_session_total_bytes(slots, &mapping.pit, erase, selection) {
+    match planned_session_total_bytes(slots, &mapping.pit, erase, repartition, selection) {
         Ok(Some(total)) => {
             log(&format!(
                 "  Session total: {total} bytes (decompressed) announced once for the phone progress bar."
@@ -1101,6 +1107,7 @@ pub fn flash_firmware_slots(
             *slot,
             path,
             erase,
+            repartition,
             selection,
             log,
             &mut report,
@@ -1158,12 +1165,13 @@ fn flash_one_firmware_file(
     slot: FirmwareSlot,
     path: &Path,
     erase: bool,
+    repartition: bool,
     selection: &FlashSelection,
     log: &mut dyn FnMut(&str),
     report: &mut FirmwareFlashReport,
 ) -> Result<(), String> {
     let plan = inspect_firmware_file(slot, path)?;
-    let mapped = map_plan_to_pit(pit, &plan, erase, selection);
+    let mapped = map_plan_to_pit(pit, &plan, erase, repartition, selection);
     for skipped_entry in &mapped.skipped {
         log(&format!(
             "  [{}] {}: skipped ({})",
@@ -1736,7 +1744,7 @@ mod tests {
             planned("system.img", "system", 200, false, false, FirmwareSlot::Ap),
             planned("param.bin", "param", 50, false, false, FirmwareSlot::Bl),
         ];
-        let mapped = map_plan_to_pit(&pit, &plan, true, &FlashSelection::default());
+        let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
         assert_eq!(mapped.partitions.len(), 3);
         assert_eq!(mapped.partitions[0].pit_name, "BOOT");
         assert_eq!(mapped.partitions[1].pit_name, "SYSTEM");
@@ -1752,7 +1760,7 @@ mod tests {
             planned("unknown.img", "unknown", 100, false, false, FirmwareSlot::Ap),
             planned("boot.img.lz4", "boot", 0, true, false, FirmwareSlot::Ap),
         ];
-        let mapped = map_plan_to_pit(&pit, &plan, true, &FlashSelection::default());
+        let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
         assert!(mapped.partitions.is_empty());
         assert_eq!(mapped.skipped.len(), 2);
         assert!(mapped.skipped[0].reason.contains("no partition 'unknown'"));
@@ -1796,28 +1804,28 @@ mod tests {
             planned("param.bin", "param", 50, false, false, FirmwareSlot::Bl),
         ];
         // Sin selección: las tres mapean.
-        let mapped = map_plan_to_pit(&pit, &plan, true, &FlashSelection::default());
+        let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
         assert_eq!(mapped.partitions.len(), 3);
         // Desmarcando boot: solo system y param mapean; boot
         // queda en skipped con el motivo de deselección.
         let mut selection = FlashSelection::default();
         selection.deselect(FirmwareSlot::Ap, "boot.img.lz4");
-        let mapped = map_plan_to_pit(&pit, &plan, true, &selection);
+        let mapped = map_plan_to_pit(&pit, &plan, true, true, &selection);
         assert_eq!(mapped.partitions.len(), 2);
         assert_eq!(mapped.partitions[0].pit_name, "SYSTEM");
         assert_eq!(mapped.partitions[1].pit_name, "PARAM");
         assert_eq!(mapped.skipped.len(), 1);
         assert_eq!(mapped.skipped[0].planned.entry_name, "boot.img.lz4");
         assert!(mapped.skipped[0].reason.contains("deselected"));
-        // La deselección no toca el .pit: con borrado encendido
-        // sigue en mapped.pit aunque se desmarque su entrada.
+        // La deselección no toca el .pit: con repartition
+        // encendido sigue en mapped.pit aunque se desmarque su entrada.
         let pit_plan = vec![
             planned("A125U1.pit", "a125u1", 100, false, true, FirmwareSlot::Csc),
             planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
         ];
         let mut selection = FlashSelection::default();
         selection.deselect(FirmwareSlot::Csc, "A125U1.pit");
-        let mapped = map_plan_to_pit(&pit, &pit_plan, true, &selection);
+        let mapped = map_plan_to_pit(&pit, &pit_plan, true, true, &selection);
         assert!(mapped.pit.is_some());
         assert_eq!(mapped.partitions.len(), 1);
     }
@@ -1844,28 +1852,50 @@ mod tests {
     #[test]
     fn session_total_sums_decompressed_sizes_and_skips_the_rest() {
         // AP con boot.img.lz4 (descomprimido 100), boot.img
-        // crudo (50 B), fota.zip (sin partición en el PIT) y un
-        // .pit (omitido con el borrado apagado): el total es
-        // 100 + 50 = 150 — el .pit no se cuenta y lo saltado
-        // tampoco. Desmarcando boot.img, el total es solo 100.
+        // crudo (50 B), userdata.img.lz4 (descomprimido 300),
+        // fota.zip (sin partición en el PIT) y un .pit: el total
+        // suma solo lo mapeado a particiones — el .pit no se
+        // cuenta nunca (se envía por 0x65) y lo saltado tampoco.
+        // (borrado, repartition): (NO, NO) = 150; (SÍ, NO) =
+        // 450 (userdata mapeada); (NO, SÍ) = 150 (userdata
+        // omitida, .pit en mapped.pit pero fuera del total);
+        // (SÍ, SÍ) = 450. Desmarcando boot.img, el total es 100.
         let header = lz4_frame_header_with_content_size(100);
+        let userdata_header = lz4_frame_header_with_content_size(300);
         let tar = ustar_archive(&[
             ("boot.img.lz4", header.as_slice()),
             ("boot.img", &[0u8; 50]),
+            ("userdata.img.lz4", userdata_header.as_slice()),
             ("fota.zip", &[0u8; 10]),
             ("A11Q_EUR_OPEN.pit", &[0u8; 20]),
         ]);
         let path = temp_file("total", "AP.tar.md5", &tar);
         let pit = test_pit();
         let slots = vec![(FirmwareSlot::Ap, path.clone())];
-        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default())
+        let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
             .expect("total computation must not fail");
         assert_eq!(total, Some(150));
         let mut selection = FlashSelection::default();
         selection.deselect(FirmwareSlot::Ap, "boot.img");
-        let total = planned_session_total_bytes(&slots, &pit, false, &selection)
+        let total = planned_session_total_bytes(&slots, &pit, false, false, &selection)
             .expect("total computation must not fail");
         assert_eq!(total, Some(100));
+        // Con repartition encendido el .pit va a mapped.pit, no
+        // a partitions: el total sigue siendo 150 (el .pit no se
+        // cuenta, se envía por 0x65).
+        let total = planned_session_total_bytes(&slots, &pit, false, true, &FlashSelection::default())
+            .expect("total computation must not fail");
+        assert_eq!(total, Some(150));
+        // Con borrado encendido y repartition apagado, userdata
+        // se mapea (300) y el .pit sigue fuera: 450.
+        let total = planned_session_total_bytes(&slots, &pit, true, false, &FlashSelection::default())
+            .expect("total computation must not fail");
+        assert_eq!(total, Some(450));
+        // Con los dos encendidos: userdata mapeada (300) y .pit
+        // en mapped.pit, fuera del total: 450.
+        let total = planned_session_total_bytes(&slots, &pit, true, true, &FlashSelection::default())
+            .expect("total computation must not fail");
+        assert_eq!(total, Some(450));
         let _ = std::fs::remove_file(path);
     }
 
@@ -1879,7 +1909,7 @@ mod tests {
         let path = temp_file("total-none", "AP.tar.md5", &tar);
         let pit = test_pit();
         let slots = vec![(FirmwareSlot::Ap, path.clone())];
-        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default())
+        let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
             .expect("total computation must not fail");
         assert_eq!(total, None);
         let _ = std::fs::remove_file(path);
@@ -1895,7 +1925,7 @@ mod tests {
         let path = temp_file("total-corrupt", "AP.tar.md5", &tar);
         let pit = test_pit();
         let slots = vec![(FirmwareSlot::Ap, path.clone())];
-        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default());
+        let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default());
         assert!(total.is_err());
         assert!(total.unwrap_err().contains("invalid LZ4 header"));
         let _ = std::fs::remove_file(path);
@@ -1988,7 +2018,7 @@ mod tests {
         let path = temp_file("total-single", "boot.img.lz4", &header);
         let pit = test_pit();
         let slots = vec![(FirmwareSlot::Ap, path.clone())];
-        let total = planned_session_total_bytes(&slots, &pit, false, &FlashSelection::default())
+        let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
             .expect("total computation must not fail");
         assert_eq!(total, Some(777));
         let _ = std::fs::remove_file(path);
@@ -2010,21 +2040,23 @@ mod tests {
     }
 
     #[test]
-    fn pit_entry_goes_to_pit_only_when_erase_is_on() {
+    fn pit_entry_goes_to_pit_only_when_repartition_is_on() {
         let pit = test_pit();
         let plan = vec![
             planned("A125U1.pit", "a125u1", 160, false, true, FirmwareSlot::Csc),
             planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
         ];
-        // Borrado apagado (por defecto): el .pit se omite.
-        let mapped = map_plan_to_pit(&pit, &plan, false, &FlashSelection::default());
+        // Repartition apagado (por defecto): el .pit se omite,
+        // aunque el borrado esté encendido.
+        let mapped = map_plan_to_pit(&pit, &plan, true, false, &FlashSelection::default());
         assert!(mapped.pit.is_none());
         assert_eq!(mapped.partitions.len(), 1);
         assert_eq!(mapped.skipped.len(), 1);
-        assert!(mapped.skipped[0].reason.contains("borrado desactivado"));
+        assert!(mapped.skipped[0].reason.contains("repartition desactivado"));
         assert!(mapped.skipped[0].reason.contains(".pit"));
-        // Borrado encendido: el .pit va al plan de repartición.
-        let mapped = map_plan_to_pit(&pit, &plan, true, &FlashSelection::default());
+        // Repartition encendido, borrado apagado: el .pit va al
+        // plan de repartición (no depende del borrado).
+        let mapped = map_plan_to_pit(&pit, &plan, false, true, &FlashSelection::default());
         assert!(mapped.pit.is_some());
         assert_eq!(mapped.pit.as_ref().unwrap().entry_name, "A125U1.pit");
         assert_eq!(mapped.partitions.len(), 1);
@@ -2046,21 +2078,29 @@ mod tests {
             planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
         ];
         // Borrado apagado (por defecto): userdata se omite.
-        let mapped = map_plan_to_pit(&pit, &plan, false, &FlashSelection::default());
+        let mapped = map_plan_to_pit(&pit, &plan, false, false, &FlashSelection::default());
         assert_eq!(mapped.partitions.len(), 1);
         assert_eq!(mapped.partitions[0].pit_name, "BOOT");
         assert_eq!(mapped.skipped.len(), 1);
         assert!(mapped.skipped[0].reason.contains("borrado desactivado"));
         assert!(mapped.skipped[0].reason.contains("USERDATA"));
-        // Borrado encendido: userdata se mapea como una más.
-        let mapped = map_plan_to_pit(&pit, &plan, true, &FlashSelection::default());
+        // Borrado apagado pero repartition encendido: userdata
+        // se sigue omitiendo (la repartición no la incluye).
+        let mapped = map_plan_to_pit(&pit, &plan, false, true, &FlashSelection::default());
+        assert_eq!(mapped.partitions.len(), 1);
+        assert_eq!(mapped.partitions[0].pit_name, "BOOT");
+        assert_eq!(mapped.skipped.len(), 1);
+        assert!(mapped.skipped[0].reason.contains("borrado desactivado"));
+        // Borrado encendido, repartition apagado: userdata se
+        // mapea como una más (no depende de la repartición).
+        let mapped = map_plan_to_pit(&pit, &plan, true, false, &FlashSelection::default());
         assert_eq!(mapped.partitions.len(), 2);
         assert_eq!(mapped.partitions[0].pit_name, "userdata");
         assert!(mapped.skipped.is_empty());
     }
 
     #[test]
-    fn resolve_mapping_pit_uses_tar_pit_when_erase_is_on() {
+    fn resolve_mapping_pit_uses_tar_pit_when_repartition_is_on() {
         let device_pit = test_pit();
         // El tar CSC trae un PIT nuevo (minimal_pit_bytes: una
         // sola entrada BOOT). El mapeo contra el PIT nuevo debe
@@ -2072,24 +2112,24 @@ mod tests {
         let path = temp_file("h", "CSC.tar.md5", &tar);
         let plan = inspect_firmware_file(FirmwareSlot::Csc, &path).unwrap();
         let plans = vec![(FirmwareSlot::Csc, path.display().to_string(), plan.clone())];
-        // Borrado encendido: el PIT nuevo es el de mapeo.
+        // Repartition encendido: el PIT nuevo es el de mapeo.
         let mapping = resolve_mapping_pit(&device_pit, &plans, true).unwrap();
         assert!(mapping.pit_bytes.is_some());
         assert!(mapping.pit_source.is_some());
         assert_eq!(mapping.pit.entries.len(), 1);
         assert_eq!(mapping.pit.entries[0].name, "BOOT");
         // El plan mapeado contra el PIT nuevo solo trae BOOT.
-        let mapped = map_plan_to_pit(&mapping.pit, &plan, true, &FlashSelection::default());
+        let mapped = map_plan_to_pit(&mapping.pit, &plan, true, true, &FlashSelection::default());
         assert_eq!(mapped.partitions.len(), 1);
         assert_eq!(mapped.partitions[0].pit_name, "BOOT");
         assert!(mapped.pit.is_some());
-        // Borrado apagado: se mapea con el PIT del equipo y no
-        // hay bytes que enviar (el .pit se omite).
+        // Repartition apagado: se mapea con el PIT del equipo y
+        // no hay bytes que enviar (el .pit se omite).
         let mapping = resolve_mapping_pit(&device_pit, &plans, false).unwrap();
         assert!(mapping.pit_bytes.is_none());
         assert!(mapping.pit_source.is_none());
         assert_eq!(mapping.pit.entries.len(), 4);
-        let mapped = map_plan_to_pit(&mapping.pit, &plan, false, &FlashSelection::default());
+        let mapped = map_plan_to_pit(&mapping.pit, &plan, false, false, &FlashSelection::default());
         assert_eq!(mapped.partitions.len(), 1);
         assert!(mapped.pit.is_none());
         let _ = std::fs::remove_file(path);

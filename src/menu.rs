@@ -909,15 +909,15 @@ fn odin_flash_lz4(dry_run: bool) {
 /// verificarlos demora como en Odin 3. En Odin no hay backup del
 /// contenido original (no hay comando de lectura verificado);
 /// solo se respalda el PIT. El borrado es OPCIONAL (pregunta por
-/// defecto NO): cubre la repartición con el .pit que traiga el
-/// CSC y la imagen USERDATA del firmware. Con el borrado apagado,
-/// el .pit y la imagen userdata se omiten del plan y se flashea
-/// con la tabla PIT actual del teléfono (como HOME_CSC). Con el
-/// borrado encendido, el .pit se envía por 0x65 antes que las
-/// particiones (como samloader-rs) y la imagen userdata se
-/// flashea como una más. Con dry-run activado solo valida y
-/// anota el plan, sin escribir en el equipo. No reinicia el
-/// equipo: tras un flasheo real hay que reiniciarlo a mano.
+/// defecto NO): cubre la imagen USERDATA del firmware. Con el borrado
+/// apagado, la imagen userdata se omite del plan. La repartición con
+/// el .pit es otra pregunta aparte (por defecto NO): con ella
+/// encendida, el .pit se envía por 0x65 antes que las particiones
+/// (como samloader-rs); apagada, el .pit se omite y se flashea con
+/// la tabla PIT actual del teléfono (como HOME_CSC). Con dry-run
+/// activado solo valida y anota el plan, sin escribir en el equipo.
+/// No reinicia el equipo: tras un flasheo real hay que reiniciarlo
+/// a mano.
 fn odin_flash_firmware(dry_run: bool) {
     // 1. Rutas de los 5 slots (vacío = ese slot no se flashea).
     let mut slots: Vec<(FirmwareSlot, PathBuf)> = Vec::new();
@@ -941,16 +941,27 @@ fn odin_flash_firmware(dry_run: bool) {
         clog!("Sin archivos: no se flashea nada.");
         return;
     }
-    // Borrado opcional (por defecto NO): cubre la repartición
-    // con el .pit que traiga el CSC y la imagen USERDATA del
-    // firmware, y además GARANTIZA el borrado con NandErase
-    // (0x64/0x07) al final del flasheo, aunque no se flasheen
-    // CSC ni USERDATA. Apagado, no hay NandErase y ambas se
-    // omiten del plan.
+    // Borrado opcional (por defecto NO): cubre la imagen
+    // USERDATA del firmware y además GARANTIZA el borrado con
+    // NandErase (0x64/0x07) al final del flasheo, aunque no se
+    // flasheen CSC ni USERDATA. Apagado, no hay NandErase y la
+    // imagen userdata se omite del plan. La repartición con el
+    // .pit es otra opción aparte (ver repartition).
     let erase_answer = ask(
         "¿Borrar datos del usuario? (s para sí; por defecto NO: con SÍ se ejecuta NandErase al final, aunque no se flasheen CSC ni USERDATA): ",
     );
     let erase = matches!(erase_answer.to_lowercase().as_str(), "s" | "si" | "sí");
+    // Repartición opcional (por defecto NO): envía el .pit que
+    // traiga el CSC por 0x65 ANTES de las particiones. Separada
+    // del borrado: reparticionar sin NandErase, o borrar sin
+    // reparticionar, ya son posibles.
+    let repartition_answer = ask(
+        "¿Reparticionar con el .pit del CSC? (s para sí; por defecto NO: con SÍ se envía el .pit por 0x65 antes de las particiones): ",
+    );
+    let repartition = matches!(
+        repartition_answer.to_lowercase().as_str(),
+        "s" | "si" | "sí"
+    );
     // 2. Inspección host-only (solo cabeceras, sin USB): si un
     // fichero no se puede leer, se avisa antes de tocar el equipo.
     let mut plans: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)> = Vec::new();
@@ -996,10 +1007,10 @@ fn odin_flash_firmware(dry_run: bool) {
         Ok(path) => clog!("PIT backup saved: {}", path.display()),
         Err(error) => clog!("PIT read, but backup failed: {error}"),
     }
-    // PIT de mapeo: si el borrado está encendido y algún tar trae
-    // un .pit, ese es el PIT con el que se mapea y el que se
-    // envía por 0x65. Un .pit corrupto aborta antes de escribir.
-    let mapping = match resolve_mapping_pit(&pit, &plans, erase) {
+    // PIT de mapeo: si repartition está encendido y algún tar
+    // trae un .pit, ese es el PIT con el que se mapea y el que
+    // se envía por 0x65. Un .pit corrupto aborta antes de escribir.
+    let mapping = match resolve_mapping_pit(&pit, &plans, repartition) {
         Ok(mapping) => mapping,
         Err(error) => {
             clog!("{error}");
@@ -1020,8 +1031,16 @@ fn odin_flash_firmware(dry_run: bool) {
             "NO"
         }
     );
+    clog!(
+        "  Repartición: {}",
+        if repartition {
+            "SÍ — se enviará el .pit del CSC por 0x65 antes de las particiones"
+        } else {
+            "NO"
+        }
+    );
     for (slot, file, plan) in &plans {
-        let mapped = map_plan_to_pit(&mapping.pit, plan, erase, &FlashSelection::default());
+        let mapped = map_plan_to_pit(&mapping.pit, plan, erase, repartition, &FlashSelection::default());
         total_mapped += mapped.partitions.len();
         clog!("  [{}] {}:", slot.label(), file);
         if let Some(pit_entry) = &mapped.pit {
@@ -1058,14 +1077,18 @@ fn odin_flash_firmware(dry_run: bool) {
     // nada mapee al PIT: el NandErase garantizado al final.
     let has_pit = mapping.pit_bytes.is_some();
     if total_mapped == 0 && !has_pit && !erase {
-        clog!("Nada que flashear: ninguna entrada tiene partición en el PIT.");
+        if repartition {
+            clog!("Nada que flashear: ninguna entrada tiene partición en el PIT, y no se encontró ningún .pit para la repartición pedida.");
+        } else {
+            clog!("Nada que flashear: ninguna entrada tiene partición en el PIT.");
+        }
         let _ = session.end_session();
         return;
     }
     // 4b. Selección por partición: la lista numerada son las
     // entradas que se van a flashear; el usuario quita las que
     // no quiera por número (vacío = flashear todo). El .pit no
-    // se ofrece: lo controla la casilla de borrado.
+    // se ofrece: lo controla la opción de repartition.
     let mut selection = FlashSelection::default();
     if !flashable.is_empty() {
         clog!("  Particiones a flashear (número para quitar):");
@@ -1130,6 +1153,9 @@ fn odin_flash_firmware(dry_run: bool) {
     if has_pit {
         clog!("  ATENCIÓN: el plan incluye repartición con el .pit: BORRA TODOS LOS DATOS.");
     }
+    if repartition && !has_pit {
+        clog!("  ATENCIÓN: pediste repartición pero no hay ningún .pit en el CSC: el flasheo seguirá SIN reparticionar.");
+    }
     if any_userdata {
         clog!("  ATENCIÓN: flashear USERDATA borra todos los datos del usuario (imagen de fábrica).");
     }
@@ -1190,6 +1216,7 @@ fn odin_flash_firmware(dry_run: bool) {
         &mapping,
         &slots,
         erase,
+        repartition,
         &selection,
         &mut |line: &str| clog!("{line}"),
     );

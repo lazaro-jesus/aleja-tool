@@ -6,6 +6,7 @@
 // persistente en archivo (file_log, logs/ junto al exe).
 // `assets` resuelve y verifica los binarios en disco que viajan
 // en el zip junto al .exe (DA/payloads MTK, platform-tools).
+// `format` da formato legible a tamaños (human_size).
 
 pub mod assets;
 pub mod bulk_channel;
@@ -13,6 +14,7 @@ pub mod cancel;
 pub mod device_info;
 pub mod dry_run;
 pub mod file_log;
+pub mod format;
 pub mod gpt;
 pub mod parse;
 pub mod partition_names;

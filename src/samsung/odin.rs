@@ -25,6 +25,7 @@ use nusb::DeviceInfo;
 
 use crate::core::bulk_channel::{find_first_device_info, ChannelError};
 use crate::core::dry_run::DryRun;
+use crate::core::format::human_size;
 use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
 
@@ -1361,19 +1362,19 @@ pub(crate) fn progress_callback(config: ProgressCallbackConfig) -> FlashProgress
                 sink(&format!(
                     "  progress: {}: {} / {} ({:.0}%) — total {} / {} ({:.0}%)",
                     snapshot.partition,
-                    crate::mtk::da::human_size(snapshot.partition_done_bytes),
-                    crate::mtk::da::human_size(snapshot.partition_total_bytes),
+                    human_size(snapshot.partition_done_bytes),
+                    human_size(snapshot.partition_total_bytes),
                     snapshot.partition_fraction() * 100.0,
-                    crate::mtk::da::human_size(snapshot.overall_done_bytes),
-                    crate::mtk::da::human_size(snapshot.overall_total_bytes),
+                    human_size(snapshot.overall_done_bytes),
+                    human_size(snapshot.overall_total_bytes),
                     snapshot.overall_fraction() * 100.0,
                 ));
             } else {
                 sink(&format!(
                     "  progress: {}: {} / {} ({:.0}%)",
                     snapshot.partition,
-                    crate::mtk::da::human_size(snapshot.partition_done_bytes),
-                    crate::mtk::da::human_size(snapshot.partition_total_bytes),
+                    human_size(snapshot.partition_done_bytes),
+                    human_size(snapshot.partition_total_bytes),
                     snapshot.partition_fraction() * 100.0,
                 ));
             }

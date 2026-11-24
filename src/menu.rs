@@ -29,6 +29,7 @@ use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
+use crate::core::format::human_size;
 use crate::core::gpt::{read_gpt_table_with_reader, resolve_partition, GptReadEvent, GptTable};
 use crate::core::parse::parse_u32;
 use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
@@ -38,7 +39,7 @@ use crate::core::usb_monitor::{
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    detect_seccfg_format, erase_backup_plan, extract_emi, human_size, inspect_backup,
+    detect_seccfg_format, erase_backup_plan, extract_emi, inspect_backup,
     read_seccfg, read_seccfg_v3, restore_partition_backup, save_seccfg_backup,
     seccfg_backup_filename, sha256_hex, timestamp_now, write_seccfg, write_seccfg_v3,
     chip_for_brom_hw_code, damode_for_brom_hw_code, select_da_for_hw_code,

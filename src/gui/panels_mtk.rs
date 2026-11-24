@@ -32,6 +32,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::device_info::read_mtk_info;
+use crate::core::format::human_size;
 use crate::core::gpt::{read_gpt_table_with_reader, GptReadEvent, GptTable};
 use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
 use crate::core::port_wait::PortAppearance;
@@ -44,7 +45,7 @@ use crate::mtk::da::assets::{
 };
 use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
 use crate::mtk::da::{
-    chip_for_brom_hw_code, damode_for_brom_hw_code, extract_emi, human_size,
+    chip_for_brom_hw_code, damode_for_brom_hw_code, extract_emi,
     select_da_for_hw_code, xf_user_area_params, BackupInspection, DaBootMode, DaMode,
     DaSession, FlashKind, LegacyFlashType, SecCfgFormat, SeccfgLockState, XFlashSession,
     XmlSession,

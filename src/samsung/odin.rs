@@ -2299,10 +2299,16 @@ impl OdinSession {
         parse_pit(&buffer)
     }
 
-    /// Sube un PIT al equipo (0x65/0x00, 0x65/0x02 con el tamaño,
-    /// datos en bruto, 0x65/0x03 con el tamaño). Valida el PIT antes
+    /// Sube un PIT al equipo (0x65/0x00, 0x65/0x01 con el tamaño,
+    /// datos en bruto, 0x65/0x02 con el tamaño). Valida el PIT antes
     /// de enviar nada. OJO: esto reescribe la tabla de particiones;
     /// un PIT incorrecto puede dejar el equipo sin arrancar.
+    /// Secuencia de odin4 (odin_send_pit): el VOLCADO usa 0x01
+    /// tamaño / 0x02 bloque / 0x03 fin, pero la SUBIDA usa 0x01
+    /// tamaño / 0x02 fin. La versión anterior mandaba 0x02 tamaño
+    /// / 0x03 fin (copiado del volcado) y el A115F lo rechazó en
+    /// hardware (2026-11-23): LOKE error en 0x65/0x03 y "SECURE
+    /// CHECK FAIL : PIT" en pantalla, sin escribir nada.
     pub fn send_pit(&mut self, pit_bytes: &[u8]) -> Result<(), ChannelError> {
         let pit = parse_pit(pit_bytes)?;
         let size = pit.raw.len() as u32;
@@ -2319,9 +2325,10 @@ impl OdinSession {
         }
 
         self.request_ok(ODIN_CMD_PIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
-        // Subcomando 0x02 con el tamaño (el documento de odin4 dice
-        // 0x01 aquí, pero samloader y el log real dicen 0x02).
-        self.request_ok(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)?;
+        // Subcomando 0x01 con el tamaño (odin4 odin_send_pit:
+        // "PitSendStart"). No es 0x02: ese es el bloque en el
+        // volcado y el fin en la subida.
+        self.request_ok(ODIN_CMD_PIT, 0x01, &[size], ODIN_COMMAND_TIMEOUT)?;
 
         // Datos en bruto, tal cual (sin rellenar a packet_size).
         self.transport.write(&pit.raw, ODIN_COMMAND_TIMEOUT)?;
@@ -2344,7 +2351,9 @@ impl OdinSession {
             )));
         }
 
-        self.request_ok(ODIN_CMD_PIT, 0x03, &[size], ODIN_COMMAND_TIMEOUT)
+        // Fin de la subida (odin4 "PitSendComplete"): 0x02 con
+        // el tamaño. No es 0x03: ese es el fin del volcado.
+        self.request_ok(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)
     }
 
     /// Activa el informe de progreso del flasheo: la sesión
@@ -3669,6 +3678,41 @@ mod tests {
             odin_response(ODIN_STREAMING_CHUNK_ACK, 0),
             odin_response(ODIN_CMD_TRANSMIT, 0),
         ]
+    }
+
+    #[test]
+    fn send_pit_uses_odin4_subcommands_not_dump_ones() {
+        // La subida del PIT usa 0x65/0x01 con el tamaño y 0x65/0x02
+        // con el tamaño (odin4 odin_send_pit). La versión anterior
+        // mandaba 0x02 / 0x03 (copiado del volcado: 0x01 tamaño /
+        // 0x02 bloque / 0x03 fin) y el A115F lo rechazó en hardware
+        // (2026-11-23): LOKE error en 0x65/0x03 y "SECURE CHECK
+        // FAIL : PIT" en pantalla, sin escribir nada.
+        let mut pit = vec![0u8; 28 + 132];
+        pit[0..4].copy_from_slice(&0x1234_9876u32.to_le_bytes());
+        pit[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pit[36..40].copy_from_slice(&7u32.to_le_bytes());
+        pit[64..68].copy_from_slice(b"BOOT");
+        let size = pit.len() as u32;
+        let replies = vec![
+            odin_response(ODIN_CMD_PIT, 0),
+            odin_response(ODIN_CMD_PIT, 0),
+            odin_response(ODIN_STREAMING_CHUNK_ACK, 0),
+            odin_response(ODIN_CMD_PIT, 0),
+        ];
+        let (mut session, written) = fake_session_with_replies(replies);
+        session.send_pit(&pit).expect("fake send_pit must succeed");
+        let bytes = written_bytes(&written);
+        // Cajas 0-1: inicio de sesión (0x64/0x00, 0x64/0x05).
+        assert_eq!(written_box(&bytes, 2), (ODIN_CMD_PIT, 0x00));
+        assert_eq!(written_box(&bytes, 3), (ODIN_CMD_PIT, 0x01));
+        assert_eq!(written_int_data(&bytes, 3, 0), size);
+        // Datos en bruto tras la caja 3, y caja final 0x65/0x02.
+        let data_at = 4 + 4 * ODIN_REQUEST_SIZE;
+        assert_eq!(&bytes[data_at..data_at + pit.len()], pit.as_slice());
+        let end_at = data_at + pit.len();
+        assert_eq!(box_at(&bytes, end_at), (ODIN_CMD_PIT, 0x02));
+        assert_eq!(int_data_at(&bytes, end_at, 0), size);
     }
 
     #[test]

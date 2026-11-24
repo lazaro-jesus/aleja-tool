@@ -76,7 +76,7 @@ use std::fmt;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
 
-use super::partition_names::SECCFG_PARTITION_NAME;
+use crate::core::partition_names::SECCFG_PARTITION_NAME;
 use super::seccfg::{
     build_seccfg_bytes_with_transport, parse_seccfg_with_transport, Seccfg, SeccfgAlgo,
     SeccfgError, SeccfgLockState, SeccfgWriteReport, SECCFG_READ_LEN,

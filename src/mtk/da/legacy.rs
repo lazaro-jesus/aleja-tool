@@ -15,7 +15,7 @@ use crate::mtk::{RSP_ACK, RSP_CONT, RSP_NACK};
 
 use super::emi::{format_dram_id, DramConfig, EmiBlob};
 use super::flash_info::{FlashInfo, FlashKind};
-use super::partition_names::{PRELOADER_PARTITION_NAME, USERDATA_PARTITION_NAME};
+use crate::core::partition_names::{PRELOADER_PARTITION_NAME, USERDATA_PARTITION_NAME};
 use super::{
     DA_CMD_TIMEOUT, DA_FORMAT_TIMEOUT, DA_INFO_TIMEOUT, DA_PACKET_TIMEOUT, DA_SYNC_CHAR,
     DA_SYNC_TIMEOUT, LEGACY_PACKET_SIZE,

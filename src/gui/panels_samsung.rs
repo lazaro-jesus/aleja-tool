@@ -18,7 +18,7 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::mtk::da::human_size;
-use crate::mtk::da::partition_names::is_critical_partition_name;
+use crate::core::partition_names::is_critical_partition_name;
 use crate::samsung::{
     autofill_slots, collect_enabled_slots, disable_system_updates,
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,

@@ -74,7 +74,7 @@ use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
 
-use crate::mtk::da::partition_names::is_userdata_name;
+use crate::core::partition_names::is_userdata_name;
 use crate::samsung::odin::{
     is_userdata_partition, lz4_frame_content_size, parse_pit, OdinSession, PitData, PitEntry,
 };

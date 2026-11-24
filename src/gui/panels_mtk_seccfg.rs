@@ -26,8 +26,9 @@ use crate::mtk::da::{
     default_backup_dir, detect_seccfg_format, load_seccfg_backup, read_seccfg, read_seccfg_v3,
     restore_seccfg, restore_seccfg_v3, save_seccfg_backup, seccfg_backup_filename, sha256_hex,
     timestamp_now, write_seccfg, write_seccfg_v3, DaSession, SecCfgFormat, SeccfgBackupMeta,
-    SeccfgLockState, SECCFG_PARTITION_NAME,
+    SeccfgLockState,
 };
+use crate::core::partition_names::SECCFG_PARTITION_NAME;
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{

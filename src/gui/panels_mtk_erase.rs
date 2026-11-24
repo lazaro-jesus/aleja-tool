@@ -32,9 +32,10 @@ use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use crate::mtk::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    erase_backup_plan, inspect_backup, is_userdata_name, restore_partition_backup, DaSession,
+    erase_backup_plan, inspect_backup, restore_partition_backup, DaSession,
     EraseBackupPlan,
 };
+use crate::core::partition_names::is_userdata_name;
 use crate::mtk::procedures::MtkEraseMode;
 
 use super::panels_adb::{send_block, send_line};

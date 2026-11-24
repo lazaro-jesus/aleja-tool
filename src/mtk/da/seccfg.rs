@@ -114,7 +114,7 @@ use aes::Aes256;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
-use super::partition_names::SECCFG_PARTITION_NAME;
+use crate::core::partition_names::SECCFG_PARTITION_NAME;
 use super::sej::{Sej, SejError, SejVariant};
 use super::sej_ext::{SejAesTransport, SejExtError};
 use crate::core::bulk_channel::ChannelError;

@@ -15,6 +15,7 @@ pub mod dry_run;
 pub mod file_log;
 pub mod gpt;
 pub mod parse;
+pub mod partition_names;
 pub mod pmt;
 pub mod port_wait;
 pub mod tested_devices;

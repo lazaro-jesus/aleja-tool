@@ -44,8 +44,9 @@ use crate::mtk::da::{
     chip_for_brom_hw_code, damode_for_brom_hw_code, select_da_for_hw_code,
     xf_user_area_params, DaBootMode, DaMode, DaSession, EraseBackupPlan, FlashKind,
     LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState, XFlashSession,
-    XmlSession, SECCFG_PARTITION_NAME, is_critical_partition_name, is_userdata_name,
+    XmlSession,
 };
+use crate::core::partition_names::{SECCFG_PARTITION_NAME, is_critical_partition_name, is_userdata_name};
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::core::port_wait::PortAppearance;
 use crate::mtk::devices::{embedded_devices, MtkDevice};

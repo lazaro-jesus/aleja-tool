@@ -184,7 +184,6 @@ pub mod extensions;
 pub mod flash_info;
 pub mod legacy;
 pub mod parser;
-pub mod partition_names;
 pub mod restore;
 pub mod seccfg;
 pub mod seccfg_v3;
@@ -216,11 +215,6 @@ pub use self::legacy::{
 pub use self::parser::{
     parse_da_file, DaEntry, DaFile, DaFileHeader, DaRegion, DA_ENTRY_MAGIC, DA_ENTRY_SIZE_LEGACY,
     DA_ENTRY_SIZE_XFLASH, DA_FILE_MAGIC, DA_MAX_REGIONS, DA_MAX_SOC_ENTRIES, DA_REGION_SIZE,
-};
-pub use self::partition_names::{
-    is_critical_partition_name, is_userdata_name, CRITICAL_PARTITION_NAMES,
-    FRP_PARTITION_NAME, PRELOADER_PARTITION_NAME, SECCFG_PARTITION_NAME,
-    USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
 };
 pub use self::restore::{
     inspect_backup, restore_partition_backup, BackupFormat, BackupInspection, RestoreReport,

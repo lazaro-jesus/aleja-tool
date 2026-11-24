@@ -39,7 +39,9 @@ use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 
 use super::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
-use super::da::{is_userdata_name, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS};
+use crate::core::partition_names::{
+    is_userdata_name, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
+};
 use super::devices::MtkDevice;
 
 /// Los procedimientos MTK, en el orden en que se ofrecen.

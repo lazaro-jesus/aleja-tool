@@ -36,7 +36,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
-use super::partition_names::is_userdata_name;
+use crate::core::partition_names::is_userdata_name;
 use super::seccfg::{parse_seccfg, SECCFG_READ_LEN};
 use super::seccfg_v3::{parse_seccfg_v3, SECCFG_V3_READ_LEN};
 use crate::core::bulk_channel::ChannelError;

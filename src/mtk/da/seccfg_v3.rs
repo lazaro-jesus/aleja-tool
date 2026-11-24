@@ -147,7 +147,7 @@
 use std::fmt;
 
 use super::legacy::DaSession;
-use super::partition_names::SECCFG_PARTITION_NAME;
+use crate::core::partition_names::SECCFG_PARTITION_NAME;
 use super::seccfg::{
     aes256_cbc_decrypt_sw, aes256_cbc_encrypt_sw, SeccfgAlgo, SeccfgError, SeccfgLockState,
 };

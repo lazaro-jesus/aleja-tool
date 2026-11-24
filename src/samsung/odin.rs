@@ -26,7 +26,7 @@ use nusb::DeviceInfo;
 use crate::core::bulk_channel::{find_first_device_info, ChannelError};
 use crate::core::dry_run::DryRun;
 use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
-use crate::mtk::da::partition_names::{is_critical_partition_name, is_userdata_name};
+use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
 
 use super::transport::{
     find_unique_samsung_serial_port, BulkTransport, OdinTransport, SerialTransport, TransportKind,

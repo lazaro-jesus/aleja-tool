@@ -1306,9 +1306,13 @@ fn tar_slot_path_mut(state: &mut SamsungState, slot: FirmwareSlot) -> &mut Strin
 /// firmware (ver autofill_slots). La carpeta ES el conjunto:
 /// los slots con fichero en ella se ponen y los que no aparecen
 /// se vacían, para no mezclar firmwares de carpetas distintas.
-/// Solo toca las rutas (los slots desactivados siguen
-/// desactivados). La carpeta queda en el historial de la sesión
-/// (la más reciente primero, sin duplicados, como mucho 10).
+/// Toca las rutas y DESMARCA los slots que quedan vacíos (una
+/// casilla marcada en un slot sin fichero sugiere que se
+/// flasheará, aunque collect_enabled_slots lo excluya). Solo se
+/// desmarca, nunca se marca: un slot que Lachi desmarcó a mano
+/// sigue desmarcado aunque tenga fichero. La carpeta queda en
+/// el historial de la sesión (la más reciente primero, sin
+/// duplicados, como mucho 10).
 fn apply_autofill(state: &mut SamsungState, dir: &std::path::Path) {
     let found = autofill_slots(dir);
     for slot in FirmwareSlot::ALL {
@@ -1317,7 +1321,11 @@ fn apply_autofill(state: &mut SamsungState, dir: &std::path::Path) {
             .find(|(found_slot, _)| *found_slot == slot)
             .map(|(_, path)| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let has_file = !path.is_empty();
         *tar_slot_path_mut(state, slot) = path;
+        if !has_file {
+            state.tar_slot_enabled[slot.order()] = false;
+        }
     }
     let dir_text = dir.to_string_lossy().into_owned();
     state.tar_autofill_folder = dir_text.clone();
@@ -2779,6 +2787,48 @@ mod tests {
             lines.push(line);
         }
         lines
+    }
+
+    #[test]
+    fn autofill_unchecks_empty_slots_and_keeps_manual_unchecks() {
+        // Carpeta con BL/AP/CP/CSC y sin USERDATA: tras
+        // Autocompletar, USERDATA queda con la ruta vacía Y
+        // desmarcado (antes quedaba marcado sin fichero, 2026-11-23).
+        // Un slot desmarcado a mano (CSC) sigue desmarcado aunque
+        // tenga fichero: Autocompletar solo desmarca, nunca marca.
+        let dir = std::env::temp_dir()
+            .join(format!("aleja-autofill-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in ["BL_X.tar.md5", "AP_X.tar.md5", "CP_X.tar.md5", "CSC_X.tar.md5"] {
+            std::fs::write(dir.join(name), b"").expect("temp file");
+        }
+        let mut state = SamsungState::default();
+        state.tar_slot_enabled[FirmwareSlot::Csc.order()] = false;
+        apply_autofill(&mut state, &dir);
+        assert_eq!(tar_slot_path(&state, FirmwareSlot::Userdata), "");
+        assert!(!state.tar_slot_enabled[FirmwareSlot::Userdata.order()]);
+        assert!(!state.tar_slot_enabled[FirmwareSlot::Csc.order()]);
+        assert!(state.tar_slot_enabled[FirmwareSlot::Bl.order()]);
+        assert!(!tar_slot_path(&state, FirmwareSlot::Bl).is_empty());
+        // Y el plan que se flashea excluye ambos: el vacío
+        // (USERDATA) y el desmarcado a mano con fichero (CSC).
+        let paths = collect_enabled_slots(
+            FirmwareSlot::ALL
+                .iter()
+                .map(|slot| {
+                    (
+                        *slot,
+                        tar_slot_path(&state, *slot).trim().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            state.tar_slot_enabled,
+        );
+        assert_eq!(paths.len(), 3);
+        assert!(!paths.iter().any(|(s, _)| *s == FirmwareSlot::Userdata));
+        assert!(!paths.iter().any(|(s, _)| *s == FirmwareSlot::Csc));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

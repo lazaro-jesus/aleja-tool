@@ -1857,7 +1857,7 @@ fn mtk_brom_info() {
 /// se lanza en cuanto se abre el puerto: el preloader solo
 /// escucha al arrancar. 115200 8N1, sin tocar RTS/DTR.
 fn mtk_brom_serial_info() {
-    let mut session = match BromSerialSession::open() {
+    let session = match BromSerialSession::open() {
         Ok(session) => session,
         Err(error) => {
             clog!("No se encontró ningún puerto serie MTK: {error}");

@@ -3742,10 +3742,13 @@ mod tests {
         crate::core::cancel::request_cancel();
         let result = OdinSession::begin_with_transport(Box::new(fake));
         crate::core::cancel::clear_cancel();
-        assert!(
-            matches!(result, Err(ChannelError::Cancelled)),
-            "expected Cancelled, got {result:?}"
-        );
+        // Sin {:?}: OdinSession no implementa Debug (el
+        // transporte y el callback de progreso no lo hacen).
+        match result {
+            Err(ChannelError::Cancelled) => {}
+            Err(error) => panic!("expected Cancelled, got error: {error}"),
+            Ok(_) => panic!("expected Cancelled, got a session"),
+        }
     }
 
     #[test]

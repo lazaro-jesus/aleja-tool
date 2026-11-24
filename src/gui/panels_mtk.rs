@@ -816,7 +816,7 @@ pub fn show_mtk_serial(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job del BROM por serie (hilo de trabajo, nunca UI).
 fn mtk_serial_job(tx: &Sender<String>, manual_port: String) {
-    let mut session = match BromSerialSession::open() {
+    let session = match BromSerialSession::open() {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("No MTK serial port found: {error}"));

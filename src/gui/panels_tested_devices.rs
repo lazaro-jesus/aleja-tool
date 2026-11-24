@@ -65,12 +65,17 @@ pub fn show_tested_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
             .desired_width(f32::INFINITY),
     );
     let query = app.tested_devices_state.search_model.trim();
-    let matches: Vec<_> = app
+    // Se clonan los registros: la lista tiene que ser dueña de
+    // sus datos, porque el ScrollArea de abajo usa `app` (para
+    // navegar al panel del método) y no puede pedirlo prestado
+    // mientras `matches` siga prestando sus dispositivos.
+    let matches: Vec<(usize, TestedDevice)> = app
         .tested_devices_state
         .devices
         .iter()
         .enumerate()
         .filter(|(_, device)| model_matches(device, query))
+        .map(|(index, device)| (index, device.clone()))
         .collect();
     ui.label(format!(
         "Showing {} of {} records",

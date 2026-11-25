@@ -33,6 +33,7 @@ use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 use super::panels_devices::{selected_device, selected_device_in_mode, selected_device_line, show_output};
+use super::stepper;
 
 /// Estado propio de los paneles Samsung. Vive en
 /// GuiApp::samsung_state.
@@ -1127,6 +1128,21 @@ fn refresh_tar_slot_plan(app: &mut GuiApp) {
     }
 }
 
+/// ¿Tiene este slot su inspección en caché con resultado OK
+/// para su ruta actual? Solo lectura de la caché (sin I/O):
+/// el stepper del flasheo lo usa para saber si las
+/// particiones del slot están resueltas.
+fn tar_slot_inspected_ok(state: &SamsungState, slot: FirmwareSlot) -> bool {
+    // La caché guarda la ruta recortada (ver
+    // refresh_tar_slot_plan): se compara recortada también.
+    let path = tar_slot_path(state, slot).trim();
+    state.tar_slot_plan.iter().any(
+        |(cached_slot, cached_path, _, _, result)| {
+            *cached_slot == slot && cached_path == path && result.is_ok()
+        },
+    )
+}
+
 /// Desplegable de particiones de UN slot, bajo su propio
 /// selector de fichero (2026-11-23, a petición de Lachi: el
 /// desplegable estaba en una sección aparte, debajo de todos
@@ -1300,6 +1316,12 @@ fn clear_tar_form(state: &mut SamsungState) {
     state.tar_error = String::new();
 }
 
+/// Etiquetas de los jobs de este panel (las compara el
+/// stepper con app.busy / last_job_summary; mismos
+/// literales que usan los lanzamientos).
+const TAR_FLASH_JOB_LABEL: &str = "Odin flash firmware .tar";
+const ZERO_WRITE_JOB_LABEL: &str = "Odin overwrite partitions with zeros";
+
 pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Download / Odin: flash firmware .tar/.tar.md5");
     ui.label(selected_device_line(app));
@@ -1380,6 +1402,37 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     // tecleada en este frame se refleja en el desplegable en
     // el siguiente (la caché se refresca una vez por frame).
     refresh_tar_slot_plan(app);
+    // Stepper (tanda 5, lote 3): refleja el estado real del
+    // flujo — slots con fichero, particiones resueltas en la
+    // caché (sin releer tars: se refrescó justo arriba),
+    // plan validado, trabajo en curso o terminado.
+    let (tar_current, tar_finished) = {
+        let enabled_slots: Vec<FirmwareSlot> = FirmwareSlot::ALL
+            .iter()
+            .copied()
+            .filter(|slot| {
+                app.samsung_state.tar_slot_enabled[slot.order()]
+                    && !tar_slot_path(&app.samsung_state, *slot).trim().is_empty()
+            })
+            .collect();
+        let has_files = !enabled_slots.is_empty();
+        let partitions_resolved = enabled_slots
+            .iter()
+            .all(|slot| tar_slot_inspected_ok(&app.samsung_state, *slot));
+        let plan_ready = app.samsung_state.tar_pending.is_some();
+        let running = app.busy.as_deref() == Some(TAR_FLASH_JOB_LABEL);
+        let finished = app
+            .last_job_summary
+            .as_ref()
+            .is_some_and(|summary| summary.label == TAR_FLASH_JOB_LABEL);
+        stepper::tar_flash_stage(has_files, partitions_resolved, plan_ready, running, finished)
+    };
+    stepper::show_stepper(
+        ui,
+        &["Archivos", "Particiones", "Plan", "Confirmar"],
+        tar_current,
+        tar_finished,
+    );
     // Filas de slot: checkbox de activación + campo de ruta +
     // "Browse…", con su desplegable de particiones debajo.
     // Un slot desactivado se excluye del plan aunque tenga
@@ -1870,7 +1923,7 @@ fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest)
     // lo lee cada frame (ver show_flash_progress_bar).
     let progress = Arc::new(Mutex::new(FlashProgress::default()));
     app.samsung_state.tar_flash_progress = Some(Arc::clone(&progress));
-    app.spawn_job("Odin flash firmware .tar", JobOutput::OdinTar, move |tx| {
+    app.spawn_job(TAR_FLASH_JOB_LABEL, JobOutput::OdinTar, move |tx| {
         odin_flash_firmware_tar_job(&tx, device, request, dry_run, port, progress);
     });
 }
@@ -2284,6 +2337,40 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     let busy = app.is_busy();
+    // Stepper (tanda 5, lote 3): PIT leído y respaldado,
+    // particiones elegidas, confirmación y escritura. La
+    // sesión guardada (la reabierta tras el reinicio a
+    // Download) se muestra aparte: sin ella, el job de
+    // escritura abre una sesión nueva y lo dice en el log.
+    let (zero_current, zero_finished) = {
+        let pit_listed = !app.samsung_state.pit_partitions.is_empty();
+        let has_selection = app
+            .samsung_state
+            .pit_partitions
+            .iter()
+            .zip(app.samsung_state.pit_selected.iter())
+            .any(|(_, selected)| *selected);
+        let confirming = app.samsung_state.confirm_zero_partitions;
+        let running = app.busy.as_deref() == Some(ZERO_WRITE_JOB_LABEL);
+        let finished = app
+            .last_job_summary
+            .as_ref()
+            .is_some_and(|summary| summary.label == ZERO_WRITE_JOB_LABEL);
+        stepper::zero_overwrite_stage(pit_listed, has_selection, confirming, running, finished)
+    };
+    stepper::show_stepper(
+        ui,
+        &["PIT y backup", "Seleccionar", "Confirmar y escribir"],
+        zero_current,
+        zero_finished,
+    );
+    if !app.samsung_state.pit_partitions.is_empty() {
+        ui.label(if app.samsung_state.odin_zero_session.has_session() {
+            "Sesión Odin guardada: la reabierta tras el reinicio a Download; la escritura la reutiliza sin handshake nuevo."
+        } else {
+            "Sin sesión Odin guardada: la escritura abrirá una sesión nueva."
+        });
+    }
     if ui
         .add_enabled(
             !busy,
@@ -2431,7 +2518,7 @@ fn show_zero_partitions_confirm_window(
                 let slot = app.samsung_state.odin_zero_session.clone();
                 let port = app.selected_samsung_port();
                 app.spawn_job(
-                    "Odin overwrite partitions with zeros",
+                    ZERO_WRITE_JOB_LABEL,
                     JobOutput::OdinZeroPartitions,
                     move |tx| {
                         odin_zero_partitions_job(&tx, device, selected, dry_run, slot, port);

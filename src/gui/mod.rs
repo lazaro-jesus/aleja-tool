@@ -38,6 +38,9 @@
 //   pickers.rs         campo de ruta + botón "Browse…" con el
 //                      diálogo nativo (rfd) y "Reset to
 //                      embedded DA" para el campo DA.
+//   stepper.rs         stepper de pasos de los flujos guiados
+//                      (tanda 5 lote 3): refleja el estado
+//                      real, no dirige el flujo.
 //
 // Dependencia (Cargo.toml): eframe 0.37.0 con
 // default-features = false y features ["glow",
@@ -64,6 +67,7 @@ pub mod panels_spd;
 pub mod panels_tested_devices;
 pub mod panels_xiaomi;
 pub mod pickers;
+pub mod stepper;
 mod theme;
 
 pub use app::run_gui;

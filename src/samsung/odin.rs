@@ -1581,6 +1581,13 @@ impl OdinSessionSlot {
         self.lock().take()
     }
 
+    /// ¿Hay una sesión guardada (la reabierta por el job de
+    /// lectura del PIT)? Solo lectura: el stepper del panel
+    /// de ceros lo muestra sin tomarla.
+    pub fn has_session(&self) -> bool {
+        self.lock().is_some()
+    }
+
     /// Descarta la sesión guardada, si la hay (drop: el
     /// puerto se cierra). Devuelve true si había una.
     pub fn discard(&self) -> bool {

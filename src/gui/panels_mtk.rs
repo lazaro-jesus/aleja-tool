@@ -60,6 +60,11 @@ use crate::mtk::{
 use super::panels_adb::{send_block, send_line};
 use super::panels_mtk_erase::mtk_erase_modes_clicked;
 use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
+use super::stepper;
+
+/// Etiqueta del job de la cadena DA (la compara el stepper
+/// con app.busy; mismo literal que usa show_mtk_da al lanzar).
+const MTK_DA_JOB_LABEL: &str = "MTK upload DA";
 
 /// Estado propio de los paneles MTK. Vive en GuiApp::mtk_state.
 pub struct MtkState {
@@ -1481,6 +1486,39 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
             "Extensión XML por defecto no encontrada en disco ({name}): pon la ruta con Browse…"
         ));
     }
+    // Stepper (tanda 5, lote 3): refleja la cadena real —
+    // puerto BROM/Preloader, chip info + DA, DA2 + flash
+    // info, GPT/PMT. Las marcas se leen de la salida del job
+    // (que se vacía al lanzar cada cadena): la línea de chip
+    // info empieza por "hw code 0x", la de la DA por "DA: " o
+    // "DA auto: ", y "DA2 running" marca el arranque de la
+    // DA2. Sin tocar el flujo: los jobs son los reales.
+    let (mtk_current, mtk_finished) = {
+        let output = &app.mtk_state.da_output;
+        let device_ready =
+            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).is_ok();
+        let running = app.busy.as_deref() == Some(MTK_DA_JOB_LABEL);
+        // Marcas de la cadena en un solo recorrido de la
+        // salida (función pura testeada en stepper.rs).
+        let (saw_chip_info, saw_da, saw_da2, saw_finished) =
+            stepper::mtk_da_markers(output);
+        let tables_ready = !app.mtk_state.gpt_partition_names.is_empty();
+        stepper::mtk_da_stage(
+            device_ready,
+            running,
+            saw_chip_info,
+            saw_da,
+            saw_da2,
+            tables_ready,
+            saw_finished,
+        )
+    };
+    stepper::show_stepper(
+        ui,
+        &["Puerto", "Chip info + DA", "DA2 + flash info", "GPT/PMT"],
+        mtk_current,
+        mtk_finished,
+    );
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Upload DA + read flash info"))
@@ -1497,7 +1535,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         let da_x_path = app.mtk_state.da_x_path.trim().to_string();
         let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
         let auth_path = app.mtk_state.auth_path.trim().to_string();
-        app.spawn_job("MTK upload DA", JobOutput::MtkDa, move |tx| {
+        app.spawn_job(MTK_DA_JOB_LABEL, JobOutput::MtkDa, move |tx| {
             let Some(session) = resolve_mtk_brom_session(&tx, selected) else {
                 return;
             };

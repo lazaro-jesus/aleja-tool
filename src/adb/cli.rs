@@ -427,6 +427,91 @@ pub fn pull(adb: &Path, serial: &str, remote: &str, local: &Path) -> Result<(), 
     Ok(())
 }
 
+/// ¿La salida de `adb install` trae "Success"? La salida
+/// típica es "Performing Streamed Install" y luego una línea
+/// con "Success" sola. Se compara la línea completa (sin
+/// espacios) para no confundirla con otras palabras.
+pub fn install_output_is_success(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == "Success")
+}
+
+/// Motivo de fallo de `adb install`: la primera línea que
+/// empieza por "Failure" (por ejemplo
+/// "Failure [INSTALL_FAILED_ALREADY_EXISTS]").
+pub fn install_failure_reason(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("Failure"))
+        .map(str::to_string)
+}
+
+/// Comprueba la salida de un install: cualquier línea
+/// "Failure [...]" manda sobre "Success" (una salida mixta
+/// no es un éxito: si un split falló, la sesión no se
+/// aplicó entera). Sin Failure: Success → Ok; si no, Err
+/// con la salida recortada.
+fn check_install_output(text: &str) -> Result<(), ChannelError> {
+    if let Some(reason) = install_failure_reason(text) {
+        return Err(ChannelError::Protocol(reason));
+    }
+    if install_output_is_success(text) {
+        return Ok(());
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Err(ChannelError::Protocol(
+            "adb install no devolvió Success ni motivo".to_string(),
+        ))
+    } else {
+        Err(ChannelError::Protocol(format!(
+            "adb install no devolvió Success: {trimmed}"
+        )))
+    }
+}
+
+/// `adb -s <serial> install [-r] <apk>`.
+/// Serie vacía → error. Timeout de 300 s: un APK grande
+/// tarda en subirse e instalarse.
+pub fn install(adb: &Path, serial: &str, apk: &Path, reinstall: bool) -> Result<(), ChannelError> {
+    if serial.is_empty() {
+        return Err(ChannelError::NotFound(
+            "install sin serie: selecciona el equipo antes de instalar".to_string(),
+        ));
+    }
+    let apk_arg = apk.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = vec!["-s", serial, "install"];
+    if reinstall {
+        args.push("-r");
+    }
+    args.push(&apk_arg);
+    let output = run(adb, &args, Duration::from_secs(300))?;
+    check_install_output(&program_output(&output))
+}
+
+/// `adb -s <serial> install-multiple -r <apk...>`.
+/// Serie vacía o lista vacía → error. Timeout de 600 s: son
+/// varios APK (base + splits de un XAPK).
+pub fn install_multiple(adb: &Path, serial: &str, apks: &[&Path]) -> Result<(), ChannelError> {
+    if serial.is_empty() {
+        return Err(ChannelError::NotFound(
+            "install-multiple sin serie: selecciona el equipo antes de instalar".to_string(),
+        ));
+    }
+    if apks.is_empty() {
+        return Err(ChannelError::Protocol(
+            "install-multiple sin APK".to_string(),
+        ));
+    }
+    let owned: Vec<String> = apks
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let mut args: Vec<&str> = vec!["-s", serial, "install-multiple", "-r"];
+    args.extend(owned.iter().map(String::as_str));
+    let output = run(adb, &args, Duration::from_secs(600))?;
+    check_install_output(&program_output(&output))
+}
+
 /// Parseo defensivo de `fastboot devices`: líneas
 /// `<serial>\tfastboot`. Se ignora lo que no cumpla eso.
 pub fn parse_fastboot_devices(text: &str) -> Vec<String> {
@@ -900,6 +985,52 @@ mod tests {
                 &["oem", "poweroff"][..],
             ]
         );
+    }
+
+    #[test]
+    fn install_output_success_needs_a_whole_success_line() {
+        assert!(install_output_is_success("Performing Streamed Install\nSuccess\n"));
+        assert!(install_output_is_success("Success"));
+        assert!(!install_output_is_success(""));
+        assert!(!install_output_is_success("Failure [INSTALL_FAILED_ALREADY_EXISTS]\n"));
+        // "Successful" no es la línea "Success" de adb.
+        assert!(!install_output_is_success("Installation Successful\n"));
+    }
+
+    #[test]
+    fn install_failure_reason_picks_the_first_failure_line() {
+        assert_eq!(
+            install_failure_reason("Performing Streamed Install\nFailure [INSTALL_FAILED_ALREADY_EXISTS]\n"),
+            Some("Failure [INSTALL_FAILED_ALREADY_EXISTS]".to_string())
+        );
+        assert_eq!(install_failure_reason("Success\n"), None);
+        assert_eq!(install_failure_reason(""), None);
+    }
+
+    #[test]
+    fn check_install_output_rejects_without_success() {
+        assert!(check_install_output("Performing Streamed Install\nSuccess\n").is_ok());
+        let error = check_install_output("Failure [INSTALL_FAILED_INVALID_APK]\n")
+            .unwrap_err();
+        assert!(error.to_string().contains("INSTALL_FAILED_INVALID_APK"));
+        let error = check_install_output("algo raro\n").unwrap_err();
+        assert!(error.to_string().contains("no devolvió Success"));
+    }
+
+    #[test]
+    fn check_install_output_failure_wins_over_success() {
+        // Salida mixta (p. ej. wrapper de adb): un Failure
+        // manda sobre un Success, no al revés.
+        let error = check_install_output(
+            "Failure [INSTALL_FAILED_INVALID_APK]\nSuccess\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("INSTALL_FAILED_INVALID_APK"));
+        let error = check_install_output(
+            "Success\nFailure [INSTALL_FAILED_INVALID_APK]\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("INSTALL_FAILED_INVALID_APK"));
     }
 
     #[test]

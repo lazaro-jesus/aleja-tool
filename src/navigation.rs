@@ -103,7 +103,12 @@ impl Section {
                 "Información del equipo",
                 "Vigilar conexiones (modo automático)",
             ],
-            Section::AdbFastboot => &["ADB: reiniciar (reboot)", "ADB: leer información"],
+            Section::AdbFastboot => &[
+                "ADB: reiniciar (reboot)",
+                "ADB: leer información",
+                "APK: instalar APK/XAPK",
+                "APK: gestionar listados (crear, agregar, borrar)",
+            ],
             Section::Samsung => &[
                 "MTP: listar almacenamientos y raíz",
                 "Download/Odin: respaldar archivo PIT",
@@ -160,14 +165,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_32() {
+    fn console_action_count_is_34() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 2 ADB/Fastboot + 13 Samsung + 1 EDL +
-        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 32.
-        assert_eq!(total, 32);
+        // 3 general + 4 ADB/Fastboot + 13 Samsung + 1 EDL +
+        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 34.
+        assert_eq!(total, 34);
     }
 
     #[test]
@@ -259,9 +264,11 @@ mod tests {
     #[test]
     fn adb_fastboot_section_combines_both_protocols() {
         let items = Section::AdbFastboot.console_items();
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 4);
         assert!(items.iter().any(|item| item.contains("reboot")));
         assert!(items.iter().any(|item| item.contains("leer información")));
+        assert!(items.iter().any(|item| item.contains("APK: instalar")));
+        assert!(items.iter().any(|item| item.contains("APK: gestionar")));
         assert!(!items.iter().any(|item| item.contains("shell")));
         assert!(!items.iter().any(|item| item.contains("/sdcard")));
     }

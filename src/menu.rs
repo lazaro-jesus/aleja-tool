@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use dialoguer::{Input, Select};
 
+use crate::adb::apk_manager::{self, ApkEntry};
 use crate::adb::cli::{self, AdbRebootMode};
 use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::clog;
@@ -202,6 +203,8 @@ fn run_section_action(
         (Section::General, 2) => crate::watch_mode(),
         (Section::AdbFastboot, 0) => adb_reboot(),
         (Section::AdbFastboot, 1) => adb_read_info(),
+        (Section::AdbFastboot, 2) => apk_install(dry_run),
+        (Section::AdbFastboot, 3) => apk_manage_lists(),
         (Section::Samsung, 0) => mtp_list_root(),
         (Section::Samsung, 1) => odin_backup_pit(),
         (Section::Samsung, 2) => odin_flash_lz4(dry_run),
@@ -543,6 +546,261 @@ fn adb_read_info() {
             Err(error) => clog!("No se pudo leer la información: {error}"),
         },
         Err(error) => clog!("No se pudo conectar por ADB: {error}"),
+    }
+}
+
+/// APK: instalar APK/XAPK de un listado en el equipo en modo
+/// ADB. Con dry-run solo se valida el fichero y se muestra
+/// el plan (los comandos adb que se ejecutarían), sin
+/// instalar nada.
+fn apk_install(dry_run: bool) {
+    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
+        return;
+    };
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let (store, warning) = apk_manager::load();
+    if let Some(warning) = warning {
+        clog!("Aviso: {warning}");
+    }
+    if store.lists.is_empty() {
+        clog!("No hay listados de APK. Crea uno en \"APK: gestionar listados\".");
+        return;
+    }
+    let names = store.list_names();
+    let list_index = match Select::new()
+        .with_prompt("Listado a instalar")
+        .items(&names)
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(index)) => index,
+        // Esc o sin terminal: volver sin instalar nada.
+        _ => return,
+    };
+    let list = &store.lists[list_index];
+    if list.entries.is_empty() {
+        clog!("El listado {} está vacío.", list.name);
+        return;
+    }
+    let mut items = vec!["Instalar toda la lista".to_string()];
+    items.extend(
+        list.entries
+            .iter()
+            .map(|entry| format!("{} [{}]", entry.display_name(), entry.kind.label())),
+    );
+    let choice = match Select::new()
+        .with_prompt("Qué instalar")
+        .items(&items)
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(index)) => index,
+        _ => return,
+    };
+    let entries: Vec<ApkEntry> = if choice == 0 {
+        list.entries.clone()
+    } else {
+        vec![list.entries[choice - 1].clone()]
+    };
+    // En dry-run no hace falta adb.exe.
+    let adb_path = if dry_run {
+        None
+    } else {
+        match cli::find_adb() {
+            Some(location) => Some(location.adb),
+            None => {
+                clog!("No hay adb.exe (ni incluido ni instalado).");
+                return;
+            }
+        }
+    };
+    let (ok, failed) = apk_manager::install_list(
+        adb_path.as_deref(),
+        &serial,
+        &entries,
+        dry_run,
+        &mut |line| clog!("{line}"),
+    );
+    clog!("Instalación terminada: {ok} ok, {failed} fallidas.");
+}
+
+/// APK: gestionar los listados persistentes (crear,
+/// agregar, quitar, mover, renombrar y borrar). Los cambios
+/// se guardan en apk-manager.json tras cada operación.
+fn apk_manage_lists() {
+    let mut store = match apk_manager::load() {
+        (store, None) => store,
+        (store, Some(warning)) => {
+            clog!("Aviso: {warning}");
+            store
+        }
+    };
+    loop {
+        if store.lists.is_empty() {
+            clog!("No hay listados de APK.");
+        } else {
+            for list in &store.lists {
+                clog!("- {} ({} entradas)", list.name, list.entries.len());
+            }
+        }
+        let items = [
+            "Crear listado",
+            "Agregar APK/XAPK a un listado",
+            "Quitar entrada de un listado",
+            "Mover entrada (subir/bajar)",
+            "Renombrar listado",
+            "Borrar listado",
+            "Volver",
+        ];
+        let index = match Select::new()
+            .with_prompt("APK manager: listados")
+            .items(&items)
+            .default(0)
+            .interact_opt()
+        {
+            Ok(Some(index)) => index,
+            _ => return,
+        };
+        match index {
+            0 => {
+                let name = ask("Nombre del listado nuevo");
+                if name.is_empty() {
+                    continue;
+                }
+                match store.add_list(&name) {
+                    Ok(()) => {
+                        save_apk_store(&store);
+                        clog!("Listado {name} creado.");
+                    }
+                    Err(error) => clog!("{error}"),
+                }
+            }
+            1 => {
+                let Some(list_name) = pick_apk_list(&store) else {
+                    continue;
+                };
+                let path = ask("Ruta del APK/XAPK (arrastra el fichero aquí)");
+                if path.is_empty() {
+                    continue;
+                }
+                match store.add_entry(&list_name, &path) {
+                    Ok(()) => {
+                        save_apk_store(&store);
+                        clog!("Agregado a {list_name}.");
+                    }
+                    Err(error) => clog!("{error}"),
+                }
+            }
+            2 => {
+                let Some((list_name, entry_index)) = pick_apk_entry(&store) else {
+                    continue;
+                };
+                match store.remove_entry(&list_name, entry_index) {
+                    Ok(()) => {
+                        save_apk_store(&store);
+                        clog!("Entrada quitada de {list_name}.");
+                    }
+                    Err(error) => clog!("{error}"),
+                }
+            }
+            3 => {
+                let Some((list_name, entry_index)) = pick_apk_entry(&store) else {
+                    continue;
+                };
+                let up = match Select::new()
+                    .with_prompt("Mover la entrada")
+                    .items(&["Subir una posición", "Bajar una posición"])
+                    .default(0)
+                    .interact_opt()
+                {
+                    Ok(Some(0)) => true,
+                    Ok(Some(_)) => false,
+                    _ => continue,
+                };
+                match store.move_entry(&list_name, entry_index, up) {
+                    Ok(()) => save_apk_store(&store),
+                    Err(error) => clog!("{error}"),
+                }
+            }
+            4 => {
+                let Some(list_name) = pick_apk_list(&store) else {
+                    continue;
+                };
+                let new_name = ask("Nuevo nombre del listado");
+                if new_name.is_empty() {
+                    continue;
+                }
+                match store.rename_list(&list_name, &new_name) {
+                    Ok(()) => {
+                        save_apk_store(&store);
+                        clog!("Listado renombrado a {new_name}.");
+                    }
+                    Err(error) => clog!("{error}"),
+                }
+            }
+            5 => {
+                let Some(list_name) = pick_apk_list(&store) else {
+                    continue;
+                };
+                if store.remove_list(&list_name) {
+                    save_apk_store(&store);
+                    clog!("Listado {list_name} borrado.");
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Guarda el almacén de APK e informa si falla (sin
+/// crashear: el usuario puede reintentarlo).
+fn save_apk_store(store: &apk_manager::ApkManagerStore) {
+    if let Err(error) = apk_manager::save(store) {
+        clog!("No se pudo guardar apk-manager.json: {error}");
+    }
+}
+
+/// Elige un listado del almacén (None si no hay o se
+/// cancela).
+fn pick_apk_list(store: &apk_manager::ApkManagerStore) -> Option<String> {
+    let names = store.list_names();
+    if names.is_empty() {
+        clog!("No hay listados de APK.");
+        return None;
+    }
+    match Select::new()
+        .with_prompt("Listado")
+        .items(&names)
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(index)) => Some(names[index].clone()),
+        _ => None,
+    }
+}
+
+/// Elige una entrada de un listado (nombre del listado e
+/// índice). None si no hay listados/entradas o se cancela.
+fn pick_apk_entry(store: &apk_manager::ApkManagerStore) -> Option<(String, usize)> {
+    let list_name = pick_apk_list(store)?;
+    let list = store.get_list(&list_name)?;
+    if list.entries.is_empty() {
+        clog!("El listado {list_name} está vacío.");
+        return None;
+    }
+    let items: Vec<String> = list
+        .entries
+        .iter()
+        .map(|entry| format!("{} [{}]", entry.display_name(), entry.kind.label()))
+        .collect();
+    match Select::new()
+        .with_prompt("Entrada")
+        .items(&items)
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(index)) => Some((list_name, index)),
+        _ => None,
     }
 }
 

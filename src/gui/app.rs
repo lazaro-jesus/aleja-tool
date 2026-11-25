@@ -44,6 +44,7 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{SelectionMemory, UsbDevice};
 use crate::gui::panels_adb::AdbState;
+use crate::gui::panels_apk_manager::ApkManagerState;
 use crate::gui::panels_devices::DevicesState;
 use crate::gui::panels_edl::EdlState;
 use crate::gui::panels_frp::FrpState;
@@ -53,9 +54,9 @@ use crate::gui::panels_spd::SpdState;
 use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
 use crate::gui::{
-    panels_adb, panels_devices, panels_edl, panels_edl_firehose, panels_frp, panels_mtk,
-    panels_mtk_erase, panels_mtk_seccfg, panels_samsung, panels_spd, panels_tested_devices,
-    panels_xiaomi,
+    panels_adb, panels_apk_manager, panels_devices, panels_edl, panels_edl_firehose, panels_frp,
+    panels_mtk, panels_mtk_erase, panels_mtk_seccfg, panels_samsung, panels_spd,
+    panels_tested_devices, panels_xiaomi,
 };
 use crate::navigation::Section;
 
@@ -68,6 +69,7 @@ pub enum Panel {
     Info,
     AdbReboot,
     FastbootReboot,
+    ApkManager,
     Mtp,
     OdinPit,
     OdinLz4,
@@ -103,12 +105,13 @@ pub enum Panel {
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 35] = [
+    pub const ALL: [Panel; 36] = [
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
         Panel::AdbReboot,
         Panel::FastbootReboot,
+        Panel::ApkManager,
         Panel::Mtp,
         Panel::OdinPit,
         Panel::OdinLz4,
@@ -149,7 +152,9 @@ impl Panel {
     pub fn section(&self) -> Section {
         match self {
             Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbReboot | Panel::FastbootReboot => Section::AdbFastboot,
+            Panel::AdbReboot
+            | Panel::FastbootReboot
+            | Panel::ApkManager => Section::AdbFastboot,
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -188,6 +193,7 @@ impl Panel {
             Panel::Info => "Información del equipo",
             Panel::AdbReboot => "ADB: reboot e info",
             Panel::FastbootReboot => "Fastboot: reboot e info",
+            Panel::ApkManager => "APK: instalar APK/XAPK",
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
@@ -247,6 +253,7 @@ pub enum JobOutput {
     Info,
     AdbReboot,
     FastbootReboot,
+    ApkManager,
     Mtp,
     OdinPit,
     OdinRebootDownload,
@@ -356,6 +363,8 @@ pub struct GuiApp {
     pub devices_state: DevicesState,
     /// Estado de los paneles ADB y Fastboot.
     pub adb_state: AdbState,
+    /// Estado del panel APK manager.
+    pub apk_manager_state: ApkManagerState,
     /// Estado de los paneles MTP y Download/Odin.
     pub samsung_state: SamsungState,
     /// Estado de los paneles EDL (Qualcomm).
@@ -404,6 +413,7 @@ impl GuiApp {
             selection_memory: SelectionMemory::new(),
             devices_state: DevicesState::default(),
             adb_state: AdbState::default(),
+            apk_manager_state: ApkManagerState::default(),
             samsung_state: SamsungState::default(),
             edl_state: EdlState::default(),
             spd_state: SpdState::default(),
@@ -508,6 +518,7 @@ impl GuiApp {
             JobOutput::Info => &mut self.devices_state.info_output,
             JobOutput::AdbReboot => &mut self.adb_state.reboot_output,
             JobOutput::FastbootReboot => &mut self.adb_state.fastboot_reboot_output,
+            JobOutput::ApkManager => &mut self.apk_manager_state.output,
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinRebootDownload => &mut self.samsung_state.reboot_download_output,
@@ -623,6 +634,7 @@ impl GuiApp {
             Panel::Info => panels_devices::show_info(self, ui),
             Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
             Panel::FastbootReboot => panels_adb::show_fastboot_reboot(self, ui),
+            Panel::ApkManager => panels_apk_manager::show_apk_manager(self, ui),
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
@@ -1009,7 +1021,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 35);
+        assert_eq!(Panel::ALL.len(), 36);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -1022,10 +1034,10 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 4, ADB/Fastboot 2, Samsung 9, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 3 = 35.
+        // General 4, ADB/Fastboot 3, Samsung 9, Qualcomm 5,
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 36.
         assert_eq!(panels_in(Section::General).len(), 4);
-        assert_eq!(panels_in(Section::AdbFastboot).len(), 2);
+        assert_eq!(panels_in(Section::AdbFastboot).len(), 3);
         assert_eq!(panels_in(Section::Samsung).len(), 9);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
@@ -1034,10 +1046,14 @@ mod tests {
     }
 
     #[test]
-    fn adb_fastboot_section_holds_both_panels() {
+    fn adb_fastboot_section_holds_its_panels() {
         assert_eq!(
             panels_in(Section::AdbFastboot),
-            vec![Panel::AdbReboot, Panel::FastbootReboot]
+            vec![
+                Panel::AdbReboot,
+                Panel::FastbootReboot,
+                Panel::ApkManager
+            ]
         );
     }
 

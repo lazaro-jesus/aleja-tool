@@ -1,0 +1,1116 @@
+// apk_manager.rs — Gestor de APK/XAPK para instalar por ADB.
+//
+// Núcleo puro (sin UI ni USB): el almacén persistente de
+// listados, el parseo defensivo de XAPK y el plan/ejecución
+// de la instalación por adb.exe. La GUI (panels_apk_manager)
+// y la consola (menu.rs) llaman a estas mismas funciones.
+//
+// Un XAPK es un zip con manifest.json + un APK base + splits
+// opcionales + OBB opcionales. Nunca se extrae el archivo
+// entero: solo se leen las entradas nombradas (manifest,
+// base, splits y OBB), y cualquier entrada con ruta absoluta
+// o componentes ".." se rechaza antes de tocar el disco.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::adb::cli;
+
+// Nombre del fichero de persistencia, junto al .exe (misma
+// resolución de base que FileLog::init: carpeta del exe y,
+// si no se puede determinar, el directorio de trabajo).
+pub const STORE_FILE_NAME: &str = "apk-manager.json";
+// Versión del esquema del almacén. Un fichero de una versión
+// mayor que esta se descarta (vacío + aviso) en vez de
+// interpretarse con un esquema que no se conoce.
+pub const STORE_VERSION: u32 = 1;
+// Tope de lectura para manifest.json: un manifiesto real
+// ocupa pocos KB; más allá de esto no es un manifiesto.
+const MAX_MANIFEST_BYTES: u64 = 1_048_576;
+
+/// Tipo de fichero instalable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApkKind {
+    Apk,
+    Xapk,
+}
+
+impl ApkKind {
+    /// Infiere el tipo por la extensión (.apk / .xapk, sin
+    /// distinguir mayúsculas). None para cualquier otra.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_lowercase();
+        match extension.as_str() {
+            "apk" => Some(Self::Apk),
+            "xapk" => Some(Self::Xapk),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Apk => "APK",
+            Self::Xapk => "XAPK",
+        }
+    }
+}
+
+/// Una entrada de un listado: la ruta tal como la dio el
+/// usuario y el tipo inferido al agregarla.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApkEntry {
+    pub path: String,
+    pub kind: ApkKind,
+}
+
+impl ApkEntry {
+    /// Nombre de fichero para mostrar (o la ruta completa
+    /// si no se puede extraer el nombre).
+    pub fn display_name(&self) -> String {
+        Path::new(&self.path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone())
+    }
+}
+
+/// Un listado nombrado de APK/XAPK.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApkList {
+    pub name: String,
+    pub entries: Vec<ApkEntry>,
+}
+
+/// El almacén completo, tal como se guarda en JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApkManagerStore {
+    pub version: u32,
+    pub lists: Vec<ApkList>,
+}
+
+impl ApkManagerStore {
+    pub fn new() -> Self {
+        Self {
+            version: STORE_VERSION,
+            lists: Vec::new(),
+        }
+    }
+
+    pub fn list_names(&self) -> Vec<String> {
+        self.lists.iter().map(|list| list.name.clone()).collect()
+    }
+
+    pub fn get_list(&self, name: &str) -> Option<&ApkList> {
+        self.lists.iter().find(|list| list.name == name)
+    }
+
+    fn get_list_mut(&mut self, name: &str) -> Option<&mut ApkList> {
+        self.lists.iter_mut().find(|list| list.name == name)
+    }
+
+    /// Crea un listado. Nombre no vacío y único (sin
+    /// distinguir mayúsculas).
+    pub fn add_list(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("el nombre del listado no puede estar vacío".to_string());
+        }
+        if self
+            .lists
+            .iter()
+            .any(|list| list.name.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("ya existe un listado llamado {name}"));
+        }
+        self.lists.push(ApkList {
+            name: name.to_string(),
+            entries: Vec::new(),
+        });
+        Ok(())
+    }
+
+    pub fn rename_list(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("el nombre del listado no puede estar vacío".to_string());
+        }
+        if self
+            .lists
+            .iter()
+            .any(|list| list.name.eq_ignore_ascii_case(new_name))
+        {
+            return Err(format!("ya existe un listado llamado {new_name}"));
+        }
+        let Some(list) = self.get_list_mut(old_name) else {
+            return Err(format!("no existe el listado {old_name}"));
+        };
+        list.name = new_name.to_string();
+        Ok(())
+    }
+
+    /// Borra un listado. Devuelve false si no existía.
+    pub fn remove_list(&mut self, name: &str) -> bool {
+        let before = self.lists.len();
+        self.lists.retain(|list| list.name != name);
+        self.lists.len() < before
+    }
+
+    /// Agrega una ruta a un listado. Solo .apk y .xapk, y sin
+    /// duplicados por ruta canónica dentro del listado (la
+    /// ruta se guarda tal como la dio el usuario; la
+    /// canonicalización solo sirve para comparar).
+    pub fn add_entry(&mut self, list_name: &str, path: &str) -> Result<(), String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("la ruta no puede estar vacía".to_string());
+        }
+        let Some(kind) = ApkKind::from_path(Path::new(path)) else {
+            return Err(format!("solo se pueden agregar .apk y .xapk: {path}"));
+        };
+        let key = dedup_key(path);
+        let Some(list) = self.get_list_mut(list_name) else {
+            return Err(format!("no existe el listado {list_name}"));
+        };
+        if list.entries.iter().any(|entry| dedup_key(&entry.path) == key) {
+            return Err(format!("{path} ya está en el listado {list_name}"));
+        }
+        list.entries.push(ApkEntry {
+            path: path.to_string(),
+            kind,
+        });
+        Ok(())
+    }
+
+    /// Quita la entrada en el índice dado.
+    pub fn remove_entry(&mut self, list_name: &str, index: usize) -> Result<(), String> {
+        let Some(list) = self.get_list_mut(list_name) else {
+            return Err(format!("no existe el listado {list_name}"));
+        };
+        if index >= list.entries.len() {
+            return Err(format!(
+                "el listado {list_name} solo tiene {} entradas",
+                list.entries.len()
+            ));
+        }
+        list.entries.remove(index);
+        Ok(())
+    }
+
+    /// Mueve una entrada una posición arriba (up=true) o
+    /// abajo (up=false). Error si ya está en el extremo.
+    pub fn move_entry(&mut self, list_name: &str, index: usize, up: bool) -> Result<(), String> {
+        let Some(list) = self.get_list_mut(list_name) else {
+            return Err(format!("no existe el listado {list_name}"));
+        };
+        if index >= list.entries.len() {
+            return Err(format!(
+                "el listado {list_name} solo tiene {} entradas",
+                list.entries.len()
+            ));
+        }
+        let target = if up {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1)
+        };
+        let Some(target) = target.filter(|target| *target < list.entries.len()) else {
+            return Err("la entrada ya está en el extremo del listado".to_string());
+        };
+        list.entries.swap(index, target);
+        Ok(())
+    }
+}
+
+/// Clave de comparación de rutas: la ruta canónica si el
+/// fichero existe (resuelve ".", ".." y enlaces), y si no
+/// existe, la ruta normalizada en minúsculas (en Windows las
+/// rutas no distinguen mayúsculas).
+fn dedup_key(path: &str) -> String {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical.to_string_lossy().to_lowercase(),
+        Err(_) => path.replace('/', "\\").trim().to_lowercase(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Persistencia
+// ---------------------------------------------------------------------
+
+/// Ruta del almacén: junto al .exe, con el directorio de
+/// trabajo como fallback (igual que FileLog::init).
+pub fn store_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok());
+    match base {
+        Some(dir) => dir.join(STORE_FILE_NAME),
+        None => PathBuf::from(STORE_FILE_NAME),
+    }
+}
+
+/// Carga el almacén. Si el fichero no existe, almacén vacío
+/// sin aviso. Si el JSON está corrupto, es de una versión
+/// más nueva o no se puede leer, almacén vacío + aviso; el
+/// fichero nunca se borra ni se sobrescribe aquí.
+pub fn load() -> (ApkManagerStore, Option<String>) {
+    load_from(&store_path())
+}
+
+pub fn load_from(path: &Path) -> (ApkManagerStore, Option<String>) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (ApkManagerStore::new(), None);
+        }
+        Err(error) => {
+            return (
+                ApkManagerStore::new(),
+                Some(format!(
+                    "no se pudo leer {}: {error}; se usa un almacén vacío",
+                    path.display()
+                )),
+            );
+        }
+    };
+    match serde_json::from_str::<ApkManagerStore>(&text) {
+        Ok(store) => {
+            if store.version > STORE_VERSION {
+                (
+                    ApkManagerStore::new(),
+                    Some(format!(
+                        "{} es de una versión más nueva ({}); se usa un almacén vacío",
+                        path.display(),
+                        store.version
+                    )),
+                )
+            } else {
+                (store, None)
+            }
+        }
+        Err(error) => (
+            ApkManagerStore::new(),
+            Some(format!(
+                "{} está corrupto ({}); se usa un almacén vacío y el fichero no se tocó",
+                path.display(),
+                error
+            )),
+        ),
+    }
+}
+
+/// Guarda el almacén (JSON bonito).
+pub fn save(store: &ApkManagerStore) -> Result<(), String> {
+    save_to(&store_path(), store)
+}
+
+pub fn save_to(path: &Path, store: &ApkManagerStore) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(store)
+        .map_err(|error| format!("no se pudo serializar el almacén: {error}"))?;
+    // Escritura atómica: temporal en el mismo directorio +
+    // rename, para no dejar el almacén truncado si el proceso
+    // muere o el disco falla a mitad (un JSON truncado
+    // perdería TODOS los listados al cargar). En Windows el
+    // rename de std reemplaza el destino; si el rename falla
+    // (destino bloqueado, p. ej. por un antivirus), se intenta
+    // la escritura directa como antes.
+    let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    match std::fs::write(&tmp_path, &text).and_then(|()| std::fs::rename(&tmp_path, path)) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            std::fs::write(path, text).map_err(|error| {
+                format!(
+                    "no se pudo guardar {}: {error} (el rename también falló: {rename_error})",
+                    path.display()
+                )
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Parseo de XAPK
+// ---------------------------------------------------------------------
+
+/// Manifiesto de un XAPK (solo los campos que se usan; los
+/// demás se ignoran al deserializar).
+#[derive(Debug, Deserialize)]
+struct XapkManifest {
+    package_name: String,
+    version_name: Option<String>,
+    version_code: Option<serde_json::Value>,
+    split_apks: Option<Vec<XapkSplit>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct XapkSplit {
+    file: String,
+}
+
+/// Información extraída de un XAPK.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XapkInfo {
+    pub package_name: String,
+    pub version_name: Option<String>,
+    pub version_code: Option<u64>,
+    /// Nombre de la entrada .apk base dentro del zip.
+    pub base_apk: String,
+    /// Nombres de las entradas .apk split dentro del zip.
+    pub split_apks: Vec<String>,
+    /// Nombres de las entradas .obb dentro del zip.
+    pub obbs: Vec<String>,
+}
+
+fn version_code_as_u64(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+/// ¿El nombre de una entrada del zip es seguro para leerlo?
+/// Se rechazan rutas absolutas (Unix, Windows con unidad o
+/// UNC) y cualquier componente "..": un XAPK malicioso no
+/// debe poder salirse del directorio de destino.
+fn is_safe_entry_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with('/') || name.starts_with('\\') {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    !name
+        .split(['/', '\\'])
+        .any(|component| component == "..")
+}
+
+/// Nombre de fichero (sin directorios) de una entrada del zip.
+fn entry_basename(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+/// ¿Dos entradas del mismo tipo comparten nombre base
+/// (p. ej. `a/config.apk` y `b/config.apk`)? Al extraer y al
+/// buscar splits por basename colisionarían en silencio: se
+/// rechaza el XAPK con un error claro. La comparación es sin
+/// distinguir mayúsculas porque el temp dir de Windows no
+/// las distingue.
+fn check_no_duplicate_basenames(entries: &[String], kind: &str) -> Result<(), String> {
+    let mut seen: Vec<String> = Vec::new();
+    for name in entries {
+        let base = entry_basename(name).to_lowercase();
+        if seen.contains(&base) {
+            return Err(format!(
+                "el XAPK trae dos {kind} con el mismo nombre ({name}) en carpetas distintas"
+            ));
+        }
+        seen.push(base);
+    }
+    Ok(())
+}
+
+/// Lee manifest.json de un XAPK abierto.
+fn read_xapk_manifest(
+    archive: &mut zip::ZipArchive<File>,
+) -> Result<XapkManifest, String> {
+    let manifest_file = archive
+        .by_name("manifest.json")
+        .map_err(|error| format!("el XAPK no trae manifest.json: {error}"))?;
+    let mut bytes = Vec::new();
+    manifest_file
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("no se pudo leer manifest.json: {error}"))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("manifest.json supera el tamaño máximo permitido".to_string());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|error| format!("manifest.json no es UTF-8 válido: {error}"))?;
+    serde_json::from_str::<XapkManifest>(&text)
+        .map_err(|error| format!("manifest.json inválido: {error}"))
+}
+
+/// Parsea un XAPK sin extraer nada: lee solo manifest.json
+/// y el listado de entradas.
+pub fn parse_xapk(path: &Path) -> Result<XapkInfo, String> {
+    let file = File::open(path)
+        .map_err(|error| format!("no se pudo abrir {}: {error}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("{} no es un zip válido: {error}", path.display()))?;
+    let manifest = read_xapk_manifest(&mut archive)?;
+    if manifest.package_name.trim().is_empty() {
+        return Err("manifest.json no trae package_name".to_string());
+    }
+
+    let split_names: Vec<String> = manifest
+        .split_apks
+        .unwrap_or_default()
+        .into_iter()
+        .map(|split| split.file)
+        .collect();
+    let split_basenames: Vec<String> = split_names
+        .iter()
+        .map(|name| entry_basename(name).to_lowercase())
+        .collect();
+
+    let mut apk_entries: Vec<String> = Vec::new();
+    let mut obb_entries: Vec<String> = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|error| format!("no se pudo listar el XAPK: {error}"))?;
+        // En zip 9.x el nombre puede fallar (nombres no
+        // UTF-8): un XAPK así no se puede instalar con
+        // seguridad.
+        let name = entry
+            .name()
+            .map_err(|error| format!("no se pudo leer el nombre de una entrada del XAPK: {error}"))?
+            .into_owned();
+        if !is_safe_entry_name(&name) {
+            return Err(format!("entrada insegura en el XAPK: {name}"));
+        }
+        let lower = name.to_lowercase();
+        if lower.ends_with(".apk") {
+            apk_entries.push(name);
+        } else if lower.ends_with(".obb") {
+            obb_entries.push(name);
+        }
+    }
+
+    check_no_duplicate_basenames(&apk_entries, "APK")?;
+    check_no_duplicate_basenames(&obb_entries, "OBB")?;
+
+    // El APK base es el .apk que NO está en split_apks. Si
+    // hay un solo .apk, ese es la base; si hay varios
+    // candidatos o ninguno, el XAPK es ambiguo.
+    let candidates: Vec<String> = apk_entries
+        .iter()
+        .filter(|name| !split_basenames.contains(&entry_basename(name).to_lowercase()))
+        .cloned()
+        .collect();
+    let base_apk = match candidates.len() {
+        1 => candidates.into_iter().next().unwrap_or_default(),
+        0 => {
+            return Err(
+                "el XAPK no trae un APK base (todos los .apk están en split_apks)".to_string(),
+            );
+        }
+        _ => {
+            return Err(format!(
+                "el XAPK tiene varios APK base posibles: {}",
+                candidates.join(", ")
+            ));
+        }
+    };
+    // Los splits son los .apk que SÍ están en split_apks
+    // (en el orden del manifiesto).
+    let split_apks: Vec<String> = split_names
+        .into_iter()
+        .filter_map(|wanted| {
+            let wanted_base = entry_basename(&wanted).to_lowercase();
+            apk_entries
+                .iter()
+                .find(|name| entry_basename(name).to_lowercase() == wanted_base)
+                .cloned()
+        })
+        .collect();
+
+    Ok(XapkInfo {
+        package_name: manifest.package_name,
+        version_name: manifest.version_name,
+        version_code: manifest.version_code.as_ref().and_then(version_code_as_u64),
+        base_apk,
+        split_apks,
+        obbs: obb_entries,
+    })
+}
+
+/// Extrae una sola entrada nombrada del zip al fichero de
+/// destino (streaming, sin cargar el contenido en memoria).
+/// El destino ya es una ruta segura dentro del temp dir.
+fn extract_entry(
+    archive: &mut zip::ZipArchive<File>,
+    name: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let mut entry = archive
+        .by_name(name)
+        .map_err(|error| format!("no se pudo abrir la entrada {name} del XAPK: {error}"))?;
+    let mut out = File::create(dest)
+        .map_err(|error| format!("no se pudo crear {}: {error}", dest.display()))?;
+    std::io::copy(&mut entry, &mut out)
+        .map_err(|error| format!("no se pudo extraer {name}: {error}"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Instalación
+// ---------------------------------------------------------------------
+
+/// Guarda de un directorio temporal: se borra entero al
+/// salir del ámbito, también en los caminos de error.
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+/// Contador de proceso para los temp dirs: el reloj de
+/// Windows puede tener granularidad gruesa y dos
+/// instalaciones en hilos distintos podrían ver el mismo
+/// nanosegundo; el contador garantiza nombres únicos.
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl TempDirGuard {
+    fn create(prefix: &str) -> Result<Self, String> {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let n = TEMP_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{stamp}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path)
+            .map_err(|error| format!("no se pudo crear {}: {error}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Instala una entrada. Con dry_run=true solo se valida el
+/// fichero y se registra el plan (los comandos adb que se
+/// ejecutarían); no se toca el equipo ni se extrae nada. Sin
+/// dry-run, adb debe venir resuelto (None → error).
+pub fn install_entry(
+    adb: Option<&Path>,
+    serial: &str,
+    entry: &ApkEntry,
+    dry_run: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    if serial.is_empty() {
+        return Err("instalar sin serie: selecciona el equipo antes de instalar".to_string());
+    }
+    let path = Path::new(&entry.path);
+    // El tipo se vuelve a inferir del fichero, no se confía
+    // en el tipo guardado (la ruta pudo cambiar de extensión
+    // desde que se agregó al listado).
+    match ApkKind::from_path(path) {
+        Some(ApkKind::Apk) => install_apk(adb, serial, path, dry_run, log),
+        Some(ApkKind::Xapk) => install_xapk(adb, serial, path, dry_run, log),
+        None => Err(format!("solo se pueden instalar .apk y .xapk: {}", entry.path)),
+    }
+}
+
+/// Instala una lista completa, entrada por entrada, sin
+/// parar en el primer fallo. Devuelve (instaladas, fallidas).
+pub fn install_list(
+    adb: Option<&Path>,
+    serial: &str,
+    entries: &[ApkEntry],
+    dry_run: bool,
+    log: &mut dyn FnMut(&str),
+) -> (usize, usize) {
+    let mut ok_count = 0;
+    let mut failed_count = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        log(&format!(
+            "Instalando {}/{}: {} [{}]",
+            index + 1,
+            entries.len(),
+            entry.display_name(),
+            entry.kind.label()
+        ));
+        match install_entry(adb, serial, entry, dry_run, log) {
+            Ok(()) => ok_count += 1,
+            Err(error) => {
+                failed_count += 1;
+                log(&format!("Error: {error}"));
+            }
+        }
+    }
+    (ok_count, failed_count)
+}
+
+fn install_apk(
+    adb: Option<&Path>,
+    serial: &str,
+    apk: &Path,
+    dry_run: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    if !apk.is_file() {
+        return Err(format!("no existe el fichero {}", apk.display()));
+    }
+    if dry_run {
+        log(&format!("dry-run: adb -s {serial} install -r {}", apk.display()));
+        return Ok(());
+    }
+    let Some(adb) = adb else {
+        return Err("no hay adb.exe (ni incluido ni instalado)".to_string());
+    };
+    cli::install(adb, serial, apk, true).map_err(|error| error.to_string())?;
+    log(&format!("Instalado: {}", apk.display()));
+    Ok(())
+}
+
+fn install_xapk(
+    adb: Option<&Path>,
+    serial: &str,
+    xapk: &Path,
+    dry_run: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    if !xapk.is_file() {
+        return Err(format!("no existe el fichero {}", xapk.display()));
+    }
+    // El parseo valida el XAPK antes de tocar el equipo
+    // (también en dry-run: el plan solo tiene sentido si el
+    // XAPK es válido).
+    let info = parse_xapk(xapk)?;
+    let version = info
+        .version_name
+        .clone()
+        .unwrap_or_else(|| "(sin versión)".to_string());
+    log(&format!(
+        "XAPK {} {}: base {} + {} splits + {} OBB",
+        info.package_name,
+        version,
+        info.base_apk,
+        info.split_apks.len(),
+        info.obbs.len()
+    ));
+    if dry_run {
+        let mut plan = format!(
+            "dry-run: adb -s {serial} install-multiple -r {}",
+            info.base_apk
+        );
+        for split in &info.split_apks {
+            plan.push(' ');
+            plan.push_str(split);
+        }
+        log(&plan);
+        for obb in &info.obbs {
+            log(&format!(
+                "dry-run: adb -s {serial} push {obb} /sdcard/Android/obb/{}/",
+                info.package_name
+            ));
+        }
+        return Ok(());
+    }
+    let Some(adb) = adb else {
+        return Err("no hay adb.exe (ni incluido ni instalado)".to_string());
+    };
+
+    let temp = TempDirGuard::create("aleja-tool-xapk")?;
+    let file = File::open(xapk)
+        .map_err(|error| format!("no se pudo abrir {}: {error}", xapk.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("{} no es un zip válido: {error}", xapk.display()))?;
+
+    // Extraer solo base + splits + OBB al temp dir. Los
+    // nombres llevan índice para que dos entradas con el
+    // mismo basename no se sobrescriban (el parseo ya
+    // rechaza duplicados, esto es el cinturón de seguridad).
+    let mut apk_paths: Vec<PathBuf> = Vec::new();
+    for (index, name) in std::iter::once(&info.base_apk)
+        .chain(info.split_apks.iter())
+        .enumerate()
+    {
+        let dest = temp
+            .path()
+            .join(format!("{index:02}_{}", entry_basename(name)));
+        extract_entry(&mut archive, name, &dest)?;
+        apk_paths.push(dest);
+    }
+    let mut obb_paths: Vec<PathBuf> = Vec::new();
+    for (index, name) in info.obbs.iter().enumerate() {
+        let dest = temp
+            .path()
+            .join(format!("obb_{index:02}_{}", entry_basename(name)));
+        extract_entry(&mut archive, name, &dest)?;
+        obb_paths.push(dest);
+    }
+
+    let apk_refs: Vec<&Path> = apk_paths.iter().map(PathBuf::as_path).collect();
+    cli::install_multiple(adb, serial, &apk_refs).map_err(|error| error.to_string())?;
+    log("APK base y splits instalados.");
+
+    // Los OBB van a /sdcard/Android/obb/<paquete>/ tras el
+    // install (si el install falla, no se suben).
+    let remote_dir = format!("/sdcard/Android/obb/{}/", info.package_name);
+    for obb_path in &obb_paths {
+        cli::push(adb, serial, obb_path, &remote_dir).map_err(|error| error.to_string())?;
+        log(&format!(
+            "OBB subido: {} -> {remote_dir}",
+            obb_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| obb_path.display().to_string())
+        ));
+    }
+    log(&format!("Instalado: {}", xapk.display()));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Contador para directorios de test únicos (los tests
+    // corren en paralelo en el mismo temp dir).
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir() -> PathBuf {
+        let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("aleja-apk-test-{id}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn sample_store() -> ApkManagerStore {
+        let mut store = ApkManagerStore::new();
+        store.add_list("Juegos").unwrap();
+        store
+            .add_entry("Juegos", "C:\\apks\\juego.apk")
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn add_list_rejects_empty_and_duplicate_names() {
+        let mut store = ApkManagerStore::new();
+        assert!(store.add_list("").is_err());
+        assert!(store.add_list("   ").is_err());
+        assert!(store.add_list("Juegos").is_ok());
+        assert!(store.add_list("juegos").is_err());
+        assert!(store.add_list("JUEGOS").is_err());
+        assert_eq!(store.list_names(), vec!["Juegos".to_string()]);
+    }
+
+    #[test]
+    fn rename_and_remove_list() {
+        let mut store = sample_store();
+        assert!(store.rename_list("Juegos", "").is_err());
+        assert!(store.rename_list("NoExiste", "Otro").is_err());
+        assert!(store.rename_list("Juegos", "Apps").is_ok());
+        assert_eq!(store.list_names(), vec!["Apps".to_string()]);
+        assert!(store.remove_list("Apps"));
+        assert!(!store.remove_list("Apps"));
+        assert!(store.lists.is_empty());
+    }
+
+    #[test]
+    fn add_entry_rejects_bad_extension_and_duplicates() {
+        let mut store = ApkManagerStore::new();
+        store.add_list("Apps").unwrap();
+        assert!(store.add_entry("Apps", "C:\\apks\\app.txt").is_err());
+        assert!(store.add_entry("NoExiste", "C:\\apks\\app.apk").is_err());
+        assert!(store.add_entry("Apps", "C:\\apks\\app.apk").is_ok());
+        assert!(store.add_entry("Apps", "C:\\apks\\app.apk").is_err());
+        assert!(store.add_entry("Apps", "C:\\apks\\APP.APK").is_err());
+        assert!(store.add_entry("Apps", "C:\\apks\\otro.xapk").is_ok());
+        assert_eq!(store.get_list("Apps").unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn add_entry_dedups_by_canonical_path() {
+        let dir = test_dir();
+        let file = dir.join("app.apk");
+        std::fs::write(&file, b"fake apk").unwrap();
+        // Misma ruta escrita de dos formas: directa y con
+        // un componente ".." en medio (canonicalize las une).
+        let spelled = format!(
+            "{}/../{}/app.apk",
+            dir.display(),
+            dir.file_name().unwrap().to_string_lossy()
+        );
+        let mut store = ApkManagerStore::new();
+        store.add_list("Apps").unwrap();
+        assert!(store.add_entry("Apps", &file.to_string_lossy()).is_ok());
+        assert!(store.add_entry("Apps", &spelled).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_and_remove_entry() {
+        let mut store = sample_store();
+        store.add_entry("Juegos", "C:\\apks\\a.apk").unwrap();
+        store.add_entry("Juegos", "C:\\apks\\b.xapk").unwrap();
+        // Orden: juego, a, b.
+        assert!(store.move_entry("Juegos", 0, true).is_err());
+        assert!(store.move_entry("Juegos", 2, false).is_err());
+        assert!(store.move_entry("Juegos", 0, false).is_ok());
+        let names: Vec<String> = store
+            .get_list("Juegos")
+            .unwrap()
+            .entries
+            .iter()
+            .map(ApkEntry::display_name)
+            .collect();
+        assert_eq!(names, vec!["a.apk", "juego.apk", "b.xapk"]);
+        assert!(store.remove_entry("Juegos", 1).is_ok());
+        assert!(store.remove_entry("Juegos", 5).is_err());
+        assert_eq!(store.get_list("Juegos").unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = test_dir();
+        let path = dir.join("apk-manager.json");
+        let store = sample_store();
+        save_to(&path, &store).unwrap();
+        let (loaded, warning) = load_from(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded, store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_overwrite_roundtrip() {
+        // Guardar dos veces sobre el mismo fichero (el
+        // rename del save atómico reemplaza el destino).
+        let dir = test_dir();
+        let path = dir.join("apk-manager.json");
+        let store = sample_store();
+        save_to(&path, &store).unwrap();
+        save_to(&path, &store).unwrap();
+        let (loaded, warning) = load_from(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded, store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_dir_guards_have_unique_paths() {
+        let first = TempDirGuard::create("aleja-tool-xapk-test").unwrap();
+        let second = TempDirGuard::create("aleja-tool-xapk-test").unwrap();
+        assert_ne!(first.path(), second.path());
+    }
+
+    #[test]
+    fn load_missing_file_is_empty_without_warning() {
+        let dir = test_dir();
+        let (loaded, warning) = load_from(&dir.join("no-existe.json"));
+        assert!(warning.is_none());
+        assert_eq!(loaded, ApkManagerStore::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_corrupt_file_warns_and_keeps_the_file() {
+        let dir = test_dir();
+        let path = dir.join("apk-manager.json");
+        std::fs::write(&path, "{ esto no es json").unwrap();
+        let (loaded, warning) = load_from(&path);
+        assert!(warning.is_some());
+        assert_eq!(loaded, ApkManagerStore::new());
+        // El fichero corrupto sigue ahí, intacto.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ esto no es json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_newer_version_warns_and_returns_empty() {
+        let dir = test_dir();
+        let path = dir.join("apk-manager.json");
+        std::fs::write(&path, "{\"version\": 99, \"lists\": []}").unwrap();
+        let (loaded, warning) = load_from(&path);
+        assert!(warning.is_some());
+        assert!(loaded.lists.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_entry_names() {
+        assert!(is_safe_entry_name("base.apk"));
+        assert!(is_safe_entry_name("splits/config.apk"));
+        assert!(!is_safe_entry_name("/absoluta.apk"));
+        assert!(!is_safe_entry_name("\\absoluta.apk"));
+        assert!(!is_safe_entry_name("C:\\windows\\mal.apk"));
+        assert!(!is_safe_entry_name("../fuera.apk"));
+        assert!(!is_safe_entry_name("dir/../../fuera.apk"));
+        assert!(!is_safe_entry_name(""));
+    }
+
+    /// Escribe un XAPK de prueba con ZipWriter.
+    fn write_test_xapk(
+        dir: &Path,
+        manifest: &str,
+        files: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let path = dir.join("test.xapk");
+        let file = File::create(&path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("manifest.json", options).unwrap();
+        writer.write_all(manifest.as_bytes()).unwrap();
+        for (name, data) in files {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+        path
+    }
+
+    const SAMPLE_MANIFEST: &str = r#"{
+        "package_name": "com.example.app",
+        "version_name": "1.2.3",
+        "version_code": 42,
+        "split_apks": [{"file": "split_config.arm64_v8a.apk", "id": "config.arm64_v8a"}]
+    }"#;
+
+    #[test]
+    fn parse_xapk_finds_base_splits_and_obbs() {
+        let dir = test_dir();
+        let path = write_test_xapk(
+            &dir,
+            SAMPLE_MANIFEST,
+            &[
+                ("base.apk", b"fake base"),
+                ("split_config.arm64_v8a.apk", b"fake split"),
+                ("main.42.com.example.app.obb", b"fake obb"),
+            ],
+        );
+        let info = parse_xapk(&path).unwrap();
+        assert_eq!(info.package_name, "com.example.app");
+        assert_eq!(info.version_name.as_deref(), Some("1.2.3"));
+        assert_eq!(info.version_code, Some(42));
+        assert_eq!(info.base_apk, "base.apk");
+        assert_eq!(info.split_apks, vec!["split_config.arm64_v8a.apk"]);
+        assert_eq!(info.obbs, vec!["main.42.com.example.app.obb"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_xapk_single_apk_is_the_base() {
+        let dir = test_dir();
+        let manifest = r#"{"package_name": "com.example.solo", "split_apks": []}"#;
+        let path = write_test_xapk(&dir, manifest, &[("solo.apk", b"fake")]);
+        let info = parse_xapk(&path).unwrap();
+        assert_eq!(info.base_apk, "solo.apk");
+        assert!(info.split_apks.is_empty());
+        assert!(info.obbs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_xapk_rejects_ambiguous_base() {
+        let dir = test_dir();
+        let manifest = r#"{"package_name": "com.example.amb", "split_apks": []}"#;
+        let path = write_test_xapk(
+            &dir,
+            manifest,
+            &[("uno.apk", b"1"), ("dos.apk", b"2")],
+        );
+        assert!(parse_xapk(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_xapk_rejects_unsafe_entry() {
+        let dir = test_dir();
+        let path = write_test_xapk(
+            &dir,
+            SAMPLE_MANIFEST,
+            &[("base.apk", b"fake"), ("../fuera.apk", b"mal")],
+        );
+        let error = parse_xapk(&path).unwrap_err();
+        assert!(error.contains("insegura"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_xapk_rejects_duplicate_basename() {
+        // Dos .apk con el mismo basename en carpetas
+        // distintas colisionarían al extraer y al buscar
+        // splits por basename.
+        let dir = test_dir();
+        let path = write_test_xapk(
+            &dir,
+            SAMPLE_MANIFEST,
+            &[
+                ("base.apk", b"fake"),
+                ("a/config.apk", b"1"),
+                ("b/config.apk", b"2"),
+            ],
+        );
+        let error = parse_xapk(&path).unwrap_err();
+        assert!(error.contains("mismo nombre"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_xapk_rejects_missing_manifest() {
+        let dir = test_dir();
+        let path = dir.join("sin-manifiesto.xapk");
+        let file = File::create(&path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("base.apk", options).unwrap();
+        writer.write_all(b"fake").unwrap();
+        writer.finish().unwrap();
+        assert!(parse_xapk(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_entry_dry_run_logs_the_plan_without_running() {
+        let dir = test_dir();
+        let apk = dir.join("app.apk");
+        std::fs::write(&apk, b"fake apk").unwrap();
+        let entry = ApkEntry {
+            path: apk.to_string_lossy().into_owned(),
+            kind: ApkKind::Apk,
+        };
+        let mut lines: Vec<String> = Vec::new();
+        // Sin adb y sin serie vacía: el dry-run no necesita
+        // ni adb.exe ni equipo real.
+        let result = install_entry(None, "emulator-5554", &entry, true, &mut |line| {
+            lines.push(line.to_string());
+        });
+        assert!(result.is_ok());
+        assert!(lines.iter().any(|line| line.contains("install -r")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_entry_rejects_empty_serial_even_in_dry_run() {
+        let entry = ApkEntry {
+            path: "C:\\apks\\app.apk".to_string(),
+            kind: ApkKind::Apk,
+        };
+        let mut lines: Vec<String> = Vec::new();
+        let result = install_entry(None, "", &entry, true, &mut |line| {
+            lines.push(line.to_string());
+        });
+        assert!(result.is_err());
+    }
+}

@@ -46,6 +46,12 @@ pub const LZ4_FILTERS: FileFilters<'static> = &[
     ("All files", &["*"]),
 ];
 
+/// APK y XAPK para el gestor de APK (adb/apk_manager.rs).
+pub const APK_FILTERS: FileFilters<'static> = &[
+    ("APK / XAPK files", &["apk", "xapk"]),
+    ("All files", &["*"]),
+];
+
 /// Firmware Samsung en .tar/.tar.md5 (o imagen suelta
 /// .img/.img.lz4): el .tar.md5 se reconoce por la extensión
 /// "md5" (el nombre entero es "AP.tar.md5").

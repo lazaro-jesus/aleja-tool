@@ -12,6 +12,8 @@
 //                      registro).
 //   panels_devices.rs  (workers B/C) lista de equipos e info.
 //   panels_adb.rs      reboot e info por ADB y Fastboot.
+//   panels_apk_manager.rs APK manager: listados de APK/XAPK
+//                      e instalación por ADB.
 //   panels_samsung.rs  (workers B/C) MTP y Download/Odin.
 //   panels_edl.rs      (este lote) EDL: Sahara y GPT
 //                      (open_firehose compartido).
@@ -47,6 +49,7 @@
 
 pub mod app;
 pub mod panels_adb;
+pub mod panels_apk_manager;
 pub mod panels_devices;
 pub mod panels_edl;
 pub mod panels_edl_firehose;

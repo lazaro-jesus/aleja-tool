@@ -75,6 +75,17 @@ md-5 = "0.11"
 # sus dependencias (filetime, xattr) son solo de Unix y no se
 # compilan en el target Windows-GNU.
 tar = "0.4.46"
+# Zip para leer XAPK (adb/apk_manager.rs): un XAPK es un zip
+# con manifest.json + APK base + splits + OBB. Solo se leen
+# las entradas nombradas (nunca extract del archivo entero) y
+# solo la feature "deflate" (los APK van guardados o en
+# deflate; sin backends C, el cross-build Windows-GNU no
+# necesita compiladores extra). 9.8.2 es la última estable
+# (crates.io, 2026-11-23; MSRV 1.89). OBLIGATORIO >= 9.0.5:
+# los CVE de zip de octubre de 2026 (incl. CVE-2026-115905,
+# CVSS 10.0, discrepancia entre cabeceras) se corrigen en
+# 9.0.0/9.0.5; las versiones anteriores no se pueden usar.
+zip = { version = "9.8", default-features = false, features = ["deflate"] }
 # Interfaz gráfica (GUI) con egui/eframe 0.37.0, últimas estables
 # (crates.io, 2026-11-18; eframe 0.37.0 exige Rust 1.95+).
 # default-features = false + "glow": solo el backend OpenGL

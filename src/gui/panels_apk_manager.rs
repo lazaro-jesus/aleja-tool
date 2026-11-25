@@ -1,0 +1,381 @@
+// panels_apk_manager.rs — Panel APK manager para la GUI egui.
+//
+// Listados persistentes de APK/XAPK (apk-manager.json junto
+// al .exe) e instalación por adb.exe en el equipo elegido.
+// La instalación corre por GuiApp::spawn_job, nunca en el
+// hilo de UI; los listados se guardan tras cada cambio.
+//
+// La gestión de listados funciona sin equipo conectado; la
+// instalación exige un equipo en modo ADB (serie explícita,
+// nunca el primero de la lista por defecto).
+
+use eframe::egui;
+
+use crate::adb::apk_manager::{self, ApkEntry, ApkManagerStore};
+use crate::adb::cli;
+use crate::core::usb_monitor::DeviceMode;
+
+use super::app::{GuiApp, JobOutput};
+use super::panels_adb::send_line;
+use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::pickers::{pick_file, APK_FILTERS};
+
+/// Estado del panel. El almacén se carga perezoso al abrir
+/// el panel por primera vez (y con el botón Recargar).
+pub struct ApkManagerState {
+    pub store: ApkManagerStore,
+    pub store_loaded: bool,
+    pub store_warning: Option<String>,
+    pub save_error: Option<String>,
+    pub selected_list: Option<String>,
+    pub selected_entry: Option<usize>,
+    pub new_list_name: String,
+    pub rename_name: String,
+    pub status: String,
+    pub output: Vec<String>,
+}
+
+impl Default for ApkManagerState {
+    fn default() -> Self {
+        Self {
+            store: ApkManagerStore::new(),
+            store_loaded: false,
+            store_warning: None,
+            save_error: None,
+            selected_list: None,
+            selected_entry: None,
+            new_list_name: String::new(),
+            rename_name: String::new(),
+            status: String::new(),
+            output: Vec::new(),
+        }
+    }
+}
+
+/// Guarda el almacén y deja el error (si lo hay) en el
+/// estado para mostrarlo.
+fn save_store(state: &mut ApkManagerState) {
+    match apk_manager::save(&state.store) {
+        Ok(()) => state.save_error = None,
+        Err(error) => state.save_error = Some(error),
+    }
+}
+
+/// Acción sobre una entrada, recogida durante el dibujo y
+/// aplicada después (para no mutar el almacén mientras se
+/// itera sobre él).
+enum EntryAction {
+    Select(usize),
+    Remove(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+}
+
+pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
+    ui.heading("APK manager");
+    ui.label(selected_device_line(app));
+    ui.separator();
+
+    // Datos que se necesitan antes de pedir el estado en
+    // préstamo mutable: equipo en modo ADB y dry-run.
+    let device = selected_device_in_mode(app, DeviceMode::Adb);
+    let dry_run = app.dry_run;
+    let busy = app.is_busy();
+
+    // Carga perezosa del almacén al abrir el panel.
+    {
+        let state = &mut app.apk_manager_state;
+        if !state.store_loaded {
+            let (store, warning) = apk_manager::load();
+            state.store = store;
+            state.store_warning = warning;
+            state.store_loaded = true;
+            if state.selected_list.is_none() {
+                state.selected_list = state.store.list_names().into_iter().next();
+            }
+        }
+    }
+
+    if let Some(warning) = app.apk_manager_state.store_warning.clone() {
+        ui.label(warning);
+    }
+    if let Some(error) = app.apk_manager_state.save_error.clone() {
+        ui.label(error);
+    }
+
+    // Petición de instalación, si el usuario pulsa un botón
+    // de instalar: se lanza fuera del préstamo del estado.
+    let mut install_request: Option<(String, Vec<ApkEntry>)> = None;
+
+    {
+        let state = &mut app.apk_manager_state;
+
+        // --- Listados ---
+        ui.horizontal(|ui| {
+            ui.label("Listado:");
+            let names = state.store.list_names();
+            let selected_text = state
+                .selected_list
+                .clone()
+                .unwrap_or_else(|| "— sin listado —".to_string());
+            egui::ComboBox::from_id_salt("apk_manager_list")
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    for name in &names {
+                        if ui
+                            .selectable_value(&mut state.selected_list, Some(name.clone()), name)
+                            .clicked()
+                        {
+                            state.selected_entry = None;
+                        }
+                    }
+                });
+            if ui.button("Recargar").clicked() {
+                let (store, warning) = apk_manager::load();
+                state.store = store;
+                state.store_warning = warning;
+                if let Some(selected) = &state.selected_list {
+                    if state.store.get_list(selected).is_none() {
+                        state.selected_list = state.store.list_names().into_iter().next();
+                    }
+                } else {
+                    state.selected_list = state.store.list_names().into_iter().next();
+                }
+                state.selected_entry = None;
+                state.status = "Listados recargados desde apk-manager.json.".to_string();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_list_name)
+                    .hint_text("Nombre del listado nuevo")
+                    .desired_width(180.0),
+            );
+            if ui.button("Crear listado").clicked() {
+                let name = state.new_list_name.clone();
+                match state.store.add_list(&name) {
+                    Ok(()) => {
+                        state.selected_list = Some(name.trim().to_string());
+                        state.selected_entry = None;
+                        state.new_list_name.clear();
+                        save_store(state);
+                        state.status = "Listado creado.".to_string();
+                    }
+                    Err(error) => state.status = error,
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.rename_name)
+                    .hint_text("Nuevo nombre")
+                    .desired_width(180.0),
+            );
+            if ui.button("Renombrar listado").clicked() {
+                let new_name = state.rename_name.clone();
+                match state.selected_list.clone() {
+                    Some(old_name) => match state.store.rename_list(&old_name, &new_name) {
+                        Ok(()) => {
+                            state.selected_list = Some(new_name.trim().to_string());
+                            state.rename_name.clear();
+                            save_store(state);
+                            state.status = "Listado renombrado.".to_string();
+                        }
+                        Err(error) => state.status = error,
+                    },
+                    None => state.status = "No hay ningún listado seleccionado.".to_string(),
+                }
+            }
+            if ui.button("Borrar listado").clicked() {
+                match state.selected_list.clone() {
+                    Some(name) => {
+                        state.store.remove_list(&name);
+                        state.selected_list = state.store.list_names().into_iter().next();
+                        state.selected_entry = None;
+                        save_store(state);
+                        state.status = format!("Listado {name} borrado.");
+                    }
+                    None => state.status = "No hay ningún listado seleccionado.".to_string(),
+                }
+            }
+        });
+
+        // --- Entradas del listado seleccionado ---
+        ui.separator();
+        let mut action: Option<EntryAction> = None;
+        if let Some(list_name) = state.selected_list.clone() {
+            if let Some(list) = state.store.get_list(&list_name) {
+                let entries: Vec<ApkEntry> = list.entries.clone();
+                ui.label(format!("Entradas de {} ({}):", list_name, entries.len()));
+                for (index, entry) in entries.iter().enumerate() {
+                    let selected = state.selected_entry == Some(index);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                selected,
+                                format!("{} [{}]", entry.display_name(), entry.kind.label()),
+                            )
+                            .clicked()
+                        {
+                            action = Some(EntryAction::Select(index));
+                        }
+                        if ui.small_button("Quitar").clicked() {
+                            action = Some(EntryAction::Remove(index));
+                        }
+                        if ui.small_button("↑").clicked() {
+                            action = Some(EntryAction::MoveUp(index));
+                        }
+                        if ui.small_button("↓").clicked() {
+                            action = Some(EntryAction::MoveDown(index));
+                        }
+                    });
+                }
+            }
+        } else {
+            ui.label("No hay listados todavía: crea uno arriba.");
+        }
+
+        if let Some(action) = action {
+            if let Some(list_name) = state.selected_list.clone() {
+                match action {
+                    EntryAction::Select(index) => state.selected_entry = Some(index),
+                    EntryAction::Remove(index) => {
+                        match state.store.remove_entry(&list_name, index) {
+                            Ok(()) => {
+                                state.selected_entry = None;
+                                save_store(state);
+                                state.status = "Entrada quitada del listado.".to_string();
+                            }
+                            Err(error) => state.status = error,
+                        }
+                    }
+                    EntryAction::MoveUp(index) => {
+                        match state.store.move_entry(&list_name, index, true) {
+                            Ok(()) => {
+                                state.selected_entry = Some(index.saturating_sub(1));
+                                save_store(state);
+                            }
+                            Err(error) => state.status = error,
+                        }
+                    }
+                    EntryAction::MoveDown(index) => {
+                        match state.store.move_entry(&list_name, index, false) {
+                            Ok(()) => {
+                                state.selected_entry = Some(index + 1);
+                                save_store(state);
+                            }
+                            Err(error) => state.status = error,
+                        }
+                    }
+                }
+            }
+        }
+
+        if ui.button("Agregar APK/XAPK…").clicked() {
+            match state.selected_list.clone() {
+                Some(list_name) => {
+                    if let Some(picked) = pick_file(APK_FILTERS, None) {
+                        let path = picked.to_string_lossy().into_owned();
+                        match state.store.add_entry(&list_name, &path) {
+                            Ok(()) => {
+                                save_store(state);
+                                state.status = format!("Agregado a {list_name}.");
+                            }
+                            Err(error) => state.status = error,
+                        }
+                    }
+                }
+                None => state.status = "Crea primero un listado.".to_string(),
+            }
+        }
+
+        if !state.status.is_empty() {
+            ui.label(state.status.clone());
+        }
+
+        // --- Instalación ---
+        ui.separator();
+        match &device {
+            Ok(device) => {
+                let serial = device.serial_number.clone().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    let list_entries: Vec<ApkEntry> = state
+                        .selected_list
+                        .as_ref()
+                        .and_then(|name| state.store.get_list(name))
+                        .map(|list| list.entries.clone())
+                        .unwrap_or_default();
+                    let can_install_list = !busy && !list_entries.is_empty();
+                    let selected_entries: Vec<ApkEntry> = match state.selected_entry {
+                        Some(index) => list_entries.get(index).cloned().into_iter().collect(),
+                        None => Vec::new(),
+                    };
+                    let can_install_selected = !busy && !selected_entries.is_empty();
+                    if ui
+                        .add_enabled(can_install_list, egui::Button::new("Instalar lista"))
+                        .clicked()
+                    {
+                        install_request = Some((serial.clone(), list_entries));
+                    }
+                    if ui
+                        .add_enabled(
+                            can_install_selected,
+                            egui::Button::new("Instalar seleccionado"),
+                        )
+                        .clicked()
+                    {
+                        install_request = Some((serial, selected_entries));
+                    }
+                });
+                if dry_run {
+                    ui.label("Dry-run activado: solo se mostrará el plan, sin instalar.");
+                }
+            }
+            Err(message) => {
+                ui.label(message);
+                ui.label("La gestión de listados de arriba no necesita equipo.");
+            }
+        }
+    }
+
+    if let Some((serial, entries)) = install_request {
+        // En dry-run no hace falta adb.exe; sin dry-run, si
+        // no hay adb no se lanza el trabajo.
+        let adb_path = if dry_run {
+            None
+        } else {
+            match cli::find_adb() {
+                Some(location) => Some(location.adb),
+                None => {
+                    app.apk_manager_state.output.push(
+                        "No hay adb.exe (ni incluido ni instalado).".to_string(),
+                    );
+                    None
+                }
+            }
+        };
+        let launch = dry_run || adb_path.is_some();
+        if launch {
+            app.spawn_job("APK: instalar", JobOutput::ApkManager, move |tx| {
+                let (ok, failed) = apk_manager::install_list(
+                    adb_path.as_deref(),
+                    &serial,
+                    &entries,
+                    dry_run,
+                    &mut |line| send_line(&tx, line),
+                );
+                send_line(
+                    &tx,
+                    &format!("Instalación terminada: {ok} ok, {failed} fallidas."),
+                );
+            });
+        }
+    }
+
+    if busy {
+        ui.label("Trabajando…");
+    }
+    show_output(ui, &app.apk_manager_state.output, busy);
+}

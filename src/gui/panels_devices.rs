@@ -300,6 +300,24 @@ pub(crate) fn visible_output_lines(output: &[String]) -> (usize, &[String]) {
     }
 }
 
+/// Tarjeta con título (marco de grupo + título en negrita
+/// + contenido): el patrón visual común de la Portada
+/// (tanda 5, lote 1). Usa el marco de grupo y los estilos
+/// del tema existente; no reinventa nada.
+pub(crate) fn card<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::Frame::group(ui.style())
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(title).strong());
+            ui.separator();
+            content(ui)
+        })
+        .inner
+}
+
 pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
     ui.separator();
     ui.horizontal(|ui| {
@@ -316,9 +334,9 @@ pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
     });
     if output.is_empty() {
         if running {
-            ui.label("Running...");
+            ui.label("En ejecución…");
         } else {
-            ui.label("Nothing run yet.");
+            ui.label("Aún no se ha ejecutado ningún trabajo.");
         }
         return;
     }
@@ -626,6 +644,19 @@ fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
     }
 }
 
+/// Lanza el job REAL de lectura de información (el mismo
+/// del panel Info) para el equipo dado. Lo comparten el
+/// panel Info y la Portada: el boceto de Gemini traía un
+/// stub que solo mandaba una línea; aquí va el job de
+/// verdad, con sus lectores por modo.
+pub(crate) fn launch_read_info(app: &mut GuiApp, device: UsbDevice) {
+    app.spawn_job("Device info", JobOutput::Info, move |tx| {
+        read_device_info_job(&device, &tx);
+        // JOB_DONE lo manda el guarda de spawn_job al salir
+        // del hilo (también si el trabajo entra en pánico).
+    });
+}
+
 /// Panel de información del equipo: usa los mismos lectores
 /// read_*_info que menu.rs, en solo lectura, según el modo del
 /// dispositivo seleccionado. Sin selección, pide elegir uno.
@@ -641,11 +672,7 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("Leer información"))
         .clicked()
     {
-        app.spawn_job("Device info", JobOutput::Info, move |tx| {
-            read_device_info_job(&device, &tx);
-            // JOB_DONE lo manda el guarda de spawn_job al salir
-            // del hilo (también si el trabajo entra en pánico).
-        });
+        launch_read_info(app, device);
     }
     if app.is_busy() {
         ui.label("Leyendo…");

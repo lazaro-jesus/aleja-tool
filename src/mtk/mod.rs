@@ -86,6 +86,7 @@ pub mod da_chain;
 pub mod devices;
 pub mod procedures;
 pub mod rusb_channel;
+pub mod seccfg_chain;
 pub mod transport_detect;
 
 // Superficie pública del módulo (re-export).

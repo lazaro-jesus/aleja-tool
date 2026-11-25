@@ -98,14 +98,12 @@ impl Section {
                 "APK: gestionar listados (crear, agregar, borrar)",
             ],
             Section::Samsung => &[
-                "MTP: listar almacenamientos y raíz",
                 "Download/Odin: respaldar archivo PIT",
                 "Download/Odin: flashear .lz4",
                 "Download/Odin: borrar datos de usuario",
                 "Download/Odin: leer PIT y limpiar particiones con ceros",
                 "FRP",
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
-                "MTP (WPD): leer información del equipo",
                 "AT: reiniciar a Download con SUDDLMOD",
                 "Download/Odin: flashear firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)",
                 "Download/Odin: reiniciar a Download Mode",
@@ -194,9 +192,11 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 14);
-        assert!(items.iter().any(|item| item.starts_with("MTP:")));
-        assert!(items.iter().any(|item| item.contains("WPD")));
+        assert_eq!(items.len(), 12);
+        // Sin listar por MTP ni leer por WPD en consola: esas
+        // acciones se eliminaron por completo (GUI y consola).
+        assert!(!items.iter().any(|item| item.contains("MTP")));
+        assert!(!items.iter().any(|item| item.contains("WPD")));
         assert!(items.iter().any(|item| item.contains("PIT")));
         assert!(items.iter().any(|item| item.contains(".lz4")));
         assert!(items.iter().any(|item| item.contains(".tar.md5")));

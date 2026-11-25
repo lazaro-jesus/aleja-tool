@@ -172,7 +172,7 @@ fn method_row(app: &mut GuiApp, ui: &mut egui::Ui, method: &TestMethod) {
 fn method_panel(method: &TestMethod) -> Option<Panel> {
     Some(match method {
         TestMethod::SamsungFrpEnableAdbMtpTestMode | TestMethod::SamsungFrpAdbBypass => {
-            Panel::FrpAt
+            Panel::Mtp
         }
         TestMethod::Frp14TalkbackChrome => Panel::Frp14,
         TestMethod::OdinDumpPit => Panel::OdinPit,
@@ -220,11 +220,11 @@ mod tests {
     fn method_panel_maps_each_known_method_to_its_panel() {
         assert_eq!(
             method_panel(&TestMethod::SamsungFrpEnableAdbMtpTestMode),
-            Some(Panel::FrpAt)
+            Some(Panel::Mtp)
         );
         assert_eq!(
             method_panel(&TestMethod::SamsungFrpAdbBypass),
-            Some(Panel::FrpAt)
+            Some(Panel::Mtp)
         );
         assert_eq!(
             method_panel(&TestMethod::Frp14TalkbackChrome),

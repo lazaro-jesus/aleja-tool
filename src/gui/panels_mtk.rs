@@ -105,10 +105,11 @@ pub struct MtkState {
     /// Cambiar también dm-verity (solo V4; desbloquear +
     /// critical -> 1, bloquear + critical -> 0).
     pub seccfg_critical: bool,
-    /// Salida propia del último job de este panel (vacía = aún no se ha corrido nada).
-    pub seccfg_read_output: Vec<String>,
-    /// Salida propia del último job de este panel (vacía = aún no se ha corrido nada).
-    pub seccfg_write_output: Vec<String>,
+    /// Salida propia del último job de seccfg de este panel
+    /// (lectura, copia, escritura o restauración: los cuatro
+    /// comparten este buffer, así que el panel muestra un solo
+    /// "Output:"). Vacía = aún no se ha corrido nada.
+    pub seccfg_output: Vec<String>,
     /// Error de validación del formulario de seccfg.
     pub seccfg_error: String,
     /// True mientras la ventana de confirmación de escritura de
@@ -126,8 +127,6 @@ pub struct MtkState {
     /// de confirmación: muestra el estado actual junto al
     /// objetivo).
     pub seccfg_current: Option<SeccfgCurrentInfo>,
-    /// Salida propia del último job de copia de seccfg.
-    pub seccfg_backup_output: Vec<String>,
     /// Anulación explícita: escribir sin copia de seguridad
     /// tomada en esta sesión. Por defecto false.
     pub seccfg_backup_override: bool,
@@ -211,14 +210,12 @@ impl Default for MtkState {
             seccfg_address: String::new(),
             seccfg_desired: SeccfgLockState::Locked,
             seccfg_critical: false,
-            seccfg_read_output: Vec::new(),
-            seccfg_write_output: Vec::new(),
+            seccfg_output: Vec::new(),
             seccfg_error: String::new(),
             confirm_seccfg_write: false,
             seccfg_write_pending: None,
             seccfg_backup: None,
             seccfg_current: None,
-            seccfg_backup_output: Vec::new(),
             seccfg_backup_override: false,
             seccfg_restore_path: String::new(),
             seccfg_restore_pending: None,

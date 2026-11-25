@@ -38,18 +38,20 @@ use crate::core::usb_monitor::{
 };
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
-    default_backup_dir, detect_seccfg_format, inspect_backup, read_seccfg, read_seccfg_v3,
-    restore_partition_backup, save_seccfg_backup, seccfg_backup_filename, sha256_hex,
-    timestamp_now, write_seccfg, write_seccfg_v3, DaSession, SecCfgFormat, SeccfgBackupMeta,
+    default_backup_dir, inspect_backup, restore_partition_backup, DaSession, SecCfgFormat,
     SeccfgLockState,
 };
-use crate::core::partition_names::{SECCFG_PARTITION_NAME, is_critical_partition_name, is_userdata_name};
+use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::core::port_wait::PortAppearance;
 use crate::mtk::devices::{embedded_devices, MtkDevice};
 use crate::mtk::procedures::{backup_partition_before_erase, partition_range,
     spot_check_partition, BackupBeforeErase, BackupBeforeEraseError, MtkEraseMode,
     SpotCheck};
+use crate::mtk::seccfg_chain::{
+    backup_current_seccfg, detect_seccfg, read_current_seccfg, write_seccfg_op, SeccfgDetect,
+    SeccfgMsg, SeccfgOut, SeccfgReadContext,
+};
 use crate::mtk::{
     find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, BromSerialSession,
     MtkBromSession, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
@@ -66,8 +68,8 @@ use crate::samsung::{
     should_reboot_after_flash, FirmwareSlot,
     FlashSelection, PlannedEntry, is_userdata_partition, parse_partition_selection,
     progress_callback, ProgressCallbackConfig,
-    zeroable_partitions, MtpSession, OdinSession, ODIN_OPEN_MAX_ATTEMPTS,
-    ODIN_REAPPEAR_TIMEOUT, MTP_PARENT_ROOT, ZERO_OVERWRITE_NOT_AN_ERASE,
+    zeroable_partitions, OdinSession, ODIN_OPEN_MAX_ATTEMPTS,
+    ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
@@ -206,20 +208,18 @@ fn run_section_action(
         (Section::AdbFastboot, 1) => adb_read_info(),
         (Section::AdbFastboot, 2) => apk_install(dry_run),
         (Section::AdbFastboot, 3) => apk_manage_lists(),
-        (Section::Samsung, 0) => mtp_list_root(),
-        (Section::Samsung, 1) => odin_backup_pit(),
-        (Section::Samsung, 2) => odin_flash_lz4(dry_run),
-        (Section::Samsung, 3) => odin_erase_userdata(dry_run),
-        (Section::Samsung, 4) => odin_zero_partitions(dry_run),
-        (Section::Samsung, 5) => crate::probe_samsung_frp(),
-        (Section::Samsung, 6) => frp14_guide(frp14_attempts),
-        (Section::Samsung, 7) => wpd_read_info(),
-        (Section::Samsung, 8) => samsung_reboot_download_suddlemod(),
-        (Section::Samsung, 9) => odin_flash_firmware(dry_run),
-        (Section::Samsung, 10) => odin_reboot_to_download(),
-        (Section::Samsung, 11) => samsung_disable_updates(),
-        (Section::Samsung, 12) => samsung_restore_updates(),
-        (Section::Samsung, 13) => odin_export_scatter(),
+        (Section::Samsung, 0) => odin_backup_pit(),
+        (Section::Samsung, 1) => odin_flash_lz4(dry_run),
+        (Section::Samsung, 2) => odin_erase_userdata(dry_run),
+        (Section::Samsung, 3) => odin_zero_partitions(dry_run),
+        (Section::Samsung, 4) => crate::probe_samsung_frp(),
+        (Section::Samsung, 5) => frp14_guide(frp14_attempts),
+        (Section::Samsung, 6) => samsung_reboot_download_suddlemod(),
+        (Section::Samsung, 7) => odin_flash_firmware(dry_run),
+        (Section::Samsung, 8) => odin_reboot_to_download(),
+        (Section::Samsung, 9) => samsung_disable_updates(),
+        (Section::Samsung, 10) => samsung_restore_updates(),
+        (Section::Samsung, 11) => odin_export_scatter(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -331,24 +331,6 @@ fn pick_device_by_mode(mode: DeviceMode) -> Option<UsbDevice> {
     pick_device(&devices)
 }
 
-/// Elige un dispositivo que exponga MTP: o su modo es Mtp, o su
-/// resumen trae una interfaz de clase 0x06. Un Samsung compuesto
-/// AT+MTP+ADB ya no se clasifica Mtp (detect_mode prefiere el
-/// ADB), pero su MTP sigue ahí y MtpSession::open_by_id lo abre
-/// por id, sin mirar el modo. Sin esto, el compuesto dejaba de
-/// aparecer en "MTP: listar" al reclasificarse como Adb.
-fn pick_device_with_mtp() -> Option<UsbDevice> {
-    let devices: Vec<UsbDevice> = list_devices()
-        .into_iter()
-        .filter(|device| device.mode == DeviceMode::Mtp || device.has_mtp_interface())
-        .collect();
-    if devices.is_empty() {
-        clog!("No hay ningún dispositivo con MTP.");
-        return None;
-    }
-    pick_device(&devices)
-}
-
 /// Abre una shell ADB para el equipo elegido mediante `adb.exe`
 /// (incluido primero o instalación existente) con reintento del
 /// servidor CLI. Los intentos quedan en el log.
@@ -414,7 +396,6 @@ fn show_device_info() {
             // Samsung en MTP: módem AT primero y fusión con MTP
             // (read_samsung_device_info abre lo que haga falta);
             // si el MTP no abre, la info AT sale igual con aviso.
-            // El listado de archivos sigue aparte.
             match read_samsung_device_info(&device) {
                 Ok(info) => clog!("{}", info.display()),
                 Err(error) => {
@@ -803,79 +784,6 @@ fn pick_apk_entry(store: &apk_manager::ApkManagerStore) -> Option<(String, usize
     {
         Ok(Some(index)) => Some((list_name, index)),
         _ => None,
-    }
-}
-
-/// MTP: información del equipo, almacenamientos y la raíz de
-/// cada uno (hasta 50 objetos por almacenamiento).
-fn mtp_list_root() {
-    let Some(device) = pick_device_with_mtp() else {
-        return;
-    };
-    let mut session = match MtpSession::open_by_id(device.id, 1) {
-        Ok(session) => session,
-        Err(error) => {
-            clog!("No se pudo abrir MTP: {error}");
-            return;
-        }
-    };
-    clog!("{}", session.device_info.display());
-    match session.storages() {
-        Ok(storages) => {
-            for storage in &storages {
-                clog!("  {}", storage.display());
-                match session.list_objects(storage.id, MTP_PARENT_ROOT) {
-                    Ok(objects) => {
-                        for object in objects.iter().take(50) {
-                            clog!("    {} ({} bytes)", object.filename, object.size);
-                        }
-                        if objects.len() > 50 {
-                            clog!("    ... y {} más", objects.len() - 50);
-                        }
-                    }
-                    Err(error) => clog!("    No se pudo listar: {error}"),
-                }
-            }
-        }
-        Err(error) => clog!("No se pudo leer los almacenamientos: {error}"),
-    }
-    let _ = session.close();
-}
-
-/// MTP (WPD): enumera los dispositivos WPD y lee la información
-/// de cada uno (fabricante, modelo, serie, firmware) por el
-/// transporte Windows, sin WinUSB. Solo lectura de información:
-/// no lista ni toca archivos del teléfono. En Linux (o sin WPD)
-/// avisa y vuelve al menú.
-fn wpd_read_info() {
-    let devices = match crate::samsung::wpd::list_wpd_devices() {
-        Ok(devices) => devices,
-        Err(error) => {
-            clog!("No se pudo enumerar por WPD: {error}");
-            return;
-        }
-    };
-    if devices.is_empty() {
-        clog!("No hay dispositivos WPD conectados.");
-        return;
-    }
-    for pnp_id in &devices {
-        match crate::samsung::wpd::read_wpd_device_info(pnp_id) {
-            Ok(info) => {
-                clog!("{}", info.display());
-                if let Some(pnp) = crate::samsung::wpd::parse_pnp_device_id(pnp_id) {
-                    clog!(
-                        "  PnP: VID {:04x} PID {:04x} ({})",
-                        pnp.vendor_id,
-                        pnp.product_id,
-                        pnp.instance
-                    );
-                }
-            }
-            Err(error) => {
-                clog!("{pnp_id}: no se pudo leer la información: {error}")
-            }
-        }
     }
 }
 
@@ -2825,77 +2733,24 @@ fn mtk_restore_partition_backup(dry_run: bool) {
 /// si la copia quedó guardada; false (con el motivo en el
 /// log) si algo falló.
 fn console_backup_seccfg(chain: &mut ConsoleDaChain, format: SecCfgFormat) -> bool {
-    let Some((address, _size)) =
-        partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), SECCFG_PARTITION_NAME)
-    else {
-        clog!("Copia falló: partición seccfg no encontrada en las tablas.");
-        return false;
-    };
-    let (raw, algo, lock) = match format {
-        SecCfgFormat::V3 => match read_seccfg_v3(
-            &mut chain.session,
-            chain.gpt.as_ref(),
-            None,
-        ) {
-            Ok(current) => (
-                current.raw,
-                current.algo.display().to_string(),
-                current.attr.display().to_string(),
-            ),
-            Err(error) => {
-                clog!("Copia falló: no se pudo leer el seccfg V3: {error}");
-                return false;
-            }
-        },
-        SecCfgFormat::V4 => match read_seccfg(&mut chain.session, chain.gpt.as_ref(), None) {
-            Ok(current) => (
-                current.raw,
-                current.algo.display().to_string(),
-                current.lock.display().to_string(),
-            ),
-            Err(error) => {
-                clog!("Copia falló: no se pudo leer el seccfg: {error}");
-                return false;
-            }
-        },
-        SecCfgFormat::Unknown => {
-            clog!("Copia falló: formato de seccfg desconocido.");
-            return false;
-        }
-    };
-    let timestamp = match timestamp_now() {
-        Ok(timestamp) => timestamp,
-        Err(error) => {
-            clog!("Copia falló: {error}");
-            return false;
-        }
-    };
-    let dir = match default_backup_dir("seccfg-backups") {
-        Ok(dir) => dir,
-        Err(error) => {
-            clog!("Copia falló: {error}");
-            return false;
-        }
-    };
-    let path = dir.join(seccfg_backup_filename(format, &timestamp));
-    let meta = SeccfgBackupMeta {
-        algo,
-        lock,
-        hw_code: chain.session.hw_code,
-    };
-    match save_seccfg_backup(&path, format, address, &raw, &meta) {
-        Ok(path) => {
-            clog!(
-                "Copia de seccfg guardada: {} (SHA-256 {})",
-                path.display(),
-                sha256_hex(&raw)
-            );
+    let mut emit = |line: String| clog!("{line}");
+    let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
+    match backup_current_seccfg(
+        &mut out,
+        &mut chain.session,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        None,
+        format,
+    ) {
+        Some(backup) => {
+            out.say(SeccfgMsg::BackupSaved {
+                path: backup.path,
+                sha256: backup.sha256,
+            });
             true
         }
-        Err(error) => {
-            clog!("Copia falló: {error}");
-            false
-        }
+        None => false,
     }
 }
 
@@ -2905,34 +2760,37 @@ fn mtk_read_seccfg() {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
-    let bytes = match chain.session.read_partition_any(
-        SECCFG_PARTITION_NAME,
+    let mut emit = |line: String| clog!("{line}");
+    let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
+    match detect_seccfg(
+        &mut out,
+        &mut chain.session,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
-        16,
+        None,
+        false,
     ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            clog!("No se pudo leer el seccfg: {error}");
+        SeccfgDetect::Found(format) => {
+            if let Some(current) = read_current_seccfg(
+                &mut out,
+                &mut chain.session,
+                chain.gpt.as_ref(),
+                None,
+                format,
+                SeccfgReadContext::Read,
+            ) {
+                clog!("{}", current.display);
+            }
+        }
+        SeccfgDetect::Unknown => {}
+        SeccfgDetect::ReadFailed => {
+            // Como antes: si no se pudo leer, la sesión se
+            // termina en silencio (sin la línea "DA finished").
             let _ = chain.session.finish();
             return;
         }
-    };
-    match detect_seccfg_format(&bytes) {
-        SecCfgFormat::V3 => match read_seccfg_v3(&mut chain.session, chain.gpt.as_ref(), None) {
-            Ok(seccfg) => clog!("{}", seccfg.display()),
-            Err(error) => clog!("No se pudo leer el seccfg V3: {error}"),
-        },
-        SecCfgFormat::V4 => match read_seccfg(&mut chain.session, chain.gpt.as_ref(), None) {
-            Ok(seccfg) => clog!("{}", seccfg.display()),
-            Err(error) => clog!("No se pudo leer el seccfg: {error}"),
-        },
-        SecCfgFormat::Unknown => clog!("Formato de seccfg desconocido (ni V3 ni V4)."),
     }
-    match chain.session.finish() {
-        Ok(()) => clog!("DA finished"),
-        Err(error) => clog!("DA finish falló: {error}"),
-    }
+    out.finish_session(&mut chain.session);
 }
 
 /// MTK: escribir el seccfg (bloquear/desbloquear) con sus
@@ -2948,47 +2806,40 @@ fn mtk_write_seccfg(dry_run: bool) {
         return;
     };
     chain.session.set_dry_run(dry_run);
+    let mut emit = |line: String| clog!("{line}");
+    let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
     if dry_run {
-        clog!("DRY-RUN activado: no se escribe nada en el equipo ni se copia nada a disco.");
+        out.say(SeccfgMsg::DryRunEnabled);
     }
-    let bytes = match chain.session.read_partition_any(
-        SECCFG_PARTITION_NAME,
+    let format = match detect_seccfg(
+        &mut out,
+        &mut chain.session,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
-        16,
+        None,
+        false,
     ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            clog!("No se pudo leer el seccfg: {error}");
+        SeccfgDetect::Found(format) => format,
+        // Como antes: si no se pudo leer o el formato es
+        // desconocido, la sesión se termina en silencio.
+        _ => {
             let _ = chain.session.finish();
             return;
         }
     };
-    let format = detect_seccfg_format(&bytes);
     // Estado actual, para mostrarlo junto al objetivo.
-    match format {
-        SecCfgFormat::V3 => match read_seccfg_v3(&mut chain.session, chain.gpt.as_ref(), None) {
-            Ok(seccfg) => clog!("Estado actual: {}", seccfg.display()),
-            Err(error) => {
-                clog!("No se pudo leer el seccfg V3: {error}");
-                let _ = chain.session.finish();
-                return;
-            }
-        },
-        SecCfgFormat::V4 => match read_seccfg(&mut chain.session, chain.gpt.as_ref(), None) {
-            Ok(seccfg) => clog!("Estado actual: {}", seccfg.display()),
-            Err(error) => {
-                clog!("No se pudo leer el seccfg: {error}");
-                let _ = chain.session.finish();
-                return;
-            }
-        },
-        SecCfgFormat::Unknown => {
-            clog!("Formato de seccfg desconocido (ni V3 ni V4).");
-            let _ = chain.session.finish();
-            return;
-        }
-    }
+    let Some(current) = read_current_seccfg(
+        &mut out,
+        &mut chain.session,
+        chain.gpt.as_ref(),
+        None,
+        format,
+        SeccfgReadContext::Read,
+    ) else {
+        let _ = chain.session.finish();
+        return;
+    };
+    clog!("Estado actual: {}", current.display);
     let options = ["Locked", "Unlocked"];
     let selection = Select::new()
         .with_prompt("Estado de bloqueo que se quiere escribir")
@@ -3023,46 +2874,19 @@ fn mtk_write_seccfg(dry_run: bool) {
             let _ = chain.session.finish();
             return;
         }
-        clog!("AVISO: se escribe el seccfg SIN copia de seguridad (anulación del operador).");
+        out.say(SeccfgMsg::WriteWithoutBackupWarning);
     }
-    match format {
-        SecCfgFormat::V3 => match write_seccfg_v3(
-            &mut chain.session,
-            desired,
-            chain.gpt.as_ref(),
-            None,
-        ) {
-            Ok(report) => {
-                clog!("{}", report.display());
-                if dry_run {
-                    clog!("Dry-run plan:");
-                    clog!("{}", chain.session.dry_run_plan());
-                }
-            }
-            Err(error) => clog!("No se pudo escribir el seccfg V3: {error}"),
-        },
-        SecCfgFormat::V4 => match write_seccfg(
-            &mut chain.session,
-            desired,
-            critical,
-            chain.gpt.as_ref(),
-            None,
-        ) {
-            Ok(report) => {
-                clog!("{}", report.display());
-                if dry_run {
-                    clog!("Dry-run plan:");
-                    clog!("{}", chain.session.dry_run_plan());
-                }
-            }
-            Err(error) => clog!("No se pudo escribir el seccfg: {error}"),
-        },
-        SecCfgFormat::Unknown => clog!("Formato de seccfg desconocido (ni V3 ni V4)."),
-    }
-    match chain.session.finish() {
-        Ok(()) => clog!("DA finished"),
-        Err(error) => clog!("DA finish falló: {error}"),
-    }
+    write_seccfg_op(
+        &mut out,
+        &mut chain.session,
+        chain.gpt.as_ref(),
+        None,
+        format,
+        desired,
+        critical,
+        dry_run,
+    );
+    out.finish_session(&mut chain.session);
 }
 
 /// Xiaomi: estado del bootloader con `fastboot oem

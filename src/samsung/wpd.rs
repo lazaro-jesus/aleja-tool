@@ -50,37 +50,6 @@ pub struct WpdDeviceInfo {
 }
 
 impl WpdDeviceInfo {
-    /// Muestra solo lo leído: los campos vacíos se omiten.
-    pub fn display(&self) -> String {
-        let mut head = String::from("MTP (WPD)");
-        let mut names: Vec<&str> = Vec::new();
-        if !self.manufacturer.is_empty() {
-            names.push(&self.manufacturer);
-        }
-        if !self.model.is_empty() {
-            names.push(&self.model);
-        }
-        if !names.is_empty() {
-            head.push(' ');
-            head.push_str(&names.join(" "));
-        }
-        let mut details: Vec<String> = Vec::new();
-        if !self.serial_number.is_empty() {
-            details.push(format!("serial={}", self.serial_number));
-        }
-        if !self.firmware_version.is_empty() {
-            details.push(format!("firmware={}", self.firmware_version));
-        }
-        if !self.friendly_name.is_empty() && self.friendly_name != self.model {
-            details.push(format!("nombre={}", self.friendly_name));
-        }
-        if details.is_empty() {
-            head
-        } else {
-            format!("{} ({})", head, details.join(", "))
-        }
-    }
-
     /// La misma información como MtpDeviceInfo: WPD es otro
     /// transporte para la misma información. Los campos propios
     /// del protocolo MTP (versión del estándar, operaciones
@@ -796,29 +765,6 @@ mod tests {
         fields.sort_by_key(|f| *f as u8);
         fields.dedup();
         assert_eq!(fields.len(), 5);
-    }
-
-    #[test]
-    fn display_omits_empty_fields() {
-        let full = WpdDeviceInfo {
-            pnp_id: String::new(),
-            manufacturer: "Samsung".to_string(),
-            model: "SM-A125U1".to_string(),
-            serial_number: "R58M1234567".to_string(),
-            firmware_version: "A125U1UES8CWL1".to_string(),
-            friendly_name: "Galaxy A12".to_string(),
-        };
-        assert_eq!(
-            full.display(),
-            "MTP (WPD) Samsung SM-A125U1 (serial=R58M1234567, firmware=A125U1UES8CWL1, nombre=Galaxy A12)"
-        );
-        let empty = WpdDeviceInfo::default();
-        assert_eq!(empty.display(), "MTP (WPD)");
-        let partial = WpdDeviceInfo {
-            model: "SM-A125U1".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(partial.display(), "MTP (WPD) SM-A125U1");
     }
 
     #[test]

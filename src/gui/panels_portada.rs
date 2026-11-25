@@ -85,7 +85,7 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                 app.go_to_panel(Panel::MtkDa);
             }
             if ui.button("FRP Samsung").clicked() {
-                app.go_to_panel(Panel::FrpAt);
+                app.go_to_panel(Panel::Mtp);
             }
             if ui.button("Vigilar USB").clicked() {
                 app.go_to_panel(Panel::Watch);

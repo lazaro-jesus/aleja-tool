@@ -1,35 +1,33 @@
 // Panel de seccfg MTK de la GUI (egui): lectura y escritura
 // con sus guardas.
 //
-// Espejo de mtk/da/seccfg.rs y seccfg_v3.rs: la lectura
-// verifica el hash (con el motor SEJ si es HW) y la escritura
-// pasa por write_seccfg / write_seccfg_v3 (verificar antes,
-// no-op, dry-run, readback + restauración). Cada job repite
-// la cadena BROM -> DA1 -> DA2 de panels_mtk.rs
-// (run_da_chain) y luego hace su operación antes del
-// finish(). Todo el trabajo USB que bloquea va por
-// GuiApp::spawn_job, nunca en el hilo de UI. JOB_DONE lo manda
-// solo spawn_job al salir del hilo (DoneGuard en app.rs): los
-// jobs no lo mandan.
+// Los flujos (detectar, leer, copiar, escribir, restaurar)
+// viven una sola vez en mtk::seccfg_chain, compartidos con
+// la consola: la lectura verifica el hash (con el motor SEJ
+// si es HW) y la escritura pasa por write_seccfg /
+// write_seccfg_v3 (verificar antes, no-op, dry-run, readback
+// + restauración). Cada job repite la cadena BROM -> DA1 ->
+// DA2 de panels_mtk.rs (run_da_chain) y luego hace su
+// operación antes del finish(). Todo el trabajo USB que
+// bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
+// JOB_DONE lo manda solo spawn_job al salir del hilo
+// (DoneGuard en app.rs): los jobs no lo mandan.
 
 use std::path::Path;
 use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::gpt::{resolve_partition, GptTable};
-use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
-use crate::mtk::da::{
-    default_backup_dir, detect_seccfg_format, load_seccfg_backup, read_seccfg, read_seccfg_v3,
-    restore_seccfg, restore_seccfg_v3, save_seccfg_backup, seccfg_backup_filename, sha256_hex,
-    timestamp_now, write_seccfg, write_seccfg_v3, DaSession, SecCfgFormat, SeccfgBackupMeta,
-    SeccfgLockState,
+use crate::mtk::da::{load_seccfg_backup, SeccfgLockState};
+use crate::mtk::da_chain::ChainLang;
+use crate::mtk::seccfg_chain::{
+    backup_current_seccfg, detect_seccfg, read_current_seccfg, restore_seccfg_op,
+    seccfg_address, write_seccfg_op, SeccfgBackup, SeccfgDetect, SeccfgMsg, SeccfgOut,
+    SeccfgReadContext,
 };
-use crate::core::partition_names::SECCFG_PARTITION_NAME;
-
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
     selected_device_in_modes, selected_device_line, show_output,
@@ -118,219 +116,6 @@ pub(crate) fn note_seccfg_line(state: &mut MtkState, line: &str) {
     }
 }
 
-/// Dirección del seccfg para el backup y el centinela de
-/// estado actual: explícita si se dio, si no por GPT y si no
-/// por PMT. None si no se puede localizar.
-fn seccfg_address(
-    gpt: Option<&GptTable>,
-    pmt: Option<&PmtTable>,
-    explicit_address: Option<u64>,
-) -> Option<u64> {
-    if let Some(address) = explicit_address {
-        return Some(address);
-    }
-    if let Some(table) = gpt {
-        if let Ok((offset, _size)) = resolve_partition(SECCFG_PARTITION_NAME, table) {
-            return Some(offset);
-        }
-    }
-    if let Some(table) = pmt {
-        if let Some(partition) = table.find(SECCFG_PARTITION_NAME) {
-            return Some(partition.offset_bytes);
-        }
-    }
-    None
-}
-
-/// Toma una copia de seguridad del seccfg actual en disco
-/// (directorio `seccfg-backups` bajo %LOCALAPPDATA%\ALEJA
-/// Tool) y manda al log la ruta + SHA-256 (centinela
-/// SECCFG-BACKUP, que habilita el botón Write). Devuelve el
-/// registro de la copia, o None (tras mandar el motivo) si
-/// algo falló: quien llama NO escribe nada sin copia. La
-/// lectura verifica el hash antes de guardar (con el motor
-/// SEJ si es HW); los bytes guardados son los leídos, tal
-/// cual, sin recalcular nada.
-fn backup_current_seccfg(
-    tx: &Sender<String>,
-    session: &mut DaSession,
-    gpt: Option<&GptTable>,
-    pmt: Option<&PmtTable>,
-    explicit_address: Option<u64>,
-    format: SecCfgFormat,
-) -> Option<SeccfgBackupRecord> {
-    let Some(address) = seccfg_address(gpt, pmt, explicit_address) else {
-        send_line(tx, "Cannot back up seccfg: no GPT/PMT entry and no explicit address.");
-        return None;
-    };
-    // Leer y verificar el seccfg actual (mismo camino que la
-    // lectura del panel): si no verifica, no hay copia.
-    let (raw, algo, lock) = match format {
-        SecCfgFormat::V3 => match read_seccfg_v3(session, gpt, explicit_address) {
-            Ok(current) => (
-                current.raw,
-                current.algo.display().to_string(),
-                current.attr.display().to_string(),
-            ),
-            Err(error) => {
-                send_line(tx, &format!("Cannot back up seccfg V3: {error}"));
-                return None;
-            }
-        },
-        SecCfgFormat::V4 => match read_seccfg(session, gpt, explicit_address) {
-            Ok(current) => (
-                current.raw,
-                current.algo.display().to_string(),
-                current.lock.display().to_string(),
-            ),
-            Err(error) => {
-                send_line(tx, &format!("Cannot back up seccfg: {error}"));
-                return None;
-            }
-        },
-        SecCfgFormat::Unknown => {
-            send_line(tx, "Cannot back up seccfg: unknown format.");
-            return None;
-        }
-    };
-    let timestamp = match timestamp_now() {
-        Ok(timestamp) => timestamp,
-        Err(error) => {
-            send_line(tx, &format!("Cannot back up seccfg: {error}"));
-            return None;
-        }
-    };
-    let dir = match default_backup_dir("seccfg-backups") {
-        Ok(dir) => dir,
-        Err(error) => {
-            send_line(tx, &format!("Cannot back up seccfg: {error}"));
-            return None;
-        }
-    };
-    let path = dir.join(seccfg_backup_filename(format, &timestamp));
-    let meta = SeccfgBackupMeta {
-        algo: algo.clone(),
-        lock: lock.clone(),
-        hw_code: session.hw_code,
-    };
-    match save_seccfg_backup(&path, format, address, &raw, &meta) {
-        Ok(path) => {
-            let sha256 = sha256_hex(&raw);
-            let record = SeccfgBackupRecord {
-                path: path.display().to_string(),
-                sha256: sha256.clone(),
-                format: format.display().to_string(),
-                lock,
-                address,
-            };
-            send_line(
-                tx,
-                &format!(
-                    "{SECCFG_BACKUP_SENTINEL} {} | sha256={} | {} | lock={} | at=0x{:x}",
-                    record.path, sha256, record.format, record.lock, address
-                ),
-            );
-            send_line(
-                tx,
-                &format!("Seccfg backup saved: {} (SHA-256 {})", record.path, sha256),
-            );
-            Some(record)
-        }
-        Err(error) => {
-            send_line(tx, &format!("Cannot back up seccfg: {error}"));
-            None
-        }
-    }
-}
-
-/// Lee los primeros bytes de la partición seccfg para detectar
-/// su formato (V3 o V4) antes de leerla o escribirla: por GPT
-/// o PMT si hay tabla, o por la dirección explícita si no.
-/// Devuelve None (tras mandar el motivo al log) si no se pudo
-/// leer o el formato no se reconoce.
-fn detect_seccfg(
-    tx: &Sender<String>,
-    session: &mut DaSession,
-    gpt: Option<&GptTable>,
-    pmt: Option<&PmtTable>,
-    explicit_address: Option<u64>,
-) -> Option<SecCfgFormat> {
-    // 16 bytes bastan: el prefijo V3 mide 12 y la magia V4 son
-    // los 4 primeros bytes.
-    let bytes = if gpt.is_some() || pmt.is_some() {
-        match session.read_partition_any(SECCFG_PARTITION_NAME, gpt, pmt, 16) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                send_line(tx, &format!("Could not read the seccfg partition: {error}"));
-                match explicit_address {
-                    Some(address) => match u32::try_from(address) {
-                        Ok(address) => match session.read_flash(address, 16) {
-                            Ok(bytes) => Some(bytes),
-                            Err(error) => {
-                                send_line(
-                                    tx,
-                                    &format!("Could not read seccfg at 0x{address:08x}: {error}"),
-                                );
-                                None
-                            }
-                        },
-                        Err(_) => {
-                            send_line(
-                                tx,
-                                &format!("Seccfg address 0x{address:x} does not fit in u32."),
-                            );
-                            None
-                        }
-                    },
-                    None => None,
-                }
-            }
-        }
-    } else {
-        match explicit_address {
-            Some(address) => match u32::try_from(address) {
-                Ok(address) => match session.read_flash(address, 16) {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) => {
-                        send_line(
-                            tx,
-                            &format!("Could not read seccfg at 0x{address:08x}: {error}"),
-                        );
-                        None
-                    }
-                },
-                Err(_) => {
-                    send_line(
-                        tx,
-                        &format!("Seccfg address 0x{address:x} does not fit in u32."),
-                    );
-                    None
-                }
-            },
-            None => {
-                send_line(
-                    tx,
-                    "No GPT/PMT table and no explicit seccfg address: cannot locate seccfg.",
-                );
-                None
-            }
-        }
-    };
-    let Some(bytes) = bytes else {
-        return None;
-    };
-    let format = detect_seccfg_format(&bytes);
-    match format {
-        SecCfgFormat::V3 | SecCfgFormat::V4 => {
-            send_line(tx, &format!("Seccfg format: {}", format.display()));
-            Some(format)
-        }
-        SecCfgFormat::Unknown => {
-            send_line(tx, "Unknown seccfg format: neither V3 nor V4.");
-            None
-        }
-    }
-}
 
 /// MTK: seccfg en solo lectura primero, y escritura con sus
 /// guardas. La lectura verifica el hash (con el motor SEJ si
@@ -449,9 +234,7 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
     });
     show_seccfg_write_confirm_window(app, ui);
     show_seccfg_restore_confirm_window(app, ui);
-    show_output(ui, &app.mtk_state.seccfg_read_output, app.is_busy());
-    show_output(ui, &app.mtk_state.seccfg_backup_output, app.is_busy());
-    show_output(ui, &app.mtk_state.seccfg_write_output, app.is_busy());
+    show_output(ui, &app.mtk_state.seccfg_output, app.is_busy());
 }
 
 /// Valida en el hilo de UI la petición de seccfg y lanza el
@@ -762,6 +545,25 @@ fn launch_seccfg_restore_job(
     );
 }
 
+/// Emite las líneas de una copia guardada: primero el
+/// centinela SECCFG-BACKUP (que actualiza el estado del
+/// panel) y luego la confirmación. La usan el job de copia
+/// y el job de escritura (que toma una copia fresca antes
+/// de escribir).
+fn emit_seccfg_backup_saved(tx: &Sender<String>, out: &mut SeccfgOut, backup: SeccfgBackup) {
+    send_line(
+        tx,
+        &format!(
+            "{SECCFG_BACKUP_SENTINEL} {} | sha256={} | {} | lock={} | at=0x{:x}",
+            backup.path, backup.sha256, backup.format.display(), backup.lock, backup.address
+        ),
+    );
+    out.say(SeccfgMsg::BackupSaved {
+        path: backup.path,
+        sha256: backup.sha256,
+    });
+}
+
 /// Trabajo del job de lectura de seccfg (hilo de trabajo,
 /// nunca UI): cadena DA, detección de formato y lectura con
 /// verificación. Solo lectura: no escribe nada en el equipo.
@@ -773,76 +575,44 @@ fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: Mt
     else {
         return;
     };
-    let format = detect_seccfg(
-        tx,
+    let mut emit = |line: String| send_line(tx, &line);
+    let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
+    if let SeccfgDetect::Found(format) = detect_seccfg(
+        &mut out,
         &mut chain.session,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         request.explicit_address,
-    );
-    match format {
-        Some(SecCfgFormat::V3) => {
-            match read_seccfg_v3(
-                &mut chain.session,
+        true,
+    ) {
+        if let Some(current) = read_current_seccfg(
+            &mut out,
+            &mut chain.session,
+            chain.gpt.as_ref(),
+            request.explicit_address,
+            format,
+            SeccfgReadContext::Read,
+        ) {
+            send_block(tx, &current.display);
+            if let Some(address) = seccfg_address(
                 chain.gpt.as_ref(),
+                chain.pmt.as_ref(),
                 request.explicit_address,
             ) {
-                Ok(seccfg) => {
-                    send_block(tx, &seccfg.display());
-                    if let Some(address) = seccfg_address(
-                        chain.gpt.as_ref(),
-                        chain.pmt.as_ref(),
-                        request.explicit_address,
-                    ) {
-                        send_line(
-                            tx,
-                            &format!(
-                                "{SECCFG_CURRENT_SENTINEL} {} | lock={} | algo={} | at=0x{:x}",
-                                SecCfgFormat::V3.display(),
-                                seccfg.attr.display(),
-                                seccfg.algo.display(),
-                                address
-                            ),
-                        );
-                    }
-                }
-                Err(error) => send_line(tx, &format!("Could not read seccfg V3: {error}")),
+                send_line(
+                    tx,
+                    &format!(
+                        "{SECCFG_CURRENT_SENTINEL} {} | lock={} | algo={} | at=0x{:x}",
+                        format.display(),
+                        current.lock,
+                        current.algo,
+                        address
+                    ),
+                );
             }
         }
-        Some(SecCfgFormat::V4) => {
-            match read_seccfg(
-                &mut chain.session,
-                chain.gpt.as_ref(),
-                request.explicit_address,
-            ) {
-                Ok(seccfg) => {
-                    send_block(tx, &seccfg.display());
-                    if let Some(address) = seccfg_address(
-                        chain.gpt.as_ref(),
-                        chain.pmt.as_ref(),
-                        request.explicit_address,
-                    ) {
-                        send_line(
-                            tx,
-                            &format!(
-                                "{SECCFG_CURRENT_SENTINEL} {} | lock={} | algo={} | at=0x{:x}",
-                                SecCfgFormat::V4.display(),
-                                seccfg.lock.display(),
-                                seccfg.algo.display(),
-                                address
-                            ),
-                        );
-                    }
-                }
-                Err(error) => send_line(tx, &format!("Could not read seccfg: {error}")),
-            }
-        }
-        _ => {}
     }
-    match chain.session.finish() {
-        Ok(()) => send_line(tx, "DA finished"),
-        Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
-    }
+    out.finish_session(&mut chain.session);
 }
 
 /// Trabajo del job de copia de seccfg (hilo de trabajo, nunca
@@ -857,30 +627,31 @@ fn seccfg_backup_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: 
     else {
         return;
     };
-    let format = detect_seccfg(
-        tx,
+    let mut emit = |line: String| send_line(tx, &line);
+    let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
+    match detect_seccfg(
+        &mut out,
         &mut chain.session,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         request.explicit_address,
-    );
-    match format {
-        Some(format) => {
-            backup_current_seccfg(
-                tx,
+        true,
+    ) {
+        SeccfgDetect::Found(format) => {
+            if let Some(backup) = backup_current_seccfg(
+                &mut out,
                 &mut chain.session,
                 chain.gpt.as_ref(),
                 chain.pmt.as_ref(),
                 request.explicit_address,
                 format,
-            );
+            ) {
+                emit_seccfg_backup_saved(tx, &mut out, backup);
+            }
         }
-        None => send_line(tx, "Seccfg backup aborted: format not detected."),
+        _ => out.say(SeccfgMsg::BackupAbortedFormatNotDetected),
     }
-    match chain.session.finish() {
-        Ok(()) => send_line(tx, "DA finished"),
-        Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
-    }
+    out.finish_session(&mut chain.session);
 }
 
 /// Trabajo del job de restauración de seccfg (hilo de trabajo,
@@ -903,54 +674,21 @@ fn seccfg_restore_job(
         return;
     };
     chain.session.set_dry_run(dry_run);
+    let mut emit = |line: String| send_line(tx, &line);
+    let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
     if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
+        out.say(SeccfgMsg::DryRunEnabled);
     }
-    match request.format {
-        SecCfgFormat::V3 => {
-            match restore_seccfg_v3(
-                &mut chain.session,
-                chain.gpt.as_ref(),
-                request.explicit_address,
-                &request.backup_bytes,
-            ) {
-                Ok(report) => {
-                    send_line(tx, &report.display());
-                    if dry_run {
-                        send_line(tx, "Dry-run plan:");
-                        send_block(tx, &chain.session.dry_run_plan());
-                    }
-                }
-                Err(error) => {
-                    send_line(tx, &format!("Could not restore seccfg V3: {error}"));
-                }
-            }
-        }
-        SecCfgFormat::V4 => {
-            match restore_seccfg(
-                &mut chain.session,
-                chain.gpt.as_ref(),
-                request.explicit_address,
-                &request.backup_bytes,
-            ) {
-                Ok(report) => {
-                    send_line(tx, &report.display());
-                    if dry_run {
-                        send_line(tx, "Dry-run plan:");
-                        send_block(tx, &chain.session.dry_run_plan());
-                    }
-                }
-                Err(error) => send_line(tx, &format!("Could not restore seccfg: {error}")),
-            }
-        }
-        SecCfgFormat::Unknown => {
-            send_line(tx, "Cannot restore seccfg: unknown backup format.");
-        }
-    }
-    match chain.session.finish() {
-        Ok(()) => send_line(tx, "DA finished"),
-        Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
-    }
+    restore_seccfg_op(
+        &mut out,
+        &mut chain.session,
+        chain.gpt.as_ref(),
+        request.explicit_address,
+        request.format,
+        &request.backup_bytes,
+        dry_run,
+    );
+    out.finish_session(&mut chain.session);
 }
 
 /// Trabajo del job de escritura de seccfg (hilo de trabajo,
@@ -977,21 +715,24 @@ fn seccfg_write_job(
     // La guarda de dry-run de la sesión es lo que hace que
     // write_seccfg solo valide y anote el plan.
     chain.session.set_dry_run(dry_run);
+    let mut emit = |line: String| send_line(tx, &line);
+    let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
     if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
+        out.say(SeccfgMsg::DryRunEnabled);
     }
-    let Some(format) = detect_seccfg(
-        tx,
+    let format = match detect_seccfg(
+        &mut out,
         &mut chain.session,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         request.explicit_address,
-    ) else {
-        match chain.session.finish() {
-            Ok(()) => send_line(tx, "DA finished"),
-            Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
+        true,
+    ) {
+        SeccfgDetect::Found(format) => format,
+        _ => {
+            out.finish_session(&mut chain.session);
+            return;
         }
-        return;
     };
     // Copia de seguridad ANTES de escribir (solo en vivo: en
     // dry-run no se escribe nada, ni en el equipo ni en disco;
@@ -999,79 +740,72 @@ fn seccfg_write_job(
     // primero). Si la copia falla en vivo, la escritura se
     // cancela: sin copia no se escribe nada.
     if dry_run {
-        send_line(
-            tx,
-            "Dry-run: no backup is taken (dry-run writes nothing); the live write takes a fresh backup first.",
-        );
+        out.say(SeccfgMsg::DryRunNoBackup);
     } else if !request.skip_backup {
-        let backed_up = backup_current_seccfg(
-            tx,
+        match backup_current_seccfg(
+            &mut out,
             &mut chain.session,
             chain.gpt.as_ref(),
             chain.pmt.as_ref(),
             request.explicit_address,
             format,
-        )
-        .is_some();
-        if !backed_up {
-            send_line(
-                tx,
-                "Seccfg write aborted: the backup failed (see above). Nothing was written.",
-            );
-            match chain.session.finish() {
-                Ok(()) => send_line(tx, "DA finished"),
-                Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
+        ) {
+            Some(backup) => emit_seccfg_backup_saved(tx, &mut out, backup),
+            None => {
+                out.say(SeccfgMsg::WriteAbortedBackupFailed);
+                out.finish_session(&mut chain.session);
+                return;
             }
-            return;
         }
     } else {
-        send_line(
-            tx,
-            "WARNING: writing seccfg WITHOUT a backup (operator override).",
+        out.say(SeccfgMsg::WriteWithoutBackupWarning);
+    }
+    write_seccfg_op(
+        &mut out,
+        &mut chain.session,
+        chain.gpt.as_ref(),
+        request.explicit_address,
+        format,
+        request.desired,
+        request.critical,
+        dry_run,
+    );
+    out.finish_session(&mut chain.session);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mtk::da::seccfg_v3::SecCfgFormat;
+
+    /// El centinela SECCFG-BACKUP: tiene que salir ANTES que
+    /// la línea de confirmación: note_seccfg_line actualiza
+    /// MtkState::seccfg_backup al verlo, y la GUI lo lee para
+    /// la restauración.
+    #[test]
+    fn backup_saved_emits_sentinel_before_confirmation() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let mut emit = |line: String| {
+            let _ = tx.send(line);
+        };
+        let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
+        let backup = SeccfgBackup {
+            path: "seccfg-20261125.bin".to_string(),
+            sha256: "aa".to_string(),
+            format: SecCfgFormat::V4,
+            lock: "default (locked)".to_string(),
+            address: 0x1000,
+        };
+        emit_seccfg_backup_saved(&tx, &mut out, backup);
+        let first = rx.recv().expect("sentinel line");
+        let second = rx.recv().expect("confirmation line");
+        assert!(
+            first.starts_with(SECCFG_BACKUP_SENTINEL),
+            "first line: {first}"
         );
-    }
-    match format {
-        SecCfgFormat::V3 => {
-            match write_seccfg_v3(
-                &mut chain.session,
-                request.desired,
-                chain.gpt.as_ref(),
-                request.explicit_address,
-            ) {
-                Ok(report) => {
-                    send_line(tx, &report.display());
-                    if dry_run {
-                        send_line(tx, "Dry-run plan:");
-                        send_block(tx, &chain.session.dry_run_plan());
-                    }
-                }
-                Err(error) => send_line(tx, &format!("Could not write seccfg V3: {error}")),
-            }
-        }
-        SecCfgFormat::V4 => {
-            match write_seccfg(
-                &mut chain.session,
-                request.desired,
-                request.critical,
-                chain.gpt.as_ref(),
-                request.explicit_address,
-            ) {
-                Ok(report) => {
-                    send_line(tx, &report.display());
-                    if dry_run {
-                        send_line(tx, "Dry-run plan:");
-                        send_block(tx, &chain.session.dry_run_plan());
-                    }
-                }
-                Err(error) => send_line(tx, &format!("Could not write seccfg: {error}")),
-            }
-        }
-        SecCfgFormat::Unknown => {
-            send_line(tx, "Seccfg write aborted: unknown format.");
-        }
-    }
-    match chain.session.finish() {
-        Ok(()) => send_line(tx, "DA finished"),
-        Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
+        assert!(
+            second.starts_with("Seccfg backup saved:"),
+            "second line: {second}"
+        );
     }
 }

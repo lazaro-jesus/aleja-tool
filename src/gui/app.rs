@@ -24,7 +24,7 @@
 //   panels_mtk:     MtkState, show_mtk_brom, show_mtk_serial,
 //                   show_mtk_da (run_da_chain compartido).
 //   panels_mtk_seccfg: show_mtk_seccfg.
-//   panels_frp:     FrpState, show_frp_at, show_frp14,
+//   panels_frp:     FrpState, show_frp14,
 //                   show_watch
 //   panels_xiaomi:  XiaomiState, show_xiaomi_device_info,
 //                   show_xiaomi_anti, show_xiaomi_edl
@@ -99,7 +99,6 @@ pub enum Panel {
     MtkDa,
     MtkSeccfg,
     MtkErase,
-    FrpAt,
     Frp14,
     SamsungDisableUpdates,
     Watch,
@@ -161,7 +160,6 @@ pub enum JobOutput {
     MtkSeccfgBackup,
     MtkErase,
     MtkRestore,
-    FrpAt,
     Frp14,
     SamsungDisableUpdates,
     XiaomiDeviceInfo,
@@ -173,7 +171,7 @@ pub enum JobOutput {
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 37] = [
+    pub const ALL: [JobOutput; 36] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -205,7 +203,6 @@ impl JobOutput {
         JobOutput::MtkSeccfgBackup,
         JobOutput::MtkErase,
         JobOutput::MtkRestore,
-        JobOutput::FrpAt,
         JobOutput::Frp14,
         JobOutput::SamsungDisableUpdates,
         JobOutput::XiaomiDeviceInfo,
@@ -366,7 +363,6 @@ impl Panel {
             | Panel::OdinTar
             | Panel::OdinErase
             | Panel::OdinZeroPartitions
-            | Panel::FrpAt
             | Panel::Frp14
             | Panel::SamsungDisableUpdates => Section::Samsung,
             Panel::EdlSahara
@@ -456,7 +452,6 @@ impl Panel {
             Panel::MtkDa => "MTK: subir DA + flash info",
             Panel::MtkSeccfg => "MTK: seccfg",
             Panel::MtkErase => "MTK: partition manager",
-            Panel::FrpAt => "FRP",
             Panel::Frp14 => "FRP Samsung 14/15",
             Panel::SamsungDisableUpdates => "Samsung: desactivar actualizaciones",
             Panel::Watch => "Vigilar conexiones",
@@ -503,7 +498,6 @@ impl Panel {
             Panel::MtkDa => "DA",
             Panel::MtkSeccfg => "Seccfg",
             Panel::MtkErase => "Particiones",
-            Panel::FrpAt => "FRP",
             Panel::Frp14 => "FRP 14/15",
             Panel::SamsungDisableUpdates => "Sin actualizaciones",
             Panel::Watch => "Vigilar",
@@ -594,7 +588,6 @@ impl NavDestination {
                 Panel::OdinTar,
                 Panel::OdinErase,
                 Panel::OdinZeroPartitions,
-                Panel::FrpAt,
                 Panel::Frp14,
                 Panel::SamsungDisableUpdates,
             ],
@@ -896,12 +889,11 @@ impl GuiApp {
             JobOutput::MtkBrom => &mut self.mtk_state.brom_output,
             JobOutput::MtkSerial => &mut self.mtk_state.serial_output,
             JobOutput::MtkDa => &mut self.mtk_state.da_output,
-            JobOutput::MtkSeccfgRead => &mut self.mtk_state.seccfg_read_output,
-            JobOutput::MtkSeccfgWrite => &mut self.mtk_state.seccfg_write_output,
-            JobOutput::MtkSeccfgBackup => &mut self.mtk_state.seccfg_backup_output,
+            JobOutput::MtkSeccfgRead
+            | JobOutput::MtkSeccfgWrite
+            | JobOutput::MtkSeccfgBackup => &mut self.mtk_state.seccfg_output,
             JobOutput::MtkErase => &mut self.mtk_state.erase_output,
             JobOutput::MtkRestore => &mut self.mtk_state.restore_output,
-            JobOutput::FrpAt => &mut self.frp_state.at_output,
             JobOutput::Frp14 => &mut self.frp_state.frp14_output,
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &mut self.xiaomi_state.anti_output,
@@ -944,12 +936,11 @@ impl GuiApp {
             JobOutput::MtkBrom => &self.mtk_state.brom_output,
             JobOutput::MtkSerial => &self.mtk_state.serial_output,
             JobOutput::MtkDa => &self.mtk_state.da_output,
-            JobOutput::MtkSeccfgRead => &self.mtk_state.seccfg_read_output,
-            JobOutput::MtkSeccfgWrite => &self.mtk_state.seccfg_write_output,
-            JobOutput::MtkSeccfgBackup => &self.mtk_state.seccfg_backup_output,
+            JobOutput::MtkSeccfgRead
+            | JobOutput::MtkSeccfgWrite
+            | JobOutput::MtkSeccfgBackup => &self.mtk_state.seccfg_output,
             JobOutput::MtkErase => &self.mtk_state.erase_output,
             JobOutput::MtkRestore => &self.mtk_state.restore_output,
-            JobOutput::FrpAt => &self.frp_state.at_output,
             JobOutput::Frp14 => &self.frp_state.frp14_output,
             JobOutput::XiaomiDeviceInfo => &self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &self.xiaomi_state.anti_output,
@@ -996,7 +987,7 @@ impl GuiApp {
         let target = self.job_output;
         self.log_line(line.clone());
         if let Some(target) = target {
-            if target == JobOutput::FrpAt {
+            if target == JobOutput::Mtp {
                 panels_frp::note_frp_at_line(&mut self.frp_state, &line);
             }
             if target == JobOutput::OdinZeroPartitions {
@@ -1093,7 +1084,6 @@ impl GuiApp {
             Panel::MtkDa => panels_mtk::show_mtk_da(self, ui),
             Panel::MtkSeccfg => panels_mtk_seccfg::show_mtk_seccfg(self, ui),
             Panel::MtkErase => panels_mtk_erase::show_mtk_erase(self, ui),
-            Panel::FrpAt => panels_frp::show_frp_at(self, ui),
             Panel::Frp14 => panels_frp::show_frp14(self, ui),
             Panel::SamsungDisableUpdates => {
                 panels_samsung::show_samsung_disable_updates(self, ui)
@@ -1285,7 +1275,7 @@ impl GuiApp {
     }
 
     /// Barra lateral con los destinos de navegación (tanda 5,
-    /// lote 2): 9 entradas en vez de 37 paneles. El destino
+    /// lote 2): 9 entradas en vez de 36 paneles. El destino
     /// activo es el del panel actual; al elegir otro destino
     /// se abre su panel de entrada, y los demás paneles del
     /// destino se cambian con la tira de pestañas del panel
@@ -1564,11 +1554,11 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 5, ADB/Fastboot 3, Samsung 9, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 3 = 37.
+        // General 5, ADB/Fastboot 3, Samsung 8, Qualcomm 5,
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 36.
         assert_eq!(panels_in(Section::General).len(), 5);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 3);
-        assert_eq!(panels_in(Section::Samsung).len(), 9);
+        assert_eq!(panels_in(Section::Samsung).len(), 8);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
@@ -1585,13 +1575,6 @@ mod tests {
                 Panel::ApkManager
             ]
         );
-    }
-
-    #[test]
-    fn frp_panel_is_titled_frp() {
-        // El submódulo FRP Samsung por AT se llama "FRP" a
-        // secas en la barra lateral.
-        assert_eq!(Panel::FrpAt.title(), "FRP");
     }
 
     #[test]
@@ -1637,12 +1620,11 @@ mod tests {
         assert!(samsung.contains(&Panel::OdinTar));
         assert!(samsung.contains(&Panel::OdinErase));
         assert!(samsung.contains(&Panel::OdinZeroPartitions));
-        assert!(samsung.contains(&Panel::FrpAt));
         assert!(samsung.contains(&Panel::Frp14));
         assert!(samsung.contains(&Panel::SamsungDisableUpdates));
     }
 
-    /// Los 9 destinos cubren los 37 paneles, cada uno en un
+    /// Los 9 destinos cubren los 36 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
@@ -1733,7 +1715,6 @@ mod tests {
             super::NavDestination::TestedDevices
         );
         assert_eq!(Panel::MtkDa.destination(), super::NavDestination::Mtk);
-        assert_eq!(Panel::FrpAt.destination(), super::NavDestination::Samsung);
         assert_eq!(
             Panel::EdlSahara.destination(),
             super::NavDestination::QualcommEdl
@@ -1885,7 +1866,10 @@ mod tests {
     /// output_for (lectura) y output_for_mut (escritura)
     /// apuntan al mismo buffer de cada destino: si se
     /// desincronizan, la barra superior y la Portada leen
-    /// la salida de otro panel.
+    /// la salida de otro panel. La comparación es por
+    /// contenido, no por igualdad del buffer entero: los
+    /// tres destinos de seccfg comparten un solo buffer
+    /// (ver seccfg_job_outputs_share_one_buffer).
     #[test]
     fn output_for_matches_output_for_mut() {
         let mut app = super::GuiApp::new();
@@ -1894,11 +1878,30 @@ mod tests {
                 .push(format!("sentinel {index}"));
         }
         for (index, target) in super::JobOutput::ALL.iter().enumerate() {
-            assert_eq!(
-                app.output_for(*target),
-                &vec![format!("sentinel {index}")]
+            assert!(
+                app.output_for(*target)
+                    .contains(&format!("sentinel {index}")),
+                "output_for({target:?}) no contiene su centinela"
             );
         }
+    }
+
+    /// Los tres destinos de seccfg (lectura, copia y
+    /// escritura) comparten el único buffer seccfg_output:
+    /// es lo que hace que el panel muestre un solo "Output:".
+    #[test]
+    fn seccfg_job_outputs_share_one_buffer() {
+        let mut app = super::GuiApp::new();
+        app.output_for_mut(super::JobOutput::MtkSeccfgRead)
+            .push("sentinel".to_string());
+        assert_eq!(
+            app.output_for(super::JobOutput::MtkSeccfgWrite),
+            &vec!["sentinel".to_string()]
+        );
+        assert_eq!(
+            app.output_for(super::JobOutput::MtkSeccfgBackup),
+            &vec!["sentinel".to_string()]
+        );
     }
 
     /// La salida de un trabajo se localiza por su marca

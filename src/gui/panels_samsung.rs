@@ -1,8 +1,8 @@
 // Paneles Samsung de la GUI (egui): MTP y Download/Odin.
 //
-// Espejo de las funciones de consola de menu.rs (mtp_list_root,
-// odin_backup_pit, odin_flash_lz4, odin_flash_firmware): llaman a las MISMAS APIs de
-// samsung/ (MtpSession, OdinSession), pero todo el trabajo USB
+// Espejo de las funciones de consola de menu.rs
+// (odin_backup_pit, odin_flash_lz4, odin_flash_firmware): llaman a las MISMAS APIs de
+// samsung/ (OdinSession), pero todo el trabajo USB
 // que bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 // Los resultados del job llegan al log de GuiApp por el canal y
 // a la salida propia del panel (ver show_output): el truncado
@@ -24,15 +24,22 @@ use crate::samsung::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
     restore_system_updates, scatter_file_name, scatter_from_tars, should_reboot_after_flash,
     verify_tar_md5, FirmwareSlot, FlashProgress, FlashSelection, PlannedEntry,
-    progress_callback, ProgressCallbackConfig, is_userdata_partition, MtpSession, OdinSession,
-    OdinSessionSlot, PitEntry, MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    progress_callback, ProgressCallbackConfig, is_userdata_partition, OdinSession,
+    OdinSessionSlot, PitEntry, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     ZERO_OVERWRITE_NOT_AN_ERASE, DEFAULT_PLATFORM,
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
-use super::panels_devices::{selected_device, selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{
+    read_device_info_job, selected_device, selected_device_in_mode, selected_device_line,
+    show_output,
+};
+use super::panels_frp::{
+    refresh_adb_scan, reset_frp_at, show_adb_bypass_section, show_test_mode_popup,
+};
+use std::time::Duration;
 use super::stepper;
 
 /// Estado propio de los paneles Samsung. Vive en
@@ -104,7 +111,9 @@ pub struct SamsungState {
     /// (FirmwareSlot::order): un slot desactivado se excluye
     /// del plan aunque tenga fichero, y su desplegable de
     /// particiones no se muestra. La ruta se conserva por si
-    /// se reactiva. Todo activado por defecto.
+    /// se reactiva. Todo desactivado por defecto: un slot
+    /// vacío nunca sale marcado; se marca al llenarse
+    /// (Autocompletar) y se desmarca al vaciarse.
     pub tar_slot_enabled: [bool; 5],
     /// Casilla "Reboot": con ella encendida, tras un flasheo
     /// con éxito y trabajo se envía la orden de reinicio al
@@ -212,7 +221,7 @@ impl Default for SamsungState {
             tar_cp_path: Default::default(),
             tar_csc_path: Default::default(),
             tar_userdata_path: Default::default(),
-            tar_slot_enabled: [true; 5],
+            tar_slot_enabled: [false; 5],
             tar_reboot: true,
             tar_check_md5: Default::default(),
             tar_autofill_folder: Default::default(),
@@ -277,63 +286,32 @@ pub struct TarFlashRequest {
     pub selection: FlashSelection,
 }
 
-/// El equipo seleccionado, exigiendo que exponga MTP: o su modo
-/// es Mtp, o su resumen trae una interfaz de clase 0x06. Un
-/// Samsung compuesto AT+MTP+ADB ya no se clasifica Mtp
-/// (detect_mode prefiere el ADB), pero su MTP sigue ahí y el job
-/// abre la sesión por id (MtpSession::open_by_id), sin mirar el
-/// modo. Sin esto, el compuesto dejaba de poder listarse desde
-/// este panel al reclasificarse como Adb.
-fn selected_device_with_mtp(app: &GuiApp) -> Result<UsbDevice, String> {
-    let Some(device) = selected_device(app) else {
-        return Err("No device selected: pick one in the device list first.".to_string());
-    };
-    if device.mode != DeviceMode::Mtp && !device.has_mtp_interface() {
-        return Err(format!(
-            "Selected device is in mode {} ({}), and exposes no MTP interface.",
-            device.mode.label(),
-            device.display()
-        ));
-    }
-    Ok(device)
-}
-
-/// MTP: lista la raíz del dispositivo seleccionado (storages +
-/// list_objects), como menu.rs::mtp_list_root. Hasta 50 objetos
-/// por almacenamiento.
+/// MTP: información del equipo por el módem Samsung y
+/// reinicio a Download. La información rica (IMEI, CSC,
+/// versiones AP/BL/CP, FRP) sale del módem por AT, no del
+/// MTP: el GetDeviceInfo de MTP (0x1001) solo da fabricante,
+/// modelo, versión y serie.
 pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTP: list storages and root");
+    ui.heading("MTP");
     ui.label(selected_device_line(app));
-    ui.label("Lists every storage and the first 50 objects of its root.");
+    ui.label("Reads the device information through the Samsung modem (AT), completed with MTP.");
     let busy = app.is_busy();
     if ui
-        .add_enabled(!busy, egui::Button::new("List MTP root"))
+        .add_enabled(!busy, egui::Button::new("Read Info"))
         .clicked()
     {
-        match selected_device_with_mtp(app) {
-            Ok(device) => {
-                app.spawn_job("MTP list root", JobOutput::Mtp, move |tx| {
-                    mtp_list_root_job(&tx, device);
+        match selected_device(app) {
+            Some(device) => {
+                app.spawn_job("Read info", JobOutput::Mtp, move |tx| {
+                    read_device_info_job(&device, &tx);
                 });
             }
-            Err(message) => app.log_line(message),
+            None => app.log_line("No device selected: pick one in the device list first.".to_string()),
         }
-    }
-    ui.label("WPD reads the same device information through the Windows driver (no WinUSB needed). It never lists or touches files.");
-    if ui
-        .add_enabled(!busy, egui::Button::new("Read info via WPD"))
-        .clicked()
-    {
-        app.spawn_job("WPD read info", JobOutput::Mtp, move |tx| {
-            wpd_read_info_job(&tx);
-        });
     }
     ui.label("AT: reboot the phone from normal/MTP mode into Download mode with AT+SUDDLMOD=0,0 over the modem serial port (fsinnes/Mobile-Diagnostics-Research; verified on A125U1, 2026-11-22). The reply is shown as received; it does not confirm the reboot.");
     if ui
-        .add_enabled(
-            !busy,
-            egui::Button::new("Reboot to Download (AT SUDDLMOD)"),
-        )
+        .add_enabled(!busy, egui::Button::new("Reboot to Download"))
         .clicked()
     {
         let port = app.selected_samsung_port();
@@ -345,79 +323,47 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             },
         );
     }
+    // FRP por AT (antes panel propio "FRP", movido aquí):
+    // el equipo debe exponer su puerto módem/AT. Escaneo en
+    // vivo de la interfaz ADB (cada 2 s, con repintado
+    // programado): estando en este panel, el panel de
+    // dispositivos no corre y app.devices estaría obsoleta.
+    ui.separator();
+    ui.heading("FRP");
+    ui.label("The device must already expose its modem/AT port (modem mode). Tested by the original authors on Android 13.");
+    refresh_adb_scan(app);
+    ui.ctx().request_repaint_after(Duration::from_secs(2));
+    // Aviso VISIBLE mientras el job espera al ADB (no solo
+    // una línea del registro): lo pone y lo quita el job con los
+    // centinelas FRP_AT_WAITING_FOR_ADB / FRP_AT_ADB_FOUND.
+    if app.frp_state.at_waiting_for_adb {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Waiting for ADB: check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in.",
+        );
+    }
+    if app.frp_state.bypass_done {
+        ui.colored_label(
+            egui::Color32::LIGHT_GREEN,
+            "Manual FRP bypass commands delivered over ADB; check the output for reboot status.",
+        );
+        ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
+        if ui.button("Start again").clicked() {
+            reset_frp_at(app);
+        }
+    }
+    if ui
+        .add_enabled(!busy, egui::Button::new("Enable ADB (MTP) (Test Mode)"))
+        .clicked()
+    {
+        // El botón no lanza el trabajo: abre la ventana
+        // emergente con la instrucción *#0*#, y es el botón
+        // Continuar de esa ventana el que lanza el job.
+        app.frp_state.test_mode_popup = true;
+    }
+    show_test_mode_popup(app, ui);
+    show_adb_bypass_section(app, ui);
     show_output(ui, &app.samsung_state.mtp_output, app.is_busy());
-}
-
-/// Trabajo del job de MTP (hilo de trabajo, nunca UI).
-fn mtp_list_root_job(tx: &Sender<String>, device: UsbDevice) {
-    send_line(tx, &format!("MTP: listing root of {}", device.display()));
-    let mut session = match MtpSession::open_by_id(device.id, 1) {
-        Ok(session) => session,
-        Err(error) => {
-            send_line(tx, &format!("Could not open MTP: {error}"));
-            return;
-        }
-    };
-    send_block(tx, &session.device_info.display());
-    match session.storages() {
-        Ok(storages) => {
-            for storage in &storages {
-                send_line(tx, &format!("  {}", storage.display()));
-                match session.list_objects(storage.id, MTP_PARENT_ROOT) {
-                    Ok(objects) => {
-                        for object in objects.iter().take(50) {
-                            send_line(
-                                tx,
-                                &format!("    {} ({} bytes)", object.filename, object.size),
-                            );
-                        }
-                        if objects.len() > 50 {
-                            send_line(tx, &format!("    ... and {} more", objects.len() - 50));
-                        }
-                    }
-                    Err(error) => send_line(tx, &format!("    Could not list: {error}")),
-                }
-            }
-        }
-        Err(error) => send_line(tx, &format!("Could not read storages: {error}")),
-    }
-    let _ = session.close();
-}
-
-/// Trabajo del job WPD (hilo de trabajo, nunca UI): enumera los
-/// dispositivos WPD y lee la información de cada uno. Solo
-/// lectura de información: no lista ni toca archivos del equipo.
-fn wpd_read_info_job(tx: &Sender<String>) {
-    let devices = match crate::samsung::wpd::list_wpd_devices() {
-        Ok(devices) => devices,
-        Err(error) => {
-            send_line(tx, &format!("Could not enumerate via WPD: {error}"));
-            return;
-        }
-    };
-    if devices.is_empty() {
-        send_line(tx, "No WPD devices connected.");
-        return;
-    }
-    for pnp_id in &devices {
-        match crate::samsung::wpd::read_wpd_device_info(pnp_id) {
-            Ok(info) => {
-                send_block(tx, &info.display());
-                if let Some(pnp) = crate::samsung::wpd::parse_pnp_device_id(pnp_id) {
-                    send_line(
-                        tx,
-                        &format!(
-                            "  PnP: VID {:04x} PID {:04x} ({})",
-                            pnp.vendor_id, pnp.product_id, pnp.instance
-                        ),
-                    );
-                }
-            }
-            Err(error) => {
-                send_line(tx, &format!("{pnp_id}: could not read info: {error}"))
-            }
-        }
-    }
 }
 
 /// Trabajo del job SUDDLMOD (hilo de trabajo, nunca UI): abre el
@@ -1277,8 +1223,8 @@ fn tar_slot_path_mut(state: &mut SamsungState, slot: FirmwareSlot) -> &mut Strin
 /// Toca las rutas y DESMARCA los slots que quedan vacíos (una
 /// casilla marcada en un slot sin fichero sugiere que se
 /// flasheará, aunque collect_enabled_slots lo excluya). Solo se
-/// desmarca, nunca se marca: un slot que Lachi desmarcó a mano
-/// sigue desmarcado aunque tenga fichero. La carpeta queda en
+/// La casilla sigue al fichero: el slot que se llena se
+/// marca y el que queda vacío se desmarca. La carpeta queda en
 /// el historial de la sesión (la más reciente primero, sin
 /// duplicados, como mucho 10).
 fn apply_autofill(state: &mut SamsungState, dir: &std::path::Path) {
@@ -1291,9 +1237,11 @@ fn apply_autofill(state: &mut SamsungState, dir: &std::path::Path) {
             .unwrap_or_default();
         let has_file = !path.is_empty();
         *tar_slot_path_mut(state, slot) = path;
-        if !has_file {
-            state.tar_slot_enabled[slot.order()] = false;
-        }
+        // La casilla sigue al fichero: con fichero se marca,
+        // sin fichero se desmarca. Sin esto, con el defecto
+        // desmarcado, Autocompletar dejaría los 5 slots
+        // llenos pero apagados y habría que marcarlos a mano.
+        state.tar_slot_enabled[slot.order()] = has_file;
     }
     let dir_text = dir.to_string_lossy().into_owned();
     state.tar_autofill_folder = dir_text.clone();
@@ -1303,15 +1251,16 @@ fn apply_autofill(state: &mut SamsungState, dir: &std::path::Path) {
 }
 
 /// "Clear": vacía las 5 rutas de slot + el campo de
-/// Autocompletar y reactiva los 5 slots. No toca el resto del
-/// estado (selección de particiones, salida, progreso...). El
-/// historial de carpetas de Autocompletar se conserva: es un
-/// atajo de la sesión, no parte del formulario.
+/// Autocompletar y desmarca los 5 slots (vacios, no salen
+/// marcados). No toca el resto del estado (selección de
+/// particiones, salida, progreso...). El historial de
+/// carpetas de Autocompletar se conserva: es un atajo de la
+/// sesión, no parte del formulario.
 fn clear_tar_form(state: &mut SamsungState) {
     for slot in FirmwareSlot::ALL {
         *tar_slot_path_mut(state, slot) = String::new();
     }
-    state.tar_slot_enabled = [true; 5];
+    state.tar_slot_enabled = [false; 5];
     state.tar_autofill_folder = String::new();
     state.tar_error = String::new();
 }
@@ -1437,8 +1386,17 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     // "Browse…", con su desplegable de particiones debajo.
     // Un slot desactivado se excluye del plan aunque tenga
     // fichero (y su desplegable no se muestra); la ruta se
-    // conserva por si se reactiva.
+    // conserva por si se reactiva. La casilla manda: el campo
+    // Browse solo se activa con la casilla marcada, y elegir
+    // un fichero no marca la casilla; solo Autocompletar
+    // marca/desmarca según haya fichero.
     for slot in FirmwareSlot::ALL {
+        // Un slot sin ruta nunca sale marcado: si se vació
+        // la ruta (a mano, con Clear o con Autocompletar),
+        // la casilla se apaga sola.
+        if tar_slot_path(&app.samsung_state, slot).trim().is_empty() {
+            app.samsung_state.tar_slot_enabled[slot.order()] = false;
+        }
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut app.samsung_state.tar_slot_enabled[slot.order()],

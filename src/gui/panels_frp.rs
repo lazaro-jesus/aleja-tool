@@ -94,9 +94,6 @@ pub struct FrpState {
     /// Equipos con interfaz ADB del último escaneo en vivo
     /// (detección por interfaz, no por `mode`: ver la cabecera).
     pub adb_devices: Vec<UsbDevice>,
-    /// Salida propia del último job FRP por AT (vacía = aún no
-    /// se ha corrido nada).
-    pub at_output: Vec<String>,
     /// Salida propia del último job FRP 14/15.
     pub frp14_output: Vec<String>,
 }
@@ -172,7 +169,7 @@ enum RapidRoundOutcome {
 /// abandona el flujo o quiere empezar de nuevo): sin sesión
 /// que cerrar — la sesión vive solo dentro del job —, solo se
 /// limpian los flags del panel.
-fn reset_frp_at(app: &mut GuiApp) {
+pub(crate) fn reset_frp_at(app: &mut GuiApp) {
     app.frp_state.test_mode_popup = false;
     app.frp_state.bypass_done = false;
     app.frp_state.at_waiting_for_adb = false;
@@ -224,59 +221,14 @@ fn selected_adb_device(app: &GuiApp) -> Result<UsbDevice, String> {
 /// el flujo AT. Sirve cuando el ADB ya está activo (por ejemplo
 /// tras un flujo anterior) y el usuario no quiere repetir el
 /// flujo AT entero.
-pub fn show_frp_at(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("FRP");
-    ui.label("The device must already expose its modem/AT port (modem mode). Tested by the original authors on Android 13.");
-    // Escaneo en vivo de la interfaz ADB (cada 2 s, con repintado
-    // programado): estando en este panel, el panel de dispositivos
-    // no corre y app.devices estaría obsoleta.
-    refresh_adb_scan(app);
-    ui.ctx().request_repaint_after(Duration::from_secs(2));
-    // Aviso VISIBLE mientras el job espera al ADB (no solo
-    // una línea del registro): lo pone y lo quita el job con los
-    // centinelas FRP_AT_WAITING_FOR_ADB / FRP_AT_ADB_FOUND.
-    // SamFw muestra este mismo aviso como popup ("Please click
-    // to the allow USB Debugging on the screen. If not appear,
-    // unplug and replug the cable"); aquí va como rótulo fijo
-    // en el panel mientras dure la espera.
-    if app.frp_state.at_waiting_for_adb {
-        ui.colored_label(
-            egui::Color32::YELLOW,
-            "Waiting for ADB: check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in.",
-        );
-    }
-    if app.frp_state.bypass_done {
-        ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
-            "Manual FRP bypass commands delivered over ADB; check the output for reboot status.",
-        );
-        ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
-        if ui.button("Start again").clicked() {
-            reset_frp_at(app);
-        }
-    }
-    let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Enable ADB (MTP) (Test Mode)"))
-        .clicked()
-    {
-        // El botón no lanza el trabajo: abre la ventana
-        // emergente con la instrucción *#0*#, y es el botón
-        // Continuar de esa ventana el que lanza el job.
-        app.frp_state.test_mode_popup = true;
-    }
-    show_test_mode_popup(app, ui);
-    show_adb_bypass_section(app, ui);
-    show_output(ui, &app.frp_state.at_output, app.is_busy());
-}
-
+///
 /// Ventana emergente del test mode: indica activar el test
 /// mode marcando *#0*# en el marcador de emergencia del
 /// teléfono y, al pulsar Continuar, lanza el job FRP (abrir
 /// el módem, sondear, leer info por AT, modo rápido hasta
 /// que aparezca el ADB y bypass por ADB). Cancelar solo la
 /// cierra, sin tocar nada.
-fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
+pub(crate) fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !app.frp_state.test_mode_popup {
         return;
     }
@@ -316,7 +268,7 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
         let port = app.selected_samsung_port();
         app.spawn_job(
             "FRP: Enable ADB (MTP) (Test Mode)",
-            JobOutput::FrpAt,
+            JobOutput::Mtp,
             move |tx| {
                 frp_at_enable_adb_job(&tx, port);
             },
@@ -331,7 +283,7 @@ fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// app no vería ni el ADB recién activado ni ningún otro
 /// dispositivo nuevo. La selección se conserva por DeviceId,
 /// como en panels_devices::refresh_devices.
-fn refresh_adb_scan(app: &mut GuiApp) {
+pub(crate) fn refresh_adb_scan(app: &mut GuiApp) {
     let due = match app.frp_state.adb_last_scan {
         None => true,
         Some(last) => last.elapsed() >= Duration::from_secs(2),
@@ -358,7 +310,7 @@ fn refresh_adb_scan(app: &mut GuiApp) {
 ///
 /// Sin interfaz ADB a la vista, el botón sale deshabilitado y el
 /// panel indica que el teléfono aún no expuso ADB.
-fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
+pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
     ui.heading("Manual FRP bypass over ADB");
     ui.label("Runs the settings bypass on a device that already exposes ADB using the bundled or installed adb.exe.");
@@ -394,7 +346,7 @@ fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
     {
         if let Some(device) = adb_devices.into_iter().next() {
-            app.spawn_job("FRP (ADB)", JobOutput::FrpAt, move |tx| {
+            app.spawn_job("FRP (ADB)", JobOutput::Mtp, move |tx| {
                 frp_at_adb_bypass_job(&tx, device);
             });
         }

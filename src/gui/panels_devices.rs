@@ -497,7 +497,7 @@ pub fn show_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// UI): abre el equipo con el lector de su modo, como
 /// menu.rs::show_device_info, y manda el resultado al log.
 /// Solo lectura: no escribe nada en el equipo.
-fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
+pub(crate) fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
     match device.mode {
         DeviceMode::Adb => {
             match open_adb_shell_for(device, tx) {

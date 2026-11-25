@@ -9,8 +9,13 @@
 // instalación exige un equipo en modo ADB (serie explícita,
 // nunca el primero de la lista por defecto).
 
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::SystemTime;
+
 use eframe::egui;
 
+use crate::adb::apk_icon;
 use crate::adb::apk_manager::{self, ApkEntry, ApkManagerStore, DEFAULT_LIST_NAME};
 use crate::adb::cli;
 use crate::core::usb_monitor::DeviceMode;
@@ -33,6 +38,20 @@ pub struct ApkManagerState {
     pub rename_name: String,
     pub status: String,
     pub output: Vec<String>,
+    /// Texturas de iconos por ruta de entrada: la clave es
+    /// la ruta tal como está en el listado; la entrada
+    /// guarda el tamaño y la fecha del fichero para
+    /// invalidar la textura si el fichero cambia en disco.
+    /// La textura es None cuando el icono no se pudo extraer
+    /// (entonces se pinta el marcador).
+    pub icon_cache: HashMap<String, IconCacheEntry>,
+}
+
+/// Entrada de la caché de iconos.
+pub struct IconCacheEntry {
+    len: u64,
+    mtime: Option<SystemTime>,
+    texture: Option<egui::TextureHandle>,
 }
 
 impl Default for ApkManagerState {
@@ -48,6 +67,7 @@ impl Default for ApkManagerState {
             rename_name: String::new(),
             status: String::new(),
             output: Vec::new(),
+            icon_cache: HashMap::new(),
         }
     }
 }
@@ -59,6 +79,80 @@ fn save_store(state: &mut ApkManagerState) {
         Ok(()) => state.save_error = None,
         Err(error) => state.save_error = Some(error),
     }
+}
+
+/// Textura del icono de una entrada, con caché por ruta +
+/// tamaño + fecha del fichero. La extracción es perezosa:
+/// solo se lee el APK/XAPK la primera vez que la fila va a
+/// mostrarse (y de nuevo si el fichero cambia en disco).
+/// Devuelve None cuando no hay icono: el llamador pinta el
+/// marcador. Un icono que falla nunca rompe el listado.
+fn icon_texture(
+    state: &mut ApkManagerState,
+    ctx: &egui::Context,
+    entry: &ApkEntry,
+) -> Option<egui::TextureHandle> {
+    let (len, mtime) = match std::fs::metadata(Path::new(&entry.path)) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(_) => (0, None),
+    };
+    if let Some(cached) = state.icon_cache.get(&entry.path) {
+        if cached.len == len && cached.mtime == mtime {
+            return cached.texture.clone();
+        }
+    }
+    let texture = apk_icon::load_icon(Path::new(&entry.path)).map(|icon| {
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        );
+        ctx.load_texture(
+            format!("apk-icon:{}", entry.path),
+            color,
+            egui::TextureOptions::default(),
+        )
+    });
+    state.icon_cache.insert(
+        entry.path.clone(),
+        IconCacheEntry {
+            len,
+            mtime,
+            texture: texture.clone(),
+        },
+    );
+    texture
+}
+
+/// Saca de la caché las texturas de rutas que ya no están
+/// en ningún listado (p. ej. tras Recargar).
+fn prune_icon_cache(state: &mut ApkManagerState) {
+    state.icon_cache.retain(|path, _| {
+        state
+            .store
+            .lists
+            .iter()
+            .flat_map(|list| list.entries.iter())
+            .any(|entry| entry.path == *path)
+    });
+}
+
+/// Marcador de 32 px para entradas sin icono: mismo hueco
+/// que el icono, cuadrado atenuado con "?".
+fn draw_icon_placeholder(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        6.0,
+        ui.visuals().weak_text_color().gamma_multiply(0.25),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "?",
+        egui::FontId::proportional(16.0),
+        ui.visuals().weak_text_color(),
+    );
 }
 
 /// Acción sobre una entrada, recogida durante el dibujo y
@@ -147,6 +241,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
                 state.selected_entry = None;
                 state.status = "Listados recargados desde apk-manager.json.".to_string();
+                prune_icon_cache(state);
             }
         });
 
@@ -221,6 +316,15 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 for (index, entry) in entries.iter().enumerate() {
                     let selected = state.selected_entry == Some(index);
                     ui.horizontal(|ui| {
+                        match icon_texture(state, ui.ctx(), entry) {
+                            Some(texture) => {
+                                ui.add(
+                                    egui::Image::new(&texture)
+                                        .fit_to_exact_size(egui::Vec2::splat(32.0)),
+                                );
+                            }
+                            None => draw_icon_placeholder(ui),
+                        }
                         if ui
                             .selectable_label(
                                 selected,

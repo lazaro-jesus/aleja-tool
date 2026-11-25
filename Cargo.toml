@@ -86,6 +86,14 @@ tar = "0.4.46"
 # CVSS 10.0, discrepancia entre cabeceras) se corrigen en
 # 9.0.0/9.0.5; las versiones anteriores no se pueden usar.
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
+# Decodificar iconos PNG/WebP de APK/XAPK (adb/apk_icon.rs) a
+# RGBA para mostrarlos en el panel APK manager. Sin default
+# features: solo "png" y "webp" (los iconos son PNG o WebP;
+# sin jpeg/gif/avif/tiff: menos código y menos peso en el
+# binario). 0.25.10 es la última estable (crates.io,
+# 2026-11-25); ya estaba en Cargo.lock como dependencia
+# transitiva de eframe (misma versión).
+image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 # Interfaz gráfica (GUI) con egui/eframe 0.37.0, últimas estables
 # (crates.io, 2026-11-18; eframe 0.37.0 exige Rust 1.95+).
 # default-features = false + "glow": solo el backend OpenGL

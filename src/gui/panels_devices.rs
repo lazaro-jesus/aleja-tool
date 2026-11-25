@@ -168,8 +168,18 @@ pub(crate) fn output_line_class(line: &str) -> OutputLineClass {
         && !lower.contains("error: 0")
         && !lower.contains("errors: 0")
         && !lower.contains("error count: 0");
+    // "failed" tiene las mismas formas en cero/negadas que
+    // "error" ("0 failed" sale en los resúmenes de tests);
+    // "could not" y "no se pudo" SON la negación y no tienen
+    // forma en cero realista: quedan siempre como error.
+    let has_failed = lower.contains("failed")
+        && !lower.contains("0 failed")
+        && !lower.contains("no failed")
+        && !lower.contains("failed: 0")
+        && !lower.contains("failures: 0")
+        && !lower.contains("failed count: 0");
     if has_error
-        || lower.contains("failed")
+        || has_failed
         || lower.contains("could not")
         || lower.contains("no se pudo")
     {
@@ -290,6 +300,24 @@ pub(crate) fn visible_output_lines(output: &[String]) -> (usize, &[String]) {
     }
 }
 
+/// Tarjeta con título (marco de grupo + título en negrita
+/// + contenido): el patrón visual común de la Portada
+/// (tanda 5, lote 1). Usa el marco de grupo y los estilos
+/// del tema existente; no reinventa nada.
+pub(crate) fn card<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::Frame::group(ui.style())
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(title).strong());
+            ui.separator();
+            content(ui)
+        })
+        .inner
+}
+
 pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
     ui.separator();
     ui.horizontal(|ui| {
@@ -306,9 +334,9 @@ pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
     });
     if output.is_empty() {
         if running {
-            ui.label("Running...");
+            ui.label("En ejecución…");
         } else {
-            ui.label("Nothing run yet.");
+            ui.label("Aún no se ha ejecutado ningún trabajo.");
         }
         return;
     }
@@ -616,6 +644,19 @@ fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
     }
 }
 
+/// Lanza el job REAL de lectura de información (el mismo
+/// del panel Info) para el equipo dado. Lo comparten el
+/// panel Info y la Portada: el boceto de Gemini traía un
+/// stub que solo mandaba una línea; aquí va el job de
+/// verdad, con sus lectores por modo.
+pub(crate) fn launch_read_info(app: &mut GuiApp, device: UsbDevice) {
+    app.spawn_job("Device info", JobOutput::Info, move |tx| {
+        read_device_info_job(&device, &tx);
+        // JOB_DONE lo manda el guarda de spawn_job al salir
+        // del hilo (también si el trabajo entra en pánico).
+    });
+}
+
 /// Panel de información del equipo: usa los mismos lectores
 /// read_*_info que menu.rs, en solo lectura, según el modo del
 /// dispositivo seleccionado. Sin selección, pide elegir uno.
@@ -631,11 +672,7 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         .add_enabled(!busy, egui::Button::new("Leer información"))
         .clicked()
     {
-        app.spawn_job("Device info", JobOutput::Info, move |tx| {
-            read_device_info_job(&device, &tx);
-            // JOB_DONE lo manda el guarda de spawn_job al salir
-            // del hilo (también si el trabajo entra en pánico).
-        });
+        launch_read_info(app, device);
     }
     if app.is_busy() {
         ui.label("Leyendo…");
@@ -778,6 +815,19 @@ mod tests {
         assert_eq!(output_line_color("Check completed: 0 errors"), None);
         assert_eq!(output_line_color("no errors"), None);
         assert_eq!(output_line_color("0 warnings"), None);
+        assert_eq!(
+            output_line_color("test result: ok. 562 passed; 0 failed"),
+            None
+        );
+        assert_eq!(output_line_color("failed: 0"), None);
+        assert_eq!(
+            output_line_color("3 failed"),
+            Some(egui::Color32::LIGHT_RED)
+        );
+        assert_eq!(
+            output_line_color("failed to open COM6"),
+            Some(egui::Color32::LIGHT_RED)
+        );
         assert_eq!(output_line_color(""), None);
         // El caso no importa: la comparación es en minúsculas.
         assert_eq!(

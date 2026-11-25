@@ -3430,9 +3430,15 @@ impl OdinTransport for FakeOdinTransport {
                 "Access is denied. (os error 5)".to_string(),
             ));
         }
-        if let Some(name) = self.port_name.clone() {
-            self.port_handle = Some(self.port_registry.acquire(&name)?);
-        }
+        // Sin puerto exclusivo no hay nada que reabrir: el
+        // fake modela un bulk USB y el no-op del trait
+        // devuelve false. Antes devolvía true siempre y el
+        // outcome del overwrite afirmaba una reapertura que
+        // nunca ocurrió (LSP, informe SOLID L1).
+        let Some(name) = self.port_name.clone() else {
+            return Ok(false);
+        };
+        self.port_handle = Some(self.port_registry.acquire(&name)?);
         Ok(true)
     }
 
@@ -5003,7 +5009,11 @@ mod tests {
         let frp = parsed.find_entry("frp").unwrap().clone();
         let mut replies = one_partition_flash_replies();
         replies.push(odin_response(ODIN_CMD_CLOSE, 0));
-        let (mut session, written, controls) = fake_session_with_controls(replies);
+        // Puerto exclusivo: el log 12:19 UTC era un COM, y el
+        // fake sin puerto ya no afirma reaperturas (reopen()
+        // devuelve false sin puerto que reabrir).
+        let (mut session, written, controls, _registry) =
+            fake_exclusive_session_with_controls(replies);
         let outcome = session
             .overwrite_partitions_with_zeros_and_reboot(&[frp])
             .unwrap();
@@ -5029,7 +5039,8 @@ mod tests {
         let frp = parsed.find_entry("frp").unwrap().clone();
         let mut replies = one_partition_flash_replies();
         replies.push(odin_response(ODIN_CMD_CLOSE, 0));
-        let (mut session, written, controls) = fake_session_with_controls(replies);
+        let (mut session, written, controls, _registry) =
+            fake_exclusive_session_with_controls(replies);
         controls.set_fail_writes(1);
         let outcome = session
             .overwrite_partitions_with_zeros_and_reboot(&[frp])
@@ -5096,6 +5107,17 @@ mod tests {
         // "ODIN" + inicio (2) + set_total + 0x66/0x00 fallida.
         assert_eq!(bytes.len(), 4 + 4 * ODIN_REQUEST_SIZE);
         assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
+    }
+
+    #[test]
+    fn plain_fake_reopen_reports_no_reopen() {
+        // El fake sin puerto exclusivo modela un bulk USB: el
+        // no-op del trait devuelve false. Antes devolvía true
+        // y el outcome afirmaba una reapertura inexistente.
+        let mut fake = super::fake_transport::FakeOdinTransport::new(vec![], vec![]);
+        let controls = fake.controls();
+        assert_eq!(fake.reopen().unwrap(), false);
+        assert_eq!(controls.reopen_count(), 1);
     }
 
     #[test]

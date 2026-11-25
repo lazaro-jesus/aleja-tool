@@ -8,8 +8,9 @@
 //
 // Estructura:
 //   app.rs             GuiApp, Panel, run_gui y el layout
-//                      (barra superior, lateral, central,
-//                      registro).
+//                      (barra superior, lateral, central).
+//   panels_portada.rs   Portada: vista inicial (resumen y
+//                      accesos rápidos, tanda 5 lote 1).
 //   panels_devices.rs  (workers B/C) lista de equipos e info.
 //   panels_adb.rs      reboot e info por ADB y Fastboot.
 //   panels_apk_manager.rs APK manager: listados de APK/XAPK
@@ -57,6 +58,7 @@ pub mod panels_frp;
 pub mod panels_mtk;
 pub mod panels_mtk_erase;
 pub mod panels_mtk_seccfg;
+pub mod panels_portada;
 pub mod panels_samsung;
 pub mod panels_spd;
 pub mod panels_tested_devices;

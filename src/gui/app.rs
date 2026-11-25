@@ -4,6 +4,9 @@
 // panels_adb.rs, panels_samsung.rs, panels_frp.rs): cada uno
 // define su estado (Default) y una función show_* por panel
 // que recibe (&mut GuiApp, &mut egui::Ui):
+//   panels_portada:  show_portada (sin estado propio: usa
+//                   el de dispositivos y el resumen del
+//                   último trabajo de GuiApp).
 //   panels_devices: DevicesState, show_devices, show_info
 //   panels_adb:     AdbState, show_adb_reboot, show_fastboot_reboot,
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
@@ -55,7 +58,7 @@ use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
 use crate::gui::{
     panels_adb, panels_apk_manager, panels_devices, panels_edl, panels_edl_firehose, panels_frp,
-    panels_mtk, panels_mtk_erase, panels_mtk_seccfg, panels_samsung, panels_spd,
+    panels_mtk, panels_mtk_erase, panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd,
     panels_tested_devices, panels_xiaomi,
 };
 use crate::navigation::Section;
@@ -63,7 +66,10 @@ use crate::navigation::Section;
 /// Paneles de la barra lateral (uno por operación del menú).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Panel {
+    /// Portada: resumen y accesos rápidos; es el panel
+    /// inicial al arrancar (tanda 5, lote 1).
     #[default]
+    Portada,
     Devices,
     TestedDevices,
     Info,
@@ -102,10 +108,250 @@ pub enum Panel {
     XiaomiEdl,
 }
 
+/// Marcador que el hilo de un trabajo manda por el canal al
+/// terminar (tras su última línea): logic() lo usa para
+/// limpiar `busy`. Empieza por NUL para no confundirse con
+/// ninguna línea real del equipo.
+pub const JOB_DONE: &str = "\0DONE";
+
+/// Máximo de líneas de la salida propia de un panel: al
+/// superarlo se descartan las más antiguas de ESE panel, sin
+/// tocar la salida de los demás.
+const MAX_PANEL_OUTPUT_LINES: usize = 2000;
+
+/// Destino de la salida del trabajo en curso: el panel que lo
+/// lanzó. Solo hay un trabajo a la vez (lo garantiza `busy`),
+/// así que basta un único destino activo: cada línea del
+/// trabajo va al registro global y a la salida propia de su
+/// panel, y al terminar (JOB_DONE) el destino se limpia. La
+/// salida de cada panel vive en su estado (p. ej.
+/// `AdbState::shell_output`), separada de `GuiApp::log`: el
+/// truncado del registro global ya no puede desplazar ni
+/// comerse la salida de ningún panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobOutput {
+    Info,
+    AdbReboot,
+    FastbootReboot,
+    ApkManager,
+    Mtp,
+    OdinPit,
+    OdinRebootDownload,
+    OdinLz4,
+    OdinTar,
+    OdinErase,
+    OdinZeroPartitions,
+    EdlSahara,
+    EdlGpt,
+    EdlRead,
+    EdlProgram,
+    EdlErase,
+    SpdVersion,
+    SpdFdl,
+    SpdPartitions,
+    SpdRead,
+    SpdErase,
+    SpdWrite,
+    MtkProcedures,
+    MtkBrom,
+    MtkSerial,
+    MtkDa,
+    MtkSeccfgRead,
+    MtkSeccfgWrite,
+    MtkSeccfgBackup,
+    MtkErase,
+    MtkRestore,
+    FrpAt,
+    Frp14,
+    SamsungDisableUpdates,
+    XiaomiDeviceInfo,
+    XiaomiAnti,
+    XiaomiEdl,
+}
+
+
+impl JobOutput {
+    /// Todos los destinos, para localizar la salida de un
+    /// trabajo por su etiqueta (ver job_output_for_label).
+    pub const ALL: [JobOutput; 37] = [
+        JobOutput::Info,
+        JobOutput::AdbReboot,
+        JobOutput::FastbootReboot,
+        JobOutput::ApkManager,
+        JobOutput::Mtp,
+        JobOutput::OdinPit,
+        JobOutput::OdinRebootDownload,
+        JobOutput::OdinLz4,
+        JobOutput::OdinTar,
+        JobOutput::OdinErase,
+        JobOutput::OdinZeroPartitions,
+        JobOutput::EdlSahara,
+        JobOutput::EdlGpt,
+        JobOutput::EdlRead,
+        JobOutput::EdlProgram,
+        JobOutput::EdlErase,
+        JobOutput::SpdVersion,
+        JobOutput::SpdFdl,
+        JobOutput::SpdPartitions,
+        JobOutput::SpdRead,
+        JobOutput::SpdErase,
+        JobOutput::SpdWrite,
+        JobOutput::MtkProcedures,
+        JobOutput::MtkBrom,
+        JobOutput::MtkSerial,
+        JobOutput::MtkDa,
+        JobOutput::MtkSeccfgRead,
+        JobOutput::MtkSeccfgWrite,
+        JobOutput::MtkSeccfgBackup,
+        JobOutput::MtkErase,
+        JobOutput::MtkRestore,
+        JobOutput::FrpAt,
+        JobOutput::Frp14,
+        JobOutput::SamsungDisableUpdates,
+        JobOutput::XiaomiDeviceInfo,
+        JobOutput::XiaomiAnti,
+        JobOutput::XiaomiEdl,
+    ];
+}
+
+/// Resultado de un trabajo terminado, para la barra superior
+/// y la Portada (tanda 5, lote 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobOutcome {
+    /// La última línea decisiva es un éxito explícito.
+    Ok,
+    /// La última línea decisiva es un fallo.
+    Error,
+    /// El trabajo se detuvo por Stop del usuario.
+    Cancelled,
+    /// Sin línea decisiva (salida vacía o solo informativa).
+    Unknown,
+}
+
+impl JobOutcome {
+    /// Palabra que se muestra en la barra superior y la
+    /// Portada para este resultado.
+    pub fn word(&self) -> &'static str {
+        match self {
+            JobOutcome::Ok => "OK",
+            JobOutcome::Error => "error",
+            JobOutcome::Cancelled => "cancelado",
+            JobOutcome::Unknown => "terminado",
+        }
+    }
+}
+
+/// Resumen breve del último trabajo terminado: etiqueta,
+/// resultado y última línea con contenido. Lo calculan la
+/// barra superior y la Portada a partir de la salida del
+/// panel que lanzó el trabajo, sin tocar el contrato de
+/// trabajos (spawn_job / JOB_DONE / drain_jobs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastJobSummary {
+    /// Etiqueta del trabajo (la de spawn_job).
+    pub label: String,
+    /// Resultado clasificado.
+    pub outcome: JobOutcome,
+    /// Última línea con contenido (sin la marca ">>> "),
+    /// recortada para caber en una línea de la barra.
+    pub detail: String,
+    /// Panel cuya salida es la del trabajo, si se localizó.
+    pub target: Option<JobOutput>,
+}
+
+/// Largo máximo del detalle del resumen (caracteres).
+const LAST_JOB_DETAIL_MAX_CHARS: usize = 120;
+
+/// Resume el resultado de un trabajo a partir de sus líneas
+/// de salida. Función pura (sin GuiApp) para poder probarla
+/// sin hardware: se recorre la salida desde el final y la
+/// primera línea decisiva manda — un fallo o un Stop tardío
+/// pesan más que un éxito anterior; la marca ">>> etiqueta"
+/// del inicio no decide nada. El detalle es la última línea
+/// con contenido que no sea la marca.
+pub(crate) fn summarize_job_output(
+    label: &str,
+    target: Option<JobOutput>,
+    lines: &[String],
+) -> LastJobSummary {
+    let marker = format!(">>> {label}");
+    let mut outcome = JobOutcome::Unknown;
+    for line in lines.iter().rev() {
+        if line == &marker {
+            break;
+        }
+        let lower = line.to_lowercase();
+        if lower.contains("cancelled by user") || lower.contains("stopped by user") {
+            outcome = JobOutcome::Cancelled;
+            break;
+        }
+        match panels_devices::output_line_class(line) {
+            panels_devices::OutputLineClass::Error => {
+                outcome = JobOutcome::Error;
+                break;
+            }
+            panels_devices::OutputLineClass::Ok => {
+                outcome = JobOutcome::Ok;
+                break;
+            }
+            panels_devices::OutputLineClass::Warning
+            | panels_devices::OutputLineClass::Skipped
+            | panels_devices::OutputLineClass::Plain => {}
+        }
+    }
+    let detail = lines
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty() && *line != &marker)
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.chars().count() > LAST_JOB_DETAIL_MAX_CHARS {
+                format!(
+                    "{}…",
+                    trimmed.chars().take(LAST_JOB_DETAIL_MAX_CHARS).collect::<String>()
+                )
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .unwrap_or_default();
+    LastJobSummary {
+        label: label.to_string(),
+        outcome,
+        detail,
+        target,
+    }
+}
+
+/// Color del resultado de un trabajo según el tema: los
+/// mismos pares claro/oscuro del clasificador de líneas
+/// (panels_devices::output_line_color_for_theme).
+pub(crate) fn job_outcome_color(outcome: JobOutcome, dark_mode: bool) -> Option<egui::Color32> {
+    match outcome {
+        JobOutcome::Ok => Some(if dark_mode {
+            egui::Color32::LIGHT_GREEN
+        } else {
+            egui::Color32::DARK_GREEN
+        }),
+        JobOutcome::Error => Some(if dark_mode {
+            egui::Color32::LIGHT_RED
+        } else {
+            egui::Color32::DARK_RED
+        }),
+        JobOutcome::Cancelled => Some(if dark_mode {
+            egui::Color32::YELLOW
+        } else {
+            egui::Color32::from_rgb(128, 96, 0)
+        }),
+        JobOutcome::Unknown => None,
+    }
+}
+
 impl Panel {
     /// Todos los paneles, en el orden de la barra lateral
     /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 36] = [
+    pub const ALL: [Panel; 37] = [
+        Panel::Portada,
         Panel::Devices,
         Panel::TestedDevices,
         Panel::Info,
@@ -151,7 +397,7 @@ impl Panel {
     /// dentro lea por módem AT en Samsung MTP.
     pub fn section(&self) -> Section {
         match self {
-            Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
+            Panel::Portada | Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
             Panel::AdbReboot
             | Panel::FastbootReboot
             | Panel::ApkManager => Section::AdbFastboot,
@@ -188,6 +434,7 @@ impl Panel {
     /// Título que se muestra en la barra lateral.
     pub fn title(&self) -> &'static str {
         match self {
+            Panel::Portada => "Portada",
             Panel::Devices => "Dispositivos USB",
             Panel::TestedDevices => "Tested Devices",
             Panel::Info => "Información del equipo",
@@ -226,67 +473,6 @@ impl Panel {
             Panel::XiaomiEdl => "Xiaomi: entrar a EDL",
         }
     }
-}
-
-/// Marcador que el hilo de un trabajo manda por el canal al
-/// terminar (tras su última línea): logic() lo usa para
-/// limpiar `busy`. Empieza por NUL para no confundirse con
-/// ninguna línea real del equipo.
-pub const JOB_DONE: &str = "\0DONE";
-
-/// Máximo de líneas de la salida propia de un panel: al
-/// superarlo se descartan las más antiguas de ESE panel, sin
-/// tocar la salida de los demás.
-const MAX_PANEL_OUTPUT_LINES: usize = 2000;
-
-/// Destino de la salida del trabajo en curso: el panel que lo
-/// lanzó. Solo hay un trabajo a la vez (lo garantiza `busy`),
-/// así que basta un único destino activo: cada línea del
-/// trabajo va al registro global y a la salida propia de su
-/// panel, y al terminar (JOB_DONE) el destino se limpia. La
-/// salida de cada panel vive en su estado (p. ej.
-/// `AdbState::shell_output`), separada de `GuiApp::log`: el
-/// truncado del registro global ya no puede desplazar ni
-/// comerse la salida de ningún panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobOutput {
-    Info,
-    AdbReboot,
-    FastbootReboot,
-    ApkManager,
-    Mtp,
-    OdinPit,
-    OdinRebootDownload,
-    OdinLz4,
-    OdinTar,
-    OdinErase,
-    OdinZeroPartitions,
-    EdlSahara,
-    EdlGpt,
-    EdlRead,
-    EdlProgram,
-    EdlErase,
-    SpdVersion,
-    SpdFdl,
-    SpdPartitions,
-    SpdRead,
-    SpdErase,
-    SpdWrite,
-    MtkProcedures,
-    MtkBrom,
-    MtkSerial,
-    MtkDa,
-    MtkSeccfgRead,
-    MtkSeccfgWrite,
-    MtkSeccfgBackup,
-    MtkErase,
-    MtkRestore,
-    FrpAt,
-    Frp14,
-    SamsungDisableUpdates,
-    XiaomiDeviceInfo,
-    XiaomiAnti,
-    XiaomiEdl,
 }
 
 /// Selección del puerto serie Samsung en la barra superior.
@@ -395,6 +581,23 @@ pub struct GuiApp {
     /// si no hay trabajo): su salida propia recibe cada línea
     /// además del registro global.
     job_output: Option<JobOutput>,
+    /// Resumen del último trabajo terminado (etiqueta +
+    /// resultado + última línea), para la barra superior y
+    /// la Portada. Lo calcula la barra superior al detectar
+    /// que el trabajo terminó, desde la salida de su panel:
+    /// el contrato de trabajos no se toca (tanda 5, lote 1).
+    pub(crate) last_job_summary: Option<LastJobSummary>,
+    /// Etiqueta del trabajo en curso la última vez que la
+    /// barra superior lo vio: sirve para detectar su fin
+    /// (ocupado -> libre) sin tocar drain_jobs.
+    last_seen_busy: Option<String>,
+    /// Destino del trabajo en curso la última vez que la
+    /// barra superior lo vio (el de `job_output` mientras
+    /// estaba ocupado): al terminar, el resumen se calcula
+    /// contra ese buffer directamente, sin depender de la
+    /// marca ">>> etiqueta" (que push_panel_line recorta
+    /// por delante en salidas de más de 2000 líneas).
+    last_seen_busy_target: Option<JobOutput>,
 }
 
 impl GuiApp {
@@ -426,6 +629,9 @@ impl GuiApp {
             tx,
             rx,
             job_output: None,
+            last_job_summary: None,
+            last_seen_busy: None,
+            last_seen_busy_target: None,
         }
     }
 
@@ -555,6 +761,84 @@ impl GuiApp {
         }
     }
 
+    /// Buffer de salida propia del panel indicado (solo
+    /// lectura): el espejo de output_for_mut para la barra
+    /// superior y la Portada, que leen la salida del último
+    /// trabajo sin tocar el contrato de trabajos. Los dos
+    /// deben apuntar al mismo buffer (ver el test
+    /// output_for_matches_output_for_mut).
+    fn output_for(&self, target: JobOutput) -> &Vec<String> {
+        match target {
+            JobOutput::Info => &self.devices_state.info_output,
+            JobOutput::AdbReboot => &self.adb_state.reboot_output,
+            JobOutput::FastbootReboot => &self.adb_state.fastboot_reboot_output,
+            JobOutput::ApkManager => &self.apk_manager_state.output,
+            JobOutput::Mtp => &self.samsung_state.mtp_output,
+            JobOutput::OdinPit => &self.samsung_state.pit_output,
+            JobOutput::OdinRebootDownload => &self.samsung_state.reboot_download_output,
+            JobOutput::OdinLz4 => &self.samsung_state.lz4_output,
+            JobOutput::OdinTar => &self.samsung_state.tar_output,
+            JobOutput::OdinErase => &self.samsung_state.erase_output,
+            JobOutput::OdinZeroPartitions => &self.samsung_state.partitions_output,
+            JobOutput::SamsungDisableUpdates => &self.samsung_state.disable_updates_output,
+            JobOutput::EdlSahara => &self.edl_state.hello_output,
+            JobOutput::EdlGpt => &self.edl_state.gpt_output,
+            JobOutput::EdlRead => &self.edl_state.read_output,
+            JobOutput::EdlProgram => &self.edl_state.program_output,
+            JobOutput::EdlErase => &self.edl_state.erase_output,
+            JobOutput::SpdVersion => &self.spd_state.version_output,
+            JobOutput::SpdFdl => &self.spd_state.fdl_output,
+            JobOutput::SpdPartitions => &self.spd_state.partitions_output,
+            JobOutput::SpdRead => &self.spd_state.read_output,
+            JobOutput::SpdErase => &self.spd_state.erase_output,
+            JobOutput::SpdWrite => &self.spd_state.write_output,
+            JobOutput::MtkProcedures => &self.mtk_state.procedures_output,
+            JobOutput::MtkBrom => &self.mtk_state.brom_output,
+            JobOutput::MtkSerial => &self.mtk_state.serial_output,
+            JobOutput::MtkDa => &self.mtk_state.da_output,
+            JobOutput::MtkSeccfgRead => &self.mtk_state.seccfg_read_output,
+            JobOutput::MtkSeccfgWrite => &self.mtk_state.seccfg_write_output,
+            JobOutput::MtkSeccfgBackup => &self.mtk_state.seccfg_backup_output,
+            JobOutput::MtkErase => &self.mtk_state.erase_output,
+            JobOutput::MtkRestore => &self.mtk_state.restore_output,
+            JobOutput::FrpAt => &self.frp_state.at_output,
+            JobOutput::Frp14 => &self.frp_state.frp14_output,
+            JobOutput::XiaomiDeviceInfo => &self.xiaomi_state.device_info_output,
+            JobOutput::XiaomiAnti => &self.xiaomi_state.anti_output,
+            JobOutput::XiaomiEdl => &self.xiaomi_state.edl_output,
+        }
+    }
+
+    /// Localiza la salida del trabajo con esta etiqueta:
+    /// spawn_job deja como primera línea de la salida de su
+    /// panel ">>> {etiqueta}", así que el panel se encuentra
+    /// por esa marca. Las etiquetas de spawn_job son únicas
+    /// por panel, así que la marca no es ambigua; si la
+    /// salida se vació entre medias (otro trabajo del mismo
+    /// panel), no hay nada que resumir.
+    pub(crate) fn job_output_for_label(&self, label: &str) -> Option<(JobOutput, &Vec<String>)> {
+        let marker = format!(">>> {label}");
+        for target in JobOutput::ALL {
+            let output = self.output_for(target);
+            if output.first().is_some_and(|line| line == &marker) {
+                return Some((target, output));
+            }
+        }
+        None
+    }
+
+    /// Salida del último trabajo terminado, si se localizó
+    /// su panel; vacía si aún no terminó ningún trabajo.
+    pub(crate) fn last_job_output(&self) -> &[String] {
+        match &self.last_job_summary {
+            Some(summary) => match summary.target {
+                Some(target) => self.output_for(target),
+                None => &[],
+            },
+            None => &[],
+        }
+    }
+
     /// Añade una línea al archivo de registro de la sesión
     /// y, si hay un trabajo en curso, a la salida propia de
     /// su panel. Las líneas del trabajo FRP por AT se
@@ -629,6 +913,7 @@ impl GuiApp {
     /// Muestra el panel central según `self.panel`.
     fn show_current_panel(&mut self, ui: &mut egui::Ui) {
         match self.panel {
+            Panel::Portada => panels_portada::show_portada(self, ui),
             Panel::Devices => panels_devices::show_devices(self, ui),
             Panel::TestedDevices => panels_tested_devices::show_tested_devices(self, ui),
             Panel::Info => panels_devices::show_info(self, ui),
@@ -672,54 +957,137 @@ impl GuiApp {
         }
     }
 
-    /// Barra superior: dry-run siempre visible e indicador
-    /// del trabajo en curso.
+    /// Barra superior (tanda 5, lote 1): chip de contexto
+    /// (puerto + equipo seleccionado con modo y USB), badge
+    /// de dry-run visible solo cuando está activado, y
+    /// trabajo en curso (busy + Spinner + Stop) o resumen
+    /// breve del último trabajo terminado.
+    ///
+    /// El resumen del último trabajo lo calcula la propia
+    /// barra: detecta el paso de ocupado a libre (con
+    /// last_seen_busy) y resume la salida del panel que
+    /// lanzó el trabajo, una sola vez. El contrato de
+    /// trabajos no se toca: ni spawn_job, ni JOB_DONE, ni
+    /// drain_jobs, ni el envío de líneas por canal.
     fn show_top_bar(&mut self, ui: &mut egui::Ui) {
+        if let Some(label) = &self.busy {
+            if self.last_seen_busy.as_deref() != Some(label.as_str()) {
+                self.last_seen_busy = Some(label.clone());
+                // El destino se guarda AHORA: al terminar,
+                // drain_jobs ya limpió job_output (JOB_DONE).
+                self.last_seen_busy_target = self.job_output;
+            }
+        } else if let Some(label) = self.last_seen_busy.take() {
+            // La salida puede haberse vaciado entre medias
+            // (otro trabajo del mismo panel): entonces el
+            // resumen queda sin detalle ni destino. El
+            // destino guardado manda; la marca es solo el
+            // respaldo para trabajos lanzados antes de este
+            // cambio o con la salida ya recortada.
+            let target = self.last_seen_busy_target.take();
+            let summary = match target {
+                Some(target) => {
+                    summarize_job_output(&label, Some(target), self.output_for(target))
+                }
+                None => match self.job_output_for_label(&label) {
+                    Some((target, lines)) => {
+                        summarize_job_output(&label, Some(target), lines)
+                    }
+                    None => summarize_job_output(&label, None, &[]),
+                },
+            };
+            self.last_job_summary = Some(summary);
+        }
         egui::Panel::top("top_bar").show(ui, |ui| {
-            // Fila 1: selector de puerto + equipo USB elegido.
-            // El desplegable se clona antes: dentro del closure
-            // no se puede pedir prestado `self.samsung_ports`
-            // mientras se escribe en `self.port_selection`.
-            // La fila es ancha (el nombre amistoso es largo),
-            // así que el dry-run y el Stop van en la fila 2.
+            let dark_mode = ui.visuals().dark_mode;
+            // Fila 1: chip de contexto. El desplegable se
+            // clona antes: dentro del closure no se puede
+            // pedir prestado `self.samsung_ports` mientras
+            // se escribe en `self.port_selection`.
             let ports = self.samsung_ports.clone();
             let selected_label = self.port_selection_label();
-            let device_label = match self.selected.and_then(|index| self.devices.get(index)) {
-                Some(device) => format!(
-                    "Equipo: {} mode={}",
-                    device.display_name(),
-                    device.mode
-                ),
-                None => "Equipo: —".to_string(),
+            let device = self.selected.and_then(|index| self.devices.get(index));
+            let device_label = match device {
+                Some(device) => {
+                    let serial = device
+                        .serial_number
+                        .clone()
+                        .map(|serial| format!(" · serie={serial}"))
+                        .unwrap_or_default();
+                    format!(
+                        "{} · {} · USB {:04x}:{:04x}{}",
+                        device.display_name(),
+                        device.mode.label(),
+                        device.vendor_id,
+                        device.product_id,
+                        serial
+                    )
+                }
+                None => "Sin equipo seleccionado".to_string(),
             };
-            ui.horizontal(|ui| {
-                ui.label("Puerto:");
-                egui::ComboBox::from_id_salt("port_selector")
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.port_selection,
-                            PortSelection::Auto,
-                            "Automático",
-                        );
-                        for port in &ports {
+            let has_device = device.is_some();
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Puerto:");
+                    egui::ComboBox::from_id_salt("port_selector")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut self.port_selection,
-                                PortSelection::Named(port.port_name.clone()),
-                                port.display(),
+                                PortSelection::Auto,
+                                "Automático",
                             );
-                        }
-                    });
-                ui.label(device_label);
+                            for port in &ports {
+                                ui.selectable_value(
+                                    &mut self.port_selection,
+                                    PortSelection::Named(port.port_name.clone()),
+                                    port.display(),
+                                );
+                            }
+                        });
+                    ui.separator();
+                    if has_device {
+                        ui.label(egui::RichText::new(device_label).strong());
+                    } else {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            egui::RichText::new(format!(
+                                "{device_label}: conecta un equipo y elígelo en Dispositivos"
+                            ))
+                            .strong(),
+                        );
+                    }
+                });
             });
-            // Fila 2: dry-run + Stop (como antes).
+            // Fila 2: dry-run + trabajo en curso / último
+            // trabajo. El resumen se prepara antes: dentro
+            // del layout de la derecha no se puede pedir
+            // prestado `self.last_job_summary` mientras el
+            // botón Stop escribe en el registro con
+            // `self.log_line`.
+            let busy = self.busy.clone();
+            let last_job_line: Option<(String, Option<egui::Color32>)> =
+                self.last_job_summary.as_ref().map(|summary| {
+                    (
+                        format!("Último: {} — {}", summary.label, summary.outcome.word()),
+                        job_outcome_color(summary.outcome, dark_mode),
+                    )
+                });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.dry_run, "Dry-run");
-                ui.label("Las operaciones de escritura validan y anotan el plan sin tocar el equipo.");
-                // Clonado: el match no puede pedir prestado
-                // `self.busy` mientras el botón Stop escribe en
-                // el registro con `self.log_line`.
-                let busy = self.busy.clone();
+                // Badge visible SOLO cuando está activado:
+                // con dry-run apagado la barra no muestra
+                // nada más (antes la explicación salía
+                // siempre).
+                if self.dry_run {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        egui::RichText::new("DRY-RUN").strong(),
+                    );
+                    ui.label(
+                        "Las operaciones de escritura validan y anotan el plan sin tocar el equipo.",
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match busy {
                         Some(label) => {
@@ -733,9 +1101,17 @@ impl GuiApp {
                             ui.spinner();
                             ui.label(format!("Trabajando: {label}…"));
                         }
-                        None => {
-                            ui.label("Sin trabajos en curso");
-                        }
+                        None => match last_job_line {
+                            Some((text, Some(color))) => {
+                                ui.colored_label(color, text);
+                            }
+                            Some((text, None)) => {
+                                ui.label(text);
+                            }
+                            None => {
+                                ui.label("Sin trabajos en curso");
+                            }
+                        },
                     }
                 });
             });
@@ -930,9 +1306,8 @@ impl eframe::App for GuiApp {
         crate::core::file_log::flush_global_file_log();
     }
 
-    /// Layout: barra superior, lateral, registro inferior y
-    /// panel central según `self.panel`. El cuerpo central
-    /// va en un ScrollArea vertical: los paneles largos
+    /// Layout: barra superior, lateral y panel central según
+    /// `self.panel`. El cuerpo central va en un ScrollArea vertical: los paneles largos
     /// (FRP 14/15, EDL, MTK, seccfg) se desplazan hasta
     /// abajo. Cada panel tiene su propio Id de scroll, así
     /// que cada uno recuerda su posición al volver a él.
@@ -1021,7 +1396,7 @@ mod tests {
 
     #[test]
     fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 36);
+        assert_eq!(Panel::ALL.len(), 37);
         let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Panel::ALL.len());
     }
@@ -1034,9 +1409,9 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 4, ADB/Fastboot 3, Samsung 9, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 3 = 36.
-        assert_eq!(panels_in(Section::General).len(), 4);
+        // General 5, ADB/Fastboot 3, Samsung 9, Qualcomm 5,
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 37.
+        assert_eq!(panels_in(Section::General).len(), 5);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 3);
         assert_eq!(panels_in(Section::Samsung).len(), 9);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
@@ -1069,11 +1444,23 @@ mod tests {
         // El panel Info queda en las secciones generales,
         // aunque por dentro lea por módem AT en Samsung MTP.
         assert_eq!(Panel::Info.section(), Section::General);
-        assert_eq!(panels_in(Section::General).len(), 4);
+        assert_eq!(panels_in(Section::General).len(), 5);
+        assert!(panels_in(Section::General).contains(&Panel::Portada));
         assert!(panels_in(Section::General).contains(&Panel::Devices));
         assert!(panels_in(Section::General).contains(&Panel::TestedDevices));
         assert!(panels_in(Section::General).contains(&Panel::Info));
         assert!(panels_in(Section::General).contains(&Panel::Watch));
+    }
+
+    #[test]
+    fn portada_is_the_initial_panel() {
+        // La Portada es la vista inicial al arrancar (tanda
+        // 5, lote 1): Panel::default() y GuiApp::new() van
+        // a ella, y es la primera de la sección General.
+        assert_eq!(Panel::default(), Panel::Portada);
+        assert_eq!(super::GuiApp::new().panel, Panel::Portada);
+        assert_eq!(Panel::ALL[0], Panel::Portada);
+        assert_eq!(panels_in(Section::General)[0], Panel::Portada);
     }
 
     #[test]
@@ -1103,7 +1490,7 @@ mod tests {
     fn all_sections_open_by_default() {
         // Los acordeones de la barra lateral arrancan todos
         // abiertos, como antes, y la sección del panel
-        // inicial (General, con Devices) está abierta.
+        // inicial (General, con la Portada) está abierta.
         let app = super::GuiApp::new();
         assert_eq!(app.sections_open.len(), Section::ALL.len());
         assert!(app.sections_open.iter().all(|open| *open));
@@ -1189,5 +1576,151 @@ mod tests {
             app.port_selection_label(),
             "SAMSUNG Mobile USB Modem #4 (COM6)"
         );
+    }
+
+    /// JobOutput::ALL enumera cada destino una sola vez.
+    #[test]
+    fn job_output_all_lists_every_target_once() {
+        let unique: HashSet<super::JobOutput> =
+            super::JobOutput::ALL.iter().copied().collect();
+        assert_eq!(unique.len(), super::JobOutput::ALL.len());
+        assert_eq!(super::JobOutput::ALL.len(), 37);
+    }
+
+    /// output_for (lectura) y output_for_mut (escritura)
+    /// apuntan al mismo buffer de cada destino: si se
+    /// desincronizan, la barra superior y la Portada leen
+    /// la salida de otro panel.
+    #[test]
+    fn output_for_matches_output_for_mut() {
+        let mut app = super::GuiApp::new();
+        for (index, target) in super::JobOutput::ALL.iter().enumerate() {
+            app.output_for_mut(*target)
+                .push(format!("sentinel {index}"));
+        }
+        for (index, target) in super::JobOutput::ALL.iter().enumerate() {
+            assert_eq!(
+                app.output_for(*target),
+                &vec![format!("sentinel {index}")]
+            );
+        }
+    }
+
+    /// La salida de un trabajo se localiza por su marca
+    /// ">>> etiqueta" (primera línea que deja spawn_job).
+    #[test]
+    fn job_output_for_label_finds_the_panel_by_marker() {
+        let mut app = super::GuiApp::new();
+        app.output_for_mut(super::JobOutput::Info)
+            .push(">>> Device info".to_string());
+        app.output_for_mut(super::JobOutput::Info)
+            .push("Flash OK.".to_string());
+        let found = app.job_output_for_label("Device info");
+        assert!(found.is_some());
+        let Some((target, lines)) = found else {
+            panic!("la marca >>> Device info debería localizar el panel Info");
+        };
+        assert_eq!(target, super::JobOutput::Info);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(app.job_output_for_label("No existe"), None);
+    }
+
+    fn summary_lines(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    /// El resumen del último trabajo: la última línea
+    /// decisiva manda, la marca no decide y el detalle es
+    /// la última línea con contenido.
+    #[test]
+    fn summarize_job_output_classifies_from_the_end() {
+        let ok = super::summarize_job_output(
+            "Device info",
+            Some(super::JobOutput::Info),
+            &summary_lines(&[">>> Device info", "Fabricante: Samsung", "Flash OK."]),
+        );
+        assert_eq!(ok.outcome, super::JobOutcome::Ok);
+        assert_eq!(ok.detail, "Flash OK.");
+        assert_eq!(ok.target, Some(super::JobOutput::Info));
+        assert_eq!(ok.outcome.word(), "OK");
+
+        // Un fallo tardío pesa más que un éxito anterior.
+        let error = super::summarize_job_output(
+            "Odin flash firmware .tar",
+            Some(super::JobOutput::OdinTar),
+            &summary_lines(&[
+                ">>> Odin flash firmware .tar",
+                "boot.img: Flash OK",
+                "Flash OK, but the reboot order failed",
+            ]),
+        );
+        assert_eq!(error.outcome, super::JobOutcome::Error);
+        assert_eq!(error.detail, "Flash OK, but the reboot order failed");
+        assert_eq!(error.outcome.word(), "error");
+
+        // Stop del usuario: "Stopped by user" es aviso para
+        // el clasificador, pero cancelación para el resumen.
+        let cancelled = super::summarize_job_output(
+            "Odin flash firmware .tar",
+            Some(super::JobOutput::OdinTar),
+            &summary_lines(&[
+                ">>> Odin flash firmware .tar",
+                "boot.img: Flash OK",
+                "Stopped by user: the flash was interrupted.",
+            ]),
+        );
+        assert_eq!(cancelled.outcome, super::JobOutcome::Cancelled);
+        assert_eq!(cancelled.outcome.word(), "cancelado");
+
+        // "failed: cancelled by user" también es cancelación,
+        // no error (la cancelación se comprueba antes).
+        let cancelled_error = super::summarize_job_output(
+            "Odin erase userdata",
+            Some(super::JobOutput::OdinErase),
+            &summary_lines(&[">>> Odin erase userdata", "Erase failed: cancelled by user"]),
+        );
+        assert_eq!(cancelled_error.outcome, super::JobOutcome::Cancelled);
+
+        // Solo la marca, o solo líneas informativas: sin
+        // resultado y sin detalle (o con el detalle plano).
+        let marker_only = super::summarize_job_output(
+            "Device info",
+            Some(super::JobOutput::Info),
+            &summary_lines(&[">>> Device info"]),
+        );
+        assert_eq!(marker_only.outcome, super::JobOutcome::Unknown);
+        assert_eq!(marker_only.detail, "");
+        assert_eq!(marker_only.outcome.word(), "terminado");
+        let plain = super::summarize_job_output(
+            "Device info",
+            Some(super::JobOutput::Info),
+            &summary_lines(&[">>> Device info", "Modelo: SM-A125U1"]),
+        );
+        assert_eq!(plain.outcome, super::JobOutcome::Unknown);
+        assert_eq!(plain.detail, "Modelo: SM-A125U1");
+
+        // Las formas en cero no deciden (clasificador).
+        let zero = super::summarize_job_output(
+            "Device info",
+            Some(super::JobOutput::Info),
+            &summary_lines(&[">>> Device info", "Check completed: 0 errors"]),
+        );
+        assert_eq!(zero.outcome, super::JobOutcome::Unknown);
+    }
+
+    /// El detalle del resumen se recorta a 120 caracteres
+    /// con "…" (no se parte por la mitad una línea larga
+    /// en la barra superior).
+    #[test]
+    fn summarize_job_output_truncates_long_detail() {
+        let long = "x".repeat(200);
+        let summary = super::summarize_job_output(
+            "Device info",
+            None,
+            &summary_lines(&[">>> Device info", long.as_str()]),
+        );
+        assert_eq!(summary.detail.chars().count(), 121);
+        assert!(summary.detail.ends_with('…'));
+        assert_eq!(summary.target, None);
     }
 }

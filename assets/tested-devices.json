@@ -30,6 +30,21 @@
       "tested_at": "2026-11-20 UTC",
       "notes": "FRP removed after manual factory reset; ADB enabled via test mode; CSC LUX (A125FOXM1BUFA)",
       "session_log": ""
+    },
+    {
+      "manufacturer": "Samsung",
+      "model": "Galaxy S20 Ultra 5G",
+      "model_code": "SM-G986U",
+      "variant": "G986USQU1CTLB",
+      "chipset": "Snapdragon 865",
+      "android_version": "11",
+      "build": "RP1A.200720.012",
+      "security_patch": "2021-01-01",
+      "method": "samsung_frp_enable_adb_mtp_test_mode",
+      "outcome": "passed",
+      "tested_at": "2026-11-24 UTC",
+      "notes": "FRP removed after manual factory reset; ADB enabled via test mode; CSC XAA (G986UOYN1CTLB); modem port gave 3x Access is denied before success on COM263",
+      "session_log": ""
     }
   ]
 }

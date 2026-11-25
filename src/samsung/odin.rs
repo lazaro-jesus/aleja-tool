@@ -153,10 +153,10 @@ const PIT_MAGIC: u32 = 0x1234_9876;
 const PIT_HEADER_SIZE: usize = 28;
 /// Tamaño de cada entrada PIT.
 const PIT_ENTRY_SIZE: usize = 132;
-const PIT_DEVICE_TYPE_MMC: u32 = 2;
-const PIT_DEVICE_TYPE_UFS: u32 = 8;
-const PIT_MMC_BLOCK_SIZE_BYTES: u64 = 512;
-const PIT_UFS_BLOCK_SIZE_BYTES: u64 = 4096;
+pub(crate) const PIT_DEVICE_TYPE_MMC: u32 = 2;
+pub(crate) const PIT_DEVICE_TYPE_UFS: u32 = 8;
+pub(crate) const PIT_MMC_BLOCK_SIZE_BYTES: u64 = 512;
+pub(crate) const PIT_UFS_BLOCK_SIZE_BYTES: u64 = 4096;
 /// Tamaño de un bloque de lectura/escritura PIT (500 bytes).
 const PIT_BLOCK_SIZE: usize = 500;
 /// Nº máximo de entradas PIT que se aceptan.

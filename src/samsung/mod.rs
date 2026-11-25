@@ -24,6 +24,7 @@ pub mod firmware_tar;
 pub mod frp;
 pub mod mtp;
 pub mod odin;
+pub mod scatter;
 pub mod suddlemod;
 mod transport;
 pub mod wpd;
@@ -52,6 +53,9 @@ pub use self::odin::{
     OdinSession, OdinSessionSlot, PitData, PitEntry, ZeroOverwriteOutcome,
     MAX_ZERO_OVERWRITE_BYTES, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     USERDATA_NOT_ZEROABLE_HERE, ZERO_OVERWRITE_NOT_AN_ERASE,
+};
+pub use self::scatter::{
+    default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,
 };
 // pub(crate): el constructor de progreso solo lo usan el tar
 // de la GUI y el tar de la consola (DeepSeek, revisión del

@@ -20,13 +20,13 @@ use crate::core::format::human_size;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::core::partition_names::is_critical_partition_name;
 use crate::samsung::{
-    autofill_slots, collect_enabled_slots, disable_system_updates,
+    autofill_slots, collect_enabled_slots, default_scatter_dir, disable_system_updates,
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    restore_system_updates, should_reboot_after_flash, verify_tar_md5, FirmwareSlot,
-    FlashProgress, FlashSelection, PlannedEntry, progress_callback, ProgressCallbackConfig,
-    is_userdata_partition, MtpSession, OdinSession, OdinSessionSlot, PitEntry,
-    MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
-    ZERO_OVERWRITE_NOT_AN_ERASE,
+    restore_system_updates, scatter_file_name, scatter_from_tars, should_reboot_after_flash,
+    verify_tar_md5, FirmwareSlot, FlashProgress, FlashSelection, PlannedEntry,
+    progress_callback, ProgressCallbackConfig, is_userdata_partition, MtpSession, OdinSession,
+    OdinSessionSlot, PitEntry, MTP_PARENT_ROOT, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    ZERO_OVERWRITE_NOT_AN_ERASE, DEFAULT_PLATFORM,
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
@@ -142,6 +142,12 @@ pub struct SamsungState {
     /// del borrado (se puede reparticionar sin borrar, y borrar
     /// sin reparticionar).
     pub tar_repartition: bool,
+    /// Plataforma MTK del campo "Scatter" del panel de
+    /// firmware (p. ej. "MT6765"): se usa para la cabecera
+    /// general del scatter y el nombre del fichero. No la
+    /// toca "Clear": es una preferencia, no un dato del
+    /// formulario.
+    pub tar_scatter_platform: String,
     /// Particiones desmarcadas por el usuario en el panel de
     /// firmware (checkboxes bajo cada selector BL/AP/CP/CSC/
     /// USERDATA): no se flashean. Persisten entre flasheos; se
@@ -215,6 +221,7 @@ impl Default for SamsungState {
             tar_pending: Default::default(),
             tar_erase_userdata: Default::default(),
             tar_repartition: Default::default(),
+            tar_scatter_platform: crate::samsung::DEFAULT_PLATFORM.to_string(),
             tar_deselected: Default::default(),
             tar_slot_plan: Default::default(),
             tar_flash_progress: Default::default(),
@@ -1449,6 +1456,27 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label("NAND erase covers the USERDATA firmware image and the NandErase at the end of the flash. OFF (default): the userdata image is omitted from the plan and no NandErase runs. ON: the userdata image is flashed, AND a userdata erase (NandErase 0x64/0x07) runs at the end of the flash — the wipe is guaranteed even if neither CSC nor USERDATA is flashed. Erases all user data (factory reset); cannot be undone.");
             ui.label("Odin cannot read partition contents back, so there is no backup of the original content — only the PIT is backed up.");
         });
+    // Fila scatter (MTK): no toca el flasheo. Genera el
+    // scatter de SP Flash Tool desde el .pit del CSC (y el
+    // preloader del BL si lo trae); solo lee ficheros del
+    // disco, sin equipo conectado. El clic se recoge en una
+    // variable, como el de FLASH.
+    let mut scatter_clicked = false;
+    ui.horizontal(|ui| {
+        ui.label("Scatter (MTK)").on_hover_text("Generate the SP Flash Tool scatter (MTK) from the .pit inside the CSC tar; the preloader comes from the BL tar if it has preloader.img. Reads files from disk only, no device needed.");
+        ui.label("Platform:");
+        ui.add(
+            egui::TextEdit::singleline(&mut app.samsung_state.tar_scatter_platform)
+                .desired_width(90.0),
+        )
+        .on_hover_text("MTK platform for the scatter header and file name (e.g. MT6765). Also used as the scatter project: the PIT has no project codename.");
+        if ui
+            .add_enabled(!busy, egui::Button::new("Exportar scatter"))
+            .clicked()
+        {
+            scatter_clicked = true;
+        }
+    });
     if !app.samsung_state.tar_error.is_empty() {
         ui.colored_label(
             egui::Color32::LIGHT_RED,
@@ -1538,6 +1566,81 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             // abre la ventana de confirmación.
             app.samsung_state.tar_pending = Some(request);
             app.samsung_state.confirm_tar_flash = true;
+        }
+    }
+    if scatter_clicked {
+        // Solo lee ficheros del disco (cabeceras de los tars
+        // + los bytes del .pit): rápido, en el hilo de UI.
+        app.samsung_state.tar_error.clear();
+        let csc_path = app.samsung_state.tar_csc_path.trim().to_string();
+        if csc_path.is_empty() {
+            app.samsung_state.tar_error =
+                "El slot CSC está vacío: pon el tar del CSC para leer su .pit.".to_string();
+        } else {
+            let platform = {
+                let platform = app.samsung_state.tar_scatter_platform.trim();
+                if platform.is_empty() {
+                    DEFAULT_PLATFORM.to_string()
+                } else {
+                    platform.to_string()
+                }
+            };
+            let bl_path = app.samsung_state.tar_bl_path.trim().to_string();
+            let bl = if bl_path.is_empty() {
+                None
+            } else {
+                Some(std::path::Path::new(bl_path.as_str()))
+            };
+            match scatter_from_tars(
+                std::path::Path::new(csc_path.as_str()),
+                bl,
+                &platform,
+                &platform,
+            ) {
+                Ok(doc) => {
+                    let default_name = scatter_file_name(&platform);
+                    let fallback_dir = default_scatter_dir(std::path::Path::new(
+                        csc_path.as_str(),
+                    ));
+                    match pickers::pick_save_file(
+                        pickers::SCATTER_FILTERS,
+                        fallback_dir,
+                        Some(&default_name),
+                    ) {
+                        Some(out) => match std::fs::write(&out, &doc.text) {
+                            Ok(()) => {
+                                app.samsung_state.tar_output = vec![format!(
+                                    "Scatter guardado: {} ({} particiones{}{})",
+                                    out.display(),
+                                    doc.partitions,
+                                    if doc.preloader_included {
+                                        ", con preloader"
+                                    } else {
+                                        ", sin preloader"
+                                    },
+                                    if doc.bl_had_no_preloader {
+                                        " (el BL no trae preloader.img)"
+                                    } else {
+                                        ""
+                                    }
+                                )];
+                            }
+                            Err(error) => {
+                                app.samsung_state.tar_error = format!(
+                                    "No se pudo guardar {}: {error}",
+                                    out.display()
+                                );
+                            }
+                        },
+                        None => {
+                            // Diálogo cancelado: no se toca nada.
+                        }
+                    }
+                }
+                Err(error) => {
+                    app.samsung_state.tar_error = error;
+                }
+            }
         }
     }
     show_tar_confirm_window(app, ui);

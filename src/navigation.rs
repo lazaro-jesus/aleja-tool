@@ -123,6 +123,7 @@ impl Section {
                 "Download/Odin: reiniciar a Download Mode",
                 "Samsung: desactivar actualizaciones del sistema",
                 "Samsung: restaurar actualizaciones del sistema",
+                "Download/Odin: exportar scatter desde el PIT del CSC",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
             Section::Spreadtrum => &[
@@ -165,14 +166,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_34() {
+    fn console_action_count_is_35() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 4 ADB/Fastboot + 13 Samsung + 1 EDL +
-        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 34.
-        assert_eq!(total, 34);
+        // 3 general + 4 ADB/Fastboot + 14 Samsung + 1 EDL +
+        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 35.
+        assert_eq!(total, 35);
     }
 
     #[test]
@@ -214,12 +215,13 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 13);
+        assert_eq!(items.len(), 14);
         assert!(items.iter().any(|item| item.starts_with("MTP:")));
         assert!(items.iter().any(|item| item.contains("WPD")));
         assert!(items.iter().any(|item| item.contains("PIT")));
         assert!(items.iter().any(|item| item.contains(".lz4")));
         assert!(items.iter().any(|item| item.contains(".tar.md5")));
+        assert!(items.iter().any(|item| item.contains("scatter")));
         assert!(items
             .iter()
             .any(|item| item.contains("reiniciar a Download Mode")));

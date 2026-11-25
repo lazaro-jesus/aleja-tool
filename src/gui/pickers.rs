@@ -60,6 +60,13 @@ pub const TAR_FILTERS: FileFilters<'static> = &[
     ("All files", &["*"]),
 ];
 
+/// Scatter de SP Flash Tool (.txt), generado desde el PIT
+/// del CSC (samsung/scatter.rs).
+pub const SCATTER_FILTERS: FileFilters<'static> = &[
+    ("Scatter files", &["txt"]),
+    ("All files", &["*"]),
+];
+
 /// Carpeta inicial del diálogo: el padre de la ruta que ya
 /// hay en el campo, si existe (o la propia ruta si es una
 /// carpeta); si el campo está vacío o su carpeta no existe,
@@ -154,6 +161,17 @@ fn file_field_row(
 pub fn pick_file(filters: FileFilters<'_>, fallback_dir: Option<PathBuf>) -> Option<PathBuf> {
     let start = fallback_dir.filter(|dir| dir.is_dir());
     pick(filters, start, None, false)
+}
+
+/// Abre el diálogo de guardar con los filtros, la carpeta
+/// inicial y el nombre sugerido; None si se cancela.
+pub fn pick_save_file(
+    filters: FileFilters<'_>,
+    fallback_dir: Option<PathBuf>,
+    file_name: Option<&str>,
+) -> Option<PathBuf> {
+    let start = fallback_dir.filter(|dir| dir.is_dir());
+    pick(filters, start, file_name, true)
 }
 
 /// Campo de ruta para abrir un fichero + "Browse…".

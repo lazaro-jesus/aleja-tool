@@ -60,6 +60,9 @@ use crate::mtk::{
 use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
+use crate::samsung::scatter::{
+    default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,
+};
 use crate::samsung::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
     should_reboot_after_flash, FirmwareSlot,
@@ -218,6 +221,7 @@ fn run_section_action(
         (Section::Samsung, 10) => odin_reboot_to_download(),
         (Section::Samsung, 11) => samsung_disable_updates(),
         (Section::Samsung, 12) => samsung_restore_updates(),
+        (Section::Samsung, 13) => odin_export_scatter(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -976,6 +980,63 @@ fn odin_backup_pit() {
             clog!("No se pudo respaldar el archivo PIT: {error}");
             let _ = session.end_session();
         }
+    }
+}
+
+/// Consola Samsung/Odin: genera el scatter de SP Flash Tool
+/// (MTK) desde el .pit del tar CSC, con el preloader del BL
+/// si lo trae. Solo lee ficheros del disco: no necesita
+/// equipo conectado.
+fn odin_export_scatter() {
+    let csc = ask("Ruta del tar CSC (.tar/.tar.md5)");
+    if csc.is_empty() {
+        clog!("Sin CSC no hay PIT: nada que exportar.");
+        return;
+    }
+    let bl = ask("Ruta del tar BL (vacío = sin preloader)");
+    let Some(platform) = ask_or_cancel("Plataforma MTK", DEFAULT_PLATFORM) else {
+        clog!("Cancelado.");
+        return;
+    };
+    let default_out = default_scatter_dir(Path::new(&csc))
+        .unwrap_or_default()
+        .join(scatter_file_name(&platform))
+        .display()
+        .to_string();
+    let Some(out) = ask_or_cancel("Ruta de salida del scatter", &default_out) else {
+        clog!("Cancelado.");
+        return;
+    };
+    let bl = if bl.is_empty() {
+        None
+    } else {
+        Some(bl.as_str())
+    };
+    match scatter_from_tars(
+        Path::new(&csc),
+        bl.map(Path::new),
+        &platform,
+        &platform,
+    ) {
+        Ok(doc) => match std::fs::write(&out, &doc.text) {
+            Ok(()) => clog!(
+                "Scatter guardado: {} ({} particiones{}{})",
+                out,
+                doc.partitions,
+                if doc.preloader_included {
+                    ", con preloader"
+                } else {
+                    ", sin preloader"
+                },
+                if doc.bl_had_no_preloader {
+                    " (el BL no trae preloader.img)"
+                } else {
+                    ""
+                }
+            ),
+            Err(error) => clog!("No se pudo guardar {out}: {error}"),
+        },
+        Err(error) => clog!("No se pudo exportar el scatter: {error}"),
     }
 }
 

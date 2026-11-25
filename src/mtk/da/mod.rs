@@ -180,6 +180,7 @@ pub mod assets;
 pub mod backup;
 pub mod chips;
 pub mod emi;
+pub mod exploit;
 pub mod extensions;
 pub mod flash_info;
 pub mod legacy;
@@ -207,6 +208,7 @@ pub use self::chips::{
 pub use self::emi::{
     dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, EmiBlob,
 };
+pub use self::exploit::{get_carbonara_payload, CarbonaraPayload};
 pub use self::flash_info::{FlashInfo, FlashKind};
 pub use self::legacy::{
     build_stage2_setup, legacy_bmt_settings, Da1FlashInfo, DaBootMode, DaInfo, DaSession,

@@ -9,6 +9,7 @@ use crate::core::bulk_channel::ChannelError;
 use crate::mtk::MtkChannel;
 use crate::core::dry_run::DryRun;
 
+use super::exploit::{get_carbonara_payload, CarbonaraPayload};
 use super::extensions::{DaExtError, XFlashExtension};
 use super::flash_info::{FlashInfo, FlashKind};
 use super::legacy::DaBootMode;
@@ -1681,6 +1682,43 @@ impl XFlashSession {
                 xflash_error_description(status)
             )))
         }
+    }
+
+    /// Carga la DA2 usando el exploit Carbonara para saltar la verificación de firma/hash.
+    /// 
+    /// Funciona enviando un pequeño payload ARM (específico del chip) a una dirección
+    /// de memoria de la DA1 para que sobrescriba el hash esperado de la DA2. 
+    /// Luego, se envía la DA2 normal, la DA1 calcula su hash, lo compara con el
+    /// modificado y la ejecuta sin quejarse.
+    pub fn boot_to_da2_carbonara(
+        &mut self,
+        hw_code: u16,
+        da2: &[u8],
+        da2_addr: u32,
+    ) -> Result<(), ChannelError> {
+        
+        // 1. Obtener el payload para este chip
+        let payload: CarbonaraPayload = get_carbonara_payload(hw_code)?;
+
+        // 2. PRIMER BOOT_TO: Inyectar el payload de Carbonara
+        println!("[Carbonara] Inyectando payload en 0x{:08x} ({} bytes)...", payload.address, payload.data.len());
+        
+        match self.boot_to_da2(payload.data, payload.address) {
+            Ok(_) => println!("[Carbonara] Payload aceptado."),
+            Err(e) => {
+                // Es MUY probable que el payload NO devuelva el XF_SYNC_SIGNAL (0x434E5953) 
+                // porque no es una DA completa, solo un parcheador. 
+                // Ignoramos el error del status final y continuamos.
+                println!("[Carbonara] Aviso (normal si no hay SyncSignal): {:?}", e);
+            }
+        }
+
+        // 3. SEGUNDO BOOT_TO: Enviar la DA2 real sin firmar o modificada
+        println!("[Carbonara] Enviando DA2 en 0x{:08x} ({} bytes)...", da2_addr, da2.len());
+        self.boot_to_da2(da2, da2_addr)?;
+
+        println!("[Carbonara] ¡DA2 cargada con éxito!");
+        Ok(())
     }
 
     /// Setup de la DA1 XFlash tras el jump_da (Penumbra

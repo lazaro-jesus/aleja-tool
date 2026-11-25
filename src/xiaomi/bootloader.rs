@@ -35,6 +35,8 @@ pub struct XiaomiBootloaderInfo {
 
 impl XiaomiBootloaderInfo {
     /// True si el bootloader está desbloqueado (None si no se supo).
+// True si el bootloader está desbloqueado: se conserva para la consola/GUI.
+#[allow(dead_code)]
     pub fn unlocked(&self) -> Option<bool> {
         self.device_unlocked
     }

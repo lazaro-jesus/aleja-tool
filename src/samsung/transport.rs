@@ -107,6 +107,8 @@ impl TransportKind {
 /// Canal bulk (IN + OUT) de una interfaz MTP u Odin, sobre
 /// BulkChannel. Los bytes sobrantes de una transferencia quedan
 /// guardados para la próxima lectura (en el canal).
+// Canal bulk Samsung (MTP/Odin): las direcciones de endpoint se conservan como parte del estado del transporte.
+#[allow(dead_code)]
 pub(crate) struct BulkTransport {
     channel: BulkChannel,
     pub in_address: u8,
@@ -124,6 +126,8 @@ pub(crate) struct BulkTransport {
     zlp_after_commands: bool,
 }
 
+// Transporte bulk: métodos de protocolo (ZLP, lectura de paquete) que se conservan a propósito.
+#[allow(dead_code)]
 impl BulkTransport {
     /// Abre el transporte del tipo indicado, con los mismos 4 pasos que
     /// BulkChannel::open_interface(): configuración activa, resumen sin
@@ -221,6 +225,8 @@ impl BulkTransport {
 /// (BulkTransport: nusb; SerialTransport: serialport, cuyo
 /// trait SerialPort ya exige Send); los falsos de los tests
 /// usan Arc<Mutex<...>> por lo mismo.
+// Interfaz común de transporte Odin: se conserva para los transportes bulk y serie.
+#[allow(dead_code)]
 pub(crate) trait OdinTransport: Send {
     /// Envía bytes. En serie el timeout no se puede imponer por
     /// operación con serialport: se documenta en cada
@@ -421,6 +427,8 @@ pub(crate) struct SerialTransport {
     zlp_after_commands: bool,
 }
 
+// Transporte serie: construcción sobre stream abierto (tests) que se conserva a propósito.
+#[allow(dead_code)]
 impl SerialTransport {
     /// Abre el puerto a 115200 8N1 sin control de flujo, con el
     /// timeout de lectura fijo (100 ms), y limpia el buffer de

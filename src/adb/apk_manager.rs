@@ -12,7 +12,12 @@
 // o componentes ".." se rechaza antes de tocar el disco.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
+
+// `Write` solo lo usan los tests (ZipWriter::write_all en los
+// XAPK de prueba); sin el cfg, el binario avisa de import no usado.
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;

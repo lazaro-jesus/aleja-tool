@@ -651,6 +651,8 @@ pub struct FrpAtSession {
     test_mode_confirmed_by_user: bool,
 }
 
+// Sesión FRP por AT: sondeo de test mode que se conserva para el flujo de borrado FRP.
+#[allow(dead_code)]
 impl FrpAtSession {
     /// Abre el puerto a 115200 baudios con 12 s de timeout, como
     /// en el original, y limpia el buffer de entrada (el módem

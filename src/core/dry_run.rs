@@ -59,6 +59,8 @@ pub struct DryRun {
     plan: Vec<PlannedAction>,
 }
 
+// Guardia de dry-run: constructores y plan que se conservan para los flujos que los usen.
+#[allow(dead_code)]
 impl DryRun {
     /// Guardia nueva, con dry-run desactivado: por defecto las
     /// sesiones escriben de verdad (el que llama lo activa).

@@ -162,6 +162,8 @@ pub struct BulkChannel {
     pending: Vec<u8>,
 }
 
+// Canal bulk genérico: apertura y lectura de paquete que se conservan para los transportes que los usen.
+#[allow(dead_code)]
 impl BulkChannel {
     /// Abre el canal bulk del modo indicado para este dispositivo.
     /// Descubre la interfaz y los endpoints desde el descriptor de
@@ -642,6 +644,8 @@ impl BulkChannel {
 
 /// Busca el DeviceInfo del primer TELÉFONO conectado en ese modo
 /// (solo teléfonos: ver is_phone_device en usb_monitor.rs).
+// Búsqueda del primer teléfono en un modo: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn find_first_device_info(mode: DeviceMode) -> Option<DeviceInfo> {
     match nusb::list_devices().wait() {
         Ok(mut list) => list.find(|info| {

@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-// main.rs de ejemplo — Cargo.toml lo declara como el binario
-// ([[bin]] path = "src/main.rs") y los módulos viven en src/,
-// en carpetas por funcionalidad:
+// main.rs — punto de entrada del binario aleja-tool
+// (Cargo.toml lo declara con [[bin]] path = "src/main.rs")
+// y los módulos viven en src/, en carpetas por funcionalidad:
 //   core/ (usb_monitor, bulk_channel, device_info, gpt),
 //   adb/ (CLI + assets en disco), fastboot/ (CLI), samsung/ (mod, mtp, odin,
 //   frp, transport), qualcomm/ (mod, sahara, firehose, transport),
@@ -21,9 +21,8 @@
 //   cargo run -- --watch  salta directo al modo automático:
 //                        vigila y prueba cada equipo al conectar
 //                        (ADB/Fastboot por platform-tools, MTP, Download,
-//                        EDL, Spreadtrum y MTK con DA si hay un
-//                        fichero MTK_AllInOne_DA.bin en el
-//                        directorio actual).
+//                        EDL, Spreadtrum y MTK con DA del catálogo
+//                        embebido (o el fichero elegido por el usuario)).
 
 mod adb;
 mod core;
@@ -374,7 +373,7 @@ fn probe_edl(device: &UsbDevice) {
                 Err(error) => clog!("    device info failed: {error}"),
             }
             // El loader (programador Firehose) es específico del SoC;
-            // sin él no se puede subir Firehose desde este ejemplo.
+            // sin él no se puede subir Firehose desde esta herramienta.
         }
         Err(error) => clog!("    Sahara failed: {error}"),
     }
@@ -394,7 +393,7 @@ fn probe_spreadtrum(device: &UsbDevice) {
                 Err(error) => clog!("    device info failed: {error}"),
             }
             // FDL1/FDL2 salen del .pac del equipo; sin ellos no se
-            // puede leer ni escribir flash desde este ejemplo.
+            // puede leer ni escribir flash desde esta herramienta.
         }
         Err(error) => clog!("    Spreadtrum failed: {error}"),
     }

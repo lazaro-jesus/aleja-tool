@@ -34,6 +34,8 @@
 
 mod bootloader;
 
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::bootloader::{
     anti_rollback, device_info, enter_edl_via_adb, enter_edl_via_fastboot,
     parse_anti_rollback_value, parse_oem_device_info, XiaomiBootloaderInfo,
@@ -55,6 +57,8 @@ pub fn is_xiaomi_device(vendor_id: u16) -> bool {
 /// core::usb_monitor::detect_mode por VID/PID conocido o por las
 /// interfaces. El parámetro existe para que el llamador pueda pasar
 /// el par completo sin desmontarlo.
+// Detección de Xiaomi por VID/PID: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn is_xiaomi(vendor_id: u16, _product_id: u16) -> bool {
     is_xiaomi_device(vendor_id)
 }

@@ -53,6 +53,8 @@ pub(crate) fn u64_le(bytes: &[u8], offset: usize) -> u64 {
 /// Transporte bulk de la interfaz EDL, sobre BulkChannel.
 /// Los bytes sobrantes de una lectura quedan guardados para la
 /// próxima (en el canal).
+// Transporte bulk EDL: las direcciones de endpoint se conservan como parte del estado del transporte.
+#[allow(dead_code)]
 pub struct EdlTransport {
     channel: BulkChannel,
     pub in_address: u8,

@@ -1,3 +1,7 @@
+// Sahara: tabla completa de comandos y sesión del protocolo EDL.
+// Superficie completa del protocolo Sahara: comandos, estados y
+// sesión (p. ej. MEM_DEBUG/READ64, SWITCH_MODE); no borrar.
+#![allow(dead_code)]
 // Sahara: handshake y subida del loader (programmer) en EDL.
 // El equipo envía HELLO, el host responde HELLO_RESP, el equipo pide
 // el loader con READ_DATA y el host envía los bytes pedidos, hasta

@@ -74,9 +74,8 @@
 //   loader: este módulo solo cubre el BROM/Preloader clásico.
 // - El DA va firmado por chip (DAA): sin el DA correcto y firmado
 //   para ese SoC, el BROM lo rechaza. Este módulo no sortea eso.
-// - Compila: `cargo check` y `cargo build` pasan (cargo 1.100.0,
-//   verificado 2026-11-17); la prueba con un equipo real sigue
-//   pendiente en Windows.
+// - Compila: `cargo check` y `cargo build` pasan; la prueba con
+//   un equipo real está pendiente.
 // - La capa del DA (mtk/da) toma MtkChannel (nusb, rusb o serie):
 //   la sesión serie entrega su canal como MtkChannel::Serial, así
 //   que la DA corre por serie igual que por USB (a 115200, lenta).
@@ -88,8 +87,14 @@ pub mod procedures;
 pub mod rusb_channel;
 pub mod transport_detect;
 
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use brom_serial::{BromSerialCandidate, BromSerialSession, SerialChannel};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use devices::{embedded_devices, find_by_hw_code, find_by_model_code, MtkDevice};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 pub use rusb_channel::RusbChannel;
 pub use transport_detect::{
@@ -109,10 +114,16 @@ use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
 /// VID de MediaTek.
 pub const MTK_VENDOR_ID: u16 = 0x0e8d;
 /// PID del BROM.
+// PID del BROM (protocolo MTK): se conserva para el reconocimiento de transporte.
+#[allow(dead_code)]
 pub const MTK_PID_BROM: u16 = 0x0003;
 /// PID del Preloader (el habitual).
+// PID del Preloader (protocolo MTK): se conserva para el reconocimiento de transporte.
+#[allow(dead_code)]
 pub const MTK_PID_PRELOADER: u16 = 0x2000;
 /// PID alternativo del Preloader.
+// PID alternativo del Preloader (protocolo MTK): se conserva para el reconocimiento de transporte.
+#[allow(dead_code)]
 pub const MTK_PID_PRELOADER_ALT: u16 = 0x2001;
 
 /// PIDs que mtkclient identifica como BROM/Preloader. Los 0xD1xx y
@@ -146,13 +157,19 @@ pub const CMD_GET_SOC_ID: u8 = 0xE7;
 pub const CMD_GET_TARGET_CONFIG: u8 = 0xD8;
 pub const CMD_SEND_DA: u8 = 0xD7;
 pub const CMD_JUMP_DA: u8 = 0xD5;
+// Comando BROM (protocolo MTK).
+#[allow(dead_code)]
 pub const CMD_READ32: u8 = 0xD1;
 /// Lectura de 16 bits (modo IoT, p. ej. MT6261).
+// Comando BROM (protocolo MTK).
+#[allow(dead_code)]
 pub const CMD_READ16_A2: u8 = 0xA2;
 /// TODO: no implementados, necesitan claves del OEM.
 /// Enviar el archivo de autenticación (DAA).
 pub const CMD_SEND_AUTH: u8 = 0xE2;
 /// Respuesta firmada al reto SLA.
+// Comando BROM (protocolo MTK).
+#[allow(dead_code)]
 pub const CMD_SLA: u8 = 0xE3;
 
 /// Respuestas de un byte del protocolo del DA (legado).
@@ -177,8 +194,12 @@ pub const TARGET_CONFIG_SCTRL_CERT: u32 = 0x100;
 pub const STATUS_SLA_LOCKED: u16 = 0x1D0D;
 
 /// Magic del USBDL del BROM (referencia, mtkclient).
+// Magic del USBDL (protocolo MTK, referencia): se conserva.
+#[allow(dead_code)]
 pub const USBDL_MAGIC: u32 = 0x444C_0000;
 /// Registro del HW code, para el camino legacy por lectura directa.
+// Registro del HW code (camino legacy por lectura directa): se conserva.
+#[allow(dead_code)]
 pub const HW_CODE_REGISTER: u32 = 0x8001_0008;
 
 /// Cabecera del fichero DA: 0x6C bytes, con el magic al principio.
@@ -1011,6 +1032,8 @@ impl<'a> BromProto<'a> {
     /// revisar. El flujo mínimo anterior (sin eco de parámetros
     /// ni status, tomado de da-boot) leía los ecos como si fueran
     /// datos y por eso no podía funcionar en serie.
+// Lectura de 32 bits por BROM (protocolo MTK): sin verificar en hardware; se conserva.
+#[allow(dead_code)]
     pub(crate) fn read32(&mut self, address: u32, dwords: u32) -> Result<Vec<u32>, ChannelError> {
         if dwords == 0 {
             return Ok(Vec::new());
@@ -1191,6 +1214,8 @@ impl<'a> BromProto<'a> {
     }
 }
 
+// Sesión BROM: métodos de la superficie del protocolo.
+#[allow(dead_code)]
 impl BromSession {
     /// Abre el transporte bulk del equipo. No hace el handshake:
     /// llama a handshake() después. Falla con WrongMode si el
@@ -1720,6 +1745,8 @@ impl BromTransport for BulkChannel {
 /// into_channel().
 
 /// Busca el DeviceInfo del primer MediaTek en ese modo.
+// Búsqueda del primer equipo MTK en un modo: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn find_first_device_info(mode: BromMode) -> Option<DeviceInfo> {
     match nusb::list_devices().wait() {
         Ok(mut list) => list.find(|info| {

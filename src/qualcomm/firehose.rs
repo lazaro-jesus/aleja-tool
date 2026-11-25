@@ -133,6 +133,8 @@ pub struct FirehoseSession {
     pub greeting: String,
 }
 
+// Sesión Firehose: métodos de arranque y transporte que se conservan a propósito.
+#[allow(dead_code)]
 impl FirehoseSession {
     /// Arranca Firehose sobre este transporte: lee el saludo del
     /// programmer (5 s), envía <configure> con negociación de tamaño

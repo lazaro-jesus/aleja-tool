@@ -6,8 +6,9 @@
 // - Download Mode (Odin): flasheo de firmware con el protocolo
 //   propietario de Samsung (odin.rs): handshake ODIN/LOKE, cajas de
 //   1024 bytes, PIT y transferencia de archivos.
-// El transporte bulk local vive en transport.rs (duplica la lógica de
-// BulkChannel::open(): ver su cabecera). El bypass FRP por comandos AT
+// El transporte bulk local vive en transport.rs (delega la
+// apertura en BulkChannel::open_interface_matching(): ver su
+// cabecera). El bypass FRP por comandos AT
 // vive en frp/mod.rs (y frp14.rs dentro de frp/).
 //
 // Notas de Windows: el MTP bulk propio necesita WinUSB en la
@@ -31,22 +32,32 @@ pub mod wpd;
 #[cfg(windows)]
 mod wpd_com;
 
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::disable_updates::{
     disable_system_updates, restore_system_updates, DISABLE_UPDATES_PACKAGES,
 };
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::firmware_tar::{
     autofill_slots, classify_firmware_file, collect_enabled_slots, flash_firmware_slots,
     inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit, should_reboot_after_flash,
     verify_tar_md5, FirmwareSlot, FlashSelection, PlannedEntry,
 };
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::frp::frp14::{
     probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AdbReport,
     Frp14AttemptLog, Frp14Guide, Frp14Step, Frp14StepKind, Frp14StepStatus, Frp14Version,
 };
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::mtp::{
     MtpDeviceInfo, MtpObject, MtpObjectInfo, MtpSession, MtpStorage, MTP_FORMAT_ASSOCIATION,
     MTP_FORMAT_UNDEFINED, MTP_PARENT_ALL, MTP_PARENT_ROOT,
 };
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::odin::{
     is_userdata_partition, parse_partition_selection, parse_pit,
     validate_partition_zero_selection, zeroable_partitions, FlashProgress, FlashProgressCallback,

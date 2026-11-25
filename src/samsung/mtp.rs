@@ -1,3 +1,7 @@
+// MTP: superficie completa del protocolo (opcodes, datasets, sesión).
+// Se conserva a propósito aunque el binario solo use la información del
+// equipo (veto MTP: sin listado/copia de archivos); no borrar.
+#![allow(dead_code)]
 // MTP (Media Transfer Protocol, PTP ISO 15740 + extensiones MTP) de
 // Samsung: acceso a archivos del teléfono en modo "Transferencia de
 // archivos". Contenedores de 12 bytes, sesiones y transacciones.

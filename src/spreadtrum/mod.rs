@@ -110,11 +110,17 @@ mod commands;
 mod protocol;
 mod transport;
 
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::commands::{
     find_spreadtrum_download_info, is_spreadtrum_device, is_spreadtrum_download_mode,
     parse_partition_table, PartitionInfo, SpdSession, SpdStage, FDL_DEFAULT_BAUD,
 };
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::protocol::SpdError;
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use self::transport::{
     SPD_BULK_IN_ADDRESS, SPD_BULK_OUT_ADDRESS, SPD_DEFAULT_TIMEOUT, SPD_DIAG_PRODUCT_ID,
     SPD_DOWNLOAD_PRODUCT_ID, SPD_MASS_STORAGE_PRODUCT_ID, SPD_NORMAL_PRODUCT_ID, SPD_VENDOR_ID,

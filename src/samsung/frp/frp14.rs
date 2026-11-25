@@ -107,8 +107,12 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 /// Sintaxis `am start -n <componente> -a VIEW -d <url>`
 /// verificada en varias fuentes públicas (repeato.app,
 /// copyprogramming.com y guías de deep links de Android).
+// Actividad principal de Chrome (método FRP 2025): se conserva para abrir URLs por ADB.
+#[allow(dead_code)]
 pub const CHROME_MAIN_ACTIVITY: &str = "com.android.chrome/com.google.android.apps.chrome.Main";
 /// Acción VIEW de Android, para abrir una URL en el navegador.
+// Acción VIEW de Android (método FRP 2025): se conserva para abrir URLs por ADB.
+#[allow(dead_code)]
 pub const INTENT_ACTION_VIEW: &str = "android.intent.action.VIEW";
 
 /// Notas de honestidad que la guía muestra antes de empezar:
@@ -183,6 +187,8 @@ pub struct Frp14Step {
     pub uncertainty: Option<&'static str>,
 }
 
+// Paso de la guía FRP 2025: consultas de estado que se conservan para la consola/GUI.
+#[allow(dead_code)]
 impl Frp14Step {
     fn new(
         id: &'static str,
@@ -410,6 +416,8 @@ pub struct Frp14Guide {
     steps: Vec<Frp14Step>,
 }
 
+// Guía FRP 2025: recorrido de pasos que se conserva para la consola/GUI.
+#[allow(dead_code)]
 impl Frp14Guide {
     /// Guía nueva con todos los pasos en pendiente.
     pub fn new() -> Self {
@@ -692,6 +700,8 @@ pub fn run_frp14_adb_bypass<S: AdbShell>(shell: &mut S) -> Result<Frp14AdbReport
 /// Abre Ajustes por ADB (mismo comando que usa
 /// `run_manual_frp_bypass`). Útil tras reconectar, para
 /// comprobar a mano que el asistente ya no bloquea.
+// Abrir Ajustes por ADB (método FRP 2025): se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn open_settings<S: AdbShell>(shell: &mut S) -> Result<String, ChannelError> {
     shell.shell(MANUAL_FRP_OPEN_SETTINGS_COMMAND)
 }
@@ -708,6 +718,8 @@ pub fn open_settings<S: AdbShell>(shell: &mut S) -> Result<String, ChannelError>
 /// no hay canal por el que mandar el comando. El camino
 /// habitual a Chrome durante el bloqueo es el manual (paso 4
 /// de la guía).
+// Abrir una URL en Chrome por ADB (método FRP 2025): se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn open_chrome_url<S: AdbShell>(shell: &mut S, url: &str) -> Result<String, ChannelError> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(ChannelError::Protocol(format!(

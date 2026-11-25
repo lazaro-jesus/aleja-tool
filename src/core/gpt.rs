@@ -147,6 +147,8 @@ pub enum GptError {
     /// No hay ninguna partición con ese nombre.
     PartitionNotFound(String),
     /// La partición es más pequeña que los datos a escribir.
+// Error de partición pequeña: variante del protocolo GPT que se conserva.
+#[allow(dead_code)]
     PartitionTooSmall {
         name: String,
         needed: u64,
@@ -260,6 +262,8 @@ pub struct GptTable {
     pub backup: bool,
 }
 
+// Tabla GPT: consultas y revalidación que se conservan para los flujos de flasheo.
+#[allow(dead_code)]
 impl GptTable {
     /// Busca una partición por nombre, sin distinguir
     /// mayúsculas de minúsculas en ASCII (como hacen las

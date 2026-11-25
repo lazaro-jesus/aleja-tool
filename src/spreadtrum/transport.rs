@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, In, Out, Recipient, TransferError};
-use nusb::{DeviceInfo, Endpoint, MaybeFuture};
+use nusb::{DeviceInfo, Endpoint};
 
 use crate::core::bulk_channel::BulkChannel;
 
@@ -21,10 +21,16 @@ pub const SPD_VENDOR_ID: u16 = 0x1782;
 /// PID del modo descarga (BootROM / FDL).
 pub const SPD_DOWNLOAD_PRODUCT_ID: u16 = 0x4d00;
 /// PID del modo normal (Android arrancado, MTP/ADB).
+// PID del modo normal (protocolo SPD): se conserva para la detección.
+#[allow(dead_code)]
 pub const SPD_NORMAL_PRODUCT_ID: u16 = 0x4001;
 /// PID del modo almacenamiento masivo.
+// PID del modo almacenamiento masivo (protocolo SPD): se conserva para la detección.
+#[allow(dead_code)]
 pub const SPD_MASS_STORAGE_PRODUCT_ID: u16 = 0x4d01;
 /// PID del modo comunicación de datos por PC (diag).
+// PID del modo diag (protocolo SPD): se conserva para la detección.
+#[allow(dead_code)]
 pub const SPD_DIAG_PRODUCT_ID: u16 = 0x3d00;
 
 /// Endpoint bulk IN del modo descarga (par habitual 0x01 OUT / 0x81 IN).

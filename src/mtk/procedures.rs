@@ -111,6 +111,8 @@ impl MtkProcedure {
 
     /// True si el procedimiento escribe o borra en el equipo
     /// (pide confirmación y respeta el dry-run).
+// True si el procedimiento escribe o borra: se conserva para la confirmación y el dry-run.
+#[allow(dead_code)]
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,

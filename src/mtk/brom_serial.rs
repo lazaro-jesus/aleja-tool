@@ -280,6 +280,8 @@ pub fn find_mediatek_serial_ports() -> Result<Vec<BromSerialCandidate>, ChannelE
 ///   décimas de milisegundo, y el timeout que protege cada paso
 ///   es el de lectura. Se documenta aquí en vez de fingir que
 ///   se aplica.
+// Canal serie del BROM: el nombre del puerto se conserva como parte del estado del canal.
+#[allow(dead_code)]
 pub struct SerialChannel {
     port: Box<dyn serialport::SerialPort>,
     port_name: String,
@@ -313,6 +315,8 @@ impl SerialChannel {
     }
 
     /// Nombre del puerto abierto.
+// Nombre del puerto abierto: se conserva para diagnóstico.
+#[allow(dead_code)]
     pub fn port_name(&self) -> &str {
         &self.port_name
     }
@@ -408,6 +412,8 @@ pub struct BromSerialSession {
     command_echo: bool,
 }
 
+// Sesión BROM por serie: métodos de la superficie del protocolo.
+#[allow(dead_code)]
 impl BromSerialSession {
     /// Abre el puerto serie con el modo indicado.
     fn open_with_mode(name: &str, mode: BromMode) -> Result<Self, ChannelError> {

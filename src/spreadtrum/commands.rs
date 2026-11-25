@@ -109,6 +109,8 @@ pub struct SpdSession {
     ignore_flash_cfg_error: bool,
 }
 
+// Sesión FDL: métodos de conexión y ajuste de la superficie del protocolo.
+#[allow(dead_code)]
 impl SpdSession {
     /// Conecta con el equipo: abre el transporte, hace CHECK_BAUD
     /// (espera "SPRD3") y CONNECT. Hay que llamarlo en cuanto aparece
@@ -619,11 +621,15 @@ impl SpdSession {
 }
 
 /// True si el dispositivo es Spreadtrum / Unisoc (cualquier PID).
+// Detección de equipo Spreadtrum por VID: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn is_spreadtrum_device(device: &UsbDevice) -> bool {
     device.vendor_id == SPD_VENDOR_ID
 }
 
 /// True si el dispositivo está en modo descarga (BootROM / FDL).
+// Detección del modo descarga SPD: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn is_spreadtrum_download_mode(device: &UsbDevice) -> bool {
     device.vendor_id == SPD_VENDOR_ID && device.product_id == SPD_DOWNLOAD_PRODUCT_ID
 }

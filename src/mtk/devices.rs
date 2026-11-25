@@ -91,6 +91,8 @@ pub struct MtkDevice {
 impl MtkDevice {
     /// HW code como u16 ("0x6765" -> 0x6765). None si el
     /// campo no es un hexadecimal válido.
+// HW code como u16: se conserva para la búsqueda por chip en el catálogo.
+#[allow(dead_code)]
     pub fn hw_code_u16(&self) -> Option<u16> {
         let text = self.hw_code.trim();
         let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
@@ -188,6 +190,8 @@ pub fn embedded_devices() -> Vec<MtkDevice> {
 
 /// Busca un dispositivo por su código de modelo
 /// ("SM-A125U1"). La comparación no distingue mayúsculas.
+// Búsqueda en el catálogo por modelo: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn find_by_model_code<'a>(devices: &'a [MtkDevice], model_code: &str) -> Option<&'a MtkDevice> {
     let wanted = model_code.trim();
     if wanted.is_empty() {
@@ -200,6 +204,8 @@ pub fn find_by_model_code<'a>(devices: &'a [MtkDevice], model_code: &str) -> Opt
 
 /// Busca dispositivos por HW code (0x6765). Un equipo sin
 /// hw_code válido no coincide con ninguno.
+// Búsqueda en el catálogo por HW code: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn find_by_hw_code<'a>(devices: &'a [MtkDevice], hw_code: u16) -> Vec<&'a MtkDevice> {
     devices
         .iter()

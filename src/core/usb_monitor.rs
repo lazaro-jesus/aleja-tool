@@ -119,6 +119,8 @@ impl DeviceMode {
     }
 
     /// True para los modos que te interesan en desbloqueo.
+// Modos de desbloqueo: se conserva para la consola/GUI.
+#[allow(dead_code)]
     pub fn is_unlock_mode(&self) -> bool {
         matches!(
             self,
@@ -169,11 +171,16 @@ pub struct UsbDevice {
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial_number: Option<String>,
+    // Campo de la información del equipo: se lee al construir el
+    // dispositivo, no se consulta después.
+    #[allow(dead_code)]
     pub device_class: u8,
     pub interfaces: Vec<InterfaceSummary>,
     pub mode: DeviceMode,
 }
 
+// Consultas sobre el equipo (filtros por modo): se conservan para la consola/GUI.
+#[allow(dead_code)]
 impl UsbDevice {
     pub fn from_info(info: &DeviceInfo) -> Self {
         let interfaces: Vec<InterfaceSummary> =

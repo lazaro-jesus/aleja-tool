@@ -164,6 +164,8 @@ pub enum CliDeviceState {
     Other(String),
 }
 
+// Estado del equipo en la CLI de ADB: consultas que se conservan para la consola/GUI.
+#[allow(dead_code)]
 impl CliDeviceState {
     /// ¿Se puede trabajar con este equipo?
     pub fn is_connected(&self) -> bool {
@@ -380,6 +382,8 @@ pub fn shell_with_timeout(
 
 /// `adb shell <command>` sin -s (un solo equipo conectado;
 /// adb se queja si hay más de uno).
+// `adb shell` sin -s (un solo equipo): se conserva para la consola.
+#[allow(dead_code)]
 pub fn shell_any(adb: &Path, command: &str) -> Result<String, ChannelError> {
     let output = run(adb, &["shell", command], Duration::from_secs(60))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -387,6 +391,8 @@ pub fn shell_any(adb: &Path, command: &str) -> Result<String, ChannelError> {
 
 /// `adb -s <serial> shell getprop <key>`: el valor, None si
 /// viene vacío (la propiedad no existe o no se puede leer).
+// Lectura de propiedades por ADB: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn getprop(adb: &Path, serial: &str, key: &str) -> Result<Option<String>, ChannelError> {
     let output = shell(adb, serial, &format!("getprop {key}"))?;
     let value = output.trim().to_string();
@@ -418,6 +424,8 @@ pub fn push(adb: &Path, serial: &str, local: &Path, remote: &str) -> Result<(), 
 }
 
 /// `adb -s <serial> pull <remote> <local>`.
+// `adb pull`: se conserva para la consola/GUI.
+#[allow(dead_code)]
 pub fn pull(adb: &Path, serial: &str, remote: &str, local: &Path) -> Result<(), ChannelError> {
     run(
         adb,
@@ -691,6 +699,8 @@ impl CliShell {
     }
 
     /// Serie del equipo al que habla esta shell.
+// Serie del equipo de la shell: se conserva para la consola/GUI.
+#[allow(dead_code)]
     pub fn serial(&self) -> &str {
         &self.serial
     }

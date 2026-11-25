@@ -99,6 +99,8 @@ pub fn format_timestamp_now() -> String {
 
 /// A single session's log file. Disabled (no file) when the
 /// folder/file could not be created; every method then no-ops.
+// Log de sesión: la ruta del fichero se conserva como parte del estado.
+#[allow(dead_code)]
 pub struct FileLog {
     file: Option<File>,
     path: Option<PathBuf>,
@@ -198,11 +200,15 @@ impl FileLog {
     }
 
     /// Path of the session file, if the log is enabled.
+// Ruta del fichero de log: se conserva para la consola/GUI.
+#[allow(dead_code)]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
     /// True when a file is open and lines are being recorded.
+// True si el log está activo: se conserva para la consola/GUI.
+#[allow(dead_code)]
     pub fn is_enabled(&self) -> bool {
         self.file.is_some()
     }

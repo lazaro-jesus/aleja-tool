@@ -22,6 +22,8 @@ pub(crate) const BSL_CMD_START_DATA: u16 = 0x0001;
 pub(crate) const BSL_CMD_MIDST_DATA: u16 = 0x0002;
 pub(crate) const BSL_CMD_END_DATA: u16 = 0x0003;
 pub(crate) const BSL_CMD_EXEC_DATA: u16 = 0x0004;
+// Comando BSL de reset normal (protocolo SPD).
+#[allow(dead_code)]
 pub(crate) const BSL_CMD_NORMAL_RESET: u16 = 0x0005;
 pub(crate) const BSL_CMD_READ_FLASH: u16 = 0x0006;
 pub(crate) const BSL_CMD_CHANGE_BAUD: u16 = 0x0009;
@@ -70,6 +72,8 @@ pub enum SpdError {
     Protocol(String),
     Checksum,
     Timeout,
+// Error de comando no soportado: variante del protocolo SPD que se conserva.
+#[allow(dead_code)]
     Unsupported(String),
     WrongStage(String),
 }

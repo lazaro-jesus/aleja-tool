@@ -146,6 +146,8 @@ pub enum PmtError {
     /// No hay ninguna partición con ese nombre.
     PartitionNotFound(String),
     /// La partición es más pequeña que los datos a escribir.
+// Error de partición pequeña: variante del protocolo PMT que se conserva.
+#[allow(dead_code)]
     PartitionTooSmall {
         name: String,
         needed: u64,
@@ -234,6 +236,8 @@ pub struct PmtTable {
     pub partitions: Vec<PmtPartition>,
 }
 
+// Tabla PMT: revalidación que se conserva para los flujos de borrado.
+#[allow(dead_code)]
 impl PmtTable {
     /// Busca una partición por nombre, sin distinguir
     /// mayúsculas de minúsculas en ASCII (como en GPT:

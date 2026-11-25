@@ -4,8 +4,11 @@
 // ADB/Fastboot,
 // samsung/, qualcomm/, spreadtrum/, mtk/, xiaomi/) tiene que
 // verse EN EL PROGRAMA, no solo en el código: el menú de
-// consola (menu.rs) y la barra lateral de la GUI (gui/app.rs)
-// usan ESTAS secciones, no cada uno su propia lista.
+// consola (menu.rs) usa ESTAS secciones. La barra lateral de la
+// GUI (gui/app.rs) usa destinos (NavDestination) que las
+// reflejan — cada sección es un destino, salvo General, que se
+// parte en Portada, Equipos y Dispositivos probados —, no cada
+// una su propia lista.
 //
 // Este módulo es puro (sin USB, sin UI): define las secciones,
 // su etiqueta y las acciones de consola de cada una. Así el
@@ -63,8 +66,8 @@ impl Section {
         Section::Xiaomi,
     ];
 
-    /// Etiqueta que se muestra en el menú principal y como
-    /// cabecera de grupo en la barra lateral de la GUI.
+    /// Etiqueta que se muestra en el menú principal de
+    /// consola.
     pub fn label(&self) -> &'static str {
         match self {
             Section::General => "General",
@@ -74,21 +77,6 @@ impl Section {
             Section::Spreadtrum => "Spreadtrum",
             Section::Mtk => "MTK",
             Section::Xiaomi => "Xiaomi",
-        }
-    }
-
-    /// Índice de la sección en `Section::ALL`: para guardar
-    /// el estado abierto/cerrado de los acordeones de la
-    /// barra lateral de la GUI (`GuiApp::sections_open`).
-    pub fn index(&self) -> usize {
-        match self {
-            Section::General => 0,
-            Section::AdbFastboot => 1,
-            Section::Samsung => 2,
-            Section::QualcommEdl => 3,
-            Section::Spreadtrum => 4,
-            Section::Mtk => 5,
-            Section::Xiaomi => 6,
         }
     }
 
@@ -193,15 +181,6 @@ mod tests {
     fn section_labels_are_unique() {
         let labels: HashSet<&str> = Section::ALL.iter().map(|section| section.label()).collect();
         assert_eq!(labels.len(), Section::ALL.len());
-    }
-
-    #[test]
-    fn section_index_matches_all_position() {
-        // El índice es la posición en ALL: lo usa la GUI
-        // para guardar el acordeón de cada sección.
-        for (index, section) in Section::ALL.iter().enumerate() {
-            assert_eq!(section.index(), index);
-        }
     }
 
     #[test]

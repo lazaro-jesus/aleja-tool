@@ -348,53 +348,12 @@ pub(crate) fn job_outcome_color(outcome: JobOutcome, dark_mode: bool) -> Option<
 }
 
 impl Panel {
-    /// Todos los paneles, en el orden de la barra lateral
-    /// (agrupados por sección en show_side_panel).
-    pub const ALL: [Panel; 37] = [
-        Panel::Portada,
-        Panel::Devices,
-        Panel::TestedDevices,
-        Panel::Info,
-        Panel::AdbReboot,
-        Panel::FastbootReboot,
-        Panel::ApkManager,
-        Panel::Mtp,
-        Panel::OdinPit,
-        Panel::OdinLz4,
-        Panel::OdinTar,
-        Panel::OdinErase,
-        Panel::OdinZeroPartitions,
-        Panel::EdlSahara,
-        Panel::EdlGpt,
-        Panel::EdlRead,
-        Panel::EdlProgram,
-        Panel::EdlErase,
-        Panel::SpdVersion,
-        Panel::SpdFdl,
-        Panel::SpdPartitions,
-        Panel::SpdRead,
-        Panel::SpdErase,
-        Panel::SpdWrite,
-        Panel::MtkProcedures,
-        Panel::MtkBrom,
-        Panel::MtkSerial,
-        Panel::MtkDa,
-        Panel::MtkSeccfg,
-        Panel::MtkErase,
-        Panel::FrpAt,
-        Panel::Frp14,
-        Panel::SamsungDisableUpdates,
-        Panel::Watch,
-        Panel::XiaomiDeviceInfo,
-        Panel::XiaomiAnti,
-        Panel::XiaomiEdl,
-    ];
-
     /// Sección de navegación del panel (navigation.rs): la
-    /// barra lateral agrupa los paneles por sección, y el
-    /// menú de consola usa las mismas secciones. El panel
-    /// Info queda en las secciones generales, aunque por
-    /// dentro lea por módem AT en Samsung MTP.
+    /// usa el menú de consola; la barra lateral de la GUI
+    /// agrupa por destino (ver destination()), no por
+    /// sección. El panel Info queda en las secciones
+    /// generales, aunque por dentro lea por módem AT en
+    /// Samsung MTP.
     pub fn section(&self) -> Section {
         match self {
             Panel::Portada | Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
@@ -428,6 +387,39 @@ impl Panel {
             | Panel::MtkSeccfg
             | Panel::MtkErase => Section::Mtk,
             Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl => Section::Xiaomi,
+        }
+    }
+
+    /// Destino de navegación del panel (tanda 5, lote 2):
+    /// la barra lateral muestra destinos, no paneles.
+    /// General se parte en tres (Portada, Equipos y
+    /// Dispositivos probados); cada una de las demás
+    /// secciones es un destino, así que esos paneles se
+    /// resuelven por su sección. Función pura para poder
+    /// probarla sin hardware.
+    pub fn destination(&self) -> NavDestination {
+        match self {
+            Panel::Portada => NavDestination::Portada,
+            Panel::Devices | Panel::Info | Panel::Watch => NavDestination::Equipos,
+            Panel::TestedDevices => NavDestination::TestedDevices,
+            _ => match self.section() {
+                Section::AdbFastboot => NavDestination::AdbFastboot,
+                Section::Samsung => NavDestination::Samsung,
+                Section::QualcommEdl => NavDestination::QualcommEdl,
+                Section::Spreadtrum => NavDestination::Spreadtrum,
+                Section::Mtk => NavDestination::Mtk,
+                Section::Xiaomi => NavDestination::Xiaomi,
+                // General no llega aquí: sus paneles están
+                // cubiertos arriba (Portada, Equipos y
+                // Dispositivos probados). Si un panel nuevo
+                // cae en General, destination() lo mandaría a
+                // Equipos en silencio: el test
+                // destination_matches_the_destination_listing
+                // _each_panel fija que cada panel va al
+                // destino que lo lista, así que ese descuido
+                // falla en tests, no en la GUI en ejecución.
+                Section::General => NavDestination::Equipos,
+            },
         }
     }
 
@@ -472,6 +464,174 @@ impl Panel {
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
             Panel::XiaomiEdl => "Xiaomi: entrar a EDL",
         }
+    }
+
+    /// Título corto del panel para la tira de pestañas del
+    /// destino (tanda 5, lote 2): el título largo no cabe en
+    /// una pestaña. Único dentro de cada destino (ver el
+    /// test); el título largo sigue en el hover de la
+    /// pestaña.
+    pub fn tab_title(&self) -> &'static str {
+        match self {
+            Panel::Portada => "Portada",
+            Panel::Devices => "Dispositivos",
+            Panel::TestedDevices => "Probados",
+            Panel::Info => "Información",
+            Panel::AdbReboot => "ADB reboot",
+            Panel::FastbootReboot => "Fastboot reboot",
+            Panel::ApkManager => "APK",
+            Panel::Mtp => "MTP",
+            Panel::OdinPit => "PIT",
+            Panel::OdinLz4 => ".lz4",
+            Panel::OdinTar => "Firmware .tar",
+            Panel::OdinErase => "Borrar datos",
+            Panel::OdinZeroPartitions => "Limpiar con ceros",
+            Panel::EdlSahara => "Sahara",
+            Panel::EdlGpt => "GPT",
+            Panel::EdlRead => "Leer partición",
+            Panel::EdlProgram => "Programar",
+            Panel::EdlErase => "Borrar partición",
+            Panel::SpdVersion => "Versión",
+            Panel::SpdFdl => "FDL",
+            Panel::SpdPartitions => "Particiones",
+            Panel::SpdRead => "Leer flash",
+            Panel::SpdErase => "Borrar flash",
+            Panel::SpdWrite => "Escribir flash",
+            Panel::MtkProcedures => "Procedimientos",
+            Panel::MtkBrom => "BROM",
+            Panel::MtkSerial => "BROM por serie",
+            Panel::MtkDa => "DA",
+            Panel::MtkSeccfg => "Seccfg",
+            Panel::MtkErase => "Particiones",
+            Panel::FrpAt => "FRP",
+            Panel::Frp14 => "FRP 14/15",
+            Panel::SamsungDisableUpdates => "Sin actualizaciones",
+            Panel::Watch => "Vigilar",
+            Panel::XiaomiDeviceInfo => "Bootloader",
+            Panel::XiaomiAnti => "Anti-rollback",
+            Panel::XiaomiEdl => "Entrar a EDL",
+        }
+    }
+}
+
+/// Destino de la barra lateral (tanda 5, lote 2): un grupo
+/// de paneles que se muestra como una sola entrada. La barra
+/// tenía 37 entradas (una por panel, agrupadas por sección);
+/// ahora tiene 9 destinos y los paneles del destino activo
+/// se cambian con la tira de pestañas del panel central.
+/// General se parte en tres destinos (Portada, Equipos y
+/// Dispositivos probados); cada una de las demás secciones
+/// es un destino. La consola no cambia: sigue usando Section
+/// (navigation.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NavDestination {
+    /// Portada: resumen y accesos rápidos.
+    Portada,
+    /// Dispositivos + Información + Vigilar.
+    Equipos,
+    /// Catálogo de dispositivos probados.
+    TestedDevices,
+    /// ADB y Fastboot (platform-tools).
+    AdbFastboot,
+    /// Samsung: MTP, Download/Odin y FRP.
+    Samsung,
+    /// Qualcomm EDL: Sahara + Firehose.
+    QualcommEdl,
+    /// Spreadtrum.
+    Spreadtrum,
+    /// MediaTek: BROM, DA y seccfg.
+    Mtk,
+    /// Xiaomi: bootloader y entrada a EDL.
+    Xiaomi,
+}
+
+impl NavDestination {
+    /// Todos los destinos, en el orden de la barra lateral.
+    pub const ALL: [NavDestination; 9] = [
+        NavDestination::Portada,
+        NavDestination::Equipos,
+        NavDestination::TestedDevices,
+        NavDestination::AdbFastboot,
+        NavDestination::Samsung,
+        NavDestination::QualcommEdl,
+        NavDestination::Spreadtrum,
+        NavDestination::Mtk,
+        NavDestination::Xiaomi,
+    ];
+
+    /// Etiqueta que se muestra en la barra lateral.
+    pub fn label(&self) -> &'static str {
+        match self {
+            NavDestination::Portada => "Portada",
+            NavDestination::Equipos => "Equipos y diagnóstico",
+            NavDestination::TestedDevices => "Dispositivos probados",
+            NavDestination::AdbFastboot => "ADB / Fastboot",
+            NavDestination::Samsung => "Samsung",
+            NavDestination::QualcommEdl => "Qualcomm (EDL)",
+            NavDestination::Spreadtrum => "Spreadtrum",
+            NavDestination::Mtk => "MTK",
+            NavDestination::Xiaomi => "Xiaomi",
+        }
+    }
+
+    /// Paneles del destino, en el orden de la tira de
+    /// pestañas. El primero es el panel de entrada: al
+    /// elegir el destino desde otro se abre ese panel.
+    pub fn panels(&self) -> &'static [Panel] {
+        match self {
+            NavDestination::Portada => &[Panel::Portada],
+            NavDestination::Equipos => &[Panel::Devices, Panel::Info, Panel::Watch],
+            NavDestination::TestedDevices => &[Panel::TestedDevices],
+            NavDestination::AdbFastboot => &[
+                Panel::AdbReboot,
+                Panel::FastbootReboot,
+                Panel::ApkManager,
+            ],
+            NavDestination::Samsung => &[
+                Panel::Mtp,
+                Panel::OdinPit,
+                Panel::OdinLz4,
+                Panel::OdinTar,
+                Panel::OdinErase,
+                Panel::OdinZeroPartitions,
+                Panel::FrpAt,
+                Panel::Frp14,
+                Panel::SamsungDisableUpdates,
+            ],
+            NavDestination::QualcommEdl => &[
+                Panel::EdlSahara,
+                Panel::EdlGpt,
+                Panel::EdlRead,
+                Panel::EdlProgram,
+                Panel::EdlErase,
+            ],
+            NavDestination::Spreadtrum => &[
+                Panel::SpdVersion,
+                Panel::SpdFdl,
+                Panel::SpdPartitions,
+                Panel::SpdRead,
+                Panel::SpdErase,
+                Panel::SpdWrite,
+            ],
+            NavDestination::Mtk => &[
+                Panel::MtkProcedures,
+                Panel::MtkBrom,
+                Panel::MtkSerial,
+                Panel::MtkDa,
+                Panel::MtkSeccfg,
+                Panel::MtkErase,
+            ],
+            NavDestination::Xiaomi => &[
+                Panel::XiaomiDeviceInfo,
+                Panel::XiaomiAnti,
+                Panel::XiaomiEdl,
+            ],
+        }
+    }
+
+    /// Panel de entrada del destino (el primero de panels()).
+    pub fn entry_panel(&self) -> Panel {
+        self.panels()[0]
     }
 }
 
@@ -524,16 +684,6 @@ pub struct GuiApp {
     pub busy: Option<String>,
     /// Panel visible en la zona central.
     pub panel: Panel,
-    /// Acordeones de la barra lateral: uno por sección
-    /// (Section::index()), true si está abierta. Es la
-    /// fuente de verdad dentro de la sesión: al pintar se
-    /// pasa como `default_open` del CollapsingHeader y el
-    /// clic en la cabecera actualiza el bool (ver
-    /// show_side_panel). Al arrancar todas están abiertas,
-    /// como antes, y la sección del panel activo nunca
-    /// arranca cerrada. Entre ejecuciones no se guarda:
-    /// eframe se compila sin la feature "persistence".
-    pub sections_open: [bool; Section::ALL.len()],
     /// Equipos USB conectados (se refresca desde el panel
     /// de dispositivos).
     pub devices: Vec<UsbDevice>,
@@ -602,15 +752,13 @@ pub struct GuiApp {
 
 impl GuiApp {
     /// Crea la app: canal de trabajos, panel inicial
-    /// (Devices) y estados de paneles en su Default. Todos
-    /// los acordeones de la barra lateral arrancan abiertos.
+    /// (Portada) y estados de paneles en su Default.
     pub fn new() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             dry_run: false,
             busy: None,
             panel: Panel::default(),
-            sections_open: [true; Section::ALL.len()],
             devices: Vec::new(),
             selected: None,
             selection_memory: SelectionMemory::new(),
@@ -1118,32 +1266,33 @@ impl GuiApp {
         });
     }
 
-    /// Cambia al panel dado y abre su sección en la barra
-    /// lateral, para que el destino quede visible. Lo usan
-    /// los enlaces (por ejemplo, el "Método" de un registro
-    /// en Tested Devices, que lleva al panel del método).
+    /// Cambia al panel dado. Lo usan los enlaces (por
+    /// ejemplo, el "Método" de un registro en Tested Devices,
+    /// que lleva al panel del método) y la tira de pestañas
+    /// del destino.
     pub fn go_to_panel(&mut self, panel: Panel) {
-        self.sections_open[panel.section().index()] = true;
         self.panel = panel;
     }
 
-    /// Barra lateral AGRUPADA por sección (navigation.rs):
-    /// cada sección es un acordeón (CollapsingHeader) con
-    /// sus paneles dentro, y todo el contenido va en un
-    /// ScrollArea vertical para que ningún panel quede fuera
-    /// de alcance. Las mismas secciones que el menú de
-    /// consola.
-    ///
-    /// El estado abierto/cerrado vive en GuiApp
-    /// (`sections_open`): se pasa como `default_open` y el
-    /// clic en la cabecera invierte el bool. No se usa
-    /// `.open(Some(_))`: en egui 0.37 eso ignora los clics
-    /// y el acordeón dejaría de plegarse a mano. El estado
-    /// implícito de egui (por Id de cabecera) existe igual
-    /// por debajo, pero la fuente de verdad es el bool de
-    /// GuiApp: así el acordeón sobrevive a los cambios de
-    /// panel y se puede abrir por código (p. ej. al elegir
-    /// un panel, su sección se marca abierta).
+    /// Cambia al destino dado: si el panel actual ya está en
+    /// ese destino no hace nada (no saca al usuario del panel
+    /// en el que está); si no, va al panel de entrada del
+    /// destino. Lo usa la barra lateral.
+    pub fn go_to_destination(&mut self, destination: NavDestination) {
+        if self.panel.destination() != destination {
+            self.go_to_panel(destination.entry_panel());
+        }
+    }
+
+    /// Barra lateral con los destinos de navegación (tanda 5,
+    /// lote 2): 9 entradas en vez de 37 paneles. El destino
+    /// activo es el del panel actual; al elegir otro destino
+    /// se abre su panel de entrada, y los demás paneles del
+    /// destino se cambian con la tira de pestañas del panel
+    /// central (ver show_destination_tabs). Todo el
+    /// contenido va en un ScrollArea vertical para que ningún
+    /// destino quede fuera de alcance. Encima va el selector
+    /// de dispositivo, visible en cualquier destino.
     fn show_side_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("side_panel")
             .resizable(false)
@@ -1217,46 +1366,47 @@ impl GuiApp {
                                 });
                         }
                         ui.separator();
-                        for section in Section::ALL {
-                            let index = section.index();
-                            // Cuerpo sin sangría extra: los
-                            // paneles ya llevan su sangría de
-                            // 12 px, como antes del acordeón.
-                            let response = egui::CollapsingHeader::new(section.label())
-                                .default_open(self.sections_open[index])
-                                .show_unindented(ui, |ui| {
-                                    for panel in Panel::ALL {
-                                        if panel.section() != section {
-                                            continue;
-                                        }
-                                        // Sangría del grupo: el panel queda
-                                        // dentro de su sección.
-                                        let clicked = ui
-                                            .horizontal(|ui| {
-                                                ui.add_space(12.0);
-                                                ui.selectable_label(
-                                                    self.panel == panel,
-                                                    panel.title(),
-                                                )
-                                                .clicked()
-                                            })
-                                            .inner;
-                                        if clicked {
-                                            self.panel = panel;
-                                            // El panel elegido es visible,
-                                            // así que su sección queda
-                                            // abierta.
-                                            self.sections_open[index] = true;
-                                        }
-                                    }
+                        for destination in NavDestination::ALL {
+                            let active = self.panel.destination() == destination;
+                            let response = ui
+                                .selectable_label(active, destination.label())
+                                .on_hover_text(if active {
+                                    "Ya estás en este destino: se conserva la pestaña actual"
+                                } else {
+                                    destination.entry_panel().title()
                                 });
-                            if response.header_response.clicked() {
-                                self.sections_open[index] = !self.sections_open[index];
+                            if response.clicked() {
+                                self.go_to_destination(destination);
                             }
-                            ui.add_space(4.0);
                         }
                     });
             });
+    }
+
+    /// Tira de pestañas del destino activo (tanda 5, lote 2):
+    /// los paneles del destino, con su título corto; el
+    /// activo queda marcado. Solo se muestra si el destino
+    /// tiene más de un panel (Portada y Dispositivos probados
+    /// no tienen pestañas). El título largo sale en el hover.
+    /// Va encima del área de desplazamiento del panel, así
+    /// que queda siempre visible mientras el panel desplaza.
+    fn show_destination_tabs(&mut self, ui: &mut egui::Ui) {
+        let panels = self.panel.destination().panels();
+        if panels.len() <= 1 {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for panel in panels {
+                if ui
+                    .selectable_label(self.panel == *panel, panel.tab_title())
+                    .on_hover_text(panel.title())
+                    .clicked()
+                {
+                    self.go_to_panel(*panel);
+                }
+            }
+        });
+        ui.separator();
     }
 
 }
@@ -1322,6 +1472,7 @@ impl eframe::App for GuiApp {
         self.show_top_bar(ui);
         self.show_side_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| {
+            self.show_destination_tabs(ui);
             egui::ScrollArea::vertical()
                 .id_salt(self.panel)
                 .auto_shrink([false, false])
@@ -1385,26 +1536,30 @@ mod tests {
     use crate::navigation::Section;
     use std::collections::HashSet;
 
-    /// Paneles por sección, en el orden de Panel::ALL.
-    fn panels_in(section: Section) -> Vec<Panel> {
-        Panel::ALL
+    /// Todos los paneles, en el orden de los destinos
+    /// (NavDestination::ALL): la lista ya no vive en Panel
+    /// (tanda 5, lote 2), sino en los destinos.
+    fn all_panels() -> Vec<Panel> {
+        super::NavDestination::ALL
             .iter()
+            .flat_map(|destination| destination.panels())
             .copied()
+            .collect()
+    }
+
+    /// Paneles por sección, en el orden de los destinos.
+    fn panels_in(section: Section) -> Vec<Panel> {
+        all_panels()
+            .into_iter()
             .filter(|panel| panel.section() == section)
             .collect()
     }
 
     #[test]
-    fn all_panels_are_listed_exactly_once() {
-        assert_eq!(Panel::ALL.len(), 37);
-        let unique: HashSet<Panel> = Panel::ALL.iter().copied().collect();
-        assert_eq!(unique.len(), Panel::ALL.len());
-    }
-
-    #[test]
     fn panel_titles_are_unique() {
-        let titles: HashSet<&str> = Panel::ALL.iter().map(|panel| panel.title()).collect();
-        assert_eq!(titles.len(), Panel::ALL.len());
+        let panels = all_panels();
+        let titles: HashSet<&str> = panels.iter().map(|panel| panel.title()).collect();
+        assert_eq!(titles.len(), panels.len());
     }
 
     #[test]
@@ -1456,10 +1611,11 @@ mod tests {
     fn portada_is_the_initial_panel() {
         // La Portada es la vista inicial al arrancar (tanda
         // 5, lote 1): Panel::default() y GuiApp::new() van
-        // a ella, y es la primera de la sección General.
+        // a ella, y es la primera de la sección General y
+        // del primer destino.
         assert_eq!(Panel::default(), Panel::Portada);
         assert_eq!(super::GuiApp::new().panel, Panel::Portada);
-        assert_eq!(Panel::ALL[0], Panel::Portada);
+        assert_eq!(super::NavDestination::Portada.panels()[0], Panel::Portada);
         assert_eq!(panels_in(Section::General)[0], Panel::Portada);
     }
 
@@ -1486,15 +1642,154 @@ mod tests {
         assert!(samsung.contains(&Panel::SamsungDisableUpdates));
     }
 
+    /// Los 9 destinos cubren los 37 paneles, cada uno en un
+    /// solo destino; el panel de entrada pertenece a su
+    /// destino y su destino es ese.
     #[test]
-    fn all_sections_open_by_default() {
-        // Los acordeones de la barra lateral arrancan todos
-        // abiertos, como antes, y la sección del panel
-        // inicial (General, con la Portada) está abierta.
-        let app = super::GuiApp::new();
-        assert_eq!(app.sections_open.len(), Section::ALL.len());
-        assert!(app.sections_open.iter().all(|open| *open));
-        assert!(app.sections_open[app.panel.section().index()]);
+    fn destinations_cover_every_panel_once() {
+        assert_eq!(super::NavDestination::ALL.len(), 9);
+        let mut seen: HashSet<Panel> = HashSet::new();
+        let mut total = 0;
+        for destination in super::NavDestination::ALL {
+            for panel in destination.panels() {
+                assert!(
+                    seen.insert(*panel),
+                    "el panel {} está en dos destinos",
+                    panel.title()
+                );
+                total += 1;
+            }
+            assert!(destination.panels().contains(&destination.entry_panel()));
+            assert_eq!(destination.entry_panel().destination(), destination);
+        }
+        assert_eq!(total, 37);
+    }
+
+    /// El destino de cada panel es el destino que lo lista:
+    /// si un panel nuevo cae en General sin actualizar
+    /// destination(), este test lo caza (en vez de un
+    /// unreachable!() en producción, que tiraría la GUI en
+    /// cada frame al pintar la barra lateral).
+    #[test]
+    fn destination_matches_the_destination_listing_each_panel() {
+        for destination in super::NavDestination::ALL {
+            for panel in destination.panels() {
+                assert_eq!(
+                    panel.destination(),
+                    destination,
+                    "el panel {} se lista en {}, pero destination() dice {:?}",
+                    panel.title(),
+                    destination.label(),
+                    panel.destination()
+                );
+            }
+        }
+    }
+
+    /// Reparto de paneles por destino: Portada 1, Equipos 3,
+    /// Probados 1, ADB/Fastboot 3, Samsung 9, Qualcomm 5,
+    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 37.
+    #[test]
+    fn destination_distribution_matches_panels() {
+        let count = |destination: super::NavDestination| destination.panels().len();
+        assert_eq!(count(super::NavDestination::Portada), 1);
+        assert_eq!(count(super::NavDestination::Equipos), 3);
+        assert_eq!(count(super::NavDestination::TestedDevices), 1);
+        assert_eq!(count(super::NavDestination::AdbFastboot), 3);
+        assert_eq!(count(super::NavDestination::Samsung), 9);
+        assert_eq!(count(super::NavDestination::QualcommEdl), 5);
+        assert_eq!(count(super::NavDestination::Spreadtrum), 6);
+        assert_eq!(count(super::NavDestination::Mtk), 6);
+        assert_eq!(count(super::NavDestination::Xiaomi), 3);
+    }
+
+    /// Las etiquetas de los destinos son únicas (la barra
+    /// lateral no puede tener dos entradas iguales).
+    #[test]
+    fn destination_labels_are_unique() {
+        let labels: HashSet<&str> = super::NavDestination::ALL
+            .iter()
+            .map(|destination| destination.label())
+            .collect();
+        assert_eq!(labels.len(), super::NavDestination::ALL.len());
+    }
+
+    /// Equipos y diagnóstico agrupa Dispositivos, Información
+    /// y Vigilar; el resto de General se parte en Portada y
+    /// Dispositivos probados. Los paneles de plataforma caen
+    /// en su destino por su sección.
+    #[test]
+    fn equipos_destination_groups_devices_info_and_watch() {
+        assert_eq!(
+            super::NavDestination::Equipos.panels(),
+            &[Panel::Devices, Panel::Info, Panel::Watch]
+        );
+        assert_eq!(Panel::Devices.destination(), super::NavDestination::Equipos);
+        assert_eq!(Panel::Info.destination(), super::NavDestination::Equipos);
+        assert_eq!(Panel::Watch.destination(), super::NavDestination::Equipos);
+        assert_eq!(Panel::Portada.destination(), super::NavDestination::Portada);
+        assert_eq!(
+            Panel::TestedDevices.destination(),
+            super::NavDestination::TestedDevices
+        );
+        assert_eq!(Panel::MtkDa.destination(), super::NavDestination::Mtk);
+        assert_eq!(Panel::FrpAt.destination(), super::NavDestination::Samsung);
+        assert_eq!(
+            Panel::EdlSahara.destination(),
+            super::NavDestination::QualcommEdl
+        );
+        assert_eq!(
+            Panel::SpdWrite.destination(),
+            super::NavDestination::Spreadtrum
+        );
+        assert_eq!(
+            Panel::XiaomiAnti.destination(),
+            super::NavDestination::Xiaomi
+        );
+        assert_eq!(
+            Panel::ApkManager.destination(),
+            super::NavDestination::AdbFastboot
+        );
+    }
+
+    /// Los títulos cortos son únicos dentro de cada destino
+    /// (la tira de pestañas no puede tener dos iguales).
+    #[test]
+    fn tab_titles_are_unique_within_each_destination() {
+        for destination in super::NavDestination::ALL {
+            let titles: HashSet<&str> = destination
+                .panels()
+                .iter()
+                .map(|panel| panel.tab_title())
+                .collect();
+            assert_eq!(
+                titles.len(),
+                destination.panels().len(),
+                "títulos de pestaña repetidos en {}",
+                destination.label()
+            );
+        }
+    }
+
+    /// Ir a un destino abre su panel de entrada, salvo que
+    /// el panel actual ya esté en ese destino: entonces no
+    /// se mueve (no saca al usuario del panel en el que
+    /// está).
+    #[test]
+    fn go_to_destination_opens_the_entry_panel() {
+        let mut app = super::GuiApp::new();
+        app.go_to_destination(super::NavDestination::Mtk);
+        assert_eq!(app.panel, Panel::MtkProcedures);
+        // Ya en MTK: ir a MTK no saca de la DA.
+        app.go_to_panel(Panel::MtkDa);
+        app.go_to_destination(super::NavDestination::Mtk);
+        assert_eq!(app.panel, Panel::MtkDa);
+        // A Samsung: entra por MTP.
+        app.go_to_destination(super::NavDestination::Samsung);
+        assert_eq!(app.panel, Panel::Mtp);
+        // A Equipos: entra por Dispositivos.
+        app.go_to_destination(super::NavDestination::Equipos);
+        assert_eq!(app.panel, Panel::Devices);
     }
 
     /// Candidato sintético para probar la selección de puerto

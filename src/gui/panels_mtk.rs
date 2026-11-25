@@ -307,6 +307,9 @@ pub struct MtkEraseRequest {
     pub da_path: String,
     /// Ruta del preloader (opcional, para el EMI/DRAM).
     pub preloader_path: String,
+    /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
+    /// la cadena DA lo envía si el BROM tiene DAA activo.
+    pub auth_path: String,
     /// Nombre de la partición a borrar ("frp", "userdata", ...).
     pub partition_name: String,
     /// Backup sparse de userdata antes de borrar (solo
@@ -325,6 +328,9 @@ pub struct MtkEraseModesRequest {
     pub da_path: String,
     /// Ruta del preloader (opcional, para el EMI/DRAM).
     pub preloader_path: String,
+    /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
+    /// la cadena DA lo envía si el BROM tiene DAA activo.
+    pub auth_path: String,
     /// Modo de borrado elegido.
     pub mode: MtkEraseMode,
     /// Conjunto "Wipe data" del modelo del catálogo (None =
@@ -349,6 +355,9 @@ pub struct MtkRestoreRequest {
     pub da_path: String,
     /// Ruta del preloader (opcional, para el EMI/DRAM).
     pub preloader_path: String,
+    /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
+    /// la cadena DA lo envía si el BROM tiene DAA activo.
+    pub auth_path: String,
     /// Ruta de la copia .bin a restaurar.
     pub backup_path: String,
     /// Nombre de la partición destino (vacío = del sidecar).
@@ -396,6 +405,9 @@ pub struct MtkSeccfgRequest {
     pub da_path: String,
     /// Ruta del preloader (opcional, para el EMI/DRAM).
     pub preloader_path: String,
+    /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
+    /// la cadena DA lo envía si el BROM tiene DAA activo.
+    pub auth_path: String,
     /// Dirección explícita del seccfg, si se dio.
     pub explicit_address: Option<u64>,
     /// Estado de bloqueo que se quiere escribir.
@@ -420,6 +432,9 @@ pub struct MtkSeccfgRestoreRequest {
     pub da_path: String,
     /// Ruta del preloader (opcional, para el EMI/DRAM).
     pub preloader_path: String,
+    /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
+    /// la cadena DA lo envía si el BROM tiene DAA activo.
+    pub auth_path: String,
     /// Dirección explícita del seccfg, si se dio.
     pub explicit_address: Option<u64>,
     /// Ruta del fichero .bin del backup (para el log).
@@ -890,10 +905,8 @@ fn validate_extension_paths(tx: &Sender<String>, da_x_path: &str, da_xml_path: &
 /// El fail-open es deliberado: si target_config() no se puede
 /// leer, el fichero se envía igual (es una petición explícita
 /// del usuario y el BROM es la autoridad final sobre si el auth
-/// es válido). Los jobs legacy (erase/seccfg) pasan ""
-/// deliberadamente: el auth solo está cableado en la cadena DA
-/// principal; si un job legacy necesita DAA, se añadirá en un
-/// lote posterior.
+/// es válido). Los jobs legacy (erase/seccfg/restore) pasan su
+/// propio auth_path (campo auth_path de su request).
 pub(crate) fn run_da_chain(
     tx: &Sender<String>,
     session: MtkBromSession,

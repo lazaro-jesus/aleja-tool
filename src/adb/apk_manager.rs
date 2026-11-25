@@ -98,11 +98,40 @@ pub struct ApkManagerStore {
     pub lists: Vec<ApkList>,
 }
 
+/// El listado por defecto: siempre existe. "All" es un
+/// listado real (no una vista agregada): lo que se agrega
+/// sin elegir otro listado va aquí, y con el almacén recién
+/// creado ya se puede agregar sin crear un listado antes.
+pub const DEFAULT_LIST_NAME: &str = "All";
+
 impl ApkManagerStore {
     pub fn new() -> Self {
-        Self {
+        let mut store = Self {
             version: STORE_VERSION,
             lists: Vec::new(),
+        };
+        store.ensure_default_list();
+        store
+    }
+
+    /// Garantiza el invariante: el listado "All" existe. Si
+    /// falta (almacén viejo guardado antes de que existiera),
+    /// se crea vacío al principio. La comparación no
+    /// distingue mayúsculas: un "all" heredado de un JSON
+    /// editado a mano ya es el listado por defecto.
+    pub fn ensure_default_list(&mut self) {
+        if !self
+            .lists
+            .iter()
+            .any(|list| list.name.eq_ignore_ascii_case(DEFAULT_LIST_NAME))
+        {
+            self.lists.insert(
+                0,
+                ApkList {
+                    name: DEFAULT_LIST_NAME.to_string(),
+                    entries: Vec::new(),
+                },
+            );
         }
     }
 
@@ -140,6 +169,9 @@ impl ApkManagerStore {
     }
 
     pub fn rename_list(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        if old_name.eq_ignore_ascii_case(DEFAULT_LIST_NAME) {
+            return Err("el listado All no se puede renombrar".to_string());
+        }
         let new_name = new_name.trim();
         if new_name.is_empty() {
             return Err("el nombre del listado no puede estar vacío".to_string());
@@ -158,8 +190,13 @@ impl ApkManagerStore {
         Ok(())
     }
 
-    /// Borra un listado. Devuelve false si no existía.
+    /// Borra un listado. Devuelve false si no existía o si
+    /// es el listado por defecto "All", que no se puede
+    /// borrar (sin distinguir mayúsculas).
     pub fn remove_list(&mut self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case(DEFAULT_LIST_NAME) {
+            return false;
+        }
         let before = self.lists.len();
         self.lists.retain(|list| list.name != name);
         self.lists.len() < before
@@ -229,6 +266,81 @@ impl ApkManagerStore {
         list.entries.swap(index, target);
         Ok(())
     }
+    /// Agrega todos los .apk y .xapk de una carpeta
+    /// (recorrido recursivo) al listado indicado, con las
+    /// mismas reglas que add_entry (solo .apk/.xapk, sin
+    /// duplicados por ruta canónica dentro del listado).
+    /// Recursivo porque una carpeta de APKs suele tener
+    /// subcarpetas por app o versión. Los demás ficheros se
+    /// ignoran y se cuentan: un .obb suelto no se puede
+    /// instalar solo (los OBB solo se suben como parte de un
+    /// XAPK, desde dentro del zip), así que no entra en el
+    /// listado. Error si la carpeta no existe o el listado
+    /// no existe.
+    pub fn add_folder(&mut self, list_name: &str, dir: &Path) -> Result<FolderAddSummary, String> {
+        if !dir.is_dir() {
+            return Err(format!("la carpeta {} no existe", dir.display()));
+        }
+        if self.get_list(list_name).is_none() {
+            return Err(format!("no existe el listado {list_name}"));
+        }
+        let mut apk_files: Vec<PathBuf> = Vec::new();
+        let mut ignored = 0;
+        collect_folder_files(dir, &mut apk_files, &mut ignored);
+        // Orden fijo: el recorrido del disco no lo garantiza.
+        apk_files.sort();
+        let mut summary = FolderAddSummary {
+            added: 0,
+            already_present: 0,
+            ignored,
+        };
+        for path in &apk_files {
+            let path = path.to_string_lossy().into_owned();
+            match self.add_entry(list_name, &path) {
+                Ok(()) => summary.added += 1,
+                Err(error) if error.contains("ya está en el listado") => {
+                    summary.already_present += 1;
+                }
+                Err(_) => summary.ignored += 1,
+            }
+        }
+        Ok(summary)
+    }
+}
+
+/// Resultado de agregar una carpeta: cuántos .apk/.xapk
+/// entraron, cuántos ya estaban en el listado y cuántos
+/// ficheros se ignoraron por no ser instalables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderAddSummary {
+    pub added: usize,
+    pub already_present: usize,
+    pub ignored: usize,
+}
+
+/// Recoge recursivamente los .apk/.xapk de `dir` y cuenta
+/// los demás ficheros (ignorados). Las carpetas que no se
+/// pueden leer se saltan. Los enlaces a carpetas no se
+/// siguen (evita bucles por enlaces cíclicos): un enlace
+/// se trata como fichero y solo entra si es .apk/.xapk.
+fn collect_folder_files(dir: &Path, apk_files: &mut Vec<PathBuf>, ignored: &mut usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_folder_files(&path, apk_files, ignored);
+        } else if kind.is_file() || kind.is_symlink() {
+            match ApkKind::from_path(&path) {
+                Some(_) => apk_files.push(path),
+                None => *ignored += 1,
+            }
+        }
+    }
 }
 
 /// Clave de comparación de rutas: la ruta canónica si el
@@ -259,10 +371,12 @@ pub fn store_path() -> PathBuf {
     }
 }
 
-/// Carga el almacén. Si el fichero no existe, almacén vacío
-/// sin aviso. Si el JSON está corrupto, es de una versión
-/// más nueva o no se puede leer, almacén vacío + aviso; el
-/// fichero nunca se borra ni se sobrescribe aquí.
+/// Carga el almacén. Si el fichero no existe, almacén
+/// nuevo (solo el listado "All") sin aviso. Si el JSON está
+/// corrupto, es de una versión más nueva o no se puede leer,
+/// almacén nuevo + aviso; el fichero nunca se borra ni se
+/// sobrescribe aquí. Un almacén viejo sin "All" lo crea en
+/// memoria (se persiste en el siguiente guardado normal).
 pub fn load() -> (ApkManagerStore, Option<String>) {
     load_from(&store_path())
 }
@@ -277,7 +391,7 @@ pub fn load_from(path: &Path) -> (ApkManagerStore, Option<String>) {
             return (
                 ApkManagerStore::new(),
                 Some(format!(
-                    "no se pudo leer {}: {error}; se usa un almacén vacío",
+                    "no se pudo leer {}: {error}; se usa un almacén nuevo (solo el listado All)",
                     path.display()
                 )),
             );
@@ -289,19 +403,21 @@ pub fn load_from(path: &Path) -> (ApkManagerStore, Option<String>) {
                 (
                     ApkManagerStore::new(),
                     Some(format!(
-                        "{} es de una versión más nueva ({}); se usa un almacén vacío",
+                        "{} es de una versión más nueva ({}); se usa un almacén nuevo (solo el listado All)",
                         path.display(),
                         store.version
                     )),
                 )
             } else {
+                let mut store = store;
+                store.ensure_default_list();
                 (store, None)
             }
         }
         Err(error) => (
             ApkManagerStore::new(),
             Some(format!(
-                "{} está corrupto ({}); se usa un almacén vacío y el fichero no se tocó",
+                "{} está corrupto ({}); se usa un almacén nuevo (solo el listado All) y el fichero no se tocó",
                 path.display(),
                 error
             )),
@@ -815,7 +931,107 @@ mod tests {
         assert!(store.add_list("Juegos").is_ok());
         assert!(store.add_list("juegos").is_err());
         assert!(store.add_list("JUEGOS").is_err());
-        assert_eq!(store.list_names(), vec!["Juegos".to_string()]);
+        // "All" ya existe desde new(): otro "All" (en
+        // cualquier mayúscula) es un duplicado.
+        assert!(store.add_list("All").is_err());
+        assert!(store.add_list("all").is_err());
+        assert_eq!(
+            store.list_names(),
+            vec!["All".to_string(), "Juegos".to_string()]
+        );
+    }
+
+    #[test]
+    fn new_store_has_default_all_list() {
+        let store = ApkManagerStore::new();
+        assert_eq!(store.list_names(), vec!["All".to_string()]);
+        let all = store.get_list(DEFAULT_LIST_NAME).unwrap();
+        assert!(all.entries.is_empty());
+    }
+
+    #[test]
+    fn default_list_cannot_be_removed_or_renamed() {
+        let mut store = ApkManagerStore::new();
+        store.add_list("Juegos").unwrap();
+        assert!(!store.remove_list("All"));
+        assert!(!store.remove_list("all"));
+        assert!(store.rename_list("All", "Otro").is_err());
+        assert!(store.rename_list("all", "Otro").is_err());
+        // Los demás listados se siguen pudiendo borrar y
+        // renombrar con normalidad.
+        assert!(store.remove_list("Juegos"));
+        assert_eq!(store.list_names(), vec!["All".to_string()]);
+    }
+
+    #[test]
+    fn load_adds_default_list_to_old_store_without_touching_the_file() {
+        let dir = test_dir();
+        let path = dir.join("apk-manager.json");
+        let text = r#"{"version": 1, "lists": [{"name": "Juegos", "entries": []}]}"#;
+        std::fs::write(&path, text).unwrap();
+        let (loaded, warning) = load_from(&path);
+        assert!(warning.is_none());
+        assert_eq!(
+            loaded.list_names(),
+            vec!["All".to_string(), "Juegos".to_string()]
+        );
+        assert!(loaded.get_list("All").unwrap().entries.is_empty());
+        // Cargar no escribe el fichero: el "All" se persiste
+        // en el siguiente guardado normal.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_folder_adds_apks_recursively_with_counts() {
+        let dir = test_dir();
+        let sub = dir.join("sub");
+        let nested = sub.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("app1.apk"), b"fake").unwrap();
+        std::fs::write(sub.join("app2.xapk"), b"fake").unwrap();
+        std::fs::write(nested.join("app3.apk"), b"fake").unwrap();
+        // Mismo nombre en otra carpeta: otra ruta, otro
+        // fichero (no es duplicado).
+        std::fs::write(sub.join("app1.apk"), b"fake").unwrap();
+        std::fs::write(dir.join("readme.txt"), b"fake").unwrap();
+        // Un .obb suelto no se puede instalar solo: se ignora.
+        std::fs::write(dir.join("main.1.com.example.obb"), b"fake").unwrap();
+        let mut store = ApkManagerStore::new();
+        // app1.apk ya estaba: cuenta como "ya estaba".
+        store
+            .add_entry("All", &dir.join("app1.apk").to_string_lossy())
+            .unwrap();
+        let summary = store.add_folder("All", &dir).unwrap();
+        assert_eq!(
+            summary,
+            FolderAddSummary {
+                added: 3,
+                already_present: 1,
+                ignored: 2,
+            }
+        );
+        assert_eq!(store.get_list("All").unwrap().entries.len(), 4);
+        // Segunda pasada: todo ya estaba, nada nuevo.
+        let again = store.add_folder("All", &dir).unwrap();
+        assert_eq!(
+            again,
+            FolderAddSummary {
+                added: 0,
+                already_present: 4,
+                ignored: 2,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_folder_rejects_missing_dir_and_list() {
+        let dir = test_dir();
+        let mut store = ApkManagerStore::new();
+        assert!(store.add_folder("All", &dir.join("no-existe")).is_err());
+        assert!(store.add_folder("NoExiste", &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -827,7 +1043,7 @@ mod tests {
         assert_eq!(store.list_names(), vec!["Apps".to_string()]);
         assert!(store.remove_list("Apps"));
         assert!(!store.remove_list("Apps"));
-        assert!(store.lists.is_empty());
+        assert_eq!(store.list_names(), vec!["All".to_string()]);
     }
 
     #[test]
@@ -941,13 +1157,13 @@ mod tests {
     }
 
     #[test]
-    fn load_newer_version_warns_and_returns_empty() {
+    fn load_newer_version_warns_and_returns_only_all() {
         let dir = test_dir();
         let path = dir.join("apk-manager.json");
         std::fs::write(&path, "{\"version\": 99, \"lists\": []}").unwrap();
         let (loaded, warning) = load_from(&path);
         assert!(warning.is_some());
-        assert!(loaded.lists.is_empty());
+        assert_eq!(loaded.list_names(), vec!["All".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

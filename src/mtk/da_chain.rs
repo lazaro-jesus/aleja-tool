@@ -41,7 +41,8 @@ use super::da::{
     xf_user_area_params, DaBootMode, DaMode, DaSession, FlashKind, LegacyFlashType,
     XFlashSession, XmlSession,
 };
-use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession};
+use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession, TargetConfig};
+use crate::core::bulk_channel::ChannelError;
 
 /// Idioma de las líneas que emite la cadena: la GUI en
 /// inglés, la consola en español. Cada mensaje tiene sus
@@ -378,6 +379,81 @@ pub(crate) struct DaChain {
     pub(crate) pmt: Option<PmtTable>,
 }
 
+/// Sesión mínima que necesita el paso SEND_AUTH: leer el
+/// target_config (para saber si DAA está activo) y enviar el
+/// auth. La implementa `MtkBromSession`; en tests la lleva un
+/// falso que registra las llamadas sin hardware.
+trait AuthSession {
+    fn target_config(&mut self) -> Result<TargetConfig, ChannelError>;
+    fn send_auth(&mut self, data: &[u8]) -> Result<(), ChannelError>;
+}
+
+impl AuthSession for MtkBromSession {
+    fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+        self.target_config()
+    }
+
+    fn send_auth(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+        self.send_auth(data)
+    }
+}
+
+/// Paso SEND_AUTH de DAA (0xE2) antes de subir la DA1, en la
+/// cadena BROM -> DA: si se dio un fichero .auth y el BROM
+/// tiene DAA activo, se envía con SEND_AUTH; sin él, la DA se
+/// rechaza con 0x7017. El fail-open es deliberado: si el
+/// target_config no se puede leer, el fichero se envía igual
+/// (es una petición explícita del usuario y el BROM es la
+/// autoridad final sobre si el auth es válido). Si dice DAA
+/// off, no se envía. Sin fichero, el paso se salta en silencio
+/// y el flujo sigue como antes (sin aviso de Auth vacío, por
+/// decisión del usuario).
+/// Devuelve true si la cadena sigue, false si debe abortarse:
+/// no se pudo leer el fichero, o el BROM rechazó el auth.
+fn send_auth_step(
+    out: &mut ChainOut,
+    session: &mut dyn AuthSession,
+    auth_path: &str,
+) -> bool {
+    if auth_path.is_empty() {
+        return true;
+    }
+    let send = match session.target_config() {
+        Ok(config) => {
+            if config.daa {
+                true
+            } else {
+                out.say(ChainMsg::DaaOff);
+                false
+            }
+        }
+        Err(error) => {
+            out.say(ChainMsg::TargetConfigFailed(error.to_string()));
+            true
+        }
+    };
+    if !send {
+        return true;
+    }
+    match read_auth_file(auth_path) {
+        Ok(auth_data) => {
+            if let Err(error) = session.send_auth(&auth_data) {
+                out.say(ChainMsg::SendAuthFailed(error.to_string()));
+                return false;
+            }
+            out.say(ChainMsg::AuthAccepted);
+            true
+        }
+        Err(error) => {
+            out.say(ChainMsg::ReadAuthFailed {
+                path: auth_path.to_string(),
+                error: error.to_string(),
+            });
+            false
+        }
+    }
+}
+
 /// Cadena BROM -> DA1 -> setup -> DA2 (hilo de trabajo en la
 /// GUI, llamada directa en la consola): espejo de la antigua
 /// main.rs::probe_da, con una diferencia: el setup va por
@@ -393,10 +469,9 @@ pub(crate) struct DaChain {
 /// El fail-open es deliberado: si target_config() no se puede
 /// leer, el fichero se envía igual (es una petición explícita
 /// del usuario y el BROM es la autoridad final sobre si el auth
-/// es válido). Los jobs legacy (erase/seccfg) pasan ""
-/// deliberadamente: el auth solo está cableado en la cadena DA
-/// principal; si un job legacy necesita DAA, se añadirá en un
-/// lote posterior.
+/// es válido). El paso vive en send_auth_step, que usa la misma
+/// cadena para la consola, la GUI y los jobs legacy
+/// (erase/seccfg/restore), que pasan su propio auth_path.
 pub(crate) fn run_da_chain(
     emit: &mut dyn FnMut(String),
     lang: ChainLang,
@@ -473,45 +548,10 @@ pub(crate) fn run_da_chain(
     let da2 = da.da2_bytes(&da_file, entry);
     let da2_region = entry.regions.get(entry.da2_index());
     // Auth de DAA (SEND_AUTH 0xE2), solo si se dio un fichero:
-    // con DAA activo el BROM rechaza la DA sin auth previo
-    // (0x7017). Si el target_config no se puede leer, se envía
-    // igual: el fichero es una petición explícita del usuario y
-    // el BROM es la autoridad final sobre si el auth es válido.
-    // Si dice DAA off, no se envía. Sin fichero, el flujo sigue
-    // como antes.
-    if !auth_path.is_empty() {
-        let send = match session.target_config() {
-            Ok(config) => {
-                if config.daa {
-                    true
-                } else {
-                    out.say(ChainMsg::DaaOff);
-                    false
-                }
-            }
-            Err(error) => {
-                out.say(ChainMsg::TargetConfigFailed(error.to_string()));
-                true
-            }
-        };
-        if send {
-            match read_auth_file(auth_path) {
-                Ok(auth_data) => {
-                    if let Err(error) = session.send_auth(&auth_data) {
-                        out.say(ChainMsg::SendAuthFailed(error.to_string()));
-                        return None;
-                    }
-                    out.say(ChainMsg::AuthAccepted);
-                }
-                Err(error) => {
-                    out.say(ChainMsg::ReadAuthFailed {
-                        path: auth_path.to_string(),
-                        error: error.to_string(),
-                    });
-                    return None;
-                }
-            }
-        }
+    // ver send_auth_step (mismo paso para la cadena principal
+    // y para los jobs legacy de erase/seccfg/restore).
+    if !send_auth_step(&mut out, &mut session, auth_path) {
+        return None;
     }
     if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
         out.say(ChainMsg::SendDaFailed(error.to_string()));
@@ -988,6 +1028,55 @@ mod tests {
             ChainMsg::XmlReady.render(ChainLang::Spanish),
             "    XML DA ready"
         );
+        // Las líneas del paso SEND_AUTH, en los dos idiomas.
+        assert_eq!(
+            ChainMsg::DaaOff.render(ChainLang::English),
+            "DAA off, auth file not sent."
+        );
+        assert_eq!(
+            ChainMsg::DaaOff.render(ChainLang::Spanish),
+            "DAA off, no se envía el auth."
+        );
+        assert_eq!(
+            ChainMsg::TargetConfigFailed("boom".to_string()).render(ChainLang::English),
+            "target config read failed: boom (sending the auth file anyway)"
+        );
+        assert_eq!(
+            ChainMsg::TargetConfigFailed("boom".to_string()).render(ChainLang::Spanish),
+            "target config falló: boom (se envía el auth igual)"
+        );
+        assert_eq!(
+            ChainMsg::SendAuthFailed("status 0x7009".to_string()).render(ChainLang::English),
+            "send_auth failed: status 0x7009"
+        );
+        assert_eq!(
+            ChainMsg::SendAuthFailed("status 0x7009".to_string()).render(ChainLang::Spanish),
+            "send_auth falló: status 0x7009"
+        );
+        assert_eq!(
+            ChainMsg::AuthAccepted.render(ChainLang::English),
+            "auth accepted (SEND_AUTH OK)"
+        );
+        assert_eq!(
+            ChainMsg::AuthAccepted.render(ChainLang::Spanish),
+            "auth aceptado (SEND_AUTH OK)"
+        );
+        assert_eq!(
+            ChainMsg::ReadAuthFailed {
+                path: "a.auth".to_string(),
+                error: "boom".to_string(),
+            }
+            .render(ChainLang::English),
+            "Could not read auth file a.auth: boom"
+        );
+        assert_eq!(
+            ChainMsg::ReadAuthFailed {
+                path: "a.auth".to_string(),
+                error: "boom".to_string(),
+            }
+            .render(ChainLang::Spanish),
+            "No se pudo leer el auth a.auth: boom"
+        );
     }
 
     /// Las marcas que lee el stepper de la GUI (`mtk_da_markers`
@@ -1081,5 +1170,160 @@ mod tests {
             .render(ChainLang::Spanish),
             "    PMT (2 particiones):"
         );
+    }
+
+    /// Falso de AuthSession: el target_config y el send_auth se
+    /// programan, y las llamadas quedan registradas. Sin
+    /// hardware: el paso SEND_AUTH se prueba entero con él.
+    struct FakeAuthSession {
+        /// raw del target_config que devuelve (0xE5 = DAA
+        /// activo; 0x01 = solo SBC, sin DAA).
+        config_raw: u32,
+        /// Si se pone, target_config() falla con este mensaje.
+        config_error: Option<String>,
+        /// Si se pone, send_auth() falla con este mensaje.
+        send_error: Option<String>,
+        target_config_calls: usize,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl FakeAuthSession {
+        fn daa_on() -> Self {
+            Self {
+                config_raw: 0xE5,
+                config_error: None,
+                send_error: None,
+                target_config_calls: 0,
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl AuthSession for FakeAuthSession {
+        fn target_config(&mut self) -> Result<TargetConfig, ChannelError> {
+            self.target_config_calls += 1;
+            match &self.config_error {
+                Some(error) => Err(ChannelError::Protocol(error.clone())),
+                None => Ok(TargetConfig::from_raw(self.config_raw)),
+            }
+        }
+
+        fn send_auth(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+            self.sent.push(data.to_vec());
+            match &self.send_error {
+                Some(error) => Err(ChannelError::Protocol(error.clone())),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Corre send_auth_step con el falso y recoge las líneas
+    /// emitidas (en inglés): devuelve (sigue, líneas).
+    fn run_auth_step(
+        session: &mut FakeAuthSession,
+        auth_path: &str,
+    ) -> (bool, Vec<String>) {
+        let mut lines: Vec<String> = Vec::new();
+        let continues = {
+            let mut out = ChainOut {
+                emit: &mut |line| lines.push(line),
+                lang: ChainLang::English,
+            };
+            send_auth_step(&mut out, session, auth_path)
+        };
+        (continues, lines)
+    }
+
+    /// Fichero .auth temporal con estos bytes (lo lee
+    /// read_auth_file): se borra al final del test.
+    fn write_temp_auth(bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join(format!("aleja-test-auth-{}.bin", std::process::id()));
+        std::fs::write(&path, bytes).expect("escribir auth temporal");
+        path
+    }
+
+    #[test]
+    fn send_auth_step_skips_empty_auth_silently() {
+        let mut session = FakeAuthSession::daa_on();
+        let (continues, lines) = run_auth_step(&mut session, "");
+        assert!(continues);
+        assert!(lines.is_empty());
+        assert_eq!(session.target_config_calls, 0);
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn send_auth_step_sends_auth_when_daa_active() {
+        let path = write_temp_auth(&[0x01, 0x02, 0x03, 0x04]);
+        let mut session = FakeAuthSession::daa_on();
+        let (continues, lines) = run_auth_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(continues);
+        assert_eq!(lines, vec!["auth accepted (SEND_AUTH OK)"]);
+        assert_eq!(session.target_config_calls, 1);
+        assert_eq!(session.sent, vec![vec![0x01, 0x02, 0x03, 0x04]]);
+    }
+
+    #[test]
+    fn send_auth_step_skips_auth_when_daa_off() {
+        // Sin DAA no se lee el fichero ni se envía nada: la
+        // ruta ni siquiera tiene que existir.
+        let mut session = FakeAuthSession {
+            config_raw: 0x01,
+            ..FakeAuthSession::daa_on()
+        };
+        let (continues, lines) =
+            run_auth_step(&mut session, "no-existe.auth");
+        assert!(continues);
+        assert_eq!(lines, vec!["DAA off, auth file not sent."]);
+        assert_eq!(session.target_config_calls, 1);
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn send_auth_step_sends_auth_when_target_config_fails() {
+        // Fail-open: sin target_config, el fichero se envía igual.
+        let path = write_temp_auth(&[0x01, 0x02]);
+        let mut session = FakeAuthSession {
+            config_error: Some("boom".to_string()),
+            ..FakeAuthSession::daa_on()
+        };
+        let (continues, lines) = run_auth_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(continues);
+        assert_eq!(
+            lines,
+            vec![
+                "target config read failed: boom (sending the auth file anyway)",
+                "auth accepted (SEND_AUTH OK)",
+            ]
+        );
+        assert_eq!(session.sent.len(), 1);
+    }
+
+    #[test]
+    fn send_auth_step_aborts_when_brom_rejects_auth() {
+        let path = write_temp_auth(&[0x01, 0x02]);
+        let mut session = FakeAuthSession {
+            send_error: Some("status 0x7009".to_string()),
+            ..FakeAuthSession::daa_on()
+        };
+        let (continues, lines) = run_auth_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(!continues);
+        assert_eq!(lines, vec!["send_auth failed: status 0x7009"]);
+        assert_eq!(session.sent.len(), 1);
+    }
+
+    #[test]
+    fn send_auth_step_aborts_when_auth_file_unreadable() {
+        let mut session = FakeAuthSession::daa_on();
+        let (continues, lines) =
+            run_auth_step(&mut session, "no-existe.auth");
+        assert!(!continues);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Could not read auth file no-existe.auth: "));
+        assert!(session.sent.is_empty());
     }
 }

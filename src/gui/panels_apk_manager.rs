@@ -11,14 +11,14 @@
 
 use eframe::egui;
 
-use crate::adb::apk_manager::{self, ApkEntry, ApkManagerStore};
+use crate::adb::apk_manager::{self, ApkEntry, ApkManagerStore, DEFAULT_LIST_NAME};
 use crate::adb::cli;
 use crate::core::usb_monitor::DeviceMode;
 
 use super::app::{GuiApp, JobOutput};
 use super::panels_adb::send_line;
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
-use super::pickers::{pick_file, APK_FILTERS};
+use super::pickers::{pick_file, pick_folder, APK_FILTERS};
 
 /// Estado del panel. El almacén se carga perezoso al abrir
 /// el panel por primera vez (y con el botón Recargar).
@@ -42,7 +42,7 @@ impl Default for ApkManagerState {
             store_loaded: false,
             store_warning: None,
             save_error: None,
-            selected_list: None,
+            selected_list: Some(DEFAULT_LIST_NAME.to_string()),
             selected_entry: None,
             new_list_name: String::new(),
             rename_name: String::new(),
@@ -90,8 +90,12 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
             state.store = store;
             state.store_warning = warning;
             state.store_loaded = true;
-            if state.selected_list.is_none() {
-                state.selected_list = state.store.list_names().into_iter().next();
+            if state
+                .selected_list
+                .as_ref()
+                .is_none_or(|name| state.store.get_list(name).is_none())
+            {
+                state.selected_list = Some(DEFAULT_LIST_NAME.to_string());
             }
         }
     }
@@ -134,12 +138,12 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 let (store, warning) = apk_manager::load();
                 state.store = store;
                 state.store_warning = warning;
-                if let Some(selected) = &state.selected_list {
-                    if state.store.get_list(selected).is_none() {
-                        state.selected_list = state.store.list_names().into_iter().next();
-                    }
-                } else {
-                    state.selected_list = state.store.list_names().into_iter().next();
+                if state
+                    .selected_list
+                    .as_ref()
+                    .is_none_or(|name| state.store.get_list(name).is_none())
+                {
+                    state.selected_list = Some(DEFAULT_LIST_NAME.to_string());
                 }
                 state.selected_entry = None;
                 state.status = "Listados recargados desde apk-manager.json.".to_string();
@@ -191,11 +195,16 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
             if ui.button("Borrar listado").clicked() {
                 match state.selected_list.clone() {
                     Some(name) => {
-                        state.store.remove_list(&name);
-                        state.selected_list = state.store.list_names().into_iter().next();
-                        state.selected_entry = None;
-                        save_store(state);
-                        state.status = format!("Listado {name} borrado.");
+                        if state.store.remove_list(&name) {
+                            state.selected_list =
+                                state.store.list_names().into_iter().next();
+                            state.selected_entry = None;
+                            save_store(state);
+                            state.status = format!("Listado {name} borrado.");
+                        } else {
+                            state.status =
+                                format!("El listado {name} no se puede borrar.");
+                        }
                     }
                     None => state.status = "No hay ningún listado seleccionado.".to_string(),
                 }
@@ -233,8 +242,6 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                     });
                 }
             }
-        } else {
-            ui.label("No hay listados todavía: crea uno arriba.");
         }
 
         if let Some(action) = action {
@@ -273,23 +280,67 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         }
 
-        if ui.button("Agregar APK/XAPK…").clicked() {
-            match state.selected_list.clone() {
-                Some(list_name) => {
-                    if let Some(picked) = pick_file(APK_FILTERS, None) {
-                        let path = picked.to_string_lossy().into_owned();
-                        match state.store.add_entry(&list_name, &path) {
-                            Ok(()) => {
-                                save_store(state);
-                                state.status = format!("Agregado a {list_name}.");
+        ui.horizontal(|ui| {
+            if ui.button("Agregar APK/XAPK…").clicked() {
+                match state.selected_list.clone() {
+                    Some(list_name) => {
+                        if let Some(picked) = pick_file(APK_FILTERS, None) {
+                            let path = picked.to_string_lossy().into_owned();
+                            match state.store.add_entry(&list_name, &path) {
+                                Ok(()) => {
+                                    save_store(state);
+                                    state.status = format!("Agregado a {list_name}.");
+                                }
+                                Err(error) => state.status = error,
                             }
-                            Err(error) => state.status = error,
                         }
                     }
+                    // Inalcanzable: "All" siempre existe y
+                    // siempre hay un listado seleccionado.
+                    None => state.status = "Crea primero un listado.".to_string(),
                 }
-                None => state.status = "Crea primero un listado.".to_string(),
             }
-        }
+            if ui.button("Agregar carpeta…").clicked() {
+                match state.selected_list.clone() {
+                    Some(list_name) => {
+                        if let Some(folder) = pick_folder(None) {
+                            match state.store.add_folder(&list_name, &folder) {
+                                Ok(summary) => {
+                                    if summary.added > 0 {
+                                        save_store(state);
+                                    }
+                                    state.status = if summary.added == 0
+                                        && summary.already_present == 0
+                                    {
+                                        let mut message = format!(
+                                            "La carpeta {} no trae ningún .apk ni .xapk.",
+                                            folder.display()
+                                        );
+                                        if summary.ignored > 0 {
+                                            message.push_str(&format!(
+                                                " ({} archivos ignorados.)",
+                                                summary.ignored
+                                            ));
+                                        }
+                                        message
+                                    } else {
+                                        format!(
+                                            "Carpeta agregada a {list_name}: {} agregados, {} ya estaban, {} ignorados.",
+                                            summary.added,
+                                            summary.already_present,
+                                            summary.ignored
+                                        )
+                                    };
+                                }
+                                Err(error) => state.status = error,
+                            }
+                        }
+                    }
+                    // Inalcanzable, como arriba.
+                    None => state.status = "Crea primero un listado.".to_string(),
+                }
+            }
+        });
 
         if !state.status.is_empty() {
             ui.label(state.status.clone());

@@ -328,6 +328,7 @@ fn seccfg_restore_clicked(app: &mut GuiApp) {
     app.mtk_state.seccfg_restore_pending = Some(MtkSeccfgRestoreRequest {
         da_path: request.da_path,
         preloader_path: request.preloader_path,
+        auth_path: request.auth_path,
         explicit_address: request.explicit_address,
         backup_path,
         backup_bytes: loaded.bytes,
@@ -368,6 +369,7 @@ fn seccfg_request(app: &mut GuiApp) -> Result<(Option<UsbDevice>, MtkSeccfgReque
         MtkSeccfgRequest {
             da_path,
             preloader_path,
+            auth_path: app.mtk_state.auth_path.trim().to_string(),
             explicit_address,
             desired: app.mtk_state.seccfg_desired,
             critical: app.mtk_state.seccfg_critical,
@@ -571,7 +573,7 @@ fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: Mt
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
     else {
         return;
     };
@@ -623,7 +625,7 @@ fn seccfg_backup_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: 
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
     else {
         return;
     };
@@ -669,7 +671,7 @@ fn seccfg_restore_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
     else {
         return;
     };
@@ -708,7 +710,7 @@ fn seccfg_write_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
     else {
         return;
     };

@@ -163,6 +163,17 @@ pub fn pick_file(filters: FileFilters<'_>, fallback_dir: Option<PathBuf>) -> Opt
     pick(filters, start, None, false)
 }
 
+/// Abre el diálogo de selección de carpeta (el mismo
+/// diálogo nativo rfd que pick_file); None si se cancela.
+/// La carpeta inicial es `fallback_dir` si existe.
+pub fn pick_folder(fallback_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new();
+    if let Some(dir) = fallback_dir.filter(|dir| dir.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_folder()
+}
+
 /// Abre el diálogo de guardar con los filtros, la carpeta
 /// inicial y el nombre sugerido; None si se cancela.
 pub fn pick_save_file(

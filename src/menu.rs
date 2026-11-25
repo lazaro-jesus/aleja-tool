@@ -9,7 +9,7 @@
 // en un submenú vuelve al principal. Solo pregunta, elige y
 // despacha: toda la lógica de cada operación vive en los
 // módulos (adb/ y fastboot/ CLI, samsung/, qualcomm/,
-// spreadtrum/, mtk/, xiaomi/, mtk/da/, core/device_info.rs),
+// spreadtrum/, mtk/, xiaomi/, mtk/da/, core/device_info/),
 // así la futura interfaz gráfica puede llamar a las mismas
 // funciones. Ninguna operación cierra el programa: si algo falla
 // se imprime el error y se vuelve al menú. Sin unwrap/expect/
@@ -728,6 +728,8 @@ fn apk_manage_lists() {
                 if store.remove_list(&list_name) {
                     save_apk_store(&store);
                     clog!("Listado {list_name} borrado.");
+                } else {
+                    clog!("El listado {list_name} no se puede borrar.");
                 }
             }
             _ => return,

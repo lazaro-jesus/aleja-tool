@@ -220,6 +220,7 @@ fn mtk_restore_clicked(app: &mut GuiApp) {
     let request = MtkRestoreRequest {
         da_path,
         preloader_path: app.mtk_state.preloader_path.trim().to_string(),
+        auth_path: app.mtk_state.auth_path.trim().to_string(),
         backup_path,
         partition_name,
     };
@@ -321,7 +322,7 @@ fn mtk_restore_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
     else {
         return;
     };
@@ -387,6 +388,7 @@ fn mtk_erase_clicked(app: &mut GuiApp) {
     let request = MtkEraseRequest {
         da_path,
         preloader_path: app.mtk_state.preloader_path.trim().to_string(),
+        auth_path: app.mtk_state.auth_path.trim().to_string(),
         partition_name: name,
         backup_userdata_sparse: app.mtk_state.erase_backup_userdata_sparse,
     };
@@ -495,6 +497,7 @@ pub(crate) fn mtk_erase_modes_clicked(app: &mut GuiApp, mode: MtkEraseMode) {
     let request = MtkEraseModesRequest {
         da_path,
         preloader_path: app.mtk_state.preloader_path.trim().to_string(),
+        auth_path: app.mtk_state.auth_path.trim().to_string(),
         mode,
         catalog_set: catalog_device
             .as_ref()
@@ -743,7 +746,7 @@ fn mtk_erase_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkE
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
     else {
         return;
     };
@@ -842,7 +845,7 @@ fn mtk_erase_modes_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", "")
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
     else {
         return;
     };

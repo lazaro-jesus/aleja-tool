@@ -1,0 +1,925 @@
+use std::fs::File;
+use std::path::PathBuf;
+
+use crate::samsung::odin::{PitData, PitEntry};
+use super::inspect::planned_session_total_bytes;
+
+// El crate md5, no el submódulo local `md5` (que `use super::*`
+// también trae a la vista): la ruta absoluta lo desambigua.
+use ::md5::{Digest, Md5};
+
+/// md5 de `data` en hex minúsculas (32 caracteres). A mano
+/// (byte a byte) porque el digest de md-5 0.11 no implementa
+/// LowerHex en este árbol. Solo tests: el verificador hashea en
+/// streaming y convierte el digest en línea.
+#[cfg(test)]
+fn md5_hex(data: &[u8]) -> String {
+    let digest = Md5::digest(data);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+use super::*;
+use std::io::Write;
+
+/// Una entrada ustar mínima en memoria (cabecera de 512
+/// bytes + datos + relleno a 512).
+fn ustar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{:011o} ", data.len());
+    header[124..136].copy_from_slice(size_oct.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    // El campo de checksum va en espacios mientras se calcula.
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|b| *b as u32).sum();
+    let chk = format!("{:06o}\0 ", sum);
+    header[148..156].copy_from_slice(chk.as_bytes());
+    let mut out = header.to_vec();
+    out.extend_from_slice(data);
+    let pad = (512 - data.len() % 512) % 512;
+    out.extend(std::iter::repeat(0u8).take(pad));
+    out
+}
+
+/// Un tar en memoria con las entradas dadas + los dos
+/// bloques cero del final.
+fn ustar_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in entries {
+        out.extend(ustar_entry(name, data));
+    }
+    out.extend([0u8; 1024]);
+    out
+}
+
+/// Un PIT mínimo válido en memoria (magic + 1 entrada):
+/// magic 0x12349876, count 1, entrada BOOT id 1.
+fn minimal_pit_bytes() -> Vec<u8> {
+    let mut out = vec![0u8; 28 + 132];
+    out[0..4].copy_from_slice(&0x1234_9876u32.to_le_bytes());
+    out[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let entry = 28;
+    out[entry + 8..entry + 12].copy_from_slice(&1u32.to_le_bytes());
+    out[entry + 36..entry + 40].copy_from_slice(b"BOOT");
+    out[entry + 68..entry + 76].copy_from_slice(b"boot.img");
+    out
+}
+
+/// Carpeta temporal única para un test, con el fichero
+/// `name` dentro (con su nombre real, no prefijado).
+fn temp_file(dir_name: &str, file_name: &str, bytes: &[u8]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "aleja-firmware-tar-test-{}-{dir_name}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(file_name);
+    let mut file = File::create(&path).unwrap();
+    file.write_all(bytes).unwrap();
+    path
+}
+
+fn pit_entry(name: &str, flash_filename: &str) -> PitEntry {
+    PitEntry {
+        binary_type: 0,
+        device_type: 1,
+        partition_id: 1,
+        attributes: 0,
+        update_attributes: 0,
+        block_size: 0,
+        block_count: 0,
+        name: name.to_string(),
+        flash_filename: flash_filename.to_string(),
+        fota_filename: String::new(),
+    }
+}
+
+fn test_pit() -> PitData {
+    PitData {
+        raw: Vec::new(),
+        entries: vec![
+            pit_entry("BOOT", "boot.img"),
+            pit_entry("SYSTEM", "system.img"),
+            pit_entry("userdata", "userdata.img"),
+            pit_entry("PARAM", "param.bin"),
+        ],
+    }
+}
+
+fn planned(
+    entry_name: &str,
+    partition_base: &str,
+    size_bytes: u64,
+    compressed: bool,
+    is_pit: bool,
+    slot: FirmwareSlot,
+) -> PlannedEntry {
+    PlannedEntry {
+        entry_name: entry_name.to_string(),
+        partition_base: partition_base.to_string(),
+        size_bytes,
+        compressed,
+        is_pit,
+        source_file: "AP.tar.md5".to_string(),
+        slot,
+    }
+}
+
+#[test]
+fn md5_trailer_len_detects_32_hex_chars() {
+    // Con salto de línea final (como lo escribe md5sum).
+    assert_eq!(
+        md5_trailer_len(b"0123456789abcdef0123456789abcdef\n"),
+        33
+    );
+    // Sin salto de línea.
+    assert_eq!(md5_trailer_len(b"0123456789ABCDEF0123456789ABCDEF"), 32);
+    // Cola de ceros (fin de un .tar puro): no hay trailer.
+    assert_eq!(md5_trailer_len(&[0u8; 64]), 0);
+    // 31 hex no bastan.
+    assert_eq!(md5_trailer_len(b"0123456789abcdef0123456789abcde"), 0);
+    // Caracteres no hex al final: no hay trailer.
+    assert_eq!(md5_trailer_len(b"0123456789abcdef0123456789abcdeg"), 0);
+    // Cola corta.
+    assert_eq!(md5_trailer_len(b"abc"), 0);
+}
+
+#[test]
+fn effective_len_strips_trailer_only_for_md5_files() {
+    let tar = ustar_archive(&[("boot.img.lz4", b"fake-lz4")]);
+    let mut tar_md5 = tar.clone();
+    // Trailer md5 INCORRECTO a propósito: no se verifica,
+    // solo se quita (orden del usuario).
+    tar_md5.extend_from_slice(b"00000000000000000000000000000000\n");
+    let tar_path = temp_file("a", "a.tar", &tar);
+    let md5_path = temp_file("b", "b.tar.md5", &tar_md5);
+    assert_eq!(
+        firmware_tar_effective_len(&tar_path).unwrap(),
+        tar.len() as u64
+    );
+    assert_eq!(
+        firmware_tar_effective_len(&md5_path).unwrap(),
+        tar.len() as u64
+    );
+    let _ = std::fs::remove_file(tar_path);
+    let _ = std::fs::remove_file(md5_path);
+}
+
+#[test]
+fn classify_firmware_file_recognizes_slots_by_prefix() {
+    assert_eq!(
+        classify_firmware_file("BL_A115FXXS6CWK2.tar.md5"),
+        Some(FirmwareSlot::Bl)
+    );
+    assert_eq!(
+        classify_firmware_file("ap_a115f.tar"),
+        Some(FirmwareSlot::Ap)
+    );
+    assert_eq!(
+        classify_firmware_file("CP_A115FXXS6CWK1.tar.md5"),
+        Some(FirmwareSlot::Cp)
+    );
+    assert_eq!(
+        classify_firmware_file("CSC_OJM_A115FOJM6CWK1.tar.md5"),
+        Some(FirmwareSlot::Csc)
+    );
+    assert_eq!(
+        classify_firmware_file("HOME_CSC_OJM_A115F.tar.md5"),
+        Some(FirmwareSlot::Csc)
+    );
+    assert_eq!(
+        classify_firmware_file("USERDATA_A115F.tar.md5"),
+        Some(FirmwareSlot::Userdata)
+    );
+    assert_eq!(
+        classify_firmware_file("userdata_a115f.tar"),
+        Some(FirmwareSlot::Userdata)
+    );
+}
+
+#[test]
+fn classify_firmware_file_rejects_non_firmware_names() {
+    assert_eq!(classify_firmware_file("boot.img.lz4"), None);
+    assert_eq!(classify_firmware_file("BL_A115F.zip"), None);
+    assert_eq!(classify_firmware_file("random.tar.md5"), None);
+    assert_eq!(classify_firmware_file("BLA_A115F.tar.md5"), None);
+    assert_eq!(classify_firmware_file("BL.tar"), None);
+    assert_eq!(classify_firmware_file(""), None);
+}
+
+#[test]
+fn autofill_slots_picks_first_alphabetical_per_slot() {
+    // Dos BL_: gana el primero en orden alfabético. Una
+    // carpeta llamada BL_... se ignora (no es fichero) y
+    // boot.img.lz4 también (no es firmware de slot).
+    let dir = std::env::temp_dir().join(format!(
+        "aleja-firmware-tar-test-{}-autofill",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("BL_subdir")).unwrap();
+    for name in [
+        "BL_B.tar.md5",
+        "BL_A.tar.md5",
+        "AP_A115F.tar.md5",
+        "CP_A115F.tar.md5",
+        "HOME_CSC_OJM.tar.md5",
+        "USERDATA_A115F.tar",
+        "boot.img.lz4",
+        "notes.txt",
+    ] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let found = autofill_slots(&dir);
+    assert_eq!(found.len(), 5);
+    assert_eq!(found[0].0, FirmwareSlot::Bl);
+    assert!(found[0].1.ends_with("BL_A.tar.md5"));
+    assert_eq!(found[1].0, FirmwareSlot::Ap);
+    assert_eq!(found[2].0, FirmwareSlot::Cp);
+    assert_eq!(found[3].0, FirmwareSlot::Csc);
+    assert_eq!(found[4].0, FirmwareSlot::Userdata);
+    // Carpeta vacía o que no se puede leer: nada.
+    let empty = dir.join("vacia");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(autofill_slots(&empty).is_empty());
+    assert!(autofill_slots(&dir.join("no-existe")).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn collect_enabled_slots_excludes_disabled_and_empty() {
+    let paths = [
+        (FirmwareSlot::Bl, "bl.tar".to_string()),
+        (FirmwareSlot::Ap, "ap.tar".to_string()),
+        (FirmwareSlot::Cp, String::new()),
+        (FirmwareSlot::Csc, "csc.tar".to_string()),
+        (FirmwareSlot::Userdata, "userdata.tar".to_string()),
+    ];
+    let enabled = [true, false, true, true, false];
+    let out = collect_enabled_slots(paths, enabled);
+    assert_eq!(
+        out,
+        vec![
+            (FirmwareSlot::Bl, "bl.tar".to_string()),
+            (FirmwareSlot::Csc, "csc.tar".to_string()),
+        ]
+    );
+    // Todo activado y con fichero: los 5, en orden.
+    let all = collect_enabled_slots(
+        [
+            (FirmwareSlot::Bl, " bl.tar ".to_string()),
+            (FirmwareSlot::Ap, "ap.tar".to_string()),
+            (FirmwareSlot::Cp, "cp.tar".to_string()),
+            (FirmwareSlot::Csc, "csc.tar".to_string()),
+            (FirmwareSlot::Userdata, "ud.tar".to_string()),
+        ],
+        [true; 5],
+    );
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[0].1, "bl.tar");
+}
+
+/// Un .tar.md5 en memoria: cuerpo + trailer
+/// `<hex>  <nombre>.tar\n` (formato real de Samsung).
+fn tar_md5_fixture(body: &[u8], file_name: &str, hex: &str) -> Vec<u8> {
+    let mut out = body.to_vec();
+    out.extend_from_slice(format!("{hex}  {file_name}\n").as_bytes());
+    out
+}
+
+#[test]
+fn verify_tar_md5_accepts_samsung_trailer() {
+    let body = ustar_archive(&[("boot.img", b"1234")]);
+    let hex = md5_hex(&body);
+    let bytes = tar_md5_fixture(&body, "AP_A115F.tar", &hex);
+    let path = temp_file("verify-ok", "AP_A115F.tar.md5", &bytes);
+    assert_eq!(verify_tar_md5(&path), Ok(()));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn verify_tar_md5_accepts_bare_hex_trailer() {
+    // Formato md5sum: solo el hex + salto de línea.
+    let body = b"hello";
+    let hex = md5_hex(body);
+    let mut bytes = body.to_vec();
+    bytes.extend_from_slice(format!("{hex}\n").as_bytes());
+    let path = temp_file("verify-bare", "AP_X.tar.md5", &bytes);
+    assert_eq!(verify_tar_md5(&path), Ok(()));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn verify_tar_md5_rejects_wrong_md5() {
+    let body = ustar_archive(&[("boot.img", b"1234")]);
+    let bytes = tar_md5_fixture(&body, "AP_A115F.tar", &"0".repeat(32));
+    let path = temp_file("verify-bad", "AP_A115F.tar.md5", &bytes);
+    let error = verify_tar_md5(&path).expect_err("wrong md5 must fail");
+    assert!(error.contains("md5 mismatch"), "{error}");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn verify_tar_md5_accepts_plain_tar_without_checking() {
+    // .tar puro: no trae md5, se acepta sin verificar.
+    let body = ustar_archive(&[("boot.img", b"1234")]);
+    let path = temp_file("verify-plain", "AP_A115F.tar", &body);
+    assert_eq!(verify_tar_md5(&path), Ok(()));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn verify_tar_md5_rejects_md5_file_without_trailer() {
+    // .tar.md5 sin línea final válida: dice traer md5 y no
+    // lo trae. El cuerpo de un tar termina en ceros, nunca
+    // en 32 hex: no hay falsos positivos.
+    let body = ustar_archive(&[("boot.img", b"1234")]);
+    let path = temp_file("verify-notrailer", "AP_A115F.tar.md5", &body);
+    assert!(verify_tar_md5(&path).is_err());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    // Fichero vacío: tampoco hay trailer.
+    let empty = temp_file("verify-empty", "AP_A115F.tar.md5", b"");
+    assert!(verify_tar_md5(&empty).is_err());
+    let _ = std::fs::remove_dir_all(empty.parent().unwrap());
+}
+
+#[test]
+fn inspect_tar_lists_entries_without_reading_data() {
+    let tar = ustar_archive(&[
+        ("boot.img.lz4", b"fake-lz4-data"),
+        ("system.img", b"fake-raw-data"),
+    ]);
+    let path = temp_file("c", "c.tar", &tar);
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0].entry_name, "boot.img.lz4");
+    assert_eq!(plan[0].partition_base, "boot");
+    assert_eq!(plan[0].size_bytes, 13);
+    assert!(plan[0].compressed);
+    assert!(!plan[0].is_pit);
+    assert_eq!(plan[1].entry_name, "system.img");
+    assert_eq!(plan[1].partition_base, "system");
+    assert!(!plan[1].compressed);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn inspect_tar_flags_pit_entries() {
+    let tar = ustar_archive(&[
+        ("A125U1.pit", &minimal_pit_bytes()),
+        ("boot.img.lz4", b"fake-lz4-data"),
+    ]);
+    let path = temp_file("pit", "CSC.tar.md5", &tar);
+    let plan = inspect_firmware_file(FirmwareSlot::Csc, &path).unwrap();
+    assert_eq!(plan.len(), 2);
+    assert!(plan[0].is_pit);
+    assert_eq!(plan[0].partition_base, "a125u1");
+    assert!(!plan[1].is_pit);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn inspect_tar_md5_ignores_wrong_md5_trailer() {
+    let tar = ustar_archive(&[("boot.img.lz4", b"fake-lz4-data")]);
+    let mut tar_md5 = tar.clone();
+    // Un md5 cualquiera (incluso erróneo) se quita sin verificar.
+    tar_md5.extend_from_slice(b"deadbeefdeadbeefdeadbeefdeadbeef");
+    let path = temp_file("d", "d.tar.md5", &tar_md5);
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].entry_name, "boot.img.lz4");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn inspect_tar_with_no_files_errors() {
+    let tar = ustar_archive(&[]);
+    let path = temp_file("e", "e.tar", &tar);
+    assert!(inspect_firmware_file(FirmwareSlot::Bl, &path).is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn inspect_single_image_is_one_entry() {
+    let path = temp_file("f", "boot.img.lz4", b"fake-lz4");
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].entry_name, "boot.img.lz4");
+    assert_eq!(plan[0].partition_base, "boot");
+    assert!(plan[0].compressed);
+    assert!(!plan[0].is_pit);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn inspect_single_pit_file_is_a_pit_entry() {
+    let path = temp_file("g", "X.pit", &minimal_pit_bytes());
+    let plan = inspect_firmware_file(FirmwareSlot::Csc, &path).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert!(plan[0].is_pit);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn partition_base_cases() {
+    assert_eq!(partition_base_from_entry_name("boot.img.lz4"), "boot");
+    assert_eq!(partition_base_from_entry_name("BOOT.IMG.LZ4"), "boot");
+    assert_eq!(partition_base_from_entry_name("system.img"), "system");
+    assert_eq!(partition_base_from_entry_name("sboot.bin"), "sboot");
+    assert_eq!(partition_base_from_entry_name("up_param.bin"), "up_param");
+    assert_eq!(partition_base_from_entry_name("vbmeta.img.lz4"), "vbmeta");
+    assert_eq!(partition_base_from_entry_name("userdata"), "userdata");
+    assert_eq!(partition_base_from_entry_name("A125U1.pit"), "a125u1");
+}
+
+#[test]
+fn map_plan_to_pit_matches_name_and_flash_filename() {
+    let pit = test_pit();
+    let plan = vec![
+        planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
+        planned("system.img", "system", 200, false, false, FirmwareSlot::Ap),
+        planned("param.bin", "param", 50, false, false, FirmwareSlot::Bl),
+    ];
+    let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 3);
+    assert_eq!(mapped.partitions[0].pit_name, "BOOT");
+    assert_eq!(mapped.partitions[1].pit_name, "SYSTEM");
+    assert_eq!(mapped.partitions[2].pit_name, "PARAM");
+    assert!(mapped.skipped.is_empty());
+    assert!(mapped.pit.is_none());
+}
+
+#[test]
+fn map_plan_skips_entries_without_pit_partition_and_empty_files() {
+    let pit = test_pit();
+    let plan = vec![
+        planned("unknown.img", "unknown", 100, false, false, FirmwareSlot::Ap),
+        planned("boot.img.lz4", "boot", 0, true, false, FirmwareSlot::Ap),
+    ];
+    let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
+    assert!(mapped.partitions.is_empty());
+    assert_eq!(mapped.skipped.len(), 2);
+    assert!(mapped.skipped[0].reason.contains("no partition 'unknown'"));
+    assert!(mapped.skipped[1].reason.contains("empty"));
+}
+
+#[test]
+fn flash_selection_marks_and_unmarks_entries() {
+    let mut selection = FlashSelection::default();
+    assert!(selection.is_empty());
+    let boot = planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap);
+    assert!(selection.is_selected(&boot));
+    assert!(selection.is_selected_named(FirmwareSlot::Ap, "boot.img.lz4"));
+    selection.deselect(FirmwareSlot::Ap, "boot.img.lz4");
+    assert!(!selection.is_selected(&boot));
+    assert!(!selection.is_selected_named(FirmwareSlot::Ap, "boot.img.lz4"));
+    assert_eq!(selection.deselected_count(), 1);
+    selection.select(FirmwareSlot::Ap, "boot.img.lz4");
+    assert!(selection.is_selected(&boot));
+    assert!(selection.is_empty());
+}
+
+#[test]
+fn flash_selection_clear_slot_forgets_only_that_slot() {
+    let mut selection = FlashSelection::default();
+    selection.deselect(FirmwareSlot::Ap, "boot.img.lz4");
+    selection.deselect(FirmwareSlot::Bl, "aboot.mbn");
+    assert_eq!(selection.deselected_count(), 2);
+    selection.clear_slot(FirmwareSlot::Ap);
+    assert_eq!(selection.deselected_count(), 1);
+    assert!(selection.is_selected_named(FirmwareSlot::Ap, "boot.img.lz4"));
+    assert!(!selection.is_selected_named(FirmwareSlot::Bl, "aboot.mbn"));
+}
+
+#[test]
+fn map_plan_to_pit_honors_user_selection() {
+    let pit = test_pit();
+    let plan = vec![
+        planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
+        planned("system.img", "system", 200, false, false, FirmwareSlot::Ap),
+        planned("param.bin", "param", 50, false, false, FirmwareSlot::Bl),
+    ];
+    // Sin selección: las tres mapean.
+    let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 3);
+    // Desmarcando boot: solo system y param mapean; boot
+    // queda en skipped con el motivo de deselección.
+    let mut selection = FlashSelection::default();
+    selection.deselect(FirmwareSlot::Ap, "boot.img.lz4");
+    let mapped = map_plan_to_pit(&pit, &plan, true, true, &selection);
+    assert_eq!(mapped.partitions.len(), 2);
+    assert_eq!(mapped.partitions[0].pit_name, "SYSTEM");
+    assert_eq!(mapped.partitions[1].pit_name, "PARAM");
+    assert_eq!(mapped.skipped.len(), 1);
+    assert_eq!(mapped.skipped[0].planned.entry_name, "boot.img.lz4");
+    assert!(mapped.skipped[0].reason.contains("deselected"));
+    // La deselección no toca el .pit: con repartition
+    // encendido sigue en mapped.pit aunque se desmarque su entrada.
+    let pit_plan = vec![
+        planned("A125U1.pit", "a125u1", 100, false, true, FirmwareSlot::Csc),
+        planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
+    ];
+    let mut selection = FlashSelection::default();
+    selection.deselect(FirmwareSlot::Csc, "A125U1.pit");
+    let mapped = map_plan_to_pit(&pit, &pit_plan, true, true, &selection);
+    assert!(mapped.pit.is_some());
+    assert_eq!(mapped.partitions.len(), 1);
+}
+
+/// Cabecera mínima de un frame LZ4 con content size (15
+/// bytes: magic + FLG con content size + BD + content size
+/// + checksum de cabecera). Sin bloques: solo vale para
+/// leer la cabecera, no para descomprimir.
+fn lz4_frame_header_with_content_size(size: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x184D2204u32.to_le_bytes());
+    out.push(0x68); // versión 01 + content size + bloques independientes
+    out.push(0x60); // bloque máximo 1 MiB
+    out.extend_from_slice(&size.to_le_bytes());
+    out.push(0); // checksum de cabecera (no se verifica)
+    out
+}
+
+/// Cabecera mínima sin content size (7 bytes).
+fn lz4_frame_header_without_content_size() -> Vec<u8> {
+    vec![0x04, 0x22, 0x4D, 0x18, 0x60, 0x60, 0]
+}
+
+#[test]
+fn session_total_sums_decompressed_sizes_and_skips_the_rest() {
+    // AP con boot.img.lz4 (descomprimido 100), boot.img
+    // crudo (50 B), userdata.img.lz4 (descomprimido 300),
+    // fota.zip (sin partición en el PIT) y un .pit: el total
+    // suma solo lo mapeado a particiones — el .pit no se
+    // cuenta nunca (se envía por 0x65) y lo saltado tampoco.
+    // (borrado, repartition): (NO, NO) = 150; (SÍ, NO) =
+    // 450 (userdata mapeada); (NO, SÍ) = 150 (userdata
+    // omitida, .pit en mapped.pit pero fuera del total);
+    // (SÍ, SÍ) = 450. Desmarcando boot.img, el total es 100.
+    let header = lz4_frame_header_with_content_size(100);
+    let userdata_header = lz4_frame_header_with_content_size(300);
+    let tar = ustar_archive(&[
+        ("boot.img.lz4", header.as_slice()),
+        ("boot.img", &[0u8; 50]),
+        ("userdata.img.lz4", userdata_header.as_slice()),
+        ("fota.zip", &[0u8; 10]),
+        ("A11Q_EUR_OPEN.pit", &[0u8; 20]),
+    ]);
+    let path = temp_file("total", "AP.tar.md5", &tar);
+    let pit = test_pit();
+    let slots = vec![(FirmwareSlot::Ap, path.clone())];
+    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
+        .expect("total computation must not fail");
+    assert_eq!(total, Some(150));
+    let mut selection = FlashSelection::default();
+    selection.deselect(FirmwareSlot::Ap, "boot.img");
+    let total = planned_session_total_bytes(&slots, &pit, false, false, &selection)
+        .expect("total computation must not fail");
+    assert_eq!(total, Some(100));
+    // Con repartition encendido el .pit va a mapped.pit, no
+    // a partitions: el total sigue siendo 150 (el .pit no se
+    // cuenta, se envía por 0x65).
+    let total = planned_session_total_bytes(&slots, &pit, false, true, &FlashSelection::default())
+        .expect("total computation must not fail");
+    assert_eq!(total, Some(150));
+    // Con borrado encendido y repartition apagado, userdata
+    // se mapea (300) y el .pit sigue fuera: 450.
+    let total = planned_session_total_bytes(&slots, &pit, true, false, &FlashSelection::default())
+        .expect("total computation must not fail");
+    assert_eq!(total, Some(450));
+    // Con los dos encendidos: userdata mapeada (300) y .pit
+    // en mapped.pit, fuera del total: 450.
+    let total = planned_session_total_bytes(&slots, &pit, true, true, &FlashSelection::default())
+        .expect("total computation must not fail");
+    assert_eq!(total, Some(450));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn session_total_is_none_without_lz4_content_size() {
+    // Un .lz4 sin content size en la cabecera no deja saber
+    // su tamaño descomprimido: el total es None y el flasheo
+    // sigue con el anuncio por partición de siempre.
+    let header = lz4_frame_header_without_content_size();
+    let tar = ustar_archive(&[("boot.img.lz4", header.as_slice())]);
+    let path = temp_file("total-none", "AP.tar.md5", &tar);
+    let pit = test_pit();
+    let slots = vec![(FirmwareSlot::Ap, path.clone())];
+    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
+        .expect("total computation must not fail");
+    assert_eq!(total, None);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn session_total_errors_on_corrupt_lz4_header() {
+    // Una cabecera LZ4 inválida (magic malo) NO es "sin
+    // content size": es un error, para que el informe lo
+    // diga y el flasheo lo rechace con su propio error
+    // (Gemini tanda 10).
+    let tar = ustar_archive(&[("boot.img.lz4", b"not-an-lz4-frame-at-all")]);
+    let path = temp_file("total-corrupt", "AP.tar.md5", &tar);
+    let pit = test_pit();
+    let slots = vec![(FirmwareSlot::Ap, path.clone())];
+    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default());
+    assert!(total.is_err());
+    assert!(total.unwrap_err().contains("invalid LZ4 header"));
+    let _ = std::fs::remove_file(path);
+}
+
+/// Una entrada flasheada mínima para los tests de
+/// should_reboot_after_flash.
+fn flashed_entry() -> FlashedEntry {
+    FlashedEntry {
+        slot: FirmwareSlot::Ap,
+        partition: "BOOT".to_string(),
+        entry_name: "boot.img.lz4".to_string(),
+        source_file: "AP.tar.md5".to_string(),
+        size_bytes: 100,
+        compressed: true,
+    }
+}
+
+#[test]
+fn reboot_decision_empty_report_is_false() {
+    // Informe vacío (todo saltado): is_success() es true,
+    // pero no hubo trabajo: no reinicia.
+    let report = FirmwareFlashReport::default();
+    assert!(report.is_success());
+    assert!(!should_reboot_after_flash(&report, false, false));
+}
+
+#[test]
+fn reboot_decision_success_with_partitions_is_true() {
+    let report = FirmwareFlashReport {
+        flashed: vec![flashed_entry()],
+        ..Default::default()
+    };
+    assert!(should_reboot_after_flash(&report, false, false));
+}
+
+#[test]
+fn reboot_decision_success_with_pit_only_is_true() {
+    let report = FirmwareFlashReport {
+        pit_flashed: Some("[CSC] A125U1.pit".to_string()),
+        ..Default::default()
+    };
+    assert!(should_reboot_after_flash(&report, false, false));
+}
+
+#[test]
+fn reboot_decision_success_with_erase_only_is_true() {
+    // Solo el NandErase garantizado ejecutado: el teléfono
+    // cambió y debe reiniciar.
+    let report = FirmwareFlashReport {
+        userdata_erased: true,
+        ..Default::default()
+    };
+    assert!(should_reboot_after_flash(&report, false, false));
+}
+
+#[test]
+fn reboot_decision_failed_report_is_false() {
+    let report = FirmwareFlashReport {
+        flashed: vec![flashed_entry()],
+        failed: Some("flash failed".to_string()),
+        ..Default::default()
+    };
+    assert!(!should_reboot_after_flash(&report, false, false));
+}
+
+#[test]
+fn reboot_decision_dry_run_is_false() {
+    let report = FirmwareFlashReport {
+        flashed: vec![flashed_entry()],
+        ..Default::default()
+    };
+    assert!(!should_reboot_after_flash(&report, true, false));
+}
+
+#[test]
+fn reboot_decision_cancelled_is_false() {
+    let report = FirmwareFlashReport {
+        flashed: vec![flashed_entry()],
+        ..Default::default()
+    };
+    assert!(!should_reboot_after_flash(&report, false, true));
+}
+
+#[test]
+fn session_total_counts_single_lz4_image() {
+    // Una imagen .lz4 suelta (no un tar): su content size
+    // es su tamaño descomprimido.
+    let header = lz4_frame_header_with_content_size(777);
+    let path = temp_file("total-single", "boot.img.lz4", &header);
+    let pit = test_pit();
+    let slots = vec![(FirmwareSlot::Ap, path.clone())];
+    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
+        .expect("total computation must not fail");
+    assert_eq!(total, Some(777));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn report_display_shows_guaranteed_userdata_erase() {
+    // El informe deja constancia del NandErase garantizado
+    // cuando se ejecutó de verdad; sin él, no aparece.
+    let mut report = FirmwareFlashReport::default();
+    report.userdata_erased = true;
+    assert!(report
+        .display()
+        .contains("userdata erase (NandErase 0x64/0x07): done"));
+    let empty = FirmwareFlashReport::default();
+    assert!(empty.display().contains("flashed 0 partition(s):"));
+    assert!(!empty.display().contains("userdata erase"));
+    assert!(empty.is_success());
+}
+
+#[test]
+fn pit_entry_goes_to_pit_only_when_repartition_is_on() {
+    let pit = test_pit();
+    let plan = vec![
+        planned("A125U1.pit", "a125u1", 160, false, true, FirmwareSlot::Csc),
+        planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
+    ];
+    // Repartition apagado (por defecto): el .pit se omite,
+    // aunque el borrado esté encendido.
+    let mapped = map_plan_to_pit(&pit, &plan, true, false, &FlashSelection::default());
+    assert!(mapped.pit.is_none());
+    assert_eq!(mapped.partitions.len(), 1);
+    assert_eq!(mapped.skipped.len(), 1);
+    assert!(mapped.skipped[0].reason.contains("repartition desactivado"));
+    assert!(mapped.skipped[0].reason.contains(".pit"));
+    // Repartition encendido, borrado apagado: el .pit va al
+    // plan de repartición (no depende del borrado).
+    let mapped = map_plan_to_pit(&pit, &plan, false, true, &FlashSelection::default());
+    assert!(mapped.pit.is_some());
+    assert_eq!(mapped.pit.as_ref().unwrap().entry_name, "A125U1.pit");
+    assert_eq!(mapped.partitions.len(), 1);
+    assert!(mapped.skipped.is_empty());
+}
+
+#[test]
+fn userdata_image_is_omitted_without_erase_and_mapped_with_erase() {
+    let pit = test_pit();
+    let plan = vec![
+        planned(
+            "userdata.img.lz4",
+            "userdata",
+            300,
+            true,
+            false,
+            FirmwareSlot::Userdata,
+        ),
+        planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap),
+    ];
+    // Borrado apagado (por defecto): userdata se omite.
+    let mapped = map_plan_to_pit(&pit, &plan, false, false, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 1);
+    assert_eq!(mapped.partitions[0].pit_name, "BOOT");
+    assert_eq!(mapped.skipped.len(), 1);
+    assert!(mapped.skipped[0].reason.contains("borrado desactivado"));
+    assert!(mapped.skipped[0].reason.contains("USERDATA"));
+    // Borrado apagado pero repartition encendido: userdata
+    // se sigue omitiendo (la repartición no la incluye).
+    let mapped = map_plan_to_pit(&pit, &plan, false, true, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 1);
+    assert_eq!(mapped.partitions[0].pit_name, "BOOT");
+    assert_eq!(mapped.skipped.len(), 1);
+    assert!(mapped.skipped[0].reason.contains("borrado desactivado"));
+    // Borrado encendido, repartition apagado: userdata se
+    // mapea como una más (no depende de la repartición).
+    let mapped = map_plan_to_pit(&pit, &plan, true, false, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 2);
+    assert_eq!(mapped.partitions[0].pit_name, "userdata");
+    assert!(mapped.skipped.is_empty());
+}
+
+#[test]
+fn is_userdata_image_matches_usrdata_alias() {
+    // La grafía PMT "USRDATA" también es userdata: el
+    // partition_base llega en minúsculas ("usrdata").
+    assert!(planned(
+        "USRDATA.img.lz4",
+        "usrdata",
+        300,
+        true,
+        false,
+        FirmwareSlot::Userdata
+    )
+    .is_userdata_image());
+    assert!(!planned(
+        "boot.img.lz4",
+        "boot",
+        100,
+        true,
+        false,
+        FirmwareSlot::Ap
+    )
+    .is_userdata_image());
+}
+
+#[test]
+fn resolve_mapping_pit_uses_tar_pit_when_repartition_is_on() {
+    let device_pit = test_pit();
+    // El tar CSC trae un PIT nuevo (minimal_pit_bytes: una
+    // sola entrada BOOT). El mapeo contra el PIT nuevo debe
+    // encontrar BOOT, no las del equipo.
+    let tar = ustar_archive(&[
+        ("NEW.pit", &minimal_pit_bytes()),
+        ("boot.img.lz4", b"fake-lz4-data"),
+    ]);
+    let path = temp_file("h", "CSC.tar.md5", &tar);
+    let plan = inspect_firmware_file(FirmwareSlot::Csc, &path).unwrap();
+    let plans = vec![(FirmwareSlot::Csc, path.display().to_string(), plan.clone())];
+    // Repartition encendido: el PIT nuevo es el de mapeo.
+    let mapping = resolve_mapping_pit(&device_pit, &plans, true).unwrap();
+    assert!(mapping.pit_bytes.is_some());
+    assert!(mapping.pit_source.is_some());
+    assert_eq!(mapping.pit.entries.len(), 1);
+    assert_eq!(mapping.pit.entries[0].name, "BOOT");
+    // El plan mapeado contra el PIT nuevo solo trae BOOT.
+    let mapped = map_plan_to_pit(&mapping.pit, &plan, true, true, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 1);
+    assert_eq!(mapped.partitions[0].pit_name, "BOOT");
+    assert!(mapped.pit.is_some());
+    // Repartition apagado: se mapea con el PIT del equipo y
+    // no hay bytes que enviar (el .pit se omite).
+    let mapping = resolve_mapping_pit(&device_pit, &plans, false).unwrap();
+    assert!(mapping.pit_bytes.is_none());
+    assert!(mapping.pit_source.is_none());
+    assert_eq!(mapping.pit.entries.len(), 4);
+    let mapped = map_plan_to_pit(&mapping.pit, &plan, false, false, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 1);
+    assert!(mapped.pit.is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn resolve_mapping_pit_rejects_corrupt_pit() {
+    let device_pit = test_pit();
+    let tar = ustar_archive(&[("BAD.pit", b"esto no es un PIT")]);
+    let path = temp_file("i", "CSC.tar.md5", &tar);
+    let plan = inspect_firmware_file(FirmwareSlot::Csc, &path).unwrap();
+    let plans = vec![(FirmwareSlot::Csc, path.display().to_string(), plan)];
+    assert!(resolve_mapping_pit(&device_pit, &plans, true).is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn read_firmware_entry_bytes_roundtrip() {
+    let tar = ustar_archive(&[
+        ("boot.img.lz4", b"fake-lz4-data"),
+        ("system.img", b"fake-raw"),
+    ]);
+    let path = temp_file("j", "AP.tar.md5", &tar);
+    assert_eq!(
+        read_firmware_entry_bytes(&path, "boot.img.lz4").unwrap(),
+        b"fake-lz4-data"
+    );
+    assert_eq!(
+        read_firmware_entry_bytes(&path, "system.img").unwrap(),
+        b"fake-raw"
+    );
+    assert!(read_firmware_entry_bytes(&path, "nope.img").is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn flash_report_display_lists_flashed_skipped_and_failure() {
+    let mut report = FirmwareFlashReport::default();
+    report.pit_flashed = Some("[CSC] A125U1.pit".to_string());
+    report.flashed.push(FlashedEntry {
+        slot: FirmwareSlot::Ap,
+        partition: "BOOT".to_string(),
+        entry_name: "boot.img.lz4".to_string(),
+        source_file: "AP.tar.md5".to_string(),
+        size_bytes: 100,
+        compressed: true,
+    });
+    report.skipped.push(SkippedEntry {
+        planned: planned("unknown.img", "unknown", 100, false, false, FirmwareSlot::Ap),
+        reason: "no partition 'unknown' in the PIT".to_string(),
+    });
+    let text = report.display();
+    assert!(text.contains("A125U1.pit"));
+    assert!(text.contains("boot.img.lz4 -> BOOT"));
+    assert!(text.contains("unknown.img"));
+    assert!(report.is_success());
+    report.failed = Some("flash of system.img failed".to_string());
+    assert!(!report.is_success());
+    assert!(report.display().contains("FAILED"));
+}
+
+#[test]
+fn slots_are_ordered_bl_ap_cp_csc_userdata() {
+    let labels: Vec<&str> = FirmwareSlot::ALL.iter().map(|s| s.label()).collect();
+    assert_eq!(labels, vec!["BL", "AP", "CP", "CSC", "USERDATA"]);
+}

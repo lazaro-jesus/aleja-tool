@@ -30,33 +30,31 @@ use crate::core::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
-use crate::core::format::human_size;
-use crate::core::gpt::{read_gpt_table_with_reader, resolve_partition, GptReadEvent, GptTable};
+use crate::core::gpt::GptTable;
 use crate::core::parse::parse_u32;
-use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
+use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
 };
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
-    backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    detect_seccfg_format, erase_backup_plan, extract_emi, inspect_backup,
-    read_seccfg, read_seccfg_v3, restore_partition_backup, save_seccfg_backup,
-    seccfg_backup_filename, sha256_hex, timestamp_now, write_seccfg, write_seccfg_v3,
-    chip_for_brom_hw_code, damode_for_brom_hw_code, select_da_for_hw_code,
-    xf_user_area_params, DaBootMode, DaMode, DaSession, EraseBackupPlan, FlashKind,
-    LegacyFlashType, SecCfgFormat, SeccfgBackupMeta, SeccfgLockState, XFlashSession,
-    XmlSession,
+    default_backup_dir, detect_seccfg_format, inspect_backup, read_seccfg, read_seccfg_v3,
+    restore_partition_backup, save_seccfg_backup, seccfg_backup_filename, sha256_hex,
+    timestamp_now, write_seccfg, write_seccfg_v3, DaSession, SecCfgFormat, SeccfgBackupMeta,
+    SeccfgLockState,
 };
 use crate::core::partition_names::{SECCFG_PARTITION_NAME, is_critical_partition_name, is_userdata_name};
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::core::port_wait::PortAppearance;
 use crate::mtk::devices::{embedded_devices, MtkDevice};
-use crate::mtk::procedures::MtkEraseMode;
+use crate::mtk::procedures::{backup_partition_before_erase, partition_range,
+    spot_check_partition, BackupBeforeErase, BackupBeforeEraseError, MtkEraseMode,
+    SpotCheck};
 use crate::mtk::{
-    da_file_kind, find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, BromSerialSession,
-    DaKind, MtkBromSession, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
+    find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, BromSerialSession,
+    MtkBromSession, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
 };
+use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang};
 use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
@@ -2293,11 +2291,11 @@ fn pick_mtk_catalog_device() -> Option<Option<MtkDevice>> {
 /// DA1, arranca la DA2 y lee la flash info + GPT/PMT. Antes
 /// pregunta el dispositivo del catálogo (su DA y su
 /// preloader son la sugerencia) y el preloader (para el EMI
-/// si la DA pide configuración DRAM). None si algo falló (el
-/// motivo ya quedó en el log). Sin DA2 corriendo y sin flash
-/// info no hay cadena: sin límites no se escribe ni se borra
-/// nada. Solo cubre la DA legacy (como probe_da): la XML
-/// solo hace wait_start + runtime.
+/// si la DA pide configuración DRAM). La cadena en sí vive
+/// en mtk::da_chain (una sola vez para consola y GUI) y
+/// cubre Legacy, XFlash y XML. None si algo falló (el motivo
+/// ya quedó en el log). Sin DA2 corriendo y sin flash info
+/// no hay cadena: sin límites no se escribe ni se borra nada.
 fn mtk_da_chain() -> Option<ConsoleDaChain> {
     let Some(session) = pick_mtk_brom_session() else {
         return None;
@@ -2344,459 +2342,30 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
         return None;
     };
     let auth_path = auth_path.trim().to_string();
-    let mut session = session;
-    if let Err(error) = session.handshake() {
-        clog!("Handshake BROM falló: {error}");
-        return None;
-    }
-    let hw_code = match session.chip_info() {
-        Ok(info) => {
-            clog!("{}", info.display());
-            info.hw_code
-        }
-        Err(error) => {
-            clog!("chip info falló: {error}");
-            return None;
-        }
-    };
-    let brom_ver = match session.brom_version() {
-        Ok(version) => version,
-        Err(error) => {
-            clog!("BROM version falló: {error} (usando 0)");
-            0
-        }
-    };
-    let bl_ver = match session.preloader_version() {
-        Ok(version) => version,
-        Err(error) => {
-            clog!("preloader version falló: {error} (usando 0)");
-            0
-        }
-    };
-    // Qué DA usar lo decide el chip: la ruta pedida es solo la
-    // pista (si no cubre el chip, se busca solo entre los DA
-    // del paquete y de la carpeta mtk-da/).
-    let selection = match select_da_for_hw_code(hw_code, &path) {
-        Ok(selection) => selection,
-        Err(error) => {
-            clog!("DA select falló: {error}");
-            return None;
-        }
-    };
-    if selection.auto_picked {
-        clog!(
-            "DA auto: {} (la ruta pedida no cubría el chip)",
-            selection.path
-        );
-    } else {
-        clog!("DA: {}", selection.path);
-    }
-    let da_file = selection.data;
-    let da = selection.file;
-    let Some(entry) = da.find_entry_for_brom_hw_code(hw_code) else {
-        clog!("no hay entrada DA para hw_code 0x{hw_code:04x}");
-        return None;
-    };
-    let Some(region) = entry.regions.get(entry.da1_index()) else {
-        clog!("La entrada DA no tiene región DA1");
-        return None;
-    };
-    let Some(da1) = da.da1_bytes(&da_file, entry) else {
-        clog!("La entrada DA no tiene bytes DA1");
-        return None;
-    };
-    let da2 = da.da2_bytes(&da_file, entry);
-    let da2_region = entry.regions.get(entry.da2_index());
-    // Auth de DAA (SEND_AUTH 0xE2), solo si se dio un fichero:
-    // con DAA activo el BROM rechaza la DA sin auth previo
-    // (0x7017). Si el target_config no se puede leer, se envía
-    // igual: el fichero es una petición explícita del usuario y
-    // el BROM es la autoridad final sobre si el auth es válido.
-    // Si dice DAA off, no se envía. Sin fichero, el flujo sigue
-    // como antes.
-    if !auth_path.is_empty() {
-        let send = match session.target_config() {
-            Ok(config) => {
-                if config.daa {
-                    true
-                } else {
-                    clog!("DAA off, no se envía el auth.");
-                    false
-                }
-            }
-            Err(error) => {
-                clog!("target config falló: {error} (se envía el auth igual)");
-                true
-            }
-        };
-        if send {
-            match crate::mtk::read_auth_file(&auth_path) {
-                Ok(auth_data) => {
-                    if let Err(error) = session.send_auth(&auth_data) {
-                        clog!("send_auth falló: {error}");
-                        return None;
-                    }
-                    clog!("auth aceptado (SEND_AUTH OK)");
-                }
-                Err(error) => {
-                    clog!("No se pudo leer el auth {auth_path}: {error}");
-                    return None;
-                }
-            }
-        }
-    }
-    if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
-        clog!("send_da falló: {error}");
-        return None;
-    }
-    if let Err(error) = session.jump_da(region.load_address) {
-        clog!("jump_da falló: {error}");
-        return None;
-    }
-    clog!("DA subida, saltando a 0x{:08x}", region.load_address);
-    // Blob EMI del preloader, solo si se dio uno: sin él, el
-    // flujo 0xBC3 se para con el id DRAM. Lo usan la DA legacy
-    // (send_setup_with_dram) y la XFlash (setup_da1).
-    let emi = if preloader_path.is_empty() {
-        None
-    } else {
-        match std::fs::read(&preloader_path) {
-            Ok(bytes) => match extract_emi(&bytes, false) {
-                Some(blob) => {
-                    clog!(
-                        "EMI blob del preloader (versión 0x{:x}, {} bytes)",
-                        blob.version,
-                        blob.data.len()
-                    );
-                    Some(blob)
-                }
-                None => {
-                    clog!("Sin blob EMI en el preloader; el setup DRAM fallará si la DA lo pide.");
-                    None
-                }
-            },
-            Err(error) => {
-                clog!("No se pudo leer el preloader {preloader_path}: {error}");
-                None
-            }
-        }
-    };
-    // Protocolo por chip (damode): la tabla dice si el chip
-    // habla Legacy, XFlash o XML. Si el chip no está en la
-    // tabla, se cae al marcador del fichero (V6 -> XML, resto
-    // -> Legacy); un fichero sin marcador no se arranca.
-    let damode = match damode_for_brom_hw_code(hw_code) {
-        Some(damode) => {
-            if let Some(chip) = chip_for_brom_hw_code(hw_code) {
-                clog!(
-                    "Chip {}: protocolo {} (dacode 0x{:04x})",
-                    chip.name,
-                    damode.label(),
-                    chip.dacode
-                );
-            }
-            damode
-        }
-        None => match da_file_kind(&da_file) {
-            DaKind::V6 => DaMode::Xml,
-            DaKind::Legacy => DaMode::Legacy,
-            DaKind::Unknown => {
-                clog!(
-                    "chip 0x{hw_code:04x} no está en la tabla de chips y el fichero DA no se reconoce"
-                );
-                return None;
-            }
-        },
-    };
-    let channel = session.into_channel();
-    match damode {
-        DaMode::Legacy => match DaSession::start(channel) {
-            Ok(mut da_session) => {
-                if let Some(info) = &da_session.info {
-                    clog!("    {}", info.display());
-                }
-                if let Some(da1_info) = &da_session.da1_info {
-                    clog!("    {}", da1_info.display());
-                }
-                da_session.hw_code = Some(hw_code);
-                let flash_type = da_session
-                    .da1_info
-                    .as_ref()
-                    .map_or(LegacyFlashType::Unknown, |info| info.flash_type);
-                let mut da2_running = false;
-                if let (Some(da2), Some(da2_region)) = (da2, da2_region) {
-                    match da_session.send_setup_with_dram(
-                        hw_code,
-                        brom_ver,
-                        bl_ver,
-                        flash_type,
-                        emi.as_ref(),
-                    ) {
-                        Ok(dram) => {
-                            match dram {
-                                Some(dram) => clog!(
-                                    "DRAM configurada: ret {} tipo 0x{:02x} chip_select {} tamaño {} (checksum 0x{:04x})",
-                                    dram.ret,
-                                    dram.ram_type,
-                                    dram.chip_select,
-                                    human_size(dram.size),
-                                    dram.checksum
-                                ),
-                                None => clog!("No hace falta configuración DRAM."),
-                            }
-                            if let Err(error) = da_session.expect_soc_ok() {
-                                clog!("DA setup no aceptado (SOC_OK): {error}");
-                            } else if let Err(error) =
-                                da_session.boot_to_da2(da2, da2_region.load_address)
-                            {
-                                clog!("DA2 boot falló: {error}");
-                            } else {
-                                da2_running = true;
-                                clog!("DA2 corriendo");
-                            }
-                        }
-                        Err(error) => {
-                            clog!("DA setup falló: {error}");
-                        }
-                    }
-                } else {
-                    clog!("La entrada DA no tiene bytes DA2");
-                }
-                let mut gpt = None;
-                let mut pmt = None;
-                if da2_running {
-                    match da_session.read_flash_info() {
-                        Ok(flash_info) => {
-                            clog!("    {}", flash_info.display());
-                            if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
-                                if let Some(total) = flash_info.total_size_bytes {
-                                    gpt = console_read_gpt(&mut da_session, total);
-                                }
-                            }
-                            if matches!(flash_info.kind, FlashKind::Nand) {
-                                pmt = console_read_pmt(&mut da_session);
-                            }
-                        }
-                        Err(error) => {
-                            clog!("read_flash_info falló: {error}");
-                        }
-                    }
-                }
-                if da2_running && da_session.flash_info.is_some() {
-                    return Some(ConsoleDaChain {
-                        session: da_session,
-                        gpt,
-                        pmt,
-                        device: catalog_device,
-                    });
-                }
-                match da_session.finish() {
-                    Ok(()) => clog!("DA finished"),
-                    Err(error) => clog!("DA finish falló: {error}"),
-                }
-                None
-            }
-            Err(error) => {
-                clog!("DA start falló: {error}");
-                None
-            }
-        },
-        DaMode::XFlash => {
-            // La DA1 XFlash ya escucha tras el jump: sync +
-            // setup + DA2 + flash info + GPT. No devuelve
-            // ConsoleDaChain (la sesión XFlash aún no se unifica
-            // con la legacy para borrar/escribir particiones).
-            let mut xf = XFlashSession::start(channel);
-            xf.set_dacode(entry.hw_code as u32);
-            match xf.get_packet_length() {
-                Ok((write, read)) => clog!("XFlash packet length: write {write}, read {read}"),
-                Err(error) => {
-                    clog!("XFlash packet length falló: {error}");
-                    // Apagar la DA antes de soltar la sesión:
-                    // si no, el equipo queda en modo DA.
-                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
-                    return None;
-                }
-            }
-            match xf.setup_da1(emi.as_ref().map(|blob| blob.data.as_slice())) {
-                Ok(()) => clog!("XFlash DA1 setup OK"),
-                Err(error) => {
-                    clog!("XFlash DA1 setup falló: {error}");
-                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
-                    return None;
-                }
-            }
-            let (Some(da2), Some(da2_region)) = (da2, da2_region) else {
-                clog!("La entrada DA no tiene bytes DA2");
-                let _ = xf.shutdown(false, false, DaBootMode::Normal);
-                return None;
-            };
-            match xf.boot_to_da2(da2, da2_region.load_address) {
-                Ok(()) => clog!("DA2 corriendo"),
-                Err(error) => {
-                    clog!("XFlash DA2 boot falló: {error}");
-                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
-                    return None;
-                }
-            }
-            match xf.get_storage_info() {
-                Ok(flash_info) => {
-                    clog!("    {}", flash_info.display());
-                    if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
-                        if let Some(total) = flash_info.total_size_bytes {
-                            let _ = console_read_gpt_xflash(&mut xf, total, flash_info.kind);
-                        }
-                    }
-                    if matches!(flash_info.kind, FlashKind::Nand) {
-                        clog!("NAND: la lectura PMT en XFlash aún no está implementada.");
-                    }
-                }
-                Err(error) => {
-                    clog!("XFlash storage info falló: {error}");
-                }
-            }
-            match xf.shutdown(false, false, DaBootMode::Normal) {
-                Ok(()) => clog!("XFlash DA finished"),
-                Err(error) => {
-                    clog!("XFlash shutdown falló: {error}");
-                }
-            }
-            clog!("XFlash: DA corriendo y flash leída OK. Las operaciones por partición en XFlash necesitan la unificación de sesiones (siguiente paso).");
-            None
-        }
-        DaMode::Xml => {
-            let mut xml = XmlSession::start(channel);
-            match xml.wait_start() {
-                Ok(()) => {
-                    clog!("    XML DA ready");
-                    match xml.set_runtime_parameter() {
-                        Ok(()) => clog!("    runtime parameter set"),
-                        Err(error) => {
-                            clog!("    set runtime parameter falló: {error}");
-                        }
-                    }
-                }
-                Err(error) => clog!("    XML DA start falló: {error}"),
-            }
-            clog!("XML DA: no flash info is read here (same as the console probe).");
-            None
-        }
-    }
+    // La cadena en sí vive en mtk::da_chain (una sola vez
+    // para consola y GUI): se emite en español por clog!, sin
+    // los centinelas MTK-GPT:/MTK-PMT: (los usa el desplegable
+    // del panel de borrado de la GUI).
+    let chain = run_da_chain_shared(
+        &mut |line| clog!("{line}"),
+        ChainLang::Spanish,
+        session,
+        &path,
+        &preloader_path,
+        &auth_path,
+        false,
+    )?;
+    Some(ConsoleDaChain {
+        session: chain.session,
+        gpt: chain.gpt,
+        pmt: chain.pmt,
+        device: catalog_device,
+    })
 }
 
-/// Lee la GPT del equipo por la DA (espejo de
-/// main.rs::probe_gpt, pero devuelve la tabla): primeros 34
-/// sectores, con sector de 512 bytes primero y 4096 si no hay
-/// GPT. Solo se llama con el tamaño del flash ya conocido.
-fn console_read_gpt(da: &mut DaSession, total_size_bytes: u64) -> Option<GptTable> {
-    read_gpt_table_with_reader(
-        total_size_bytes,
-        &mut |bytes_needed| da.read_flash(0, bytes_needed),
-        &mut |event| match event {
-            GptReadEvent::Found {
-                partition_count,
-                sector_size,
-            } => {
-                clog!(
-                    "    GPT ({} particiones, sector {}):",
-                    partition_count,
-                    sector_size
-                );
-            }
-            GptReadEvent::Partition(display) => {
-                clog!("      {display}");
-            }
-            GptReadEvent::ParseFailed { sector_size, error } => {
-                clog!("    GPT parse falló (sector {sector_size}): {error}");
-            }
-            GptReadEvent::ReadFailed { sector_size, error } => {
-                clog!("    GPT read falló (sector {sector_size}): {error}");
-            }
-        },
-    )
-}
 
-/// Lee la GPT del equipo por la DA XFlash (espejo de
-/// console_read_gpt): primeros 34 sectores por lectura cruda
-/// del área de usuario, con sector de 512 primero y 4096 si
-/// no hay GPT. Solo se llama con el tamaño del flash ya
-/// conocido.
-fn console_read_gpt_xflash(
-    xf: &mut XFlashSession,
-    total_size_bytes: u64,
-    kind: FlashKind,
-) -> Option<GptTable> {
-    let Ok((storage, parttype)) = xf_user_area_params(kind) else {
-        clog!("XFlash GPT: tipo de flash desconocido, sin parámetros de área de usuario");
-        return None;
-    };
-    read_gpt_table_with_reader(
-        total_size_bytes,
-        &mut |bytes_needed| xf.read_data(storage, parttype, 0, bytes_needed as u64),
-        &mut |event| match event {
-            GptReadEvent::Found {
-                partition_count,
-                sector_size,
-            } => {
-                clog!(
-                    "    GPT ({} particiones, sector {}):",
-                    partition_count,
-                    sector_size
-                );
-            }
-            GptReadEvent::Partition(display) => {
-                clog!("      {display}");
-            }
-            GptReadEvent::ParseFailed { sector_size, error } => {
-                clog!("    GPT parse falló (sector {sector_size}): {error}");
-            }
-            GptReadEvent::ReadFailed { sector_size, error } => {
-                clog!("    GPT read falló (sector {sector_size}): {error}");
-            }
-        },
-    )
-}
 
-/// Lee la PMT del equipo por la DA (espejo de
-/// main.rs::probe_pmt, pero devuelve la tabla): solo tiene
-/// sentido en NAND, donde no hay GPT.
-fn console_read_pmt(da: &mut DaSession) -> Option<PmtTable> {
-    read_pmt_table_with_reader(
-        || da.read_pmt(),
-        &mut |event| match event {
-            PmtReadEvent::Found { partition_count } => {
-                clog!("    PMT ({} particiones):", partition_count);
-            }
-            PmtReadEvent::Partition(display) => {
-                clog!("      {display}");
-            }
-            PmtReadEvent::ReadFailed { error } => {
-                clog!("    PMT read falló: {error}");
-            }
-        },
-    )
-}
 
-/// (dirección, tamaño) de una partición por nombre: por GPT
-/// primero y por PMT si no está en la GPT. None si no está
-/// en ninguna tabla.
-fn mtk_partition_range(
-    gpt: Option<&GptTable>,
-    pmt: Option<&PmtTable>,
-    name: &str,
-) -> Option<(u64, u64)> {
-    if let Some(table) = gpt {
-        if let Ok(found) = resolve_partition(name, table) {
-            return Some(found);
-        }
-    }
-    if let Some(table) = pmt {
-        if let Some(partition) = table.find(name) {
-            return Some((partition.offset_bytes, partition.size_bytes));
-        }
-    }
-    None
-}
 
 /// MTK: listar particiones (GPT/PMT) del equipo por la DA.
 /// Solo lectura: la cadena ya imprime las tablas al leerlas.
@@ -2864,11 +2433,14 @@ fn mtk_partition_manager(dry_run: bool) {
 }
 
 /// Copia de seguridad de una partición antes de borrarla
-/// (fase 1 del borrado en dos fases). Devuelve Ok(Some(resumen))
-/// si se guardó copia, Ok(None) si no tocaba copia (userdata
-/// sin sparse) o si solo se anotó el plan (dry-run), y
-/// Err(motivo) si la copia falló: el llamador cancela el
-/// borrado. `dir` es None en dry-run (no se copia nada).
+/// (fase 1 del borrado en dos fases). Envoltorio de
+/// procedures::backup_partition_before_erase, que hace el
+/// trabajo; aquí solo se anota el plan en español. Devuelve
+/// Ok(Some(resumen)) si se guardó copia, Ok(None) si no
+/// tocaba copia (userdata sin sparse) o si solo se anotó el
+/// plan (dry-run), y Err(motivo) si la copia falló: el
+/// llamador cancela el borrado. `dir` es None en dry-run
+/// (no se copia nada).
 fn console_backup_partition(
     chain: &mut ConsoleDaChain,
     name: &str,
@@ -2876,8 +2448,16 @@ fn console_backup_partition(
     dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<Option<String>, String> {
-    match erase_backup_plan(name, sparse_userdata) {
-        EraseBackupPlan::Skip => {
+    match backup_partition_before_erase(
+        &mut chain.session,
+        name,
+        sparse_userdata,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        dir,
+        dry_run,
+    ) {
+        Ok(BackupBeforeErase::Skipped) => {
             if dry_run {
                 clog!("Plan de backup: sin copia de userdata (sparse no pedido).");
             } else {
@@ -2885,72 +2465,51 @@ fn console_backup_partition(
             }
             Ok(None)
         }
-        EraseBackupPlan::Raw => {
-            if dry_run {
-                clog!("Plan de backup: copia raw completa de la partición.");
-                return Ok(None);
-            }
-            let Some(dir) = dir else {
-                return Err("sin directorio de backup".to_string());
-            };
-            backup_partition_to_file(
-                &mut chain.session,
-                name,
-                chain.gpt.as_ref(),
-                chain.pmt.as_ref(),
-                dir,
-            )
-            .map(|info| Some(info.display()))
-            .map_err(|error| error.to_string())
+        Ok(BackupBeforeErase::RawPlanned) => {
+            clog!("Plan de backup: copia raw completa de la partición.");
+            Ok(None)
         }
-        EraseBackupPlan::Sparse => {
-            if dry_run {
-                clog!("Plan de backup: imagen sparse de userdata (solo bloques con datos).");
-                return Ok(None);
-            }
-            let Some(dir) = dir else {
-                return Err("sin directorio de backup".to_string());
-            };
-            backup_partition_to_sparse_file(
-                &mut chain.session,
-                name,
-                chain.gpt.as_ref(),
-                chain.pmt.as_ref(),
-                dir,
-            )
-            .map(|info| Some(info.display()))
-            .map_err(|error| error.to_string())
+        Ok(BackupBeforeErase::SparsePlanned) => {
+            clog!("Plan de backup: imagen sparse de userdata (solo bloques con datos).");
+            Ok(None)
         }
+        Ok(BackupBeforeErase::Saved(info)) => Ok(Some(info)),
+        Err(BackupBeforeEraseError::NoDir) => {
+            Err("sin directorio de backup".to_string())
+        }
+        Err(BackupBeforeEraseError::Failed(error)) => Err(error),
     }
 }
+
 
 /// Comprobación puntual tras el borrado: relee los primeros
 /// 4 KiB y verifica que están a cero (sin relectura
 /// completa: en particiones de varios GB no es viable).
+/// Envoltorio de procedures::spot_check_partition, que hace
+/// la lectura; aquí solo se anota el resultado en español.
 fn console_spot_check(chain: &mut ConsoleDaChain, name: &str) {
-    match mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) {
-        Some((address, _size)) => match u32::try_from(address) {
-            Ok(address32) => match chain.session.read_flash(address32, 4096) {
-                Ok(bytes) => {
-                    if bytes.iter().all(|byte| *byte == 0) {
-                        clog!("Spot-check OK ({name}): los primeros 4 KiB se leen como cero.");
-                    } else {
-                        clog!("AVISO: spot-check FALLÓ ({name}): los primeros 4 KiB no son todo ceros tras el borrado.");
-                    }
-                }
-                Err(error) => {
-                    clog!("Spot-check falló al leer ({name}): {error}");
-                }
-            },
-            Err(_) => {
-                clog!("Spot-check omitido ({name}): la dirección no cabe en u32.");
-            }
-        },
-        None => {
-            clog!("Spot-check omitido ({name}): partición no encontrada en las tablas.");
+    let Some((address, _size)) =
+        partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name)
+    else {
+        clog!("Spot-check omitido ({name}): partición no encontrada en las tablas.");
+        return;
+    };
+    match spot_check_partition(&mut chain.session, address) {
+        SpotCheck::Ok => {
+            clog!("Spot-check OK ({name}): los primeros 4 KiB se leen como cero.");
+        }
+        SpotCheck::NotZero => {
+            clog!("AVISO: spot-check FALLÓ ({name}): los primeros 4 KiB no son todo ceros tras el borrado.");
+        }
+        SpotCheck::ReadFailed(error) => {
+            clog!("Spot-check falló al leer ({name}): {error}");
+        }
+        SpotCheck::AddressTooBig => {
+            clog!("Spot-check omitido ({name}): la dirección no cabe en u32.");
         }
     }
 }
+
 
 /// MTK: borrado por modos (Wipe FRP / Wipe data / Wipe FRP
 /// and data) por la DA legacy. DESTRUCTIVO, en dos fases en
@@ -3106,7 +2665,7 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
     // y tamaño de la tabla (GPT o PMT). Si la partición no
     // está en ninguna tabla, se sigue: el backup y el borrado
     // dirán el error real.
-    match mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) {
+    match partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) {
         Some((address, size)) => {
             clog!("Partición {name}: offset 0x{address:x}, {size} bytes.");
         }
@@ -3267,7 +2826,7 @@ fn mtk_restore_partition_backup(dry_run: bool) {
 /// log) si algo falló.
 fn console_backup_seccfg(chain: &mut ConsoleDaChain, format: SecCfgFormat) -> bool {
     let Some((address, _size)) =
-        mtk_partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), SECCFG_PARTITION_NAME)
+        partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), SECCFG_PARTITION_NAME)
     else {
         clog!("Copia falló: partición seccfg no encontrada en las tablas.");
         return false;

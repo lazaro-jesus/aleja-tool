@@ -35,9 +35,15 @@
 // en sparse si se pide la opción, si no se borra sin copia).
 // Si la copia de alguna partición falla, no se borra nada.
 
-use crate::core::gpt::GptTable;
+use std::path::Path;
+
+use crate::core::gpt::{resolve_partition, GptTable};
 use crate::core::pmt::PmtTable;
 
+use super::da::{
+    backup_partition_to_file, backup_partition_to_sparse_file, erase_backup_plan,
+    DaSession, EraseBackupPlan,
+};
 use super::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
 use crate::core::partition_names::{
     is_userdata_name, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
@@ -407,6 +413,136 @@ impl ProcedureFiles {
             preloader_path,
             da_x_path: default_da_x_path(),
             da_xml_path: default_da_xml_path(),
+        }
+    }
+}
+
+/// (dirección, tamaño) de una partición por nombre: por GPT
+/// primero y por PMT si no está en la GPT. None si no está
+/// en ninguna tabla. La usan la consola (antes
+/// menu.rs::mtk_partition_range) y el panel de borrado
+/// (antes gui::panels_mtk_erase::erase_range): el mismo
+/// cuerpo en los dos lados.
+pub fn partition_range(
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    name: &str,
+) -> Option<(u64, u64)> {
+    if let Some(table) = gpt {
+        if let Ok(found) = resolve_partition(name, table) {
+            return Some(found);
+        }
+    }
+    if let Some(table) = pmt {
+        if let Some(partition) = table.find(name) {
+            return Some((partition.offset_bytes, partition.size_bytes));
+        }
+    }
+    None
+}
+
+/// Primeros bytes que se releen tras el borrado para
+/// comprobar que la partición quedó a cero (spot-check: una
+/// relectura completa de userdata, de varios GB, no es
+/// viable).
+pub const SPOT_CHECK_LEN: u32 = 4096;
+
+/// Resultado de la comprobación puntual tras un borrado: el
+/// llamador anota el resultado en su idioma.
+pub enum SpotCheck {
+    /// Los primeros bytes se leen como cero.
+    Ok,
+    /// No son todo ceros tras el borrado.
+    NotZero,
+    /// La relectura falló.
+    ReadFailed(String),
+    /// La dirección no cabe en u32.
+    AddressTooBig,
+}
+
+/// Relee los primeros bytes de una partición y verifica que
+/// están a cero. No escribe nada; el borrado lo hace el
+/// llamador antes (en dry-run no se llama). La usan la
+/// consola (antes menu.rs::console_spot_check) y el panel de
+/// borrado (antes gui::panels_mtk_erase::erase_partition_with_spot_check).
+pub fn spot_check_partition(session: &mut DaSession, address: u64) -> SpotCheck {
+    match u32::try_from(address) {
+        Ok(address32) => match session.read_flash(address32, SPOT_CHECK_LEN) {
+            Ok(bytes) => {
+                if bytes.iter().all(|byte| *byte == 0) {
+                    SpotCheck::Ok
+                } else {
+                    SpotCheck::NotZero
+                }
+            }
+            Err(error) => SpotCheck::ReadFailed(error.to_string()),
+        },
+        Err(_) => SpotCheck::AddressTooBig,
+    }
+}
+
+/// Resultado de la fase 1 (copia de seguridad) antes de
+/// borrar una partición: el llamador anota el plan en su
+/// idioma; `Saved` trae el resumen de la copia para el log.
+pub enum BackupBeforeErase {
+    /// Plan Skip: userdata sin sparse (se borra sin copia).
+    Skipped,
+    /// Dry-run, plan Raw: copia raw completa.
+    RawPlanned,
+    /// Dry-run, plan Sparse: imagen sparse de userdata.
+    SparsePlanned,
+    /// Copia guardada en disco.
+    Saved(String),
+}
+
+/// Por qué falló la fase 1: el llamador lo anota en su
+/// idioma (con el nombre de la partición, si lo tiene).
+pub enum BackupBeforeEraseError {
+    /// No hay directorio de backup (solo sin dry-run).
+    NoDir,
+    /// La copia falló: el motivo del helper de backup.
+    Failed(String),
+}
+
+/// Copia de seguridad de una partición antes de borrarla
+/// (fase 1 del borrado en dos fases). Devuelve el resultado
+/// para que el llamador lo anote; `dir` es None en dry-run
+/// (no se copia nada). Si la copia falla, el llamador
+/// cancela el borrado. La usan la consola (antes
+/// menu.rs::console_backup_partition) y el panel de borrado
+/// (antes gui::panels_mtk_erase::backup_partition_for_erase).
+pub fn backup_partition_before_erase(
+    session: &mut DaSession,
+    name: &str,
+    sparse_userdata: bool,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<BackupBeforeErase, BackupBeforeEraseError> {
+    match erase_backup_plan(name, sparse_userdata) {
+        EraseBackupPlan::Skip => Ok(BackupBeforeErase::Skipped),
+        EraseBackupPlan::Raw => {
+            if dry_run {
+                return Ok(BackupBeforeErase::RawPlanned);
+            }
+            let Some(dir) = dir else {
+                return Err(BackupBeforeEraseError::NoDir);
+            };
+            backup_partition_to_file(session, name, gpt, pmt, dir)
+                .map(|info| BackupBeforeErase::Saved(info.display()))
+                .map_err(|error| BackupBeforeEraseError::Failed(error.to_string()))
+        }
+        EraseBackupPlan::Sparse => {
+            if dry_run {
+                return Ok(BackupBeforeErase::SparsePlanned);
+            }
+            let Some(dir) = dir else {
+                return Err(BackupBeforeEraseError::NoDir);
+            };
+            backup_partition_to_sparse_file(session, name, gpt, pmt, dir)
+                .map(|info| BackupBeforeErase::Saved(info.display()))
+                .map_err(|error| BackupBeforeEraseError::Failed(error.to_string()))
         }
     }
 }

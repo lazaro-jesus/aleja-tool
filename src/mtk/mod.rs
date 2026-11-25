@@ -82,6 +82,7 @@
 
 pub mod brom_serial;
 pub mod da;
+pub mod da_chain;
 pub mod devices;
 pub mod procedures;
 pub mod rusb_channel;

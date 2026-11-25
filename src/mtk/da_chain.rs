@@ -1,0 +1,1085 @@
+// da_chain.rs — La cadena BROM -> DA1 -> setup -> DA2, UNA sola vez.
+//
+// Antes la cadena vivía dos veces, línea por línea: en la
+// consola (menu.rs::mtk_da_chain, en español) y en la GUI
+// (gui::panels_mtk::run_da_chain, en inglés). El algoritmo
+// es el mismo en las dos (handshake, chip info, selección
+// de DA por hw_code, SEND_AUTH, send_da/jump_da, EMI del
+// preloader, damode Legacy/XFlash/XML, DA2, flash info,
+// GPT/PMT); solo cambian el sumidero de salida y el idioma
+// de los mensajes. Esta función compartida hace el trabajo
+// y emite cada línea por el `emit` que le pasa el llamador,
+// en el idioma que le pide (`ChainLang`): la consola pasa
+// clog! en español y la GUI send_line en inglés. Las líneas
+// que ya eran iguales en los dos lados (p. ej. "DA finished",
+// "DA auto: ...", la info del chip) se emiten tal cual.
+//
+// Los centinelas "MTK-GPT:" / "MTK-PMT:" (la lista de
+// nombres que lee el desplegable del panel de borrado) solo
+// los emite la GUI (`table_sentinels = true`); la consola
+// no los usaba y no se le añaden líneas nuevas.
+//
+// Lo que sigue siendo de cada lado (y NO está aquí): la
+// parte delantera — la consola elige sesión/dispositivo del
+// catálogo y pregunta las rutas con ask_or_cancel; la GUI
+// valida las extensiones (da_x/da_xml) y saca las rutas de
+// los campos del panel. El resultado (`DaChain`) tampoco
+// lleva dispositivo del catálogo: la consola lo añade al
+// envolverlo en su ConsoleDaChain.
+//
+// Las marcas del stepper de la GUI ("DA2 running",
+// "DA finished", "DA: "/"DA auto: ", "hw code 0x") salen de
+// la rama en inglés tal cual: no tocar esas cadenas sin
+// mirar gui/stepper.rs::mtk_da_markers.
+
+use crate::core::format::human_size;
+use crate::core::gpt::{read_gpt_table_with_reader, GptReadEvent, GptTable};
+use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
+
+use super::da::{
+    chip_for_brom_hw_code, damode_for_brom_hw_code, extract_emi, select_da_for_hw_code,
+    xf_user_area_params, DaBootMode, DaMode, DaSession, FlashKind, LegacyFlashType,
+    XFlashSession, XmlSession,
+};
+use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession};
+
+/// Idioma de las líneas que emite la cadena: la GUI en
+/// inglés, la consola en español. Cada mensaje tiene sus
+/// dos textos en `ChainMsg::render`; la cadena no cambia
+/// el idioma a mitad de camino.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChainLang {
+    English,
+    Spanish,
+}
+
+/// Un mensaje de la cadena, con sus datos. `render` da la
+/// línea exacta en el idioma pedido (copiada tal cual de la
+/// versión que tenía ese lado antes de la unificación,
+/// indentación incluida: la consola indenta la salida de
+/// tablas y de XML con 4 espacios, la GUI no).
+#[derive(Debug)]
+pub(crate) enum ChainMsg {
+    HandshakeFailed(String),
+    ChipInfoFailed(String),
+    BromVersionFailed(String),
+    PreloaderVersionFailed(String),
+    DaSelectFailed(String),
+    // La DA elegida: mismo texto en los dos idiomas (la consola
+    // y la GUI lo emitían igual) y el stepper de la GUI lo lee
+    // por prefijo ("DA: " / "DA auto: ").
+    DaSelected { path: String },
+    DaAutoSelected { path: String },
+    NoDaEntry(u16),
+    NoDa1Region,
+    NoDa1Bytes,
+    DaaOff,
+    TargetConfigFailed(String),
+    SendAuthFailed(String),
+    AuthAccepted,
+    ReadAuthFailed { path: String, error: String },
+    SendDaFailed(String),
+    JumpDaFailed(String),
+    DaUploaded(u32),
+    EmiBlob { version: u32, len: usize },
+    EmiNoBlob,
+    EmiReadFailed { path: String, error: String },
+    DaStartFailed(String),
+    NoDa2Bytes,
+    DramConfigured {
+        ret: u32,
+        ram_type: u8,
+        chip_select: u8,
+        size: String,
+        checksum: u16,
+    },
+    DramNotNeeded,
+    SocOkFailed(String),
+    Da2BootFailed(String),
+    Da2Running,
+    DaSetupFailed(String),
+    ReadFlashInfoFailed(String),
+    DaFinishFailed(String),
+    // Fin de la cadena: mismo texto en los dos idiomas; el
+    // stepper de la GUI marca el fin con estas líneas exactas.
+    DaFinished,
+    XFlashDaFinished,
+    XFlashPacketLengthFailed(String),
+    XFlashSetupFailed(String),
+    XFlashDa2BootFailed(String),
+    XFlashStorageInfoFailed(String),
+    XFlashNandNoPmt,
+    XFlashShutdownFailed(String),
+    XFlashFinishedNote,
+    XmlReady,
+    XmlRuntimeSet,
+    XmlRuntimeFailed(String),
+    XmlStartFailed(String),
+    GptFound {
+        partition_count: usize,
+        sector_size: usize,
+    },
+    GptPartition(String),
+    GptParseFailed {
+        sector_size: usize,
+        error: String,
+    },
+    GptReadFailed {
+        sector_size: usize,
+        error: String,
+    },
+    GptUnknownKind,
+    PmtFound {
+        partition_count: usize,
+    },
+    PmtPartition(String),
+    PmtReadFailed(String),
+}
+
+impl ChainMsg {
+    /// La línea exacta del mensaje en el idioma pedido.
+    pub(crate) fn render(self, lang: ChainLang) -> String {
+        use ChainMsg::*;
+        match lang {
+            ChainLang::English => match self {
+                HandshakeFailed(error) => format!("BROM handshake failed: {error}"),
+                ChipInfoFailed(error) => format!("chip info failed: {error}"),
+                BromVersionFailed(error) => {
+                    format!("BROM version read failed: {error} (using 0)")
+                }
+                PreloaderVersionFailed(error) => {
+                    format!("preloader version read failed: {error} (using 0)")
+                }
+                DaSelectFailed(error) => format!("DA select failed: {error}"),
+                DaSelected { path } => format!("DA: {path}"),
+                DaAutoSelected { path } => {
+                    format!("DA auto: {path} (la ruta pedida no cubría el chip)")
+                }
+                NoDaEntry(hw_code) => format!("no DA entry for hw_code 0x{hw_code:04x}"),
+                NoDa1Region => "DA entry has no DA1 region".to_string(),
+                NoDa1Bytes => "DA entry has no DA1 bytes".to_string(),
+                DaaOff => "DAA off, auth file not sent.".to_string(),
+                TargetConfigFailed(error) => format!(
+                    "target config read failed: {error} (sending the auth file anyway)"
+                ),
+                SendAuthFailed(error) => format!("send_auth failed: {error}"),
+                AuthAccepted => "auth accepted (SEND_AUTH OK)".to_string(),
+                ReadAuthFailed { path, error } => {
+                    format!("Could not read auth file {path}: {error}")
+                }
+                SendDaFailed(error) => format!("send_da failed: {error}"),
+                JumpDaFailed(error) => format!("jump_da failed: {error}"),
+                DaUploaded(address) => format!("DA uploaded, jumping to 0x{address:08x}"),
+                EmiBlob { version, len } => format!(
+                    "EMI blob from preloader (version 0x{version:x}, {len} bytes)"
+                ),
+                EmiNoBlob => "No EMI blob in the preloader file; DRAM setup will fail if the DA asks for it.".to_string(),
+                EmiReadFailed { path, error } => {
+                    format!("Could not read preloader {path}: {error}")
+                }
+                DaStartFailed(error) => format!("DA start failed: {error}"),
+                NoDa2Bytes => "DA entry has no DA2 bytes".to_string(),
+                DramConfigured {
+                    ret,
+                    ram_type,
+                    chip_select,
+                    size,
+                    checksum,
+                } => format!(
+                    "DRAM configured: ret {ret} type 0x{ram_type:02x} chip_select {chip_select} size {size} (checksum 0x{checksum:04x})"
+                ),
+                DramNotNeeded => "No DRAM config needed.".to_string(),
+                SocOkFailed(error) => format!("DA setup not accepted (SOC_OK): {error}"),
+                Da2BootFailed(error) => format!("DA2 boot failed: {error}"),
+                Da2Running => "DA2 running".to_string(),
+                DaSetupFailed(error) => format!("DA setup failed: {error}"),
+                ReadFlashInfoFailed(error) => format!("read_flash_info failed: {error}"),
+                DaFinishFailed(error) => format!("DA finish failed: {error}"),
+                DaFinished => "DA finished".to_string(),
+                XFlashDaFinished => "XFlash DA finished".to_string(),
+                XFlashPacketLengthFailed(error) => {
+                    format!("XFlash packet length failed: {error}")
+                }
+                XFlashSetupFailed(error) => format!("XFlash DA1 setup failed: {error}"),
+                XFlashDa2BootFailed(error) => format!("XFlash DA2 boot failed: {error}"),
+                XFlashStorageInfoFailed(error) => {
+                    format!("XFlash storage info failed: {error}")
+                }
+                XFlashNandNoPmt => {
+                    "NAND: PMT read on XFlash is not implemented yet.".to_string()
+                }
+                XFlashShutdownFailed(error) => format!("XFlash shutdown failed: {error}"),
+                XFlashFinishedNote => "XFlash: DA running and flash read OK. Partition ops on XFlash need the session unification (next step).".to_string(),
+                XmlReady => "XML DA ready".to_string(),
+                XmlRuntimeSet => "runtime parameter set".to_string(),
+                XmlRuntimeFailed(error) => {
+                    format!("set runtime parameter failed: {error}")
+                }
+                XmlStartFailed(error) => format!("XML DA start failed: {error}"),
+                GptFound {
+                    partition_count,
+                    sector_size,
+                } => format!("GPT ({partition_count} partitions, sector {sector_size}):"),
+                GptPartition(display) => format!("  {display}"),
+                GptParseFailed { sector_size, error } => {
+                    format!("GPT parse failed (sector {sector_size}): {error}")
+                }
+                GptReadFailed { sector_size, error } => {
+                    format!("GPT read failed (sector {sector_size}): {error}")
+                }
+                GptUnknownKind => {
+                    "XFlash GPT: unknown flash kind, no user-area params".to_string()
+                }
+                PmtFound { partition_count } => format!("PMT ({partition_count} partitions):"),
+                PmtPartition(display) => format!("  {display}"),
+                PmtReadFailed(error) => format!("PMT read failed: {error}"),
+            },
+            ChainLang::Spanish => match self {
+                HandshakeFailed(error) => format!("Handshake BROM falló: {error}"),
+                ChipInfoFailed(error) => format!("chip info falló: {error}"),
+                BromVersionFailed(error) => {
+                    format!("BROM version falló: {error} (usando 0)")
+                }
+                PreloaderVersionFailed(error) => {
+                    format!("preloader version falló: {error} (usando 0)")
+                }
+                DaSelectFailed(error) => format!("DA select falló: {error}"),
+                // Igual que en inglés: la consola y la GUI lo
+                // emitían con el mismo texto, y el stepper de la
+                // GUI lo lee por prefijo.
+                DaSelected { path } => format!("DA: {path}"),
+                DaAutoSelected { path } => {
+                    format!("DA auto: {path} (la ruta pedida no cubría el chip)")
+                }
+                NoDaEntry(hw_code) => {
+                    format!("no hay entrada DA para hw_code 0x{hw_code:04x}")
+                }
+                NoDa1Region => "La entrada DA no tiene región DA1".to_string(),
+                NoDa1Bytes => "La entrada DA no tiene bytes DA1".to_string(),
+                DaaOff => "DAA off, no se envía el auth.".to_string(),
+                TargetConfigFailed(error) => {
+                    format!("target config falló: {error} (se envía el auth igual)")
+                }
+                SendAuthFailed(error) => format!("send_auth falló: {error}"),
+                AuthAccepted => "auth aceptado (SEND_AUTH OK)".to_string(),
+                ReadAuthFailed { path, error } => {
+                    format!("No se pudo leer el auth {path}: {error}")
+                }
+                SendDaFailed(error) => format!("send_da falló: {error}"),
+                JumpDaFailed(error) => format!("jump_da falló: {error}"),
+                DaUploaded(address) => format!("DA subida, saltando a 0x{address:08x}"),
+                EmiBlob { version, len } => format!(
+                    "EMI blob del preloader (versión 0x{version:x}, {len} bytes)"
+                ),
+                EmiNoBlob => {
+                    "Sin blob EMI en el preloader; el setup DRAM fallará si la DA lo pide."
+                        .to_string()
+                }
+                EmiReadFailed { path, error } => {
+                    format!("No se pudo leer el preloader {path}: {error}")
+                }
+                DaStartFailed(error) => format!("DA start falló: {error}"),
+                NoDa2Bytes => "La entrada DA no tiene bytes DA2".to_string(),
+                DramConfigured {
+                    ret,
+                    ram_type,
+                    chip_select,
+                    size,
+                    checksum,
+                } => format!(
+                    "DRAM configurada: ret {ret} tipo 0x{ram_type:02x} chip_select {chip_select} tamaño {size} (checksum 0x{checksum:04x})"
+                ),
+                DramNotNeeded => "No hace falta configuración DRAM.".to_string(),
+                SocOkFailed(error) => format!("DA setup no aceptado (SOC_OK): {error}"),
+                Da2BootFailed(error) => format!("DA2 boot falló: {error}"),
+                Da2Running => "DA2 corriendo".to_string(),
+                DaSetupFailed(error) => format!("DA setup falló: {error}"),
+                ReadFlashInfoFailed(error) => format!("read_flash_info falló: {error}"),
+                DaFinishFailed(error) => format!("DA finish falló: {error}"),
+                // Igual que en inglés: el stepper de la GUI marca
+                // el fin de la cadena con estas líneas exactas.
+                DaFinished => "DA finished".to_string(),
+                XFlashDaFinished => "XFlash DA finished".to_string(),
+                XFlashPacketLengthFailed(error) => {
+                    format!("XFlash packet length falló: {error}")
+                }
+                XFlashSetupFailed(error) => format!("XFlash DA1 setup falló: {error}"),
+                XFlashDa2BootFailed(error) => format!("XFlash DA2 boot falló: {error}"),
+                XFlashStorageInfoFailed(error) => {
+                    format!("XFlash storage info falló: {error}")
+                }
+                XFlashNandNoPmt => {
+                    "NAND: la lectura PMT en XFlash aún no está implementada.".to_string()
+                }
+                XFlashShutdownFailed(error) => format!("XFlash shutdown falló: {error}"),
+                XFlashFinishedNote => "XFlash: DA corriendo y flash leída OK. Las operaciones por partición en XFlash necesitan la unificación de sesiones (siguiente paso).".to_string(),
+                // Excepción documentada: la consola vieja emitía
+                // estas dos líneas en inglés (con 4 espacios) y
+                // la GUI sin sangría; se mantienen tal cual para
+                // no cambiar la salida de ningún lado.
+                XmlReady => "    XML DA ready".to_string(),
+                XmlRuntimeSet => "    runtime parameter set".to_string(),
+                XmlRuntimeFailed(error) => {
+                    format!("    set runtime parameter falló: {error}")
+                }
+                XmlStartFailed(error) => format!("    XML DA start falló: {error}"),
+                GptFound {
+                    partition_count,
+                    sector_size,
+                } => format!("    GPT ({partition_count} particiones, sector {sector_size}):"),
+                GptPartition(display) => format!("      {display}"),
+                GptParseFailed { sector_size, error } => {
+                    format!("    GPT parse falló (sector {sector_size}): {error}")
+                }
+                GptReadFailed { sector_size, error } => {
+                    format!("    GPT read falló (sector {sector_size}): {error}")
+                }
+                GptUnknownKind => {
+                    "XFlash GPT: tipo de flash desconocido, sin parámetros de área de usuario"
+                        .to_string()
+                }
+                PmtFound { partition_count } => {
+                    format!("    PMT ({partition_count} particiones):")
+                }
+                PmtPartition(display) => format!("      {display}"),
+                PmtReadFailed(error) => format!("    PMT read falló: {error}"),
+            },
+        }
+    }
+}
+
+/// Sumidero de salida de la cadena: el `emit` del llamador
+/// más el idioma. `say` emite un mensaje de la cadena;
+/// `line` emite una línea que ya es igual en los dos lados
+/// (display() del chip/flash, "DA finished", centinelas).
+struct ChainOut<'a> {
+    emit: &'a mut dyn FnMut(String),
+    lang: ChainLang,
+}
+
+impl ChainOut<'_> {
+    fn say(&mut self, msg: ChainMsg) {
+        let line = msg.render(self.lang);
+        (self.emit)(line);
+    }
+
+    fn line(&mut self, text: String) {
+        (self.emit)(text);
+    }
+}
+
+/// El resultado de la cadena DA: la sesión DA2 en marcha con
+/// su GPT/PMT, lista para operar. La sesión sigue viva (sin
+/// finish): quien la recibe hace su operación y luego llama a
+/// finish().
+pub(crate) struct DaChain {
+    pub(crate) session: DaSession,
+    pub(crate) gpt: Option<GptTable>,
+    pub(crate) pmt: Option<PmtTable>,
+}
+
+/// Cadena BROM -> DA1 -> setup -> DA2 (hilo de trabajo en la
+/// GUI, llamada directa en la consola): espejo de la antigua
+/// main.rs::probe_da, con una diferencia: el setup va por
+/// send_setup_with_dram, que cubre el caso sin DRAM
+/// (devuelve None) y el flujo 0xBC3 con el blob EMI del
+/// preloader que se le pase. Devuelve la sesión DA2 en marcha
+/// con su GPT/PMT, o None si no hay sesión con la que seguir
+/// (el motivo ya quedó en el log). No llama a finish(): quien
+/// recibe la cadena hace su operación y luego la termina.
+/// `auth_path` es el fichero .auth (vacío = sin auth): si se
+/// da uno y el BROM tiene DAA activo, se envía con SEND_AUTH
+/// antes de la DA; sin él, la DA se rechaza con 0x7017.
+/// El fail-open es deliberado: si target_config() no se puede
+/// leer, el fichero se envía igual (es una petición explícita
+/// del usuario y el BROM es la autoridad final sobre si el auth
+/// es válido). Los jobs legacy (erase/seccfg) pasan ""
+/// deliberadamente: el auth solo está cableado en la cadena DA
+/// principal; si un job legacy necesita DAA, se añadirá en un
+/// lote posterior.
+pub(crate) fn run_da_chain(
+    emit: &mut dyn FnMut(String),
+    lang: ChainLang,
+    mut session: MtkBromSession,
+    da_path: &str,
+    preloader_path: &str,
+    auth_path: &str,
+    table_sentinels: bool,
+) -> Option<DaChain> {
+    let mut out = ChainOut { emit, lang };
+    if let Err(error) = session.handshake() {
+        out.say(ChainMsg::HandshakeFailed(error.to_string()));
+        return None;
+    }
+    // Versiones para el setup de la DA1 (se leen en BROM, antes
+    // de jump_da: después ya no hay BROM que preguntar).
+    let hw_code = match session.chip_info() {
+        Ok(info) => {
+            out.line(info.display());
+            info.hw_code
+        }
+        Err(error) => {
+            out.say(ChainMsg::ChipInfoFailed(error.to_string()));
+            return None;
+        }
+    };
+    let brom_ver = match session.brom_version() {
+        Ok(version) => version,
+        Err(error) => {
+            out.say(ChainMsg::BromVersionFailed(error.to_string()));
+            0
+        }
+    };
+    let bl_ver = match session.preloader_version() {
+        Ok(version) => version,
+        Err(error) => {
+            out.say(ChainMsg::PreloaderVersionFailed(error.to_string()));
+            0
+        }
+    };
+    // Qué DA usar lo decide el chip: la ruta pedida es solo la
+    // pista (si no cubre el chip, se busca solo entre los DA
+    // del paquete y de la carpeta mtk-da/).
+    let selection = match select_da_for_hw_code(hw_code, da_path) {
+        Ok(selection) => selection,
+        Err(error) => {
+            out.say(ChainMsg::DaSelectFailed(error.to_string()));
+            return None;
+        }
+    };
+    if selection.auto_picked {
+        out.say(ChainMsg::DaAutoSelected {
+            path: selection.path.clone(),
+        });
+    } else {
+        out.say(ChainMsg::DaSelected {
+            path: selection.path.clone(),
+        });
+    }
+    let da_file = selection.data;
+    let da = selection.file;
+    let Some(entry) = da.find_entry_for_brom_hw_code(hw_code) else {
+        out.say(ChainMsg::NoDaEntry(hw_code));
+        return None;
+    };
+    let Some(region) = entry.regions.get(entry.da1_index()) else {
+        out.say(ChainMsg::NoDa1Region);
+        return None;
+    };
+    let Some(da1) = da.da1_bytes(&da_file, entry) else {
+        out.say(ChainMsg::NoDa1Bytes);
+        return None;
+    };
+    let da2 = da.da2_bytes(&da_file, entry);
+    let da2_region = entry.regions.get(entry.da2_index());
+    // Auth de DAA (SEND_AUTH 0xE2), solo si se dio un fichero:
+    // con DAA activo el BROM rechaza la DA sin auth previo
+    // (0x7017). Si el target_config no se puede leer, se envía
+    // igual: el fichero es una petición explícita del usuario y
+    // el BROM es la autoridad final sobre si el auth es válido.
+    // Si dice DAA off, no se envía. Sin fichero, el flujo sigue
+    // como antes.
+    if !auth_path.is_empty() {
+        let send = match session.target_config() {
+            Ok(config) => {
+                if config.daa {
+                    true
+                } else {
+                    out.say(ChainMsg::DaaOff);
+                    false
+                }
+            }
+            Err(error) => {
+                out.say(ChainMsg::TargetConfigFailed(error.to_string()));
+                true
+            }
+        };
+        if send {
+            match read_auth_file(auth_path) {
+                Ok(auth_data) => {
+                    if let Err(error) = session.send_auth(&auth_data) {
+                        out.say(ChainMsg::SendAuthFailed(error.to_string()));
+                        return None;
+                    }
+                    out.say(ChainMsg::AuthAccepted);
+                }
+                Err(error) => {
+                    out.say(ChainMsg::ReadAuthFailed {
+                        path: auth_path.to_string(),
+                        error: error.to_string(),
+                    });
+                    return None;
+                }
+            }
+        }
+    }
+    if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
+        out.say(ChainMsg::SendDaFailed(error.to_string()));
+        return None;
+    }
+    if let Err(error) = session.jump_da(region.load_address) {
+        out.say(ChainMsg::JumpDaFailed(error.to_string()));
+        return None;
+    }
+    out.say(ChainMsg::DaUploaded(region.load_address));
+    // Blob EMI del preloader, solo si se dio uno: sin él, el
+    // flujo 0xBC3 se para con el id DRAM. Lo usan la DA legacy
+    // (send_setup_with_dram) y la XFlash (setup_da1).
+    let emi = if preloader_path.is_empty() {
+        None
+    } else {
+        match std::fs::read(preloader_path) {
+            Ok(bytes) => match extract_emi(&bytes, false) {
+                Some(blob) => {
+                    out.say(ChainMsg::EmiBlob {
+                        version: blob.version,
+                        len: blob.data.len(),
+                    });
+                    Some(blob)
+                }
+                None => {
+                    out.say(ChainMsg::EmiNoBlob);
+                    None
+                }
+            },
+            Err(error) => {
+                // Intencional y como antes en los dos lados: si el
+                // preloader no se puede leer, la cadena sigue sin
+                // EMI (emi = None); el setup DRAM fallará después
+                // solo si la DA lo pide (ver EmiNoBlob).
+                out.say(ChainMsg::EmiReadFailed {
+                    path: preloader_path.to_string(),
+                    error: error.to_string(),
+                });
+                None
+            }
+        }
+    };
+    // Protocolo por chip (damode): la tabla dice si el chip
+    // habla Legacy, XFlash o XML. Si el chip no está en la
+    // tabla, se cae al marcador del fichero (V6 -> XML, resto
+    // -> Legacy); un fichero sin marcador no se arranca.
+    let damode = match damode_for_brom_hw_code(hw_code) {
+        Some(damode) => {
+            if let Some(chip) = chip_for_brom_hw_code(hw_code) {
+                out.line(format!(
+                    "Chip {}: protocolo {} (dacode 0x{:04x})",
+                    chip.name,
+                    damode.label(),
+                    chip.dacode
+                ));
+            }
+            damode
+        }
+        None => match da_file_kind(&da_file) {
+            DaKind::V6 => DaMode::Xml,
+            DaKind::Legacy => DaMode::Legacy,
+            DaKind::Unknown => {
+                out.line(format!(
+                    "chip 0x{hw_code:04x} no está en la tabla de chips y el fichero DA no se reconoce"
+                ));
+                return None;
+            }
+        },
+    };
+    let channel = session.into_channel();
+    match damode {
+        DaMode::Legacy => {
+            let mut da_session = match DaSession::start(channel) {
+                Ok(da_session) => da_session,
+                Err(error) => {
+                    out.say(ChainMsg::DaStartFailed(error.to_string()));
+                    return None;
+                }
+            };
+            if let Some(info) = &da_session.info {
+                out.line(format!("    {}", info.display()));
+            }
+            if let Some(da1_info) = &da_session.da1_info {
+                out.line(format!("    {}", da1_info.display()));
+            }
+            da_session.hw_code = Some(hw_code);
+            // El tipo de flash sale de la fase DA1 (ya validada
+            // en start()); si no llegó, Unknown usa los valores
+            // por defecto del setup.
+            let flash_type = da_session
+                .da1_info
+                .as_ref()
+                .map_or(LegacyFlashType::Unknown, |info| info.flash_type);
+            let mut da2_running = false;
+            if let (Some(da2), Some(da2_region)) = (da2, da2_region) {
+                match da_session.send_setup_with_dram(
+                    hw_code,
+                    brom_ver,
+                    bl_ver,
+                    flash_type,
+                    emi.as_ref(),
+                ) {
+                    Ok(dram) => {
+                        match dram {
+                            Some(dram) => out.say(ChainMsg::DramConfigured {
+                                ret: dram.ret,
+                                ram_type: dram.ram_type,
+                                chip_select: dram.chip_select,
+                                size: human_size(dram.size),
+                                checksum: dram.checksum,
+                            }),
+                            None => out.say(ChainMsg::DramNotNeeded),
+                        }
+                        match da_session.expect_soc_ok() {
+                            Ok(()) => match da_session.boot_to_da2(da2, da2_region.load_address)
+                            {
+                                Ok(()) => {
+                                    da2_running = true;
+                                    out.say(ChainMsg::Da2Running);
+                                }
+                                Err(error) => {
+                                    out.say(ChainMsg::Da2BootFailed(error.to_string()))
+                                }
+                            },
+                            Err(error) => {
+                                out.say(ChainMsg::SocOkFailed(error.to_string()))
+                            }
+                        }
+                    }
+                    Err(error) => out.say(ChainMsg::DaSetupFailed(error.to_string())),
+                }
+            } else {
+                out.say(ChainMsg::NoDa2Bytes);
+            }
+            let mut gpt = None;
+            let mut pmt = None;
+            if da2_running {
+                match da_session.read_flash_info() {
+                    Ok(flash_info) => {
+                        out.line(format!("    {}", flash_info.display()));
+                        if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
+                            if let Some(total) = flash_info.total_size_bytes {
+                                gpt = read_gpt_table(&mut out, &mut da_session, total, table_sentinels);
+                            }
+                        }
+                        // PMT: en NAND no hay GPT; la tabla PMT
+                        // es la que resuelve particiones por
+                        // nombre.
+                        if matches!(flash_info.kind, FlashKind::Nand) {
+                            pmt = read_pmt_table(&mut out, &mut da_session, table_sentinels);
+                        }
+                    }
+                    Err(error) => {
+                        out.say(ChainMsg::ReadFlashInfoFailed(error.to_string()));
+                    }
+                }
+            }
+            // La sesión solo se devuelve si la DA2 corre y la
+            // flash info quedó leída (sin ella no hay límites
+            // de escritura y el seccfg no puede operar seguro):
+            // si no, se termina aquí, como hace probe_da.
+            if da2_running && da_session.flash_info.is_some() {
+                return Some(DaChain {
+                    session: da_session,
+                    gpt,
+                    pmt,
+                });
+            }
+            match da_session.finish() {
+                Ok(()) => out.say(ChainMsg::DaFinished),
+                Err(error) => out.say(ChainMsg::DaFinishFailed(error.to_string())),
+            }
+            None
+        }
+        DaMode::XFlash => {
+            // La DA1 XFlash ya escucha tras el jump: sync +
+            // setup + DA2 + flash info + GPT. No devuelve
+            // DaChain (la sesión XFlash aún no se unifica con
+            // la legacy para borrar/escribir particiones): el
+            // llamador deja constancia de que la DA funciona y
+            // de lo que se leyó.
+            let mut xf = XFlashSession::start(channel);
+            xf.set_dacode(entry.hw_code as u32);
+            match xf.get_packet_length() {
+                Ok((write, read)) => out.line(format!(
+                    "XFlash packet length: write {write}, read {read}"
+                )),
+                Err(error) => {
+                    out.say(ChainMsg::XFlashPacketLengthFailed(error.to_string()));
+                    // Apagar la DA antes de soltar la sesión:
+                    // si no, el equipo queda en modo DA.
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                    return None;
+                }
+            }
+            match xf.setup_da1(emi.as_ref().map(|blob| blob.data.as_slice())) {
+                Ok(()) => out.line("XFlash DA1 setup OK".to_string()),
+                Err(error) => {
+                    out.say(ChainMsg::XFlashSetupFailed(error.to_string()));
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                    return None;
+                }
+            }
+            let (Some(da2), Some(da2_region)) = (da2, da2_region) else {
+                out.say(ChainMsg::NoDa2Bytes);
+                let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                return None;
+            };
+            match xf.boot_to_da2(da2, da2_region.load_address) {
+                Ok(()) => out.say(ChainMsg::Da2Running),
+                Err(error) => {
+                    out.say(ChainMsg::XFlashDa2BootFailed(error.to_string()));
+                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                    return None;
+                }
+            }
+            match xf.get_storage_info() {
+                Ok(flash_info) => {
+                    out.line(format!("    {}", flash_info.display()));
+                    if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
+                        if let Some(total) = flash_info.total_size_bytes {
+                            let _ = read_gpt_table_xflash(
+                                &mut out,
+                                &mut xf,
+                                total,
+                                flash_info.kind,
+                                table_sentinels,
+                            );
+                        }
+                    }
+                    if matches!(flash_info.kind, FlashKind::Nand) {
+                        out.say(ChainMsg::XFlashNandNoPmt);
+                    }
+                }
+                Err(error) => {
+                    out.say(ChainMsg::XFlashStorageInfoFailed(error.to_string()));
+                }
+            }
+            match xf.shutdown(false, false, DaBootMode::Normal) {
+                Ok(()) => out.say(ChainMsg::XFlashDaFinished),
+                Err(error) => {
+                    out.say(ChainMsg::XFlashShutdownFailed(error.to_string()));
+                }
+            }
+            out.say(ChainMsg::XFlashFinishedNote);
+            None
+        }
+        DaMode::Xml => {
+            let mut xml = XmlSession::start(channel);
+            match xml.wait_start() {
+                Ok(()) => {
+                    out.say(ChainMsg::XmlReady);
+                    match xml.set_runtime_parameter() {
+                        Ok(()) => out.say(ChainMsg::XmlRuntimeSet),
+                        Err(error) => {
+                            out.say(ChainMsg::XmlRuntimeFailed(error.to_string()))
+                        }
+                    }
+                }
+                Err(error) => out.say(ChainMsg::XmlStartFailed(error.to_string())),
+            }
+            out.line(
+                "XML DA: no flash info is read here (same as the console probe).".to_string(),
+            );
+            None
+        }
+    }
+}
+
+/// Lee la GPT del equipo por la DA: primeros 34 sectores,
+/// con sector de 512 bytes primero y 4096 si no hay GPT.
+/// Solo se llama con el tamaño del flash ya conocido. Con
+/// `table_sentinels` emite además la línea "MTK-GPT: ..."
+/// con los nombres, para el desplegable del panel de borrado.
+fn read_gpt_table(
+    out: &mut ChainOut,
+    da: &mut DaSession,
+    total_size_bytes: u64,
+    table_sentinels: bool,
+) -> Option<GptTable> {
+    let table = read_gpt_table_with_reader(
+        total_size_bytes,
+        &mut |bytes_needed| da.read_flash(0, bytes_needed),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => out.say(ChainMsg::GptFound {
+                partition_count,
+                sector_size,
+            }),
+            GptReadEvent::Partition(display) => {
+                out.say(ChainMsg::GptPartition(display))
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                out.say(ChainMsg::GptParseFailed {
+                    sector_size,
+                    error: error.to_string(),
+                })
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
+                out.say(ChainMsg::GptReadFailed {
+                    sector_size,
+                    error: error.to_string(),
+                })
+            }
+        },
+    );
+    if table_sentinels {
+        if let Some(table) = &table {
+            // Centinela con los nombres, para el desplegable del
+            // panel de borrado.
+            let names: Vec<String> = table
+                .partitions
+                .iter()
+                .map(|partition| partition.name.clone())
+                .collect();
+            out.line(format!("MTK-GPT: {}", names.join(", ")));
+        }
+    }
+    table
+}
+
+/// Lee la GPT por la DA XFlash (espejo de read_gpt_table):
+/// primeros 34 sectores por lectura cruda del área de
+/// usuario, con sector de 512 primero y 4096 si no hay GPT.
+/// Solo se llama con el tamaño del flash ya conocido.
+fn read_gpt_table_xflash(
+    out: &mut ChainOut,
+    xf: &mut XFlashSession,
+    total_size_bytes: u64,
+    kind: FlashKind,
+    table_sentinels: bool,
+) -> Option<GptTable> {
+    let Ok((storage, parttype)) = xf_user_area_params(kind) else {
+        out.say(ChainMsg::GptUnknownKind);
+        return None;
+    };
+    let table = read_gpt_table_with_reader(
+        total_size_bytes,
+        &mut |bytes_needed| xf.read_data(storage, parttype, 0, bytes_needed as u64),
+        &mut |event| match event {
+            GptReadEvent::Found {
+                partition_count,
+                sector_size,
+            } => out.say(ChainMsg::GptFound {
+                partition_count,
+                sector_size,
+            }),
+            GptReadEvent::Partition(display) => {
+                out.say(ChainMsg::GptPartition(display))
+            }
+            GptReadEvent::ParseFailed { sector_size, error } => {
+                out.say(ChainMsg::GptParseFailed {
+                    sector_size,
+                    error: error.to_string(),
+                })
+            }
+            GptReadEvent::ReadFailed { sector_size, error } => {
+                out.say(ChainMsg::GptReadFailed {
+                    sector_size,
+                    error: error.to_string(),
+                })
+            }
+        },
+    );
+    if table_sentinels {
+        if let Some(table) = &table {
+            // Centinela con los nombres, para el desplegable del
+            // panel de borrado (igual que la GPT legacy).
+            let names: Vec<String> = table
+                .partitions
+                .iter()
+                .map(|partition| partition.name.clone())
+                .collect();
+            out.line(format!("MTK-GPT: {}", names.join(", ")));
+        }
+    }
+    table
+}
+
+/// Lee la PMT del equipo por la DA: solo tiene sentido en
+/// NAND, donde no hay GPT. Con `table_sentinels` emite además
+/// la línea "MTK-PMT: ..." con los nombres, para el
+/// desplegable del panel de borrado.
+fn read_pmt_table(
+    out: &mut ChainOut,
+    da: &mut DaSession,
+    table_sentinels: bool,
+) -> Option<PmtTable> {
+    let table = read_pmt_table_with_reader(
+        || da.read_pmt(),
+        &mut |event| match event {
+            PmtReadEvent::Found { partition_count } => {
+                out.say(ChainMsg::PmtFound { partition_count })
+            }
+            PmtReadEvent::Partition(display) => {
+                out.say(ChainMsg::PmtPartition(display))
+            }
+            PmtReadEvent::ReadFailed { error } => {
+                out.say(ChainMsg::PmtReadFailed(error.to_string()))
+            }
+        },
+    );
+    if table_sentinels {
+        if let Some(table) = &table {
+            // Centinela con los nombres, para el desplegable del
+            // panel de borrado (igual que la GPT).
+            let names: Vec<String> = table
+                .partitions
+                .iter()
+                .map(|partition| partition.name.clone())
+                .collect();
+            out.line(format!("MTK-PMT: {}", names.join(", ")));
+        }
+    }
+    table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Los mensajes de la cadena, en los dos idiomas, con
+    /// las líneas exactas que emitían la consola y la GUI
+    /// antes de la unificación (incluida la indentación de
+    /// la consola en tablas y XML).
+    #[test]
+    fn chain_messages_render_both_languages() {
+        assert_eq!(
+            ChainMsg::Da2Running.render(ChainLang::English),
+            "DA2 running"
+        );
+        assert_eq!(
+            ChainMsg::Da2Running.render(ChainLang::Spanish),
+            "DA2 corriendo"
+        );
+        assert_eq!(
+            ChainMsg::HandshakeFailed("boom".to_string()).render(ChainLang::English),
+            "BROM handshake failed: boom"
+        );
+        assert_eq!(
+            ChainMsg::HandshakeFailed("boom".to_string()).render(ChainLang::Spanish),
+            "Handshake BROM falló: boom"
+        );
+        assert_eq!(
+            ChainMsg::DramConfigured {
+                ret: 0,
+                ram_type: 0x02,
+                chip_select: 0,
+                size: "3 GiB".to_string(),
+                checksum: 0x1234,
+            }
+            .render(ChainLang::English),
+            "DRAM configured: ret 0 type 0x02 chip_select 0 size 3 GiB (checksum 0x1234)"
+        );
+        assert_eq!(
+            ChainMsg::DramConfigured {
+                ret: 0,
+                ram_type: 0x02,
+                chip_select: 0,
+                size: "3 GiB".to_string(),
+                checksum: 0x1234,
+            }
+            .render(ChainLang::Spanish),
+            "DRAM configurada: ret 0 tipo 0x02 chip_select 0 tamaño 3 GiB (checksum 0x1234)"
+        );
+        assert_eq!(
+            ChainMsg::XmlReady.render(ChainLang::English),
+            "XML DA ready"
+        );
+        assert_eq!(
+            ChainMsg::XmlReady.render(ChainLang::Spanish),
+            "    XML DA ready"
+        );
+    }
+
+    /// Las marcas que lee el stepper de la GUI (`mtk_da_markers`
+    /// en gui/stepper.rs) no cambian: en inglés son estas líneas
+    /// exactas, y las de fin y selección son iguales en los dos
+    /// idiomas (la consola y la GUI las emitían igual).
+    #[test]
+    fn chain_stepper_markers_stay_english() {
+        assert_eq!(
+            ChainMsg::Da2Running.render(ChainLang::English),
+            "DA2 running"
+        );
+        assert_eq!(
+            ChainMsg::DaFinished.render(ChainLang::English),
+            "DA finished"
+        );
+        assert_eq!(
+            ChainMsg::XFlashDaFinished.render(ChainLang::English),
+            "XFlash DA finished"
+        );
+        assert_eq!(
+            ChainMsg::DaSelected {
+                path: "MTK_DA_V5.bin".to_string()
+            }
+            .render(ChainLang::English),
+            "DA: MTK_DA_V5.bin"
+        );
+        assert_eq!(
+            ChainMsg::DaAutoSelected {
+                path: "MTK_DA_V5.bin".to_string()
+            }
+            .render(ChainLang::English),
+            "DA auto: MTK_DA_V5.bin (la ruta pedida no cubría el chip)"
+        );
+        // Las de fin y selección no dependen del idioma.
+        assert_eq!(
+            ChainMsg::DaFinished.render(ChainLang::Spanish),
+            "DA finished"
+        );
+        assert_eq!(
+            ChainMsg::XFlashDaFinished.render(ChainLang::Spanish),
+            "XFlash DA finished"
+        );
+        assert_eq!(
+            ChainMsg::DaSelected {
+                path: "MTK_DA_V5.bin".to_string()
+            }
+            .render(ChainLang::Spanish),
+            "DA: MTK_DA_V5.bin"
+        );
+    }
+
+    /// Las líneas de lectura de tablas, en los dos idiomas.
+    #[test]
+    fn table_event_messages_render_both_languages() {
+        assert_eq!(
+            ChainMsg::GptFound {
+                partition_count: 3,
+                sector_size: 512
+            }
+            .render(ChainLang::English),
+            "GPT (3 partitions, sector 512):"
+        );
+        assert_eq!(
+            ChainMsg::GptFound {
+                partition_count: 3,
+                sector_size: 512
+            }
+            .render(ChainLang::Spanish),
+            "    GPT (3 particiones, sector 512):"
+        );
+        assert_eq!(
+            ChainMsg::GptPartition("frp".to_string()).render(ChainLang::English),
+            "  frp"
+        );
+        assert_eq!(
+            ChainMsg::GptPartition("frp".to_string()).render(ChainLang::Spanish),
+            "      frp"
+        );
+        assert_eq!(
+            ChainMsg::PmtFound {
+                partition_count: 2
+            }
+            .render(ChainLang::English),
+            "PMT (2 partitions):"
+        );
+        assert_eq!(
+            ChainMsg::PmtFound {
+                partition_count: 2
+            }
+            .render(ChainLang::Spanish),
+            "    PMT (2 particiones):"
+        );
+    }
+}

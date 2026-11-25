@@ -25,18 +25,19 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::gpt::{resolve_partition, GptTable};
+use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
 use crate::gui::pickers;
 use crate::mtk::da::{
-    backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    erase_backup_plan, inspect_backup, restore_partition_backup, DaSession,
-    EraseBackupPlan,
+    default_backup_dir, erase_backup_plan, inspect_backup, restore_partition_backup,
+    DaSession, EraseBackupPlan,
 };
 use crate::core::partition_names::is_userdata_name;
-use crate::mtk::procedures::MtkEraseMode;
+use crate::mtk::procedures::{backup_partition_before_erase, partition_range,
+    spot_check_partition, BackupBeforeErase, BackupBeforeEraseError, MtkEraseMode,
+    SpotCheck};
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
@@ -47,11 +48,6 @@ use super::panels_mtk::{
     MtkRestoreRequest,
 };
 
-/// Primeros bytes que se releen tras el borrado para
-/// comprobar que la partición quedó a cero (spot-check: una
-/// relectura completa de userdata, de varios GB, no es
-/// viable).
-const ERASE_SPOT_CHECK_LEN: u32 = 4096;
 
 /// MTK: Partition manager — borra una partición por nombre
 /// o por modos (Wipe FRP / Wipe data / Wipe FRP and data),
@@ -627,25 +623,6 @@ fn launch_mtk_erase_modes_job(
 }
 
 /// (dirección, tamaño) de la partición, para el log y el
-/// spot-check: por GPT primero y por PMT si no está en la
-/// GPT. None si no está en ninguna tabla.
-fn erase_range(
-    gpt: Option<&GptTable>,
-    pmt: Option<&PmtTable>,
-    name: &str,
-) -> Option<(u64, u64)> {
-    if let Some(table) = gpt {
-        if let Ok(found) = resolve_partition(name, table) {
-            return Some(found);
-        }
-    }
-    if let Some(table) = pmt {
-        if let Some(partition) = table.find(name) {
-            return Some((partition.offset_bytes, partition.size_bytes));
-        }
-    }
-    None
-}
 
 /// Termina la sesión DA2 (hilo de trabajo): lo que repiten
 /// todos los jobs de borrado al salir, también al cancelar.
@@ -657,11 +634,14 @@ fn finish_chain(tx: &Sender<String>, mut chain: DaChain) {
 }
 
 /// Fase 1 del borrado en dos fases: copia de seguridad de
-/// una partición antes de borrarla. Devuelve Ok(Some(resumen))
-/// si se guardó copia, Ok(None) si no tocaba copia (userdata
-/// sin sparse) o si solo se anotó el plan (dry-run), y
-/// Err(motivo) si la copia falló: el llamador cancela el
-/// borrado. `dir` es None en dry-run (no se copia nada).
+/// una partición antes de borrarla. Envoltorio de
+/// procedures::backup_partition_before_erase, que hace el
+/// trabajo; aquí solo se anota el plan en inglés. Devuelve
+/// Ok(Some(resumen)) si se guardó copia, Ok(None) si no
+/// tocaba copia (userdata sin sparse) o si solo se anotó el
+/// plan (dry-run), y Err(motivo) si la copia falló: el
+/// llamador cancela el borrado. `dir` es None en dry-run
+/// (no se copia nada).
 fn backup_partition_for_erase(
     tx: &Sender<String>,
     session: &mut DaSession,
@@ -672,8 +652,10 @@ fn backup_partition_for_erase(
     dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<Option<String>, String> {
-    match erase_backup_plan(name, sparse_userdata) {
-        EraseBackupPlan::Skip => {
+    match backup_partition_before_erase(
+        session, name, sparse_userdata, gpt, pmt, dir, dry_run,
+    ) {
+        Ok(BackupBeforeErase::Skipped) => {
             if dry_run {
                 send_line(
                     tx,
@@ -687,35 +669,23 @@ fn backup_partition_for_erase(
             }
             Ok(None)
         }
-        EraseBackupPlan::Raw => {
-            if dry_run {
-                send_line(tx, "Backup plan: full raw backup of the partition.");
-                return Ok(None);
-            }
-            let Some(dir) = dir else {
-                return Err("no backup dir".to_string());
-            };
-            backup_partition_to_file(session, name, gpt, pmt, dir)
-                .map(|info| Some(info.display()))
-                .map_err(|error| error.to_string())
+        Ok(BackupBeforeErase::RawPlanned) => {
+            send_line(tx, "Backup plan: full raw backup of the partition.");
+            Ok(None)
         }
-        EraseBackupPlan::Sparse => {
-            if dry_run {
-                send_line(
-                    tx,
-                    "Backup plan: sparse image of userdata (only blocks with data).",
-                );
-                return Ok(None);
-            }
-            let Some(dir) = dir else {
-                return Err("no backup dir".to_string());
-            };
-            backup_partition_to_sparse_file(session, name, gpt, pmt, dir)
-                .map(|info| Some(info.display()))
-                .map_err(|error| error.to_string())
+        Ok(BackupBeforeErase::SparsePlanned) => {
+            send_line(
+                tx,
+                "Backup plan: sparse image of userdata (only blocks with data).",
+            );
+            Ok(None)
         }
+        Ok(BackupBeforeErase::Saved(info)) => Ok(Some(info)),
+        Err(BackupBeforeEraseError::NoDir) => Err("no backup dir".to_string()),
+        Err(BackupBeforeEraseError::Failed(error)) => Err(error),
     }
 }
+
 
 /// Fase 2 del borrado en dos fases: borra una partición por
 /// erase_partition_any y hace la comprobación puntual (se
@@ -740,23 +710,20 @@ fn erase_partition_with_spot_check(
         return Ok(());
     }
     send_line(tx, &format!("Partition {name} erased."));
-    match u32::try_from(address) {
-        Ok(address32) => match session.read_flash(address32, ERASE_SPOT_CHECK_LEN) {
-            Ok(bytes) => {
-                if bytes.iter().all(|byte| *byte == 0) {
-                    send_line(tx, "Spot-check OK: the first 4 KiB read back as zero.");
-                } else {
-                    send_line(
-                        tx,
-                        "WARNING: spot-check FAILED: the first 4 KiB are not all zero after the erase.",
-                    );
-                }
-            }
-            Err(error) => {
-                send_line(tx, &format!("Spot-check read failed: {error}"));
-            }
-        },
-        Err(_) => {
+    match spot_check_partition(session, address) {
+        SpotCheck::Ok => {
+            send_line(tx, "Spot-check OK: the first 4 KiB read back as zero.");
+        }
+        SpotCheck::NotZero => {
+            send_line(
+                tx,
+                "WARNING: spot-check FAILED: the first 4 KiB are not all zero after the erase.",
+            );
+        }
+        SpotCheck::ReadFailed(error) => {
+            send_line(tx, &format!("Spot-check read failed: {error}"));
+        }
+        SpotCheck::AddressTooBig => {
             send_line(
                 tx,
                 "Spot-check skipped: partition address does not fit in u32.",
@@ -788,7 +755,7 @@ fn mtk_erase_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkE
         );
     }
     let name = request.partition_name.as_str();
-    let Some((address, size)) = erase_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) else {
+    let Some((address, size)) = partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) else {
         send_line(
             tx,
             &format!("Partition {name} not found in the GPT/PMT tables."),
@@ -974,7 +941,7 @@ fn mtk_erase_modes_job(
     // Fase 2: borrado en orden, con spot-check por
     // partición. Si uno falla, se para el resto del plan.
     for name in &to_erase {
-        let Some((address, size)) = erase_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name)
+        let Some((address, size)) = partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name)
         else {
             send_line(
                 tx,

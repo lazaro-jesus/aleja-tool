@@ -29,6 +29,7 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use super::logos::Brand;
 use crate::gui::pickers;
 use crate::qualcomm::{FirehoseConfig, FirehoseSession, SaharaMode, SaharaSession};
 
@@ -232,7 +233,7 @@ pub(crate) fn open_firehose(
 /// pero leyendo además la identidad del chip cuando el equipo
 /// está en modo Command.
 pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("EDL: Sahara handshake");
+        app.brand_header(ui, Brand::Qualcomm, "EDL: Sahara handshake");
     ui.label(selected_device_line(app));
     ui.label("Reads the Sahara HELLO of the device in EDL mode (9008).");
     let busy = app.is_busy();
@@ -314,7 +315,7 @@ pub(crate) fn firehose_fields(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// FirehoseSession::read_gpt. Necesita el loader (o el atajo
 /// del programmer ya corriendo).
 pub fn show_edl_gpt(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("EDL: read GPT");
+        app.brand_header(ui, Brand::Qualcomm, "EDL: read GPT");
     ui.label(selected_device_line(app));
     ui.label("Uploads the loader, starts Firehose and reads the partition table of a LUN.");
     firehose_fields(app, ui);

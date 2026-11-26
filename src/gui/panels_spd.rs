@@ -29,6 +29,8 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use super::logos::Brand;
+use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::spreadtrum::{SpdSession, SpdStage};
 
@@ -199,7 +201,7 @@ fn require_fdl(tx: &Sender<String>, session: &SpdSession) -> bool {
 /// Spreadtrum: conecta y pide la versión del BootROM/FDL,
 /// como menu.rs::spd_version.
 pub fn show_spd_version(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Spreadtrum: version");
+        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: version");
     ui.label(selected_device_line(app));
     ui.label("Connects and asks the BootROM/FDL version. Connect the device while it is off: the BootROM only answers for ~20 s after plug-in.");
     let busy = app.is_busy();
@@ -224,10 +226,10 @@ pub fn show_spd_version(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// chipset; un FDL o una dirección equivocados pueden dejar
 /// el equipo inservible.
 pub fn show_spd_fdl(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Spreadtrum: upload FDL1 / FDL2");
+        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: upload FDL1 / FDL2");
     ui.label(selected_device_line(app));
     ui.colored_label(
-        egui::Color32::YELLOW,
+        warning_text_color(ui.visuals().dark_mode),
         "Load addresses depend on the chipset (spreadtrum/mod.rs header): T310 FDL1 0x5500, FDL2 0x9efffe00; UMS9230 (T606/T615) FDL1 0x65000800, FDL2 0x9efffe00; UMS9117 (T107/T117) FDL1 0x6200, FDL2 0x80100000; SC6531E FDL1 0x40004000, FDL2 0x14000000. A wrong FDL or address can brick the device.",
     );
     ui.label("Upload FDL1 first: after it runs, the device re-enumerates and stays in FDL1. Then upload FDL2.");
@@ -361,7 +363,7 @@ fn upload_fdl_job(tx: &Sender<String>, device: UsbDevice, path: String, address:
 /// viene en sectores de 4 KiB según el FDL: contrasta con la
 /// GPT del equipo.
 pub fn show_spd_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Spreadtrum: list partitions");
+        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: list partitions");
     ui.label(selected_device_line(app));
     ui.label("Lists the partition table announced by FDL2. Needs FDL running (upload FDL1, then FDL2, first).");
     let busy = app.is_busy();
@@ -413,7 +415,7 @@ pub fn show_spd_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// (p. ej. 0x80000003 para leer flash en crudo en feature
 /// phones, o el ID de la partición en smartphones).
 pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Spreadtrum: read flash");
+        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: read flash");
     ui.label(selected_device_line(app));
     ui.label("Reads a flash area by address and saves it to a file. Needs FDL running (upload FDL1, then FDL2, first).");
     ui.label("Address (hex 0x... or decimal; partition ID or flash base):");
@@ -430,7 +432,7 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
         None,
     );
     if !app.spd_state.read_error.is_empty() {
-        ui.colored_label(egui::Color32::LIGHT_RED, app.spd_state.read_error.clone());
+        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.read_error.clone());
     }
     let busy = app.is_busy();
     if ui
@@ -526,16 +528,16 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// borres el bootloader (splloader/uboot): deja el equipo sin
 /// arranque. Lee la zona de vuelta tras borrar para confirmar.
 pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Spreadtrum: erase flash");
+        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: erase flash");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the erase is only validated and planned, nothing is written.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: erasing writes to the device for real. Confirmation is required. Never erase the bootloader (splloader/uboot).",
         );
     }
@@ -544,7 +546,7 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Size in bytes (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.erase_size);
     if !app.spd_state.erase_error.is_empty() {
-        ui.colored_label(egui::Color32::LIGHT_RED, app.spd_state.erase_error.clone());
+        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.erase_error.clone());
     }
     let busy = app.is_busy();
     if ui.add_enabled(!busy, egui::Button::new("Erase")).clicked() {
@@ -611,7 +613,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This erases a flash area on the device for real. Never erase the bootloader (splloader/uboot).",
             );
             ui.label(format!("Address: 0x{:08x}", request.address));
@@ -678,16 +680,16 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseReques
 /// escribe nada. Tras escribir lee la zona de vuelta y la
 /// compara con lo escrito.
 pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Spreadtrum: write flash");
+        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: write flash");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the write is only validated and planned, nothing is written.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: writing changes the device for real. A backup of the target area is saved first (<file>.bak). Confirmation is required. Never write the bootloader (splloader/uboot).",
         );
     }
@@ -701,7 +703,7 @@ pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     ui.label("Only for feature-phone FDLs, where END_DATA can return 0xA4 even though the write landed. On any other chip 0xA4 is an error and the write is reported as failed.");
     if !app.spd_state.write_error.is_empty() {
-        ui.colored_label(egui::Color32::LIGHT_RED, app.spd_state.write_error.clone());
+        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.write_error.clone());
     }
     let busy = app.is_busy();
     if ui.add_enabled(!busy, egui::Button::new("Write flash")).clicked() {
@@ -778,7 +780,7 @@ fn show_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This writes a file to flash on the device for real. A backup of the target area is saved first. Never write the bootloader (splloader/uboot).",
             );
             ui.label(format!("File: {}", request.path));

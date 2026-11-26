@@ -4,6 +4,7 @@ use eframe::egui;
 
 use crate::core::tested_devices::{self, TestMethod, TestedDevice};
 use crate::gui::app::{GuiApp, Panel};
+use super::theme::error_text_color;
 
 pub struct TestedDevicesState {
     devices: Vec<TestedDevice>,
@@ -53,7 +54,7 @@ pub fn show_tested_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     if let Some(error) = &app.tested_devices_state.storage_error {
         ui.colored_label(
-            egui::Color32::LIGHT_RED,
+            error_text_color(ui.visuals().dark_mode),
             format!("Catalog warning: {error}"),
         );
     }

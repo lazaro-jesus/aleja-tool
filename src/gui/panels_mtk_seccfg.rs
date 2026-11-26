@@ -20,6 +20,8 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use super::logos::Brand;
+use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::mtk::da::{load_seccfg_backup, SeccfgLockState};
 use crate::mtk::da_chain::ChainLang;
@@ -124,16 +126,16 @@ pub(crate) fn note_seccfg_line(state: &mut MtkState, line: &str) {
 /// Con dry-run solo se valida y se anota el plan. Sin dry-run,
 /// pide confirmación en una ventana antes de escribir de verdad.
 pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTK: seccfg (read / write)");
+        app.brand_header(ui, Brand::MediaTek, "MTK: seccfg (read / write)");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the seccfg write is only validated and planned, nothing is written.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: writing seccfg changes the lock state of the device for real. Confirmation is required.",
         );
     }
@@ -166,7 +168,7 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
         "Critical: also change dm-verity (V4 only; unlock + critical -> 1, lock + critical -> 0)",
     );
     if !app.mtk_state.seccfg_error.is_empty() {
-        ui.colored_label(egui::Color32::LIGHT_RED, app.mtk_state.seccfg_error.clone());
+        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.mtk_state.seccfg_error.clone());
     }
     // Copia de seguridad: la escritura exige una copia tomada
     // en esta sesión, salvo anulación explícita. La copia se
@@ -179,7 +181,7 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
         None => {
             ui.colored_label(
-                egui::Color32::YELLOW,
+                warning_text_color(ui.visuals().dark_mode),
                 "No seccfg backup taken in this session: take a backup first, or tick the override to write without one.",
             );
         }
@@ -400,7 +402,7 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This changes the lock state of the device for real.",
             );
             // Estado actual junto al objetivo: lo último leído
@@ -411,7 +413,7 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
                 None => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        warning_text_color(ui.visuals().dark_mode),
                         "Current state unknown: read seccfg first (recommended).",
                     );
                 }
@@ -422,7 +424,7 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
             if request.skip_backup {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "Writing WITHOUT a seccfg backup (operator override).",
                 );
             } else {
@@ -481,7 +483,7 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This overwrites the seccfg of the device with the backup for real.",
             );
             ui.label(format!(
@@ -504,7 +506,7 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
                 None => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        warning_text_color(ui.visuals().dark_mode),
                         "Current state unknown: read seccfg first (recommended).",
                     );
                 }

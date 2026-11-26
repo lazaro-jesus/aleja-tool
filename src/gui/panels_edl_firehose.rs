@@ -19,6 +19,8 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use super::logos::Brand;
+use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
 
 use super::panels_adb::{send_block, send_line};
@@ -36,7 +38,7 @@ const MAX_READ_PARTITION_BYTES: u64 = 512 * 1024 * 1024;
 /// La partición entera queda en RAM: vale para boot o modem,
 /// no para userdata (el panel se niega por encima de 512 MiB).
 pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("EDL: read partition");
+        app.brand_header(ui, Brand::Qualcomm, "EDL: read partition");
     ui.label(selected_device_line(app));
     ui.label("Reads a whole partition (GPT label) and saves it to a file.");
     firehose_fields(app, ui);
@@ -145,16 +147,16 @@ fn edl_read_job(
 /// el plan. Sin dry-run, pide confirmación en una ventana
 /// antes de escribir de verdad.
 pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("EDL: program partition");
+        app.brand_header(ui, Brand::Qualcomm, "EDL: program partition");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the program is only validated and planned, nothing is written.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: programming writes to the device for real. Confirmation is required.",
         );
     }
@@ -170,7 +172,7 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     if !app.edl_state.program_error.is_empty() {
         ui.colored_label(
-            egui::Color32::LIGHT_RED,
+            error_text_color(ui.visuals().dark_mode),
             app.edl_state.program_error.clone(),
         );
     }
@@ -237,7 +239,7 @@ fn show_program_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This writes to the device for real.",
             );
             ui.label(format!("Partition: {}", request.partition));
@@ -335,16 +337,16 @@ fn edl_program_job(
 /// de borrar de verdad. Nunca borres particiones de arranque
 /// sin saber lo que haces: el equipo puede no volver a arrancar.
 pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("EDL: erase partition");
+        app.brand_header(ui, Brand::Qualcomm, "EDL: erase partition");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the erase is only validated and planned, nothing is written.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: erasing writes to the device for real. Confirmation is required.",
         );
     }
@@ -352,7 +354,7 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.erase_partition);
     if !app.edl_state.erase_error.is_empty() {
-        ui.colored_label(egui::Color32::LIGHT_RED, app.edl_state.erase_error.clone());
+        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.edl_state.erase_error.clone());
     }
     let busy = app.is_busy();
     if ui.add_enabled(!busy, egui::Button::new("Erase")).clicked() {
@@ -408,7 +410,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This erases a partition on the device for real.",
             );
             ui.label(format!("Partition: {partition}"));

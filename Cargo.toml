@@ -119,6 +119,11 @@ eframe = { version = "0.37.0", default-features = false, features = ["glow", "de
 # para verificar con cargo check/test; el diálogo nunca se
 # abre ahí.
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+# Decodificación de PNG para los logos de marca embebidos
+# (src/gui/logos.rs, bytes en src/gui/logos_data.rs): solo
+# PNG, sin el resto de formatos. 0.25.10 es la última
+# estable (crates.io, 2026-11-26; MIT/Apache-2.0).
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 # APIs de consola de Windows para el arranque (src/main.rs,
 # módulo console_startup, solo cfg(windows)): AttachConsole /
 # AllocConsole / SetStdHandle para anexar la consola del padre

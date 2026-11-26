@@ -29,6 +29,8 @@ use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use super::logos::Brand;
+use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::mtk::da::{
     default_backup_dir, erase_backup_plan, inspect_backup, restore_partition_backup,
@@ -56,16 +58,16 @@ use super::panels_mtk::{
 /// antes de borrar de verdad. La restauración desde copia
 /// vive en la sección de abajo, en el mismo panel.
 pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTK: Partition manager — erase partition");
+        app.brand_header(ui, Brand::MediaTek, "MTK: Partition manager — erase partition");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the erase is only validated and planned, nothing is erased and no backup is taken.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: erasing deletes the partition for real. A backup is taken first (userdata: only the sparse image if its option is on, otherwise no backup); confirmation is required.",
         );
     }
@@ -106,7 +108,7 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.label("Without it, userdata is erased with no backup. The sparse backup is small on disk, but the read still streams the whole partition.");
     }
     if !app.mtk_state.erase_error.is_empty() {
-        ui.colored_label(egui::Color32::LIGHT_RED, app.mtk_state.erase_error.clone());
+        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.mtk_state.erase_error.clone());
     }
     let busy = app.is_busy();
     ui.horizontal(|ui| {
@@ -151,12 +153,12 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("MTK: restore partition from backup");
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the backup is only verified and planned, nothing is written to the device.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: restoring writes the backup into the partition for real. The backup is verified (structure + SHA-256) before anything is written, and each 16 MiB chunk is read back and compared.",
         );
     }
@@ -169,7 +171,7 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     ui.label("Target partition: from the backup's sidecar (.json next to the .bin); without a sidecar, the partition name above is used.");
     if !app.mtk_state.restore_error.is_empty() {
-        ui.colored_label(egui::Color32::LIGHT_RED, app.mtk_state.restore_error.clone());
+        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.mtk_state.restore_error.clone());
     }
     let busy = app.is_busy();
     if ui
@@ -256,12 +258,12 @@ fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This writes the backup into the partition for real.",
             );
             if request.partition_name.is_empty() {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "Target partition: unknown (the backup has no sidecar and no partition name was given).",
                 );
             } else {
@@ -422,7 +424,7 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This erases the partition for real.",
             );
             ui.label(format!("Partition: {}", request.partition_name));
@@ -435,14 +437,14 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
                 EraseBackupPlan::Skip => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        warning_text_color(ui.visuals().dark_mode),
                         "Backup: none — userdata will be erased without a backup.",
                     );
                 }
             }
             if is_userdata_name(&request.partition_name) {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "Factory reset: ALL user data on the device is lost.",
                 );
             }
@@ -547,7 +549,7 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This erases the partitions for real.",
             );
             ui.label(format!("Mode: {}", request.mode.label()));
@@ -578,7 +580,7 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     }
                     EraseBackupPlan::Skip => {
                         ui.colored_label(
-                            egui::Color32::YELLOW,
+                            warning_text_color(ui.visuals().dark_mode),
                             "Backup: none — userdata will be erased without a backup.",
                         );
                     }
@@ -586,7 +588,7 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
             if has_userdata {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "Factory reset: ALL user data on the device is lost.",
                 );
             }

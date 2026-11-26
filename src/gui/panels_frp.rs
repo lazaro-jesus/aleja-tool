@@ -63,6 +63,7 @@ use crate::samsung::frp::{
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 use super::panels_devices::{selected_device, show_output};
 use crate::gui::app::{GuiApp, JobOutput};
+use super::theme::{error_text_color, warning_text_color};
 
 /// Estado propio de los paneles FRP. Vive en GuiApp::frp_state.
 #[derive(Default)]
@@ -245,7 +246,7 @@ pub(crate) fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
         .open(&mut open)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::YELLOW,
+                warning_text_color(ui.visuals().dark_mode),
                 "On the phone, open the emergency dialer and type *#0*# to open the test mode.",
             );
             ui.label("Keep *#0*# active on the phone, then confirm below: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 10 rounds) and runs the FRP bypass over ADB when it appears.");
@@ -317,7 +318,7 @@ pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     let adb_devices = app.frp_state.adb_devices.clone();
     if adb_devices.is_empty() {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "No ADB device detected by this app (live scan, refreshed every 2 s).",
         );
         ui.label("If the phone already exposes ADB, verify its USB interface and serial; the job uses the embedded or installed adb.exe.");
@@ -331,7 +332,7 @@ pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
             // Interfaz ADB presente pero `mode` distinto: el
             // interfaz presente aunque el modo principal sea otro.
             ui.colored_label(
-                egui::Color32::YELLOW,
+                warning_text_color(ui.visuals().dark_mode),
                 format!(
                     "ADB interface found on {} but the app classifies it as {} (not ADB): the bypass attempt below will report why it cannot be opened.",
                     device.display(),
@@ -793,13 +794,13 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label(app.frp_state.attempts.display());
     if app.frp_state.attempts.attempts_left() == 0 {
         ui.colored_label(
-            egui::Color32::LIGHT_RED,
+            error_text_color(ui.visuals().dark_mode),
             "Attempt limit reached: 3 attempts per device per day; try again tomorrow.",
         );
     }
     if app.frp_state.guide.diagnostic_failed() {
         ui.colored_label(
-            egui::Color32::LIGHT_RED,
+            error_text_color(ui.visuals().dark_mode),
             "Diagnostic FAILED: this method is patched on this device. Stop here; the ADB half will not help.",
         );
     }
@@ -822,7 +823,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         };
         if is_diagnostic {
             ui.colored_label(
-                egui::Color32::YELLOW,
+                warning_text_color(ui.visuals().dark_mode),
                 format!("GO/NO-GO diagnostic (step {}):", index + 1),
             );
         }
@@ -852,7 +853,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label(instructions);
             if let Some(uncertainty) = uncertainty {
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    warning_text_color(ui.visuals().dark_mode),
                     format!("Not verified: {uncertainty}"),
                 );
             }

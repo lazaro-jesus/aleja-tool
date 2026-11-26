@@ -9,6 +9,14 @@
 // Estructura:
 //   app.rs             GuiApp, Panel, run_gui y el layout
 //                      (barra superior, lateral, central).
+//   theme.rs           Tema oscuro (GitHub) y claro (Fluent)
+//                      + conmutador claro/oscuro.
+//   settings.rs        Ajustes persistentes (aleja-settings.json
+//                      junto al .exe): hoy solo el tema.
+//   logos.rs           Logos de marca (carga perezosa con
+//                      caché, insignia de texto si falla) y
+//                      encabezados de panel con logo.
+//   logos_data.rs      (generado) bytes PNG de los logos.
 //   panels_portada.rs   Portada: vista inicial (resumen y
 //                      accesos rápidos, tanda 5 lote 1).
 //   panels_devices.rs  (workers B/C) lista de equipos e info.
@@ -52,6 +60,7 @@
 // (Renderer::Glow) en app::run_gui.
 
 pub mod app;
+pub mod logos;
 pub mod panels_adb;
 pub mod panels_apk_manager;
 pub mod panels_devices;
@@ -67,7 +76,9 @@ pub mod panels_spd;
 pub mod panels_tested_devices;
 pub mod panels_xiaomi;
 pub mod pickers;
+pub mod settings;
 pub mod stepper;
+mod logos_data;
 mod theme;
 
 pub use app::run_gui;

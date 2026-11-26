@@ -49,6 +49,7 @@ dependencies = [
  "dialoguer",
  "eframe",
  "futures-lite",
+ "image",
  "lz4_flex",
  "md-5",
  "nusb",

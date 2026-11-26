@@ -238,13 +238,9 @@ pub(crate) fn output_line_color_for_theme(
         return output_line_color(line);
     }
     match output_line_class(line) {
-        OutputLineClass::Error => Some(egui::Color32::DARK_RED),
-        OutputLineClass::Warning => {
-            // Amarillo oscuro (no hay DARK_YELLOW en ecolor):
-            // legible sobre blanco, distinto del rojo y el verde.
-            Some(egui::Color32::from_rgb(128, 96, 0))
-        }
-        OutputLineClass::Ok => Some(egui::Color32::DARK_GREEN),
+        OutputLineClass::Error => Some(super::theme::error_text_color(false)),
+        OutputLineClass::Warning => Some(super::theme::warning_text_color(false)),
+        OutputLineClass::Ok => Some(super::theme::ok_text_color(false)),
         OutputLineClass::Skipped => Some(egui::Color32::DARK_GRAY),
         OutputLineClass::Plain => None,
     }

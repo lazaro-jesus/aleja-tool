@@ -39,6 +39,7 @@
 // eframe 0.37 no tiene App::update: el trabajo por frame va
 // en logic() y el layout en ui().
 
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +47,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::core::usb_monitor::{SelectionMemory, UsbDevice};
+use crate::gui::logos::Brand;
+use crate::gui::settings::AppSettings;
+use crate::gui::theme::{apply_theme, Theme};
 use crate::gui::panels_adb::AdbState;
 use crate::gui::panels_apk_manager::ApkManagerState;
 use crate::gui::panels_devices::DevicesState;
@@ -325,21 +329,9 @@ pub(crate) fn summarize_job_output(
 /// (panels_devices::output_line_color_for_theme).
 pub(crate) fn job_outcome_color(outcome: JobOutcome, dark_mode: bool) -> Option<egui::Color32> {
     match outcome {
-        JobOutcome::Ok => Some(if dark_mode {
-            egui::Color32::LIGHT_GREEN
-        } else {
-            egui::Color32::DARK_GREEN
-        }),
-        JobOutcome::Error => Some(if dark_mode {
-            egui::Color32::LIGHT_RED
-        } else {
-            egui::Color32::DARK_RED
-        }),
-        JobOutcome::Cancelled => Some(if dark_mode {
-            egui::Color32::YELLOW
-        } else {
-            egui::Color32::from_rgb(128, 96, 0)
-        }),
+        JobOutcome::Ok => Some(super::theme::ok_text_color(dark_mode)),
+        JobOutcome::Error => Some(super::theme::error_text_color(dark_mode)),
+        JobOutcome::Cancelled => Some(super::theme::warning_text_color(dark_mode)),
         JobOutcome::Unknown => None,
     }
 }
@@ -568,6 +560,21 @@ impl NavDestination {
         }
     }
 
+    /// Marca con logo en la barra lateral, si el destino es
+    /// de una marca (Samsung, Qualcomm, Spreadtrum/Unisoc,
+    /// MTK/MediaTek, Xiaomi). Los demás destinos no tienen
+    /// logo y muestran solo su etiqueta.
+    pub fn brand(&self) -> Option<Brand> {
+        match self {
+            NavDestination::Samsung => Some(Brand::Samsung),
+            NavDestination::QualcommEdl => Some(Brand::Qualcomm),
+            NavDestination::Spreadtrum => Some(Brand::Unisoc),
+            NavDestination::Mtk => Some(Brand::MediaTek),
+            NavDestination::Xiaomi => Some(Brand::Xiaomi),
+            _ => None,
+        }
+    }
+
     /// Paneles del destino, en el orden de la tira de
     /// pestañas. El primero es el panel de entrada: al
     /// elegir el destino desde otro se abre ese panel.
@@ -677,6 +684,14 @@ pub struct GuiApp {
     pub busy: Option<String>,
     /// Panel visible en la zona central.
     pub panel: Panel,
+    /// Tema de la interfaz (claro/oscuro). Se aplica al
+    /// arrancar desde aleja-settings.json y se persiste al
+    /// cambiarlo con el conmutador de la barra superior.
+    pub theme: Theme,
+    /// Caché de texturas de logos de marca, por marca y tema
+    /// (ver gui::logos::GuiApp::brand_texture). Es pub(crate)
+    /// porque la caché la gestiona logos.rs, módulo hermano.
+    pub(crate) logos: HashMap<(Brand, Theme), Option<egui::TextureHandle>>,
     /// Equipos USB conectados (se refresca desde el panel
     /// de dispositivos).
     pub devices: Vec<UsbDevice>,
@@ -752,6 +767,8 @@ impl GuiApp {
             dry_run: false,
             busy: None,
             panel: Panel::default(),
+            theme: Theme::default(),
+            logos: HashMap::new(),
             devices: Vec::new(),
             selected: None,
             selection_memory: SelectionMemory::new(),
@@ -1226,6 +1243,18 @@ impl GuiApp {
                         "Las operaciones de escritura validan y anotan el plan sin tocar el equipo.",
                     );
                 }
+                // Conmutador de tema (claro/oscuro): cambia
+                // el tema al momento, sin reiniciar ni perder
+                // el estado de los paneles, y persiste la
+                // elección en aleja-settings.json.
+                if ui.button(self.theme.toggle_label()).clicked() {
+                    self.theme = self.theme.toggled();
+                    apply_theme(ui.ctx(), self.theme);
+                    AppSettings {
+                        theme: self.theme,
+                    }
+                    .save();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match busy {
                         Some(label) => {
@@ -1359,12 +1388,21 @@ impl GuiApp {
                         for destination in NavDestination::ALL {
                             let active = self.panel.destination() == destination;
                             let response = ui
-                                .selectable_label(active, destination.label())
-                                .on_hover_text(if active {
-                                    "Ya estás en este destino: se conserva la pestaña actual"
-                                } else {
-                                    destination.entry_panel().title()
-                                });
+                                .horizontal(|ui| {
+                                    // Logo de la marca del destino,
+                                    // si lo tiene; si el logo no
+                                    // decodifica, insignia de texto.
+                                    if let Some(brand) = destination.brand() {
+                                        self.brand_mark(ui, brand, 18.0);
+                                    }
+                                    ui.selectable_label(active, destination.label())
+                                        .on_hover_text(if active {
+                                            "Ya estás en este destino: se conserva la pestaña actual"
+                                        } else {
+                                            destination.entry_panel().title()
+                                        })
+                                })
+                                .inner;
                             if response.clicked() {
                                 self.go_to_destination(destination);
                             }
@@ -1512,8 +1550,15 @@ pub fn run_gui() {
         "ALEJA Tool",
         options,
         Box::new(|cc| {
-            super::theme::apply_github_dark(&cc.egui_ctx);
-            Ok(Box::new(GuiApp::new()))
+            // El tema guardado (aleja-settings.json; por
+            // defecto, oscuro) se aplica antes del primer
+            // frame; GuiApp guarda el mismo valor para el
+            // conmutador de la barra superior.
+            let settings = AppSettings::load();
+            apply_theme(&cc.egui_ctx, settings.theme);
+            let mut app = GuiApp::new();
+            app.theme = settings.theme;
+            Ok(Box::new(app))
         }),
     ) {
         eprintln!("GUI error: {error}");

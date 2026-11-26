@@ -30,6 +30,8 @@ use crate::samsung::{
 };
 
 use crate::gui::app::{GuiApp, JobOutput};
+use super::logos::Brand;
+use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 use super::panels_devices::{
@@ -292,7 +294,7 @@ pub struct TarFlashRequest {
 /// MTP: el GetDeviceInfo de MTP (0x1001) solo da fabricante,
 /// modelo, versión y serie.
 pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTP");
+        app.brand_header(ui, Brand::Samsung, "MTP");
     ui.label(selected_device_line(app));
     ui.label("Reads the device information through the Samsung modem (AT), completed with MTP.");
     let busy = app.is_busy();
@@ -338,13 +340,13 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
     // centinelas FRP_AT_WAITING_FOR_ADB / FRP_AT_ADB_FOUND.
     if app.frp_state.at_waiting_for_adb {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Waiting for ADB: check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in.",
         );
     }
     if app.frp_state.bypass_done {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "Manual FRP bypass commands delivered over ADB; check the output for reboot status.",
         );
         ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
@@ -395,7 +397,7 @@ fn suddlemod_reboot_job(tx: &Sender<String>, port: Option<String>) {
 /// Download/Odin: descarga y respalda exclusivamente el archivo PIT
 /// del dispositivo seleccionado, como menu.rs::odin_backup_pit.
 pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: backup PIT file");
+        app.brand_header(ui, Brand::Samsung, "Download / Odin: backup PIT file");
     ui.label(selected_device_line(app));
     ui.label("Reads only the PIT table and saves its original binary to a local backup file.");
     ui.label("This does not read or back up the content of any partition.");
@@ -546,20 +548,20 @@ fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice, port: Option<String
 /// que el aviso se vea siempre). Tras un borrado real, el
 /// equipo se reinicia solo al sistema.
 pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: erase userdata");
+        app.brand_header(ui, Brand::Samsung, "Download / Odin: erase userdata");
     ui.label(selected_device_line(app));
     ui.colored_label(
-        egui::Color32::LIGHT_RED,
+        error_text_color(ui.visuals().dark_mode),
         "WARNING: this erases ALL user data on the device (factory reset). There is no undo: back up anything important first. After the erase the phone restarts to the system on its own.",
     );
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the erase is only validated and planned, nothing is erased.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: this erases the device for real. Confirmation is required.",
         );
     }
@@ -595,7 +597,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This erases ALL user data on the device (factory reset). There is no undo.",
             );
             ui.label("Back up anything important before erasing.");
@@ -707,16 +709,16 @@ fn odin_erase_userdata_job(
 /// en una ventana antes de flashear de verdad: nunca se escribe
 /// en el equipo sin confirmar.
 pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: flash .lz4");
+        app.brand_header(ui, Brand::Samsung, "Download / Odin: flash .lz4");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the flash is only validated and planned, nothing is written.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: flashing writes to the device for real. Confirmation is required.",
         );
     }
@@ -735,7 +737,7 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.text_edit_singleline(&mut app.samsung_state.lz4_expected_size);
     if !app.samsung_state.lz4_error.is_empty() {
         ui.colored_label(
-            egui::Color32::LIGHT_RED,
+            error_text_color(ui.visuals().dark_mode),
             app.samsung_state.lz4_error.clone(),
         );
     }
@@ -817,7 +819,7 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This writes to the device for real. After a successful flash, the reboot order is sent to the phone.",
             );
             ui.label(format!("Partition: {}", request.partition));
@@ -1119,7 +1121,7 @@ fn show_tar_slot_selector(app: &mut GuiApp, ui: &mut egui::Ui, slot: FirmwareSlo
     match &inspected {
         Err(error) => {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 format!("No se pudo leer {}: {error}", slot.label()),
             );
         }
@@ -1142,7 +1144,7 @@ fn show_tar_slot_selector(app: &mut GuiApp, ui: &mut egui::Ui, slot: FirmwareSlo
                 if entry.is_pit {
                     if app.samsung_state.tar_repartition {
                         ui.colored_label(
-                            egui::Color32::LIGHT_RED,
+                            error_text_color(ui.visuals().dark_mode),
                             format!(
                                 "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
                                 entry.entry_name
@@ -1272,16 +1274,16 @@ const TAR_FLASH_JOB_LABEL: &str = "Odin flash firmware .tar";
 const ZERO_WRITE_JOB_LABEL: &str = "Odin overwrite partitions with zeros";
 
 pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: flash firmware .tar/.tar.md5");
+        app.brand_header(ui, Brand::Samsung, "Download / Odin: flash firmware .tar/.tar.md5");
     ui.label(selected_device_line(app));
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the flash is only validated and planned, nothing is written.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            warning_text_color(ui.visuals().dark_mode),
             "Dry-run is OFF: flashing writes to the device for real. Confirmation is required.",
         );
     }
@@ -1414,7 +1416,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
         });
         if slot == FirmwareSlot::Userdata {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "USERDATA file (.tar/.tar.md5, optional): flashing the factory USERDATA image erases all user data.",
             );
         }
@@ -1452,7 +1454,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     // repartición quitan datos del teléfono (DeepSeek,
     // revisión del diseño).
     ui.colored_label(
-        egui::Color32::LIGHT_RED,
+        error_text_color(ui.visuals().dark_mode),
         "NAND erase erases all user data (factory reset) and cannot be undone; re-partition sends the CSC .pit and can also wipe data.",
     );
     // La ayuda larga vivía aquí como un párrafo enorme bajo
@@ -1490,7 +1492,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     });
     if !app.samsung_state.tar_error.is_empty() {
         ui.colored_label(
-            egui::Color32::LIGHT_RED,
+            error_text_color(ui.visuals().dark_mode),
             app.samsung_state.tar_error.clone(),
         );
     }
@@ -1736,12 +1738,12 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .show(ui.ctx(), |ui| {
             if request.reboot {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "This writes to the device for real. After a successful flash, the reboot order is sent to the phone.",
                 );
             } else {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "This writes to the device for real. The phone will NOT reboot after the flash: reboot it by hand to apply the change.",
                 );
             }
@@ -1801,7 +1803,7 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 });
                 if deselected_avb {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        warning_text_color(ui.visuals().dark_mode),
                         "Desmarcaste boot o vbmeta: el arranque verificado (AVB) los ata; si uno queda viejo y el otro es nuevo, el teléfono puede no arrancar.",
                     );
                 }
@@ -1816,7 +1818,7 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 });
                 if deselected_userdata && request.erase {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        warning_text_color(ui.visuals().dark_mode),
                         "La imagen USERDATA no se flashea (desmarcada), pero el NandErase final sigue borrando todos los datos.",
                     );
                 }
@@ -1824,25 +1826,25 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label("Entries without a PIT match are skipped when the PIT is read.");
             if has_pit && request.repartition {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "The plan includes repartition with the .pit: ALL DATA WILL BE WIPED.",
                 );
             }
             if request.repartition && !has_pit {
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    warning_text_color(ui.visuals().dark_mode),
                     "Re-partition is ON but no .pit was found in the CSC file: the flash will proceed WITHOUT repartition.",
                 );
             }
             if has_userdata_image && request.erase {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "USERDATA is in the plan: flashing the factory USERDATA image erases all user data.",
                 );
             }
             if request.erase {
                 ui.colored_label(
-                    egui::Color32::LIGHT_RED,
+                    error_text_color(ui.visuals().dark_mode),
                     "Erase is ON: NandErase will run at the end of the flash and wipes ALL user data, even if neither CSC nor USERDATA is flashed.",
                 );
             }
@@ -2277,20 +2279,20 @@ pub(crate) fn note_pit_partition_line(state: &mut SamsungState, line: &str) {
 /// Download), no una escritura en flash; lo que el dry-run
 /// protege es la sobrescritura con ceros.
 pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Download / Odin: overwrite partitions with zeros");
+        app.brand_header(ui, Brand::Samsung, "Download / Odin: overwrite partitions with zeros");
     ui.label(selected_device_line(app));
     ui.colored_label(
-        egui::Color32::LIGHT_RED,
+        error_text_color(ui.visuals().dark_mode),
         "WARNING: overwriting a partition with zeros is destructive and irreversible. The original content is lost and cannot be recovered. There is no undo.",
     );
     ui.colored_label(
-        egui::Color32::LIGHT_RED,
+        error_text_color(ui.visuals().dark_mode),
         "This is NOT a real erase: no verified Odin command erases an arbitrary partition. Each selected partition is overwritten with a zero image of its PIT size (normal 0x66 flash path). Odin cannot read the original content back, so there is no backup of it — only the PIT was backed up.",
     );
     ui.label("userdata is listed but cannot be selected here: erase it only with its own button (\"Download/Odin: erase userdata\").");
     if app.dry_run {
         ui.colored_label(
-            egui::Color32::LIGHT_GREEN,
+            ok_text_color(ui.visuals().dark_mode),
             "DRY-RUN enabled: the zero-overwrite is only validated and planned, nothing is sent.",
         );
     }
@@ -2434,18 +2436,18 @@ fn show_zero_partitions_confirm_window(
         .resizable(false)
         .show(ui.ctx(), |ui| {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "This would overwrite the selected partitions with zeros. The original content is lost and cannot be recovered. There is no undo.",
             );
             for entry in &selected {
                 ui.label(entry.display());
             }
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 ZERO_OVERWRITE_NOT_AN_ERASE,
             );
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                error_text_color(ui.visuals().dark_mode),
                 "There is no backup of the original content: only the PIT was backed up.",
             );
             if dry_run {
@@ -2765,7 +2767,7 @@ fn run_zero_overwrite_with_session(
 /// (`pm install-existing`). El equipo tiene que estar en modo
 /// ADB y autorizado.
 pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Samsung: desactivar actualizaciones del sistema");
+        app.brand_header(ui, Brand::Samsung, "Samsung: desactivar actualizaciones del sistema");
     ui.label(selected_device_line(app));
     ui.label("Quita las actualizaciones del sistema (OTA) desinstalando para el usuario 0 los paquetes com.sec.android.soagent y com.wssyncmldm, con sus datos conservados (-k). Sin root y reversible: el botón de restaurar los vuelve a instalar.");
     let busy = app.is_busy();

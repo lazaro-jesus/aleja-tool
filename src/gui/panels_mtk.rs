@@ -35,6 +35,7 @@ use crate::core::device_info::read_mtk_info;
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput, Panel};
+use super::logos::Brand;
 use crate::gui::pickers;
 use crate::mtk::da::assets::{
     DefaultAssetPath, default_da_path, default_da_status, default_da_x_path,
@@ -474,7 +475,7 @@ pub(crate) use crate::mtk::da_chain::DaChain;
 /// borrado, donde vive la ventana de confirmación y la
 /// salida del borrado.
 pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTK: procedimientos");
+        app.brand_header(ui, Brand::MediaTek, "MTK: procedimientos");
     ui.label("Pick the device, then run a procedure. Read-only procedures run here; the erasing ones ask for confirmation in the Partition manager panel.");
     let devices = embedded_devices();
     let selected_label = match &app.mtk_state.catalog_device {
@@ -665,7 +666,7 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
 }
 
 pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTK: BROM handshake + chip info");
+        app.brand_header(ui, Brand::MediaTek, "MTK: BROM handshake + chip info");
     ui.label(selected_device_line(app));
     ui.label(
         "Handshake with the BROM/Preloader, then chip info, target config, ME ID and device info.",
@@ -818,7 +819,7 @@ fn print_mtk_brom_info(tx: &Sender<String>, session: &mut MtkBromSession) {
 /// tocar RTS/DTR. Al final lee el bloque DeviceInfo con
 /// read_mtk_info, igual que el flujo por USB.
 pub fn show_mtk_serial(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTK: BROM over serial (COM)");
+        app.brand_header(ui, Brand::MediaTek, "MTK: BROM over serial (COM)");
     ui.label("Handshake with the BROM over a serial VCOM port. The auto-detection scores ports by VID/PID; if no port appears, type it by hand (e.g. COM3).");
     ui.label("Manual COM port (empty = auto-detect only):");
     ui.text_edit_singleline(&mut app.mtk_state.serial_port);
@@ -934,7 +935,7 @@ pub(crate) fn run_da_chain(
 /// MTK: sube la DA y lee la flash info (con GPT/PMT), como
 /// menu.rs::mtk_list_partitions (Read partitions). Solo lectura.
 pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("MTK: upload DA + read flash info");
+        app.brand_header(ui, Brand::MediaTek, "MTK: upload DA + read flash info");
     ui.label(selected_device_line(app));
     ui.label("Uploads the DA1 for this hw_code, runs the DA1 setup (with DRAM/EMI if the DA asks for it), boots DA2 and reads the flash info, GPT and PMT. Read-only.");
     ui.label("DA file:");

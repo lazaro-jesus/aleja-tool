@@ -446,6 +446,14 @@ struct Package {
 }
 
 fn parse_package(chunk: &[u8]) -> Option<Package> {
+    // Un chunk de paquete válido tiene al menos 12 bytes
+    // (tipo + tamaño de cabecera + tamaño + id). Sin esta
+    // comprobación, un chunk truncado solo fallaría al leer
+    // el id por el límite del Reader; rechazarlo aquí deja
+    // explícito que el paquete está mal formado.
+    if chunk.len() < 12 {
+        return None;
+    }
     let mut reader = Reader::new(chunk);
     if reader.u16()? != CHUNK_ARSC_PACKAGE {
         return None;
@@ -460,6 +468,14 @@ fn parse_package(chunk: &[u8]) -> Option<Package> {
 /// fichero dentro del APK, eligiendo el mejor candidato
 /// (raster, mayor densidad, PNG antes que WebP). Un .xml
 /// (icono adaptativo o vector) no sirve: devuelve None.
+///
+/// Nota: cada salto de indirección (TYPE_REFERENCE) vuelve a
+/// recorrer el arsc completo desde el byte 0; con depth ≤ 2
+/// son como mucho 3 recorridos, cada uno lineal en el tamaño
+/// del arsc (acotado por MAX_ARSC_BYTES) y en el número de
+/// chunks (acotado por MAX_CHUNKS). Las referencias
+/// encadenadas son raras en arsc reales, así que no se
+/// optimiza más.
 fn resolve_icon_path(arsc: &[u8], res_id: u32) -> Option<String> {
     resolve_icon_path_depth(arsc, res_id, 0)
 }
@@ -509,6 +525,9 @@ fn resolve_icon_path_depth(arsc: &[u8], res_id: u32, depth: u8) -> Option<String
             CHUNK_ARSC_TYPE => {
                 if let Some(package) = current_package.as_ref() {
                     if package.id == package_id {
+                        // Un chunk de tipo corrupto se descarta
+                        // sin tumbar el resto de variantes
+                        // (cada densidad es su propio chunk).
                         let _ = collect_icon_candidates(
                             chunk,
                             type_id,
@@ -546,7 +565,7 @@ fn collect_icon_candidates(
     if reader.u16()? != CHUNK_ARSC_TYPE {
         return None;
     }
-    let _header_size = reader.u16()?;
+    let header_size = reader.u16()? as usize;
     let _size = reader.u32()?;
     let type_id = reader.u8()?;
     if type_id != want_type_id {
@@ -559,11 +578,25 @@ fn collect_icon_candidates(
     if entry_index >= entry_count || entry_count > MAX_ENTRIES {
         return None;
     }
-    // La configuración empieza en el byte 20 del chunk; la
-    // densidad es un u16 en el byte 14 de la configuración.
-    let config_size = reader.u32()? as usize;
-    let density: u16 = if config_size >= 16 && chunk.len() >= 36 {
-        u16::from_le_bytes([chunk[34], chunk[35]])
+    // La configuración empieza en header_size (20 en las
+    // cabeceras estándar de ResTable_type); la densidad es
+    // un u16 en el byte 14 de la configuración
+    // (ResTable_config). No se asume header_size == 20: un
+    // chunk con cabecera no estándar leería la densidad en
+    // el sitio equivocado. Las entradas van detrás de la
+    // configuración, así que header_size no puede pasar de
+    // entries_start en un chunk válido.
+    if header_size < 20 || header_size > entries_start || header_size + 16 > chunk.len() {
+        return None;
+    }
+    let config_size =
+        u32::from_le_bytes(chunk[header_size..header_size + 4].try_into().ok()?) as usize;
+    let density: u16 = if config_size >= 16 {
+        u16::from_le_bytes(
+            chunk[header_size + 14..header_size + 16]
+                .try_into()
+                .ok()?,
+        )
     } else {
         0
     };
@@ -998,6 +1031,41 @@ mod tests {
         let icon = load_icon(&path).unwrap();
         // El de 640 dpi (rojo), no el de 160 (azul).
         assert_eq!(&icon.rgba[0..4], &[255, 0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_density_png_beats_webp() {
+        let dir = test_dir();
+        let red = tiny_webp(true);
+        let blue = tiny_png(false);
+        let arsc = build_arsc(&[
+            (320, "res/mipmap-xhdpi-v4/a.webp"),
+            (320, "res/mipmap-xhdpi-v4/b.png"),
+        ]);
+        let manifest = build_manifest(Some(TestIcon::Reference(0x7f02_0000)));
+        let bytes = build_test_apk_bytes(&[
+            ("AndroidManifest.xml", &manifest),
+            ("resources.arsc", &arsc),
+            ("res/mipmap-xhdpi-v4/a.webp", &red),
+            ("res/mipmap-xhdpi-v4/b.png", &blue),
+        ]);
+        let path = dir.join("app.apk");
+        std::fs::write(&path, bytes).unwrap();
+        let icon = load_icon(&path).unwrap();
+        // A igualdad de densidad, PNG (azul) antes que WebP (rojo).
+        assert_eq!(&icon.rgba[0..4], &[0, 0, 255, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_over_size_cap_returns_none() {
+        let dir = test_dir();
+        let big = vec![0u8; MAX_ICON_BYTES as usize + 1];
+        let bytes = icon_apk_with_literal("res/mipmap-xhdpi/ic_launcher.png", &big);
+        let path = dir.join("app.apk");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(load_icon(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

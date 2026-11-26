@@ -49,7 +49,7 @@ use eframe::egui;
 use crate::core::usb_monitor::{SelectionMemory, UsbDevice};
 use crate::gui::logos::Brand;
 use crate::gui::settings::AppSettings;
-use crate::gui::theme::{apply_theme, Theme};
+use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
 use crate::gui::panels_adb::AdbState;
 use crate::gui::panels_apk_manager::ApkManagerState;
 use crate::gui::panels_devices::DevicesState;
@@ -562,8 +562,8 @@ impl NavDestination {
 
     /// Marca con logo en la barra lateral, si el destino es
     /// de una marca (Samsung, Qualcomm, Spreadtrum/Unisoc,
-    /// MTK/MediaTek, Xiaomi). Los demás destinos no tienen
-    /// logo y muestran solo su etiqueta.
+    /// MTK/MediaTek, Xiaomi, ADB-Fastboot/Android). Los demás
+    /// destinos no tienen logo y muestran solo su etiqueta.
     pub fn brand(&self) -> Option<Brand> {
         match self {
             NavDestination::Samsung => Some(Brand::Samsung),
@@ -571,6 +571,7 @@ impl NavDestination {
             NavDestination::Spreadtrum => Some(Brand::Unisoc),
             NavDestination::Mtk => Some(Brand::MediaTek),
             NavDestination::Xiaomi => Some(Brand::Xiaomi),
+            NavDestination::AdbFastboot => Some(Brand::Android),
             _ => None,
         }
     }
@@ -1243,11 +1244,12 @@ impl GuiApp {
                         "Las operaciones de escritura validan y anotan el plan sin tocar el equipo.",
                     );
                 }
-                // Conmutador de tema (claro/oscuro): cambia
-                // el tema al momento, sin reiniciar ni perder
-                // el estado de los paneles, y persiste la
-                // elección en aleja-settings.json.
-                if ui.button(self.theme.toggle_label()).clicked() {
+                // Conmutador de tema (claro/oscuro): icono de
+                // sol/luna dibujado, cambia el tema al momento,
+                // sin reiniciar ni perder el estado de los
+                // paneles, y persiste la elección en
+                // aleja-settings.json.
+                if theme_toggle_button(ui, self.theme).clicked() {
                     self.theme = self.theme.toggled();
                     apply_theme(ui.ctx(), self.theme);
                     AppSettings {
@@ -1387,22 +1389,22 @@ impl GuiApp {
                         ui.separator();
                         for destination in NavDestination::ALL {
                             let active = self.panel.destination() == destination;
-                            let response = ui
-                                .horizontal(|ui| {
-                                    // Logo de la marca del destino,
-                                    // si lo tiene; si el logo no
-                                    // decodifica, insignia de texto.
-                                    if let Some(brand) = destination.brand() {
-                                        self.brand_mark(ui, brand, 18.0);
-                                    }
-                                    ui.selectable_label(active, destination.label())
-                                        .on_hover_text(if active {
-                                            "Ya estás en este destino: se conserva la pestaña actual"
-                                        } else {
-                                            destination.entry_panel().title()
-                                        })
-                                })
-                                .inner;
+                            let hover = if active {
+                                "Ya estás en este destino: se conserva la pestaña actual"
+                            } else {
+                                destination.entry_panel().title()
+                            };
+                            // Los destinos de marca son UN
+                            // BOTÓN que es el logo (sin
+                            // etiqueta al lado); los demás
+                            // siguen siendo etiqueta de texto.
+                            let response = if let Some(brand) = destination.brand() {
+                                self.brand_button(ui, brand, active)
+                                    .on_hover_text(hover)
+                            } else {
+                                ui.selectable_label(active, destination.label())
+                                    .on_hover_text(hover)
+                            };
                             if response.clicked() {
                                 self.go_to_destination(destination);
                             }

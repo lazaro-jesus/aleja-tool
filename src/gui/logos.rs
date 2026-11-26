@@ -8,8 +8,8 @@
 // solo al pintar la primera fila que usa el logo; los bytes
 // ya están en memoria y la decodificación es barata.
 //
-// Las 5 marcas tienen PNG embebido (Samsung, MediaTek,
-// Qualcomm, Unisoc, Xiaomi). El de Unisoc lo diseñó
+// Las 6 marcas tienen PNG embebido (Samsung, MediaTek,
+// Qualcomm, Unisoc, Xiaomi, Android). El de Unisoc lo diseñó
 // Gemini aparte (no hay un PNG limpio en la web) y se
 // limpió a transparente a mano. Si un logo falla al
 // decodificar, el módulo muestra una insignia de texto
@@ -35,16 +35,18 @@ pub enum Brand {
     Qualcomm,
     Unisoc,
     Xiaomi,
+    Android,
 }
 
 impl Brand {
     /// Todas las marcas, en el orden de la Portada.
-    pub const ALL: [Brand; 5] = [
+    pub const ALL: [Brand; 6] = [
         Brand::Samsung,
         Brand::MediaTek,
         Brand::Qualcomm,
         Brand::Unisoc,
         Brand::Xiaomi,
+        Brand::Android,
     ];
 
     /// Destino de navegación de la marca en la barra lateral.
@@ -55,6 +57,7 @@ impl Brand {
             Brand::Qualcomm => NavDestination::QualcommEdl,
             Brand::Unisoc => NavDestination::Spreadtrum,
             Brand::Xiaomi => NavDestination::Xiaomi,
+            Brand::Android => NavDestination::AdbFastboot,
         }
     }
 
@@ -66,6 +69,7 @@ impl Brand {
             Brand::Qualcomm => "Qualcomm",
             Brand::Unisoc => "Unisoc",
             Brand::Xiaomi => "Xiaomi",
+            Brand::Android => "Android",
         }
     }
 
@@ -77,6 +81,7 @@ impl Brand {
             Brand::Qualcomm => Some(logos_data::QUALCOMM_PNG),
             Brand::Unisoc => Some(logos_data::UNISOC_PNG),
             Brand::Xiaomi => Some(logos_data::XIAOMI_PNG),
+            Brand::Android => Some(logos_data::ANDROID_PNG),
         }
     }
 
@@ -90,14 +95,29 @@ impl Brand {
             Brand::Qualcomm => egui::Color32::from_rgb(50, 83, 220),
             Brand::Unisoc => egui::Color32::from_rgb(129, 44, 125),
             Brand::Xiaomi => egui::Color32::from_rgb(255, 105, 0),
+            // Verde Android (el lockup va todo en este color).
+            Brand::Android => egui::Color32::from_rgb(61, 220, 132),
         }
     }
 }
 
-/// Decodifica un PNG embebido a ColorImage, con tope de
-/// tamaño. Los colores no se tocan: los logos embebidos son
-/// a color sobre transparente y se leen igual en modo claro
-/// y en modo oscuro (el Samsung es azul #1428A0, no negro).
+/// Tamaño único de los botones de marca: todos miden lo
+/// mismo (160×40) en la barra lateral y en la tarjeta de
+/// Marcas, sea cual sea la proporción del logo. El logo se
+/// encaja dentro conservando su proporción (ver fit_inside).
+pub const BRAND_BUTTON_SIZE: egui::Vec2 = egui::Vec2::new(160.0, 40.0);
+
+/// Encaja un contenido (ancho, alto) dentro de unos límites
+/// conservando su proporción: el lado mayor toca el límite
+/// y el otro se reduce. Sin división por cero: un contenido
+/// sin tamaño devuelve los límites tal cual.
+pub fn fit_inside(content: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
+    if content.x <= 0.0 || content.y <= 0.0 || bounds.x <= 0.0 || bounds.y <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.x / content.x).min(bounds.y / content.y);
+    egui::vec2(content.x * scale, content.y * scale)
+}
 fn decode_logo(bytes: &[u8]) -> Option<egui::ColorImage> {
     let image = image::load_from_memory(bytes).ok()?;
     let image = if image.width() > MAX_LOGO_DIMENSION || image.height() > MAX_LOGO_DIMENSION {
@@ -152,6 +172,30 @@ impl GuiApp {
             }
         }
         brand_badge(ui, brand);
+    }
+
+    /// Botón de marca: EL LOGO ES EL BOTÓN (la imagen misma,
+    /// sin etiqueta al lado), con tamaño uniforme
+    /// (BRAND_BUTTON_SIZE) en la barra lateral y en la
+    /// Portada. El logo se encaja dentro con un pequeño
+    /// margen, conservando su proporción. Si el logo no
+    /// decodifica, botón de texto con el nombre, al mismo
+    /// tamaño. El texto de hover lo pone el llamador.
+    pub fn brand_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        brand: Brand,
+        selected: bool,
+    ) -> egui::Response {
+        let size = BRAND_BUTTON_SIZE;
+        if let Some(texture) = self.brand_texture(ui.ctx(), brand) {
+            let fitted = fit_inside(texture.size_vec2(), size - egui::Vec2::splat(8.0));
+            let image = egui::Image::new(egui::load::SizedTexture::from_handle(&texture))
+                .fit_to_exact_size(fitted);
+            ui.add_sized(size, egui::Button::image(image).selected(selected))
+        } else {
+            ui.add_sized(size, egui::Button::new(brand.name()).selected(selected))
+        }
     }
 
     /// Encabezado de panel con el logo de la marca a la
@@ -246,5 +290,34 @@ mod tests {
         colors.sort_by_key(|color| color.to_hex());
         colors.dedup();
         assert_eq!(colors.len(), Brand::ALL.len());
+    }
+
+    #[test]
+    fn fit_inside_keeps_aspect_ratio() {
+        let bounds = egui::vec2(160.0, 40.0);
+        // Ancho: toca el límite de ancho.
+        assert_eq!(
+            fit_inside(egui::vec2(200.0, 50.0), bounds),
+            egui::vec2(160.0, 40.0)
+        );
+        // Alto: toca el límite de alto.
+        assert_eq!(
+            fit_inside(egui::vec2(50.0, 200.0), bounds),
+            egui::vec2(10.0, 40.0)
+        );
+        // Cuadrado: cabe por alto.
+        assert_eq!(
+            fit_inside(egui::vec2(100.0, 100.0), bounds),
+            egui::vec2(40.0, 40.0)
+        );
+        // Sin tamaño: devuelve los límites.
+        assert_eq!(fit_inside(egui::vec2(0.0, 0.0), bounds), bounds);
+    }
+
+    #[test]
+    fn brand_button_size_is_the_same_for_every_brand() {
+        // Todos los botones de marca miden lo mismo: si un
+        // día cambia el tamaño, cambia en un solo sitio.
+        assert_eq!(BRAND_BUTTON_SIZE, egui::vec2(160.0, 40.0));
     }
 }

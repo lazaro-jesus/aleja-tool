@@ -29,6 +29,51 @@ impl Theme {
     }
 }
 
+/// Botón del conmutador de tema con icono dibujado (sol o
+/// luna) en vez de texto: la fuente de egui no trae esos
+/// glifos, así que se pintan con el painter. El icono es el
+/// del tema AL QUE SE CAMBIA (sol en oscuro, luna en claro),
+/// igual que la etiqueta de antes ("Tema claro" en oscuro).
+/// Devuelve la respuesta del botón; el llamador decide el
+/// clic (cambiar el tema y persistirlo).
+pub fn theme_toggle_button(ui: &mut egui::Ui, theme: Theme) -> egui::Response {
+    let response = ui
+        .add_sized(egui::Vec2::splat(28.0), egui::Button::new(""))
+        .on_hover_text(theme.toggle_label());
+    let style = if response.is_pointer_button_down_on() {
+        ui.visuals().widgets.active
+    } else if response.hovered() {
+        ui.visuals().widgets.hovered
+    } else {
+        ui.visuals().widgets.inactive
+    };
+    let fg = style.fg_stroke.color;
+    let bg = style.bg_fill;
+    let painter = ui.painter();
+    let center = response.rect.center();
+    match theme {
+        Theme::Dark => {
+            // Sol: disco + 8 rayos.
+            painter.circle_filled(center, 5.5, fg);
+            for i in 0..8 {
+                let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = egui::Vec2::new(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [center + dir * 8.0, center + dir * 11.0],
+                    egui::Stroke::new(1.5, fg),
+                );
+            }
+        }
+        Theme::Light => {
+            // Luna creciente: disco y un hueco descentrado
+            // con el color de fondo del botón.
+            painter.circle_filled(center, 7.0, fg);
+            painter.circle_filled(center + egui::vec2(3.0, -2.0), 6.0, bg);
+        }
+    }
+    response
+}
+
 /// Aplica el tema dado al contexto: cambia la preferencia
 /// de tema (claro/oscuro) y pone los Visuals de ese tema.
 pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
@@ -135,6 +180,13 @@ pub fn apply_fluent_light(ctx: &egui::Context) {
 
     visuals.widgets.noninteractive.bg_fill = background;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+    // El separador (ui.separator()) usa el trazo de
+    // noninteractive: con #E0E0E0 sobre #F3F3F3 no se veía
+    // la línea. Gris 190, el valor por defecto del tema
+    // claro de egui; los bordes de controles siguen en
+    // #E0E0E0, que ahí sí se leen.
+    visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(190, 190, 190));
     visuals.widgets.noninteractive.fg_stroke.color = text;
     visuals.widgets.inactive.bg_fill = control;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
@@ -261,6 +313,29 @@ mod tests {
         assert_eq!(
             ctx.global_style().visuals.panel_fill,
             egui::Color32::from_rgb(13, 17, 23)
+        );
+    }
+
+    #[test]
+    fn light_separator_is_visible_on_light_panel() {
+        // El separador usa noninteractive.bg_stroke: con
+        // #E0E0E0 sobre #F3F3F3 no se veía. El trazo tiene
+        // que ser claramente más oscuro que el fondo del
+        // panel (al menos 30 niveles por canal).
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Theme::Light);
+        let visuals = &ctx.global_style().visuals;
+        let stroke = visuals.widgets.noninteractive.bg_stroke.color;
+        let panel = visuals.panel_fill;
+        assert!(stroke.r() as u16 + 30 <= panel.r() as u16);
+        assert!(stroke.g() as u16 + 30 <= panel.g() as u16);
+        assert!(stroke.b() as u16 + 30 <= panel.b() as u16);
+        // Y el oscuro sigue con su borde tenue (no se tocó).
+        apply_theme(&ctx, Theme::Dark);
+        let visuals = &ctx.global_style().visuals;
+        assert_eq!(
+            visuals.widgets.noninteractive.bg_stroke.color,
+            egui::Color32::from_rgb(48, 54, 61)
         );
     }
 }

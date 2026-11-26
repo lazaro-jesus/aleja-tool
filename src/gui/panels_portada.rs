@@ -95,33 +95,16 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
     });
     ui.add_space(8.0);
     card(ui, "Marcas", |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for brand in Brand::ALL {
                 let destination = brand.destination();
-                // Logo clicable (32 px de alto) que abre el
-                // destino de la marca; si el logo no
-                // decodifica, botón con el nombre.
-                if let Some(texture) = app.brand_texture(ui.ctx(), brand) {
-                    let size = texture.size_vec2();
-                    let width = if size.y > 0.0 {
-                        32.0 * size.x / size.y
-                    } else {
-                        96.0
-                    };
-                    let response = ui
-                        .add(
-                            egui::Image::new(egui::load::SizedTexture::from_handle(&texture))
-                                .fit_to_exact_size(egui::vec2(width, 32.0))
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text(format!("Ir a {}", brand.name()));
-                    if response.clicked() {
-                        app.go_to_destination(destination);
-                    }
-                } else if ui.button(brand.name()).clicked() {
+                let active = app.panel.destination() == destination;
+                let response = app
+                    .brand_button(ui, brand, active)
+                    .on_hover_text(format!("Ir a {}", brand.name()));
+                if response.clicked() {
                     app.go_to_destination(destination);
                 }
-                ui.add_space(12.0);
             }
         });
     });

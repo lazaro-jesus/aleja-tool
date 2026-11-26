@@ -6,6 +6,10 @@
 // del fichero (res/mipmap-*/ic_launcher.png o .webp) y se
 // decodifica a RGBA con el crate image. Para un XAPK se
 // saca el icono del APK base que trae dentro (parse_xapk).
+// Un icono adaptativo (mipmap-anydpi-v26/ic_launcher.xml)
+// se resuelve a su <foreground> (un PNG en mipmap-*);
+// un vector (.xml) o un color no se pueden rasterizar
+// aquí y devuelven None.
 //
 // Solo lectura de bytes del zip; nada se extrae a disco. El
 // fallo de un icono NUNCA rompe el listado: cualquier
@@ -99,7 +103,22 @@ fn icon_from_archive<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Option<Rgba
         }
         IconRef::Resource(res_id) => {
             let arsc = read_zip_entry(archive, "resources.arsc", MAX_ARSC_BYTES)?;
-            let path = resolve_icon_path(&arsc, res_id)?;
+            // Raster preferido; si solo hay .xml, es un icono
+            // adaptativo y se resuelve a su foreground.
+            let path = resolve_icon_path_or_xml(&arsc, res_id)?;
+            let path = if is_xml_path(&path) {
+                if !is_safe_entry_name(&path) {
+                    return None;
+                }
+                let xml = read_zip_entry(archive, &path, MAX_ICON_BYTES)?;
+                let foreground = parse_adaptive_drawable(&xml)?;
+                match foreground {
+                    IconRef::Path(literal) => literal,
+                    IconRef::Resource(ref_id) => resolve_icon_path(&arsc, ref_id)?,
+                }
+            } else {
+                path
+            };
             if !is_safe_entry_name(&path) {
                 return None;
             }
@@ -481,6 +500,39 @@ fn resolve_icon_path(arsc: &[u8], res_id: u32) -> Option<String> {
 }
 
 fn resolve_icon_path_depth(arsc: &[u8], res_id: u32, depth: u8) -> Option<String> {
+    let mut candidates: Vec<(u16, bool, String)> = Vec::new();
+    collect_candidates(arsc, res_id, depth, false, &mut candidates)?;
+    // Mayor densidad primero; a igualdad, PNG antes que WebP.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, path)| path)
+}
+
+/// Como resolve_icon_path, pero acepta un .xml (icono
+/// adaptativo) cuando no hay variante raster: el llamador
+/// lo resuelve a su foreground. El XML se anota con
+/// densidad 0, así que un raster siempre gana si existe.
+fn resolve_icon_path_or_xml(arsc: &[u8], res_id: u32) -> Option<String> {
+    let mut candidates: Vec<(u16, bool, String)> = Vec::new();
+    collect_candidates(arsc, res_id, 0, true, &mut candidates)?;
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, path)| path)
+}
+
+/// Recoge los candidatos de un ID de recurso recorriendo
+/// la tabla. El pool de cadenas de valores va primero;
+/// después, cada paquete (0x0200) trae DENTRO sus pools de
+/// tipos/claves, sus specs (0x0202) y sus chunks de tipo
+/// (0x0201): el tamaño del chunk de paquete cubre a todos
+/// sus hijos, así que un recorrido plano que salte por
+/// tamaño de paquete nunca vería los chunks de tipo (ese
+/// era el fallo: en un arsc real no se resolvía nada).
+fn collect_candidates(
+    arsc: &[u8],
+    res_id: u32,
+    depth: u8,
+    include_xml: bool,
+    candidates: &mut Vec<(u16, bool, String)>,
+) -> Option<()> {
     if depth > 2 {
         return None;
     }
@@ -506,51 +558,226 @@ fn resolve_icon_path_depth(arsc: &[u8], res_id: u32, depth: u8) -> Option<String
         return None;
     }
     let value_strings = parse_string_pool(&arsc[header_size..header_size + first.2])?;
-    let mut candidates: Vec<(u16, bool, String)> = Vec::new();
-    let mut current_package: Option<Package> = None;
     let mut pos = header_size + first.2;
-    for _ in 0..MAX_CHUNKS {
-        if pos + 8 > arsc.len() {
-            break;
-        }
-        let (chunk_type, _header_size, chunk_size) = read_chunk_header(arsc, pos)?;
+    let mut visited = 0usize;
+    while pos + 8 <= arsc.len() && visited < MAX_CHUNKS {
+        visited += 1;
+        let (chunk_type, chunk_header_size, chunk_size) = read_chunk_header(arsc, pos)?;
         if chunk_size < 8 || pos + chunk_size > arsc.len() {
             return None;
         }
-        let chunk = &arsc[pos..pos + chunk_size];
-        match chunk_type {
-            CHUNK_ARSC_PACKAGE => {
-                current_package = parse_package(chunk);
+        if chunk_type == CHUNK_ARSC_PACKAGE {
+            let chunk = &arsc[pos..pos + chunk_size];
+            if let Some(package) = parse_package(chunk) {
+                if package.id == package_id {
+                    // Los hijos del paquete empiezan tras su
+                    // cabecera (288 bytes en paquetes
+                    // estándar) y terminan con el paquete.
+                    let inner_start = pos.checked_add(chunk_header_size)?;
+                    let inner_end = pos.checked_add(chunk_size)?;
+                    collect_from_package(
+                        arsc,
+                        inner_start,
+                        inner_end,
+                        type_id,
+                        entry_index,
+                        &value_strings,
+                        depth,
+                        include_xml,
+                        candidates,
+                    );
+                }
             }
-            CHUNK_ARSC_TYPE => {
-                if let Some(package) = current_package.as_ref() {
-                    if package.id == package_id {
-                        // Un chunk de tipo corrupto se descarta
-                        // sin tumbar el resto de variantes
-                        // (cada densidad es su propio chunk).
-                        let _ = collect_icon_candidates(
-                            chunk,
-                            type_id,
-                            entry_index,
-                            &value_strings,
-                            arsc,
-                            depth,
-                            &mut candidates,
-                        );
+        }
+        pos += chunk_size;
+    }
+    Some(())
+}
+
+/// Recorre los hijos de un paquete buscando chunks de tipo
+/// (0x0201) y recoge sus candidatos. Los pools de tipos y
+/// de claves del paquete (0x0001) y los specs (0x0202) se
+/// saltan por tamaño. Un chunk de tipo corrupto se descarta
+/// sin tumbar el resto de variantes (cada densidad es su
+/// propio chunk).
+#[allow(clippy::too_many_arguments)]
+fn collect_from_package(
+    arsc: &[u8],
+    mut pos: usize,
+    end: usize,
+    type_id: u8,
+    entry_index: usize,
+    value_strings: &StringPool,
+    depth: u8,
+    include_xml: bool,
+    candidates: &mut Vec<(u16, bool, String)>,
+) {
+    let mut visited = 0usize;
+    while pos + 8 <= end && pos + 8 <= arsc.len() && visited < MAX_CHUNKS {
+        visited += 1;
+        let Some((chunk_type, _header_size, chunk_size)) = read_chunk_header(arsc, pos) else {
+            return;
+        };
+        if chunk_size < 8 || pos + chunk_size > end {
+            return;
+        }
+        if chunk_type == CHUNK_ARSC_TYPE {
+            let chunk = &arsc[pos..pos + chunk_size];
+            let _ = collect_icon_candidates(
+                chunk,
+                type_id,
+                entry_index,
+                value_strings,
+                arsc,
+                depth,
+                include_xml,
+                candidates,
+            );
+        }
+        pos += chunk_size;
+    }
+}
+
+/// ¿La ruta es un XML (icono adaptativo o vector)?
+fn is_xml_path(path: &str) -> bool {
+    path.to_lowercase().ends_with(".xml")
+}
+
+/// Lee el drawable del foreground (o del background si no
+/// hay foreground) de un icono adaptativo (AXML con
+/// <adaptive-icon><background .../><foreground .../>).
+/// El foreground suele ser una referencia a un PNG en
+/// mipmap-*; un color o un vector no se puede rasterizar
+/// aquí y devuelve None.
+fn parse_adaptive_drawable(bytes: &[u8]) -> Option<IconRef> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let mut header = Reader::new(bytes);
+    if header.u32()? != 0x0008_0003 {
+        return None;
+    }
+    let _file_size = header.u32()?;
+    let mut pool: Option<StringPool> = None;
+    let mut background: Option<IconRef> = None;
+    let mut pos = 8usize;
+    for _ in 0..MAX_CHUNKS {
+        if pos + 8 > bytes.len() {
+            break;
+        }
+        let (chunk_type, _header_size, chunk_size) = read_chunk_header(bytes, pos)?;
+        if chunk_size < 8 || pos + chunk_size > bytes.len() {
+            return None;
+        }
+        let chunk = &bytes[pos..pos + chunk_size];
+        match chunk_type {
+            CHUNK_STRING_POOL => {
+                pool = Some(parse_string_pool(chunk)?);
+            }
+            CHUNK_XML_START_ELEMENT => {
+                let pool = pool.as_ref()?;
+                match start_element_drawable(chunk, pool)? {
+                    ElementDrawable::Foreground(icon) => return Some(icon),
+                    ElementDrawable::Background(icon) => {
+                        if background.is_none() {
+                            background = Some(icon);
+                        }
                     }
+                    ElementDrawable::Other => {}
                 }
             }
             _ => {}
         }
         pos += chunk_size;
     }
-    // Mayor densidad primero; a igualdad, PNG antes que WebP.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    candidates.into_iter().next().map(|(_, _, path)| path)
+    background
+}
+
+enum ElementDrawable {
+    Foreground(IconRef),
+    Background(IconRef),
+    Other,
+}
+
+/// Lee un elemento de inicio: si es <foreground> o
+/// <background>, busca su atributo android:drawable.
+/// Esqueleto paralelo a parse_start_element (que busca
+/// <application> y android:icon).
+fn start_element_drawable(chunk: &[u8], pool: &StringPool) -> Option<ElementDrawable> {
+    let mut reader = Reader::new(chunk);
+    if reader.u16()? != CHUNK_XML_START_ELEMENT {
+        return None;
+    }
+    let header_size = reader.u16()? as usize;
+    let _size = reader.u32()?;
+    if header_size < 16 || chunk.len() < 16 {
+        return None;
+    }
+    let _line = reader.u32()?;
+    let _comment = reader.u32()?;
+    let _ns = reader.u32()?;
+    let name_idx = reader.u32()?;
+    let name = pool.get(name_idx)?;
+    let kind = match name {
+        "foreground" => true,
+        "background" => false,
+        _ => return Some(ElementDrawable::Other),
+    };
+    let attr_start = reader.u16()? as usize;
+    let attr_size = reader.u16()? as usize;
+    let attr_count = reader.u16()? as usize;
+    let _id = reader.u16()?;
+    let _class = reader.u16()?;
+    let _style = reader.u16()?;
+    if attr_size < 20 || attr_count > 10_000 {
+        return Some(ElementDrawable::Other);
+    }
+    // attribute_start es relativo al inicio de la extensión
+    // de atributos (16 bytes desde el inicio del chunk).
+    let attrs_base = 16usize.checked_add(attr_start)?;
+    for i in 0..attr_count {
+        let attr_pos = attrs_base.checked_add(i.checked_mul(attr_size)?)?;
+        if attr_pos + 20 > chunk.len() {
+            return Some(ElementDrawable::Other);
+        }
+        let mut attr = Reader::new(&chunk[attr_pos..]);
+        let ns_idx = attr.u32()?;
+        let attr_name_idx = attr.u32()?;
+        let _raw_value = attr.u32()?;
+        let _value_size = attr.u16()?;
+        let _res0 = attr.u8()?;
+        let data_type = attr.u8()?;
+        let data = attr.u32()?;
+        let attr_name = pool.get(attr_name_idx)?;
+        if attr_name != "drawable" {
+            continue;
+        }
+        if ns_idx != 0xFFFF_FFFF {
+            match pool.get(ns_idx) {
+                Some(ns) if ns == ANDROID_NS => {}
+                _ => continue,
+            }
+        }
+        let icon = match data_type {
+            TYPE_REFERENCE => IconRef::Resource(data),
+            TYPE_STRING => match pool.get(data) {
+                Some(path) => IconRef::Path(path.to_string()),
+                None => return Some(ElementDrawable::Other),
+            },
+            _ => return Some(ElementDrawable::Other),
+        };
+        return Some(if kind {
+            ElementDrawable::Foreground(icon)
+        } else {
+            ElementDrawable::Background(icon)
+        });
+    }
+    Some(ElementDrawable::Other)
 }
 
 /// Lee la entrada de un chunk de tipo (0x0201) y, si su
-/// valor es una ruta raster, la añade a los candidatos.
+/// valor es una ruta raster (o .xml cuando include_xml),
+/// la añade a los candidatos.
 #[allow(clippy::too_many_arguments)]
 fn collect_icon_candidates(
     chunk: &[u8],
@@ -559,6 +786,7 @@ fn collect_icon_candidates(
     value_strings: &StringPool,
     arsc: &[u8],
     depth: u8,
+    include_xml: bool,
     candidates: &mut Vec<(u16, bool, String)>,
 ) -> Option<()> {
     let mut reader = Reader::new(chunk);
@@ -578,29 +806,39 @@ fn collect_icon_candidates(
     if entry_index >= entry_count || entry_count > MAX_ENTRIES {
         return None;
     }
-    // La configuración empieza en header_size (20 en las
-    // cabeceras estándar de ResTable_type); la densidad es
-    // un u16 en el byte 14 de la configuración
-    // (ResTable_config). No se asume header_size == 20: un
-    // chunk con cabecera no estándar leería la densidad en
-    // el sitio equivocado. Las entradas van detrás de la
-    // configuración, así que header_size no puede pasar de
-    // entries_start en un chunk válido.
-    if header_size < 20 || header_size > entries_start || header_size + 16 > chunk.len() {
+    // La configuración empieza en el byte 20 (tras la
+    // cabecera de 8 y los 12 bytes de campos del tipo) y
+    // ocupa header_size - 20 bytes. La densidad es un u16
+    // en el byte 14 de la configuración (ResTable_config).
+    // Leerla en header_size + 14 solo coincide cuando
+    // header_size == 20 (los fixtures); en un arsc real
+    // header_size es 84 y ahí ya van las entradas.
+    if header_size < 20 || chunk.len() < 36 {
         return None;
     }
     let config_size =
-        u32::from_le_bytes(chunk[header_size..header_size + 4].try_into().ok()?) as usize;
+        u32::from_le_bytes(chunk[20..24].try_into().ok()?) as usize;
+    // La densidad vive en el byte 34 (offset 14 de la
+    // configuración); si el chunk dice config_size >= 16 pero
+    // su cabecera es más corta, esos bytes no son la
+    // configuración sino la zona de offsets: chunk corrupto.
+    if config_size >= 16 && header_size < 36 {
+        return None;
+    }
     let density: u16 = if config_size >= 16 {
-        u16::from_le_bytes(
-            chunk[header_size + 14..header_size + 16]
-                .try_into()
-                .ok()?,
-        )
+        u16::from_le_bytes(chunk[34..36].try_into().ok()?)
     } else {
         0
     };
-    let offset_pos = entries_start.checked_add(entry_index.checked_mul(4)?)?;
+    // El array de offsets va JUSTO ANTES de entries_start:
+    // entries_start apunta a la primera entrada, y cada
+    // offset es relativo a entries_start. Leerlos en
+    // entries_start (como hacía el código) devolvía basura
+    // en un arsc real: ningún icono resolvía.
+    let offsets_start = entries_start
+        .checked_sub(entry_count.checked_mul(4)?)
+        .filter(|start| *start >= header_size)?;
+    let offset_pos = offsets_start.checked_add(entry_index.checked_mul(4)?)?;
     if offset_pos + 4 > chunk.len() {
         return None;
     }
@@ -628,12 +866,12 @@ fn collect_icon_candidates(
     match data_type {
         TYPE_STRING => {
             if let Some(path) = value_strings.get(data) {
-                push_candidate(path, density, candidates);
+                push_candidate(path, density, include_xml, candidates);
             }
         }
         TYPE_REFERENCE => {
             if let Some(path) = resolve_icon_path_depth(arsc, data, depth + 1) {
-                push_candidate(&path, density, candidates);
+                push_candidate(&path, density, include_xml, candidates);
             }
         }
         _ => {}
@@ -643,12 +881,22 @@ fn collect_icon_candidates(
 
 /// Añade una ruta como candidata solo si es raster
 /// (.png/.webp); un .xml no se puede rasterizar aquí.
-fn push_candidate(path: &str, density: u16, candidates: &mut Vec<(u16, bool, String)>) {
+/// Con include_xml, el .xml entra con densidad 0 (solo
+/// vale si no hay raster): el llamador lo resuelve a su
+/// foreground si es un icono adaptativo.
+fn push_candidate(
+    path: &str,
+    density: u16,
+    include_xml: bool,
+    candidates: &mut Vec<(u16, bool, String)>,
+) {
     let lower = path.to_lowercase();
     if lower.ends_with(".png") {
         candidates.push((density, true, path.to_string()));
     } else if lower.ends_with(".webp") {
         candidates.push((density, false, path.to_string()));
+    } else if include_xml && lower.ends_with(".xml") {
+        candidates.push((0, false, path.to_string()));
     }
 }
 
@@ -801,7 +1049,10 @@ mod tests {
             chunk.push(0);
             push_u16(&mut chunk, 0);
             push_u32(&mut chunk, 1); // entry_count
-            push_u32(&mut chunk, 84); // entries_start
+            // entries_start apunta a la primera entrada
+            // (88); el array de offsets va justo antes
+            // (84..88), con offsets relativos a entries_start.
+            push_u32(&mut chunk, 88); // entries_start
             // Configuración (64 bytes, densidad en el byte 14).
             push_u32(&mut chunk, 64);
             push_u16(&mut chunk, 0);
@@ -810,11 +1061,14 @@ mod tests {
             chunk.push(0); // orientación
             chunk.push(0); // pantalla táctil
             push_u16(&mut chunk, *density);
-            chunk.resize(chunk.len() + 64 - 20, 0);
-            // Array de offsets: la entrada va justo detrás.
-            push_u32(&mut chunk, 4);
-            // Entrada + valor.
-            push_u16(&mut chunk, 16); // tamaño de la entrada
+            chunk.resize(chunk.len() + 64 - 16, 0); // hasta 84 = 20 + 64
+            // Array de offsets (en entries_start - 4): la
+            // entrada va en entries_start + 0.
+            push_u32(&mut chunk, 0);
+            // Entrada + valor. La entrada mide 8 bytes
+            // (tamaño 2 + flags 2 + key 4); el valor va justo
+            // detrás (entry_pos + entry_size).
+            push_u16(&mut chunk, 8); // tamaño de la entrada
             push_u16(&mut chunk, 0); // flags (no compleja)
             push_u32(&mut chunk, 0); // key = "ic_launcher"
             push_u16(&mut chunk, 8); // tamaño del valor
@@ -834,11 +1088,11 @@ mod tests {
         push_u16(&mut spec, 0);
         push_u32(&mut spec, 1);
         push_u32(&mut spec, 0);
-        // Paquete: cabecera (284) + pool de tipos + pool de
-        // claves + spec + chunks de tipo.
-        let type_strings_offset = 284u32;
+        // Paquete: cabecera (288 = 8 + 4 + 256 + 20) + pool
+        // de tipos + pool de claves + spec + chunks de tipo.
+        let type_strings_offset = 288u32;
         let key_strings_offset = type_strings_offset + type_pool.len() as u32;
-        let package_size = 284u32
+        let package_size = 288u32
             + type_pool.len() as u32
             + key_pool.len() as u32
             + spec.len() as u32
@@ -853,7 +1107,7 @@ mod tests {
         push_u32(&mut out, 1); // package_count
         out.extend_from_slice(&value_pool);
         push_u16(&mut out, 0x0200);
-        push_u16(&mut out, 284);
+        push_u16(&mut out, 288);
         push_u32(&mut out, package_size);
         push_u32(&mut out, 0x7f); // id de paquete
         out.resize(out.len() + 256, 0); // nombre (128 u16)
@@ -960,6 +1214,70 @@ mod tests {
             ("resources.arsc", arsc),
             (icon_path, icon_bytes),
         ])
+    }
+
+    /// XML de icono adaptativo mínimo: <adaptive-icon> con
+    /// un <foreground android:drawable="..."> opcional
+    /// (ruta literal). Sin foreground no hay icono.
+    fn build_adaptive_xml(foreground: Option<&str>) -> Vec<u8> {
+        let mut strings: Vec<String> = vec![
+            "adaptive-icon".to_string(),
+            ANDROID_NS.to_string(),
+            "foreground".to_string(),
+            "drawable".to_string(),
+        ];
+        if let Some(path) = foreground {
+            strings.push(path.to_string());
+        }
+        let pool = build_string_pool(
+            &strings.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let mut out = Vec::new();
+        push_u16(&mut out, 0x0003);
+        push_u16(&mut out, 8);
+        push_u32(&mut out, 0); // tamaño total: se parchea al final
+        out.extend_from_slice(&pool);
+        // <adaptive-icon> sin atributos.
+        push_u16(&mut out, 0x0102);
+        push_u16(&mut out, 16);
+        push_u32(&mut out, 36);
+        push_u32(&mut out, 1);
+        push_u32(&mut out, 0xFFFF_FFFF);
+        push_u32(&mut out, 0xFFFF_FFFF);
+        push_u32(&mut out, 0); // name = "adaptive-icon"
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0xFFFF);
+        push_u16(&mut out, 0xFFFF);
+        push_u16(&mut out, 0xFFFF);
+        if foreground.is_some() {
+            // <foreground android:drawable="ruta">.
+            let chunk_size = 16u32 + 20 + 20;
+            push_u16(&mut out, 0x0102);
+            push_u16(&mut out, 16);
+            push_u32(&mut out, chunk_size);
+            push_u32(&mut out, 2);
+            push_u32(&mut out, 0xFFFF_FFFF);
+            push_u32(&mut out, 0xFFFF_FFFF);
+            push_u32(&mut out, 2); // name = "foreground"
+            push_u16(&mut out, 20);
+            push_u16(&mut out, 20);
+            push_u16(&mut out, 1);
+            push_u16(&mut out, 0xFFFF);
+            push_u16(&mut out, 0xFFFF);
+            push_u16(&mut out, 0xFFFF);
+            push_u32(&mut out, 1); // ns = android
+            push_u32(&mut out, 3); // name = "drawable"
+            push_u32(&mut out, 0xFFFF_FFFF); // raw_value
+            push_u16(&mut out, 8); // tamaño del valor
+            out.push(0); // res0
+            out.push(TYPE_STRING);
+            push_u32(&mut out, 4); // índice de la ruta
+        }
+        let total = out.len() as u32;
+        out[4..8].copy_from_slice(&total.to_le_bytes());
+        out
     }
 
     #[test]
@@ -1149,6 +1467,49 @@ mod tests {
         assert!(load_icon(&apk).is_some());
         let xapk = write_test_xapk_with_base(&dir, &bytes);
         assert!(load_icon(&xapk).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_icon_resolves_to_foreground_png() {
+        let dir = test_dir();
+        let png = tiny_png(true);
+        // El icono del manifiesto apunta a un .xml
+        // (anydpi-v26); su foreground es un PNG literal.
+        let arsc = build_arsc(&[(0, "res/mipmap-anydpi-v26/ic_launcher.xml")]);
+        let adaptive =
+            build_adaptive_xml(Some("res/mipmap-xxxhdpi/ic_launcher_foreground.png"));
+        let manifest = build_manifest(Some(TestIcon::Reference(0x7f02_0000)));
+        let bytes = build_test_apk_bytes(&[
+            ("AndroidManifest.xml", &manifest),
+            ("resources.arsc", &arsc),
+            ("res/mipmap-anydpi-v26/ic_launcher.xml", &adaptive),
+            (
+                "res/mipmap-xxxhdpi/ic_launcher_foreground.png",
+                &png,
+            ),
+        ]);
+        let path = dir.join("app.apk");
+        std::fs::write(&path, bytes).unwrap();
+        let icon = load_icon(&path).unwrap();
+        assert_eq!(&icon.rgba[0..4], &[255, 0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_icon_without_foreground_returns_none() {
+        let dir = test_dir();
+        let arsc = build_arsc(&[(0, "res/mipmap-anydpi-v26/ic_launcher.xml")]);
+        let adaptive = build_adaptive_xml(None);
+        let manifest = build_manifest(Some(TestIcon::Reference(0x7f02_0000)));
+        let bytes = build_test_apk_bytes(&[
+            ("AndroidManifest.xml", &manifest),
+            ("resources.arsc", &arsc),
+            ("res/mipmap-anydpi-v26/ic_launcher.xml", &adaptive),
+        ]);
+        let path = dir.join("app.apk");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(load_icon(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

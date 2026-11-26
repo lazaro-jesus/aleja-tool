@@ -9,7 +9,7 @@
 // instalación exige un equipo en modo ADB (serie explícita,
 // nunca el primero de la lista por defecto).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -33,9 +33,13 @@ pub struct ApkManagerState {
     pub store_warning: Option<String>,
     pub save_error: Option<String>,
     pub selected_list: Option<String>,
-    pub selected_entry: Option<usize>,
     pub new_list_name: String,
     pub rename_name: String,
+    /// Rutas marcadas con el check para instalar (por ruta,
+    /// así sobreviven a mover o renombrar el listado).
+    pub checked: HashSet<String>,
+    /// Texto del buscador (filtra por nombre de fichero).
+    pub search: String,
     pub status: String,
     pub output: Vec<String>,
     /// Texturas de iconos por ruta de entrada: la clave es
@@ -62,9 +66,10 @@ impl Default for ApkManagerState {
             store_warning: None,
             save_error: None,
             selected_list: Some(DEFAULT_LIST_NAME.to_string()),
-            selected_entry: None,
             new_list_name: String::new(),
             rename_name: String::new(),
+            checked: HashSet::new(),
+            search: String::new(),
             status: String::new(),
             output: Vec::new(),
             icon_cache: HashMap::new(),
@@ -136,6 +141,19 @@ fn prune_icon_cache(state: &mut ApkManagerState) {
     });
 }
 
+/// Saca del check las rutas que ya no están en ningún
+/// listado (p. ej. tras Recargar o quitar una entrada).
+fn prune_checked(state: &mut ApkManagerState) {
+    state.checked.retain(|path| {
+        state
+            .store
+            .lists
+            .iter()
+            .flat_map(|list| list.entries.iter())
+            .any(|entry| entry.path == *path)
+    });
+}
+
 /// Marcador de 32 px para entradas sin icono: mismo hueco
 /// que el icono, cuadrado atenuado con "?".
 fn draw_icon_placeholder(ui: &mut egui::Ui) {
@@ -159,7 +177,6 @@ fn draw_icon_placeholder(ui: &mut egui::Ui) {
 /// aplicada después (para no mutar el almacén mientras se
 /// itera sobre él).
 enum EntryAction {
-    Select(usize),
     Remove(usize),
     MoveUp(usize),
     MoveDown(usize),
@@ -220,12 +237,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     for name in &names {
-                        if ui
-                            .selectable_value(&mut state.selected_list, Some(name.clone()), name)
-                            .clicked()
-                        {
-                            state.selected_entry = None;
-                        }
+                        ui.selectable_value(&mut state.selected_list, Some(name.clone()), name);
                     }
                 });
             if ui.button("Recargar").clicked() {
@@ -239,9 +251,9 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 {
                     state.selected_list = Some(DEFAULT_LIST_NAME.to_string());
                 }
-                state.selected_entry = None;
                 state.status = "Listados recargados desde apk-manager.json.".to_string();
                 prune_icon_cache(state);
+                prune_checked(state);
             }
         });
 
@@ -256,7 +268,6 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 match state.store.add_list(&name) {
                     Ok(()) => {
                         state.selected_list = Some(name.trim().to_string());
-                        state.selected_entry = None;
                         state.new_list_name.clear();
                         save_store(state);
                         state.status = "Listado creado.".to_string();
@@ -293,7 +304,6 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         if state.store.remove_list(&name) {
                             state.selected_list =
                                 state.store.list_names().into_iter().next();
-                            state.selected_entry = None;
                             save_store(state);
                             state.status = format!("Listado {name} borrado.");
                         } else {
@@ -308,14 +318,82 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
 
         // --- Entradas del listado seleccionado ---
         ui.separator();
+        // Buscador (filtra por nombre de fichero, sin
+        // distinguir mayúsculas).
+        ui.horizontal(|ui| {
+            ui.label("Buscar:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.search)
+                    .hint_text("nombre del APK…")
+                    .desired_width(220.0),
+            );
+            if !state.search.is_empty() && ui.small_button("Limpiar").clicked() {
+                state.search.clear();
+            }
+        });
         let mut action: Option<EntryAction> = None;
         if let Some(list_name) = state.selected_list.clone() {
             if let Some(list) = state.store.get_list(&list_name) {
                 let entries: Vec<ApkEntry> = list.entries.clone();
-                ui.label(format!("Entradas de {} ({}):", list_name, entries.len()));
-                for (index, entry) in entries.iter().enumerate() {
-                    let selected = state.selected_entry == Some(index);
+                let query = state.search.trim().to_lowercase();
+                let visible: Vec<(usize, &ApkEntry)> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        query.is_empty()
+                            || entry.display_name().to_lowercase().contains(&query)
+                    })
+                    .collect();
+                ui.horizontal(|ui| {
+                    if query.is_empty() {
+                        ui.label(format!("Entradas de {} ({}):", list_name, entries.len()));
+                    } else {
+                        ui.label(format!(
+                            "Entradas de {} ({} de {}):",
+                            list_name,
+                            visible.len(),
+                            entries.len()
+                        ));
+                    }
+                    // Seleccionar / quitar la selección de lo
+                    // que se ve (con buscador, solo lo filtrado).
+                    let all_visible_checked = !visible.is_empty()
+                        && visible
+                            .iter()
+                            .all(|(_, entry)| state.checked.contains(&entry.path));
+                    if ui
+                        .button(if all_visible_checked {
+                            "Quitar selección"
+                        } else {
+                            "Seleccionar todas"
+                        })
+                        .clicked()
+                    {
+                        if all_visible_checked {
+                            for (_, entry) in &visible {
+                                state.checked.remove(&entry.path);
+                            }
+                        } else {
+                            for (_, entry) in &visible {
+                                state.checked.insert(entry.path.clone());
+                            }
+                        }
+                    }
+                });
+                for (index, entry) in visible {
                     ui.horizontal(|ui| {
+                        // El check marca lo que se quiere
+                        // instalar (sustituye a la selección
+                        // única de antes: pinchar el nombre ya
+                        // no selecciona nada).
+                        let mut checked = state.checked.contains(&entry.path);
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                state.checked.insert(entry.path.clone());
+                            } else {
+                                state.checked.remove(&entry.path);
+                            }
+                        }
                         match icon_texture(state, ui.ctx(), entry) {
                             Some(texture) => {
                                 ui.add(
@@ -325,22 +403,20 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                             }
                             None => draw_icon_placeholder(ui),
                         }
-                        if ui
-                            .selectable_label(
-                                selected,
-                                format!("{} [{}]", entry.display_name(), entry.kind.label()),
-                            )
-                            .clicked()
-                        {
-                            action = Some(EntryAction::Select(index));
-                        }
+                        ui.label(format!(
+                            "{} [{}]",
+                            entry.display_name(),
+                            entry.kind.label()
+                        ));
                         if ui.small_button("Quitar").clicked() {
                             action = Some(EntryAction::Remove(index));
                         }
-                        if ui.small_button("↑").clicked() {
+                        // "↑"/"↓" no existen en la fuente de
+                        // egui y se veían como cuadros vacíos.
+                        if ui.small_button("Subir").clicked() {
                             action = Some(EntryAction::MoveUp(index));
                         }
-                        if ui.small_button("↓").clicked() {
+                        if ui.small_button("Bajar").clicked() {
                             action = Some(EntryAction::MoveDown(index));
                         }
                     });
@@ -351,11 +427,18 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
         if let Some(action) = action {
             if let Some(list_name) = state.selected_list.clone() {
                 match action {
-                    EntryAction::Select(index) => state.selected_entry = Some(index),
                     EntryAction::Remove(index) => {
+                        let removed_path = state
+                            .selected_list
+                            .as_ref()
+                            .and_then(|name| state.store.get_list(name))
+                            .and_then(|list| list.entries.get(index))
+                            .map(|entry| entry.path.clone());
                         match state.store.remove_entry(&list_name, index) {
                             Ok(()) => {
-                                state.selected_entry = None;
+                                if let Some(path) = removed_path {
+                                    state.checked.remove(&path);
+                                }
                                 save_store(state);
                                 state.status = "Entrada quitada del listado.".to_string();
                             }
@@ -365,7 +448,6 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                     EntryAction::MoveUp(index) => {
                         match state.store.move_entry(&list_name, index, true) {
                             Ok(()) => {
-                                state.selected_entry = Some(index.saturating_sub(1));
                                 save_store(state);
                             }
                             Err(error) => state.status = error,
@@ -374,7 +456,6 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                     EntryAction::MoveDown(index) => {
                         match state.store.move_entry(&list_name, index, false) {
                             Ok(()) => {
-                                state.selected_entry = Some(index + 1);
                                 save_store(state);
                             }
                             Err(error) => state.status = error,
@@ -463,25 +544,31 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         .map(|list| list.entries.clone())
                         .unwrap_or_default();
                     let can_install_list = !busy && !list_entries.is_empty();
-                    let selected_entries: Vec<ApkEntry> = match state.selected_entry {
-                        Some(index) => list_entries.get(index).cloned().into_iter().collect(),
-                        None => Vec::new(),
-                    };
-                    let can_install_selected = !busy && !selected_entries.is_empty();
+                    // Las marcadas con el check (da igual el
+                    // buscador: el check sobrevive al filtrado).
+                    let checked_entries: Vec<ApkEntry> = list_entries
+                        .iter()
+                        .filter(|entry| state.checked.contains(&entry.path))
+                        .cloned()
+                        .collect();
+                    let can_install_checked = !busy && !checked_entries.is_empty();
                     if ui
-                        .add_enabled(can_install_list, egui::Button::new("Instalar lista"))
+                        .add_enabled(can_install_list, egui::Button::new("Instalar todas"))
                         .clicked()
                     {
                         install_request = Some((serial.clone(), list_entries));
                     }
                     if ui
                         .add_enabled(
-                            can_install_selected,
-                            egui::Button::new("Instalar seleccionado"),
+                            can_install_checked,
+                            egui::Button::new(format!(
+                                "Instalar seleccionadas ({})",
+                                checked_entries.len()
+                            )),
                         )
                         .clicked()
                     {
-                        install_request = Some((serial, selected_entries));
+                        install_request = Some((serial, checked_entries));
                     }
                 });
                 if dry_run {

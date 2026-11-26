@@ -107,6 +107,22 @@ impl Brand {
 /// encaja dentro conservando su proporción (ver fit_inside).
 pub const BRAND_BUTTON_SIZE: egui::Vec2 = egui::Vec2::new(160.0, 40.0);
 
+/// Tamaño máximo del logo dentro del botón: el interior
+/// real con el padding (10, 5) del Button de egui, así que
+/// el logo queda a 10 px del borde lateral y a 5 px del
+/// superior/inferior. Es la sugerencia 2 de Gemini en la
+/// revisión de 67da79e8: el interior real es 140×30, no
+/// 152×32.
+pub const BRAND_BUTTON_IMAGE_BOUNDS: egui::Vec2 = egui::Vec2::new(140.0, 30.0);
+
+/// Rectángulo del logo dentro de un botón de marca: el logo
+/// encajado en BRAND_BUTTON_IMAGE_BOUNDS y centrado en el
+/// botón. Geometría pura, para poder probarla sin GUI.
+pub fn brand_image_rect(texture_size: egui::Vec2, button_rect: egui::Rect) -> egui::Rect {
+    let fitted = fit_inside(texture_size, BRAND_BUTTON_IMAGE_BOUNDS);
+    egui::Rect::from_center_size(button_rect.center(), fitted)
+}
+
 /// Encaja un contenido (ancho, alto) dentro de unos límites
 /// conservando su proporción: el lado mayor toca el límite
 /// y el otro se reduce. Sin división por cero: un contenido
@@ -181,6 +197,18 @@ impl GuiApp {
     /// margen, conservando su proporción. Si el logo no
     /// decodifica, botón de texto con el nombre, al mismo
     /// tamaño. El texto de hover lo pone el llamador.
+    ///
+    /// El Button de egui dimensiona el botón según su
+    /// contenido (la imagen + el padding), así que con
+    /// add_sized los botones salían de distinto tamaño
+    /// según el logo: en la captura de Lachi, 143-172 px
+    /// de ancho y 36-40 de alto (Android el más ancho,
+    /// Xiaomi el más estrecho). Por eso aquí se reserva
+    /// el rect exacto con allocate_exact_size y se pinta
+    /// el botón a mano (marco con los visuales del botón
+    /// real, para que hover y seleccionado se vean igual
+    /// que en los demás botones): todos miden 160×40
+    /// siempre, en la barra lateral y en la Portada.
     pub fn brand_button(
         &mut self,
         ui: &mut egui::Ui,
@@ -188,14 +216,37 @@ impl GuiApp {
         selected: bool,
     ) -> egui::Response {
         let size = BRAND_BUTTON_SIZE;
-        if let Some(texture) = self.brand_texture(ui.ctx(), brand) {
-            let fitted = fit_inside(texture.size_vec2(), size - egui::Vec2::splat(8.0));
-            let image = egui::Image::new(egui::load::SizedTexture::from_handle(&texture))
-                .fit_to_exact_size(fitted);
-            ui.add_sized(size, egui::Button::image(image).selected(selected))
-        } else {
-            ui.add_sized(size, egui::Button::new(brand.name()).selected(selected))
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact_selectable(&response, selected);
+            ui.painter().rect(
+                rect,
+                visuals.corner_radius,
+                visuals.bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            if let Some(texture) = self.brand_texture(ui.ctx(), brand) {
+                let image_rect = brand_image_rect(texture.size_vec2(), rect);
+                ui.painter().image(
+                    texture.id(),
+                    image_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                // Fallback: nombre de la marca centrado.
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    brand.name(),
+                    font,
+                    visuals.text_color(),
+                );
+            }
         }
+        response
     }
 
     /// Encabezado de panel con el logo de la marca a la
@@ -319,5 +370,37 @@ mod tests {
         // Todos los botones de marca miden lo mismo: si un
         // día cambia el tamaño, cambia en un solo sitio.
         assert_eq!(BRAND_BUTTON_SIZE, egui::vec2(160.0, 40.0));
+    }
+
+    #[test]
+    fn brand_image_rect_stays_inside_the_button() {
+        // El logo de cada marca, encajado y centrado, cabe
+        // dentro del botón con margen por todos los lados:
+        // el botón mide 160×40 y el logo como mucho 140×30,
+        // así que el margen mínimo es 5 px (arriba/abajo).
+        // Es la regresión de la captura de Lachi, donde
+        // los botones salían de 143-172 px de ancho y
+        // 36-40 de alto según el logo.
+        let button = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), BRAND_BUTTON_SIZE);
+        for brand in Brand::ALL {
+            let bytes = brand.png_bytes().unwrap_or_else(|| {
+                panic!("la marca {} no tiene PNG embebido", brand.name())
+            });
+            let image = decode_logo(bytes)
+                .unwrap_or_else(|| panic!("el logo de {} no decodifica", brand.name()));
+            let texture_size = egui::vec2(image.width() as f32, image.height() as f32);
+            let image_rect = brand_image_rect(texture_size, button);
+            assert_eq!(
+                image_rect.center(),
+                button.center(),
+                "el logo de {} no queda centrado",
+                brand.name()
+            );
+            assert!(
+                button.shrink(4.0).contains_rect(image_rect),
+                "el logo de {} toca el borde del botón: {image_rect:?}",
+                brand.name()
+            );
+        }
     }
 }

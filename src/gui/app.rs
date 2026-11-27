@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::core::usb_monitor::{SelectionMemory, UsbDevice};
-use crate::gui::logos::Brand;
+use crate::gui::logos::{BRAND_BUTTON_SIZE, Brand};
 use crate::gui::settings::AppSettings;
 use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
 use crate::gui::panels_adb::AdbState;
@@ -1398,8 +1398,16 @@ impl GuiApp {
                             // BOTÓN que es el logo (sin
                             // etiqueta al lado); los demás
                             // siguen siendo etiqueta de texto.
+                            // En el sidebar el botón ocupa
+                            // todo el ancho disponible, para
+                            // que llegue al margen derecho
+                            // como la fila de Portada.
                             let response = if let Some(brand) = destination.brand() {
-                                self.brand_button(ui, brand, active)
+                                let size = egui::vec2(
+                                    ui.available_width(),
+                                    BRAND_BUTTON_SIZE.y,
+                                );
+                                self.brand_button(ui, brand, active, size)
                                     .on_hover_text(hover)
                             } else {
                                 ui.selectable_label(active, destination.label())

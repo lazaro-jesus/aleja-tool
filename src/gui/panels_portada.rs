@@ -15,7 +15,7 @@ use std::time::Instant;
 use eframe::egui;
 
 use super::app::{job_outcome_color, GuiApp, Panel};
-use super::logos::Brand;
+use super::logos::{BRAND_BUTTON_SIZE, Brand};
 use super::panels_devices::{
     card, launch_read_info, refresh_devices, selected_device, show_output,
 };
@@ -100,7 +100,7 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                 let destination = brand.destination();
                 let active = app.panel.destination() == destination;
                 let response = app
-                    .brand_button(ui, brand, active)
+                    .brand_button(ui, brand, active, BRAND_BUTTON_SIZE)
                     .on_hover_text(format!("Ir a {}", brand.name()));
                 if response.clicked() {
                     app.go_to_destination(destination);

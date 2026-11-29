@@ -60,6 +60,21 @@
       "tested_at": "2026-11-26 UTC",
       "notes": "FRP removed after manual factory reset; ADB enabled via test mode; CSC TMK (J327T1TMK4ASH2); round 1 gave Access is denied and COM269 was lost on re-enumeration, ADB appeared anyway",
       "session_log": ""
+    },
+    {
+      "manufacturer": "Samsung",
+      "model": "Galaxy A20",
+      "model_code": "SM-A205G",
+      "variant": "A205GUBU4ASK2",
+      "chipset": "Exynos 7885",
+      "android_version": "9",
+      "build": "PPR1.180610.011",
+      "security_patch": "2019-11-01",
+      "method": "samsung_frp_enable_adb_mtp_test_mode",
+      "outcome": "passed",
+      "tested_at": "2026-11-23 UTC",
+      "notes": "FRP removed after manual factory reset; ADB enabled via test mode; CSC TPA (A205GOWO4ASK2); round 1 gave Access is denied and COM262 was lost on re-enumeration, ADB appeared anyway",
+      "session_log": ""
     }
   ]
 }

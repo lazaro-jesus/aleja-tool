@@ -149,9 +149,10 @@ use std::fmt;
 use super::legacy::DaSession;
 use crate::core::partition_names::SECCFG_PARTITION_NAME;
 use super::seccfg::{
-    aes256_cbc_decrypt_sw, aes256_cbc_encrypt_sw, SeccfgAlgo, SeccfgError, SeccfgLockState,
+    aes256_cbc_decrypt_sw, aes256_cbc_encrypt_sw, HwCrypt, HwCryptOps, HwError, SeccfgAlgo,
+    SeccfgError, SeccfgLockState, TransportHwCryptOps,
 };
-use super::sej::{Sej, SejError, SejVariant};
+use super::sej::{Sej, SejError};
 use super::sej_ext::{SejAesTransport, SejExtError};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
@@ -601,6 +602,18 @@ impl From<SejExtError> for SeccfgV3Error {
     }
 }
 
+impl From<HwError> for SeccfgV3Error {
+    fn from(error: HwError) -> Self {
+        match error {
+            HwError::Sej(error) => Self::Sej(error),
+            HwError::Extension(error) => Self::Extension(error.to_string()),
+            HwError::BadLength(len) => Self::Extension(format!(
+                "hardware crypto expected 32 bytes, got {len}"
+            )),
+        }
+    }
+}
+
 /// Lee un u32 LE en el offset dado (None si no hay 4 bytes).
 fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
     let bytes = data.get(offset..offset + 4)?;
@@ -722,6 +735,110 @@ fn parse_v3_header(data: &[u8]) -> Result<u32, SeccfgV3Error> {
     Ok(enc_len)
 }
 
+/// Acceso HW por registros (DA legacy) para los núcleos de
+/// build V3: el motor SEJ de la sesión (o ninguna sesión, en
+/// el build solo-host). El `Sej` se resuelve por uso
+/// (`Sej::for_session`, tabla pura sin USB), no al construir
+/// el objeto: así un build con algoritmo SW nunca toca el
+/// motor, como antes. Sin sesión, descifrar/cifrar HW es
+/// `SessionRequired`. Sin chequeo de longitud: lo hacen los
+/// llamadores que lo tenían (los envoltorios de transporte y
+/// el núcleo de build), para no cambiar el error de la
+/// re-detección, que antes no comprobaba longitudes.
+struct SessionV3HwCryptOps<'a> {
+    /// Sesión DA con el motor, o `None` en el build solo-host.
+    session: Option<&'a mut DaSession>,
+}
+
+impl HwCryptOps for SessionV3HwCryptOps<'_> {
+    fn decrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError> {
+        let Some(session) = self.session.as_deref_mut() else {
+            return Err(HwError::Sej(SejError::SessionRequired));
+        };
+        let variant = algo
+            .sej_variant()
+            .ok_or(HwError::Sej(SejError::SessionRequired))?;
+        let sej = Sej::for_session(session)?;
+        let decrypted = sej.decrypt_multi(session, variant, data)?;
+        Ok(Some(decrypted))
+    }
+
+    fn encrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError> {
+        let Some(session) = self.session.as_deref_mut() else {
+            return Err(HwError::Sej(SejError::SessionRequired));
+        };
+        let variant = algo
+            .sej_variant()
+            .ok_or(HwError::Sej(SejError::SessionRequired))?;
+        let sej = Sej::for_session(session)?;
+        let encrypted = sej.encrypt_multi(session, variant, data)?;
+        Ok(Some(encrypted))
+    }
+}
+
+/// Backstop del transporte (P0-7): `sej_aes` debe devolver
+/// tantos bytes como recibió. La vía sesión (motor por
+/// registros) preserva la longitud por construcción
+/// (`hacc_v3_run_multi` reserva `vec![0u8; data.len()]` y el
+/// XOR es in-place), así que este chequeo solo puede saltar
+/// por la extensión; vive en los llamadores que lo tenían (los
+/// envoltorios de transporte y el núcleo de build) y NO en
+/// `HwCryptOps`, para no cambiar el error de la re-detección
+/// (que antes no comprobaba longitudes).
+fn check_sej_len(returned: usize, input: usize, input_kind: &str) -> Result<(), SeccfgV3Error> {
+    if returned == input {
+        return Ok(());
+    }
+    Err(SeccfgV3Error::Extension(format!(
+        "sej_aes returned {returned} bytes for {input} {input_kind} bytes"
+    )))
+}
+
+/// Núcleo de descifrado del interior (P0-7): SW en el host;
+/// HW por el paso HW que le den. Un `Ok(None)` del paso es
+/// error aquí (`InnerUnverified`): el algoritmo ya está
+/// decidido, no hay nada que probar. Sha no existe en V3.
+fn decrypt_inner_with_hw(
+    algo: SeccfgAlgo,
+    encrypted: &[u8],
+    hw: &mut HwCrypt<'_>,
+) -> Result<Vec<u8>, SeccfgV3Error> {
+    match algo {
+        SeccfgAlgo::Sw => {
+            let mut buf = encrypted.to_vec();
+            aes256_cbc_decrypt_sw(&mut buf).map_err(sw_crypto_error)?;
+            Ok(buf)
+        }
+        SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
+            let decrypted = hw(algo, encrypted)?.ok_or(SeccfgV3Error::InnerUnverified)?;
+            Ok(decrypted)
+        }
+        SeccfgAlgo::Sha => Err(SeccfgV3Error::InnerUnverified),
+    }
+}
+
+/// Núcleo de cifrado del interior (P0-7): inverso de
+/// `decrypt_inner_with_hw`, con el mismo algoritmo con el que
+/// verificó.
+fn encrypt_inner_with_hw(
+    algo: SeccfgAlgo,
+    plain: &[u8],
+    hw: &mut HwCrypt<'_>,
+) -> Result<Vec<u8>, SeccfgV3Error> {
+    match algo {
+        SeccfgAlgo::Sw => {
+            let mut buf = plain.to_vec();
+            aes256_cbc_encrypt_sw(&mut buf).map_err(sw_crypto_error)?;
+            Ok(buf)
+        }
+        SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
+            let encrypted = hw(algo, plain)?.ok_or(SeccfgV3Error::InnerUnverified)?;
+            Ok(encrypted)
+        }
+        SeccfgAlgo::Sha => Err(SeccfgV3Error::InnerUnverified),
+    }
+}
+
 /// Descifra el interior con el algoritmo dado. SW se hace en
 /// el host (con o sin sesión); HW necesita la sesión (el motor
 /// del equipo) y sin ella devuelve `SessionRequired`, como V4.
@@ -732,23 +849,10 @@ fn decrypt_inner(
     algo: SeccfgAlgo,
     encrypted: &[u8],
 ) -> Result<Vec<u8>, SeccfgV3Error> {
-    match algo {
-        SeccfgAlgo::Sw => {
-            let mut buf = encrypted.to_vec();
-            aes256_cbc_decrypt_sw(&mut buf).map_err(sw_crypto_error)?;
-            Ok(buf)
-        }
-        SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
-            let Some(session) = session else {
-                return Err(SejError::SessionRequired.into());
-            };
-            let variant = algo.sej_variant().ok_or(SejError::SessionRequired)?;
-            let sej = Sej::for_session(session)?;
-            sej.decrypt_multi(session, variant, encrypted)
-                .map_err(SeccfgV3Error::from)
-        }
-        SeccfgAlgo::Sha => Err(SeccfgV3Error::InnerUnverified),
-    }
+    let mut ops = SessionV3HwCryptOps { session };
+    decrypt_inner_with_hw(algo, encrypted, &mut |algo, data| {
+        ops.decrypt_hw(algo, data)
+    })
 }
 
 /// Inverso de `decrypt_inner`: cifra el interior con el mismo
@@ -758,23 +862,47 @@ fn encrypt_inner(
     algo: SeccfgAlgo,
     plain: &[u8],
 ) -> Result<Vec<u8>, SeccfgV3Error> {
-    match algo {
-        SeccfgAlgo::Sw => {
-            let mut buf = plain.to_vec();
-            aes256_cbc_encrypt_sw(&mut buf).map_err(sw_crypto_error)?;
-            Ok(buf)
-        }
-        SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
-            let Some(session) = session else {
-                return Err(SejError::SessionRequired.into());
-            };
-            let variant = algo.sej_variant().ok_or(SejError::SessionRequired)?;
-            let sej = Sej::for_session(session)?;
-            sej.encrypt_multi(session, variant, plain)
-                .map_err(SeccfgV3Error::from)
-        }
-        SeccfgAlgo::Sha => Err(SeccfgV3Error::InnerUnverified),
+    let mut ops = SessionV3HwCryptOps { session };
+    encrypt_inner_with_hw(algo, plain, &mut |algo, data| {
+        ops.encrypt_hw(algo, data)
+    })
+}
+
+/// Núcleo de detección del algoritmo del interior (P0-7):
+/// SW (host), HwV4, Hw, HwV3 por el paso HW que le den
+/// (orden de mtkclient `SecCfgV3.parse`). Un `Ok(None)` del
+/// paso es salto (probar el siguiente algoritmo); cualquier
+/// otro fallo se propaga como error Sej: nunca se trata como
+/// "no es este algoritmo" (como en V4). Si el interior solo
+/// verifica en 0x850 con CUALQUIER algoritmo, se rechaza con
+/// `UnsupportedInnerLayout` sin probar más (mtkclient se
+/// niega igual).
+fn detect_inner_algorithm_with_hw(
+    encrypted: &[u8],
+    hw: &mut HwCrypt<'_>,
+) -> Result<(Vec<u8>, SeccfgAlgo), SeccfgV3Error> {
+    // SW primero, en el host (sin USB).
+    let mut candidate = encrypted.to_vec();
+    aes256_cbc_decrypt_sw(&mut candidate).map_err(sw_crypto_error)?;
+    match verify_inner(&candidate) {
+        InnerVerify::AtStart => return Ok((candidate, SeccfgAlgo::Sw)),
+        InnerVerify::At0x850 => return Err(SeccfgV3Error::UnsupportedInnerLayout),
+        InnerVerify::NoMatch => {}
     }
+    // Variantes HW por el motor (orden de mtkclient).
+    for algo in [SeccfgAlgo::HwV4, SeccfgAlgo::Hw, SeccfgAlgo::HwV3] {
+        match hw(algo, encrypted)? {
+            Some(decrypted) => match verify_inner(&decrypted) {
+                InnerVerify::AtStart => return Ok((decrypted, algo)),
+                InnerVerify::At0x850 => {
+                    return Err(SeccfgV3Error::UnsupportedInnerLayout);
+                }
+                InnerVerify::NoMatch => continue,
+            },
+            None => continue,
+        }
+    }
+    Err(SeccfgV3Error::InnerUnverified)
 }
 
 /// Detecta con qué algoritmo está cifrado el interior, en el
@@ -786,40 +914,30 @@ fn encrypt_inner(
 /// `UnsupportedInnerLayout` sin probar más (mtkclient se
 /// niega igual). Los fallos de transporte o del motor se
 /// propagan como errores Sej: nunca se tratan como "no es este
-/// algoritmo" (como en V4).
+/// algoritmo" (como en V4). Sin sesión o sin `hw_code`, las
+/// variantes HW se saltan y la detección termina en
+/// `InnerUnverified`, como antes. El bucle HW vive en
+/// `detect_inner_algorithm_with_hw`.
 fn detect_inner_algorithm(
     session: Option<&mut DaSession>,
     encrypted: &[u8],
 ) -> Result<(Vec<u8>, SeccfgAlgo), SeccfgV3Error> {
-    // SW primero, en el host (sin USB).
-    let mut candidate = encrypted.to_vec();
-    aes256_cbc_decrypt_sw(&mut candidate).map_err(sw_crypto_error)?;
-    match verify_inner(&candidate) {
-        InnerVerify::AtStart => return Ok((candidate, SeccfgAlgo::Sw)),
-        InnerVerify::At0x850 => return Err(SeccfgV3Error::UnsupportedInnerLayout),
-        InnerVerify::NoMatch => {}
-    }
-    // Variantes HW: necesitan la sesión (el motor del equipo).
-    let Some(session) = session else {
-        return Err(SeccfgV3Error::InnerUnverified);
-    };
-    if session.hw_code.is_none() {
-        return Err(SeccfgV3Error::InnerUnverified);
-    }
-    let sej = Sej::for_session(session)?;
-    for (algo, variant) in [
-        (SeccfgAlgo::HwV4, SejVariant::V3),
-        (SeccfgAlgo::Hw, SejVariant::V2),
-        (SeccfgAlgo::HwV3, SejVariant::V4),
-    ] {
-        let decrypted = sej.decrypt_multi(session, variant, encrypted)?;
-        match verify_inner(&decrypted) {
-            InnerVerify::AtStart => return Ok((decrypted, algo)),
-            InnerVerify::At0x850 => return Err(SeccfgV3Error::UnsupportedInnerLayout),
-            InnerVerify::NoMatch => continue,
+    let mut session = session;
+    let mut hw = |algo: SeccfgAlgo, data: &[u8]| -> Result<Option<Vec<u8>>, HwError> {
+        let Some(session) = session.as_deref_mut() else {
+            return Ok(None);
+        };
+        if session.hw_code.is_none() {
+            return Ok(None);
         }
-    }
-    Err(SeccfgV3Error::InnerUnverified)
+        let variant = algo
+            .sej_variant()
+            .ok_or(HwError::Sej(SejError::SessionRequired))?;
+        let sej = Sej::for_session(session)?;
+        let decrypted = sej.decrypt_multi(session, variant, data)?;
+        Ok(Some(decrypted))
+    };
+    detect_inner_algorithm_with_hw(encrypted, &mut hw)
 }
 
 /// Como `decrypt_inner`, pero con la extensión SEJ (`sej_aes`)
@@ -830,25 +948,12 @@ fn decrypt_inner_with_transport(
     algo: SeccfgAlgo,
     encrypted: &[u8],
 ) -> Result<Vec<u8>, SeccfgV3Error> {
-    match algo {
-        SeccfgAlgo::Sw => {
-            let mut buf = encrypted.to_vec();
-            aes256_cbc_decrypt_sw(&mut buf).map_err(sw_crypto_error)?;
-            Ok(buf)
-        }
-        SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
-            let decrypted = transport.sej_decrypt(algo, encrypted)?;
-            if decrypted.len() != encrypted.len() {
-                return Err(SeccfgV3Error::Extension(format!(
-                    "sej_aes returned {} bytes for {} encrypted bytes",
-                    decrypted.len(),
-                    encrypted.len()
-                )));
-            }
-            Ok(decrypted)
-        }
-        SeccfgAlgo::Sha => Err(SeccfgV3Error::InnerUnverified),
-    }
+    let mut ops = TransportHwCryptOps { transport };
+    let decrypted = decrypt_inner_with_hw(algo, encrypted, &mut |algo, data| {
+        ops.decrypt_hw(algo, data)
+    })?;
+    check_sej_len(decrypted.len(), encrypted.len(), "encrypted")?;
+    Ok(decrypted)
 }
 
 /// Inverso de `decrypt_inner_with_transport`: cifra el interior
@@ -858,25 +963,12 @@ fn encrypt_inner_with_transport(
     algo: SeccfgAlgo,
     plain: &[u8],
 ) -> Result<Vec<u8>, SeccfgV3Error> {
-    match algo {
-        SeccfgAlgo::Sw => {
-            let mut buf = plain.to_vec();
-            aes256_cbc_encrypt_sw(&mut buf).map_err(sw_crypto_error)?;
-            Ok(buf)
-        }
-        SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
-            let encrypted = transport.sej_encrypt(algo, plain)?;
-            if encrypted.len() != plain.len() {
-                return Err(SeccfgV3Error::Extension(format!(
-                    "sej_aes returned {} bytes for {} plain bytes",
-                    encrypted.len(),
-                    plain.len()
-                )));
-            }
-            Ok(encrypted)
-        }
-        SeccfgAlgo::Sha => Err(SeccfgV3Error::InnerUnverified),
-    }
+    let mut ops = TransportHwCryptOps { transport };
+    let encrypted = encrypt_inner_with_hw(algo, plain, &mut |algo, data| {
+        ops.encrypt_hw(algo, data)
+    })?;
+    check_sej_len(encrypted.len(), plain.len(), "plain")?;
+    Ok(encrypted)
 }
 
 /// Como `detect_inner_algorithm`, pero con la extensión SEJ:
@@ -888,33 +980,38 @@ fn encrypt_inner_with_transport(
 /// propaga como `Extension`. Si el interior solo verifica en
 /// 0x850 con CUALQUIER algoritmo, se rechaza con
 /// `UnsupportedInnerLayout` sin probar más (como en legacy).
+/// El bucle HW vive en `detect_inner_algorithm_with_hw`.
 fn detect_inner_algorithm_with_transport(
     transport: &mut dyn SejAesTransport,
     encrypted: &[u8],
 ) -> Result<(Vec<u8>, SeccfgAlgo), SeccfgV3Error> {
-    // SW primero, en el host (sin USB).
-    let mut candidate = encrypted.to_vec();
-    aes256_cbc_decrypt_sw(&mut candidate).map_err(sw_crypto_error)?;
-    match verify_inner(&candidate) {
-        InnerVerify::AtStart => return Ok((candidate, SeccfgAlgo::Sw)),
-        InnerVerify::At0x850 => return Err(SeccfgV3Error::UnsupportedInnerLayout),
-        InnerVerify::NoMatch => {}
-    }
-    // Variantes HW por la extensión.
-    for algo in [SeccfgAlgo::HwV4, SeccfgAlgo::Hw, SeccfgAlgo::HwV3] {
-        match transport.sej_decrypt(algo, encrypted) {
-            Ok(decrypted) => match verify_inner(&decrypted) {
-                InnerVerify::AtStart => return Ok((decrypted, algo)),
-                InnerVerify::At0x850 => {
-                    return Err(SeccfgV3Error::UnsupportedInnerLayout);
-                }
-                InnerVerify::NoMatch => continue,
-            },
-            Err(SejExtError::UnsupportedAlgo(_)) => continue,
-            Err(error) => return Err(SeccfgV3Error::Extension(error.to_string())),
-        }
-    }
-    Err(SeccfgV3Error::InnerUnverified)
+    let mut ops = TransportHwCryptOps { transport };
+    detect_inner_algorithm_with_hw(encrypted, &mut |algo, data| {
+        ops.decrypt_hw(algo, data)
+    })
+}
+
+/// Núcleo de parseo V3 (P0-7): cabecera + detección del
+/// interior con el paso que le den + campos. Los envoltorios
+/// solo eligen la vía de detección (host, sesión o transporte).
+fn parse_seccfg_v3_with_hw(
+    data: &[u8],
+    detect: &mut (dyn FnMut(&[u8]) -> Result<(Vec<u8>, SeccfgAlgo), SeccfgV3Error> + '_),
+) -> Result<SeccfgV3, SeccfgV3Error> {
+    let enc_len = parse_v3_header(data)?;
+    let encrypted = data
+        .get(SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN)
+        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
+    let (inner, algo) = detect(encrypted)?;
+    let fields = parse_inner_fields(&inner)?;
+    Ok(SeccfgV3 {
+        attr: fields.attr,
+        status: fields.status,
+        siu_status: fields.siu_status,
+        enc_len,
+        algo,
+        raw: data.to_vec(),
+    })
 }
 
 /// Como `parse_seccfg_v3_with_session`, pero verifica el
@@ -925,19 +1022,8 @@ pub fn parse_seccfg_v3_with_transport(
     data: &[u8],
     transport: &mut dyn SejAesTransport,
 ) -> Result<SeccfgV3, SeccfgV3Error> {
-    let enc_len = parse_v3_header(data)?;
-    let encrypted = data
-        .get(SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN)
-        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
-    let (inner, algo) = detect_inner_algorithm_with_transport(transport, encrypted)?;
-    let fields = parse_inner_fields(&inner)?;
-    Ok(SeccfgV3 {
-        attr: fields.attr,
-        status: fields.status,
-        siu_status: fields.siu_status,
-        enc_len,
-        algo,
-        raw: data.to_vec(),
+    parse_seccfg_v3_with_hw(data, &mut |encrypted| {
+        detect_inner_algorithm_with_transport(transport, encrypted)
     })
 }
 
@@ -975,19 +1061,8 @@ pub fn parse_seccfg_v3_with_session(
     session: &mut DaSession,
     data: &[u8],
 ) -> Result<SeccfgV3, SeccfgV3Error> {
-    let enc_len = parse_v3_header(data)?;
-    let encrypted = data
-        .get(SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN)
-        .ok_or(SeccfgV3Error::TooShort(data.len()))?;
-    let (inner, algo) = detect_inner_algorithm(Some(session), encrypted)?;
-    let fields = parse_inner_fields(&inner)?;
-    Ok(SeccfgV3 {
-        attr: fields.attr,
-        status: fields.status,
-        siu_status: fields.siu_status,
-        enc_len,
-        algo,
-        raw: data.to_vec(),
+    parse_seccfg_v3_with_hw(data, &mut |encrypted| {
+        detect_inner_algorithm(Some(&mut *session), encrypted)
     })
 }
 
@@ -1080,10 +1155,22 @@ pub fn read_seccfg_v3(
 /// en el camino puro (solo SW) y Some en el camino con sesión
 /// (también HW, con el motor SEJ del equipo; en dry-run esa
 /// verificación corre en vivo porque el motor es volátil).
-fn build_seccfg_v3_bytes_inner(
-    mut session: Option<&mut DaSession>,
+/// Núcleo de construcción V3 (P0-7): aplica las reglas de
+/// no-op y de transición de mtkclient `create`, cambia solo
+/// `seccfg_attr` (en el interior) y `seccfg_enc_len` (en la
+/// cabecera), re-cifra el interior con el mismo algoritmo que
+/// verificó el actual, y lo verifica ANTES de devolver los
+/// bytes. El descifrado/cifrado HW va por `ops` (un solo
+/// objeto con los dos pasos: dos closures `HwCrypt` no pueden
+/// compartir el `&mut` sesión o transporte); la verificación
+/// reusa el mismo paso HW a través del núcleo de parseo. Los
+/// chequeos de longitud tras descifrar/cifrar son los de los
+/// envoltorios de transporte (la vía sesión preserva la
+/// longitud por construcción, así que ahí son vacuos).
+fn build_seccfg_v3_bytes_with_hw(
     current: &SeccfgV3,
     desired: SeccfgLockState,
+    ops: &mut (dyn HwCryptOps + '_),
 ) -> Result<Vec<u8>, SeccfgV3Error> {
     // No-op (mtkclient `create`): si ya está en el estado
     // deseado, se devuelven los bytes actuales tal cual (el
@@ -1125,10 +1212,16 @@ fn build_seccfg_v3_bytes_inner(
     let mut bytes = current.raw[..SECCFG_V3_SIZE].to_vec();
     let encrypted =
         bytes[SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN].to_vec();
-    let mut inner = decrypt_inner(session.as_deref_mut(), current.algo, &encrypted)?;
+    let mut inner = decrypt_inner_with_hw(current.algo, &encrypted, &mut |algo, data| {
+        ops.decrypt_hw(algo, data)
+    })?;
+    check_sej_len(inner.len(), encrypted.len(), "encrypted")?;
     inner[SECCFG_V3_INNER_ATTR_OFFSET..SECCFG_V3_INNER_ATTR_OFFSET + 4]
         .copy_from_slice(&desired_attr.to_le_bytes());
-    let reencrypted = encrypt_inner(session.as_deref_mut(), current.algo, &inner)?;
+    let reencrypted = encrypt_inner_with_hw(current.algo, &inner, &mut |algo, data| {
+        ops.encrypt_hw(algo, data)
+    })?;
+    check_sej_len(reencrypted.len(), inner.len(), "plain")?;
     bytes[SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN]
         .copy_from_slice(&reencrypted);
     bytes[SECCFG_V3_ENC_LEN_OFFSET..SECCFG_V3_ENC_LEN_OFFSET + 4]
@@ -1136,15 +1229,16 @@ fn build_seccfg_v3_bytes_inner(
     // Relleno con ceros a múltiplo de 0x200 (mtkclient `create`).
     bytes.resize(SECCFG_V3_PADDED_LEN, 0);
     // Verificar los bytes reconstruidos antes de devolverlos
-    // (con el motor si hay sesión): si no cuadran, no se
-    // escriben. La etiqueta del algoritmo puede cambiar en la
+    // (con el motor si es HW): si no cuadran, no se escriben.
+    // La etiqueta del algoritmo puede cambiar en la
     // re-detección (en los SoCs con legacy forzado, V3 y V4 son
     // el mismo init y decide el orden de detección); lo que
     // manda es que los bytes lleven el estado deseado.
-    let check = match session.as_deref_mut() {
-        Some(session) => parse_seccfg_v3_with_session(session, &bytes)?,
-        None => parse_seccfg_v3(&bytes)?,
-    };
+    let check = parse_seccfg_v3_with_hw(&bytes, &mut |encrypted| {
+        detect_inner_algorithm_with_hw(encrypted, &mut |algo, data| {
+            ops.decrypt_hw(algo, data)
+        })
+    })?;
     if check.attr.value() != desired_attr || check.enc_len != new_enc_len {
         return Err(SeccfgV3Error::InnerUnverified);
     }
@@ -1163,7 +1257,8 @@ pub fn build_seccfg_v3_bytes(
     current: &SeccfgV3,
     desired: SeccfgLockState,
 ) -> Result<Vec<u8>, SeccfgV3Error> {
-    build_seccfg_v3_bytes_inner(None, current, desired)
+    let mut ops = SessionV3HwCryptOps { session: None };
+    build_seccfg_v3_bytes_with_hw(current, desired, &mut ops)
 }
 
 /// Como `build_seccfg_v3_bytes`, pero con la sesión: un seccfg
@@ -1177,7 +1272,10 @@ pub fn build_seccfg_v3_bytes_with_session(
     current: &SeccfgV3,
     desired: SeccfgLockState,
 ) -> Result<Vec<u8>, SeccfgV3Error> {
-    build_seccfg_v3_bytes_inner(Some(session), current, desired)
+    let mut ops = SessionV3HwCryptOps {
+        session: Some(session),
+    };
+    build_seccfg_v3_bytes_with_hw(current, desired, &mut ops)
 }
 
 /// Como `build_seccfg_v3_bytes_with_session`, pero con la
@@ -1187,69 +1285,15 @@ pub fn build_seccfg_v3_bytes_with_session(
 /// los bytes. En dry-run la verificación por extensión corre
 /// en vivo (el motor es volátil, no escribe flash): es lo que
 /// permite validar el plan antes de la escritura real.
-/// Las reglas de no-op y de transición son las mismas de
-/// `build_seccfg_v3_bytes_inner`.
+/// Las reglas de no-op y de transición son las mismas del
+/// núcleo `build_seccfg_v3_bytes_with_hw`.
 pub fn build_seccfg_v3_bytes_with_transport(
     transport: &mut dyn SejAesTransport,
     current: &SeccfgV3,
     desired: SeccfgLockState,
 ) -> Result<Vec<u8>, SeccfgV3Error> {
-    // No-op (mtkclient `create`): si ya está en el estado
-    // deseado, se devuelven los bytes actuales tal cual.
-    if current.matches(desired) {
-        return Ok(current.raw.clone());
-    }
-    // Transiciones permitidas (mtkclient `create`): bloquear
-    // solo desde UNLOCK; desbloquear desde cualquier attr
-    // conocido que no sea UNLOCK.
-    match desired {
-        SeccfgLockState::Locked => {
-            if current.attr != SeccfgV3Attr::Unlock {
-                return Err(SeccfgV3Error::InvalidTransition {
-                    attr: current.attr,
-                    desired,
-                });
-            }
-        }
-        SeccfgLockState::Unlocked => {
-            if matches!(current.attr, SeccfgV3Attr::Unknown(_)) {
-                return Err(SeccfgV3Error::InvalidTransition {
-                    attr: current.attr,
-                    desired,
-                });
-            }
-        }
-    }
-    if current.raw.len() < SECCFG_V3_SIZE {
-        return Err(SeccfgV3Error::TooShort(current.raw.len()));
-    }
-    let (desired_attr, new_enc_len) = match desired {
-        SeccfgLockState::Locked => (SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ENC_LEN_LOCKED),
-        SeccfgLockState::Unlocked => (SECCFG_V3_ATTR_UNLOCK, SECCFG_V3_ENC_LEN_UNLOCKED),
-    };
-    let mut bytes = current.raw[..SECCFG_V3_SIZE].to_vec();
-    let encrypted =
-        bytes[SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN].to_vec();
-    let mut inner = decrypt_inner_with_transport(transport, current.algo, &encrypted)?;
-    inner[SECCFG_V3_INNER_ATTR_OFFSET..SECCFG_V3_INNER_ATTR_OFFSET + 4]
-        .copy_from_slice(&desired_attr.to_le_bytes());
-    let reencrypted = encrypt_inner_with_transport(&mut *transport, current.algo, &inner)?;
-    bytes[SECCFG_V3_DATA_OFFSET..SECCFG_V3_DATA_OFFSET + SECCFG_V3_DATA_LEN]
-        .copy_from_slice(&reencrypted);
-    bytes[SECCFG_V3_ENC_LEN_OFFSET..SECCFG_V3_ENC_LEN_OFFSET + 4]
-        .copy_from_slice(&new_enc_len.to_le_bytes());
-    // Relleno con ceros a múltiplo de 0x200 (mtkclient `create`).
-    bytes.resize(SECCFG_V3_PADDED_LEN, 0);
-    // Verificar los bytes reconstruidos antes de devolverlos
-    // (por la extensión si es HW): si no cuadran, no se
-    // escriben. La etiqueta del algoritmo puede cambiar en la
-    // re-detección; lo que manda es que los bytes lleven el
-    // estado deseado.
-    let check = parse_seccfg_v3_with_transport(&bytes, &mut *transport)?;
-    if check.attr.value() != desired_attr || check.enc_len != new_enc_len {
-        return Err(SeccfgV3Error::InnerUnverified);
-    }
-    Ok(bytes)
+    let mut ops = TransportHwCryptOps { transport };
+    build_seccfg_v3_bytes_with_hw(current, desired, &mut ops)
 }
 
 /// Escribe los bytes del seccfg V3 por el camino que

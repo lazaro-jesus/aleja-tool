@@ -571,6 +571,165 @@ impl From<SejExtError> for SeccfgError {
     }
 }
 
+impl From<HwError> for SeccfgError {
+    fn from(error: HwError) -> Self {
+        match error {
+            HwError::Sej(error) => Self::Sej(error),
+            HwError::Extension(error) => Self::Extension(error.to_string()),
+            HwError::BadLength(len) => Self::Extension(format!(
+                "hardware crypto expected 32 bytes, got {len}"
+            )),
+        }
+    }
+}
+
+/// Error de un paso de cripto HW (motor SEJ por registros o
+/// extensión `sej_aes`): lo que un `HwCrypt` / `HwCryptOps`
+/// propaga cuando el hardware falla de verdad. Que un
+/// algoritmo no sea alcanzable por esta vía NO es un error:
+/// es `Ok(None)` (salto, solo en los bucles de detección y
+/// verificación).
+#[derive(Debug)]
+pub enum HwError {
+    /// Fallo del motor SEJ por registros.
+    Sej(SejError),
+    /// Fallo de la extensión `sej_aes` (XFlash/XML).
+    Extension(SejExtError),
+    /// El paso HW esperaba 32 bytes (hash V4) y recibió otra
+    /// longitud. En la práctica no se alcanza: los núcleos
+    /// siempre pasan un hash de 32 bytes.
+    BadLength(usize),
+}
+
+impl fmt::Display for HwError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sej(error) => write!(f, "{error}"),
+            Self::Extension(error) => write!(f, "{error}"),
+            Self::BadLength(len) => {
+                write!(f, "hardware crypto expected 32 bytes, got {len}")
+            }
+        }
+    }
+}
+
+impl From<SejError> for HwError {
+    fn from(error: SejError) -> Self {
+        Self::Sej(error)
+    }
+}
+
+impl From<SejExtError> for HwError {
+    fn from(error: SejExtError) -> Self {
+        Self::Extension(error)
+    }
+}
+
+/// Paso de cripto HW para los núcleos seccfg (P0-7): descifrar
+/// (o cifrar) `data` con el algoritmo dado, por el motor del
+/// equipo. `Ok(Some(out))` = hecho; `Ok(None)` = esta vía no
+/// puede con este algoritmo, probar el siguiente (solo tiene
+/// sentido en los bucles de detección y verificación);
+/// `Err` = fallo de verdad, propagar. Los núcleos de un solo
+/// paso (descifrar/cifrar el interior, re-cifrar en build)
+/// tratan `Ok(None)` como error: ahí un salto no tiene
+/// sentido, porque el algoritmo ya está decidido. El lifetime
+/// es el del closure que lo implementa (captura la sesión o el
+/// transporte): los núcleos lo reciben como `&mut HwCrypt<'_>`,
+/// nunca `'static`.
+pub type HwCrypt<'a> =
+    dyn FnMut(SeccfgAlgo, &[u8]) -> Result<Option<Vec<u8>>, HwError> + 'a;
+
+/// Acceso HW al motor SEJ para los núcleos de construcción
+/// (P0-7): descifrar y cifrar con el mismo mecanismo. Dos
+/// closures `HwCrypt` no pueden compartir un `&mut` sesión o
+/// transporte (el borrow checker lo rechaza: E0499), así que
+/// el núcleo de build recibe un único objeto con los dos pasos
+/// en vez de dos closures. `decrypt_hw` usa la semántica de
+/// salto (`Ok(None)` = probar el siguiente algoritmo);
+/// `encrypt_hw` propaga todo error: cifrar con un algoritmo
+/// no alcanzable es error, no salto (así lo hacía el código
+/// anterior, que propagaba con `?`).
+pub trait HwCryptOps {
+    /// Descifra `data` con `algo` por el motor del equipo.
+    fn decrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError>;
+    /// Cifra `data` con `algo` por el motor del equipo.
+    fn encrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError>;
+}
+
+/// Acceso HW por registros (DA legacy) para los núcleos de
+/// build y verificación: el motor SEJ de la sesión. El `Sej`
+/// se resuelve por uso (`Sej::for_session`, tabla pura sin
+/// USB), no al construir el objeto: así un build con
+/// algoritmo Sha/SW nunca toca el motor, como antes.
+/// Descifrar y cifrar son operaciones de 32 bytes
+/// (`Sej::decrypt` / `Sej::encrypt` toman y devuelven
+/// `[u8; 32]`); cualquier otra longitud es
+/// `HwError::BadLength` (no se alcanza: los núcleos siempre
+/// pasan el hash de 32 bytes).
+pub struct SessionHwCryptOps<'a> {
+    /// Sesión DA con el motor.
+    pub session: &'a mut DaSession,
+}
+
+impl HwCryptOps for SessionHwCryptOps<'_> {
+    fn decrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError> {
+        let variant = algo
+            .sej_variant()
+            .ok_or(HwError::Sej(SejError::SessionRequired))?;
+        let data: &[u8; 32] = data
+            .try_into()
+            .map_err(|_| HwError::BadLength(data.len()))?;
+        let sej = Sej::for_session(self.session)?;
+        let decrypted = sej.decrypt(&mut *self.session, variant, data)?;
+        Ok(Some(decrypted.to_vec()))
+    }
+
+    fn encrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError> {
+        let variant = algo
+            .sej_variant()
+            .ok_or(HwError::Sej(SejError::SessionRequired))?;
+        let data: &[u8; 32] = data
+            .try_into()
+            .map_err(|_| HwError::BadLength(data.len()))?;
+        let sej = Sej::for_session(self.session)?;
+        let encrypted = sej.encrypt(&mut *self.session, variant, data)?;
+        Ok(Some(encrypted.to_vec()))
+    }
+}
+
+/// Acceso HW por la extensión SEJ (`sej_aes`, XFlash/XML)
+/// para los núcleos de build y verificación. Descifrar salta
+/// el algoritmo que la extensión no puede hacer
+/// (`UnsupportedAlgo` → `Ok(None)`, como en la verificación);
+/// cifrar propaga todo error. Sin chequeo de longitud: lo
+/// hacen los llamadores que lo tenían (el núcleo de build V4
+/// comprueba 32 bytes tras cifrar; los núcleos V3 comprueban
+/// la longitud del interior tras descifrar/cifrar), para no
+/// cambiar el error de la re-detección, que antes no
+/// comprobaba longitudes.
+pub struct TransportHwCryptOps<'a> {
+    /// Transporte con la extensión `sej_aes`.
+    pub transport: &'a mut dyn SejAesTransport,
+}
+
+impl HwCryptOps for TransportHwCryptOps<'_> {
+    fn decrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError> {
+        match self.transport.sej_decrypt(algo, data) {
+            Ok(decrypted) => Ok(Some(decrypted)),
+            Err(SejExtError::UnsupportedAlgo(_)) => Ok(None),
+            Err(error) => Err(HwError::Extension(error)),
+        }
+    }
+
+    fn encrypt_hw(&mut self, algo: SeccfgAlgo, data: &[u8]) -> Result<Option<Vec<u8>>, HwError> {
+        match self.transport.sej_encrypt(algo, data) {
+            Ok(encrypted) => Ok(Some(encrypted)),
+            Err(error) => Err(HwError::Extension(error)),
+        }
+    }
+}
+
 /// Dónde está el seccfg en flash y cómo se llegó a esa dirección.
 struct SeccfgLocation {
     /// Byte offset en el área de usuario.
@@ -725,6 +884,31 @@ fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
+/// Núcleo HW de la verificación del hash (P0-7): prueba los
+/// algoritmos HW en el orden de mtkclient (HwV4, HwV3, Hw) con
+/// el paso HW que le den. `Ok(None)` del paso es salto
+/// (probar el siguiente algoritmo); cualquier error se propaga:
+/// un fallo del motor o del transporte NO es "no cuadra". Los
+/// algoritmos del host (Sha, SW) y las precondiciones de cada
+/// vía (sin `hw_code` no hay nada que probar por el motor)
+/// viven en los envoltorios, no aquí: el orden host →
+/// precondición → HW es distinto en cada vía y cambiarlo
+/// cambiaría el error.
+fn verify_hash_with_hw(
+    header: &[u8],
+    stored: &[u8; SECCFG_HASH_LEN],
+    hw: &mut HwCrypt<'_>,
+) -> Result<Option<SeccfgAlgo>, SeccfgError> {
+    let calculated = seccfg_header_hash(header)?;
+    for algo in [SeccfgAlgo::HwV4, SeccfgAlgo::HwV3, SeccfgAlgo::Hw] {
+        match hw(algo, stored)? {
+            Some(decrypted) if decrypted == calculated => return Ok(Some(algo)),
+            Some(_) | None => continue,
+        }
+    }
+    Ok(None)
+}
+
 /// Verifica el hash guardado contra el SHA-256 de la cabecera
 /// con los algoritmos del host Y los del motor SEJ del equipo,
 /// en el orden de mtkclient (Sha, SW, V3, V4, V2 — aquí
@@ -733,7 +917,8 @@ fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
 /// el que llama devuelve `HashMismatch` y NO se escribe).
 /// Un fallo de transporte o del motor NO es "no cuadra": se
 /// propaga como error `Sej`, para no confundir un equipo que
-/// no responde con un hash que no verifica.
+/// no responde con un hash que no verifica. El bucle HW vive
+/// en `verify_hash_with_hw`.
 pub fn verify_hash_with_session(
     session: &mut DaSession,
     header: &[u8],
@@ -749,19 +934,10 @@ pub fn verify_hash_with_session(
     if session.hw_code.is_none() {
         return Ok(None);
     }
-    let sej = Sej::for_session(session)?;
-    let calculated = seccfg_header_hash(header)?;
-    for (algo, variant) in [
-        (SeccfgAlgo::HwV4, SejVariant::V3),
-        (SeccfgAlgo::HwV3, SejVariant::V4),
-        (SeccfgAlgo::Hw, SejVariant::V2),
-    ] {
-        let decrypted = sej.decrypt(session, variant, stored)?;
-        if decrypted == calculated {
-            return Ok(Some(algo));
-        }
-    }
-    Ok(None)
+    let mut ops = SessionHwCryptOps { session };
+    verify_hash_with_hw(header, stored, &mut |algo, data| {
+        ops.decrypt_hw(algo, data)
+    })
 }
 
 /// Lee los campos de un seccfg V4 y valida magias, versión y
@@ -830,7 +1006,8 @@ pub fn parse_seccfg(data: &[u8]) -> Result<Seccfg, SeccfgError> {
 /// extensión no puede hacer (`UnsupportedAlgo`, p. ej. Hw/HwV3
 /// por XML) se salta y se prueba el siguiente: no es un fallo,
 /// es que esa variante no es alcanzable por aquí. Cualquier
-/// otro fallo del transporte se propaga como `Extension`.
+/// otro fallo del transporte se propaga como `Extension`. El
+/// bucle HW vive en `verify_hash_with_hw`.
 pub fn verify_hash_with_transport(
     transport: &mut dyn SejAesTransport,
     header: &[u8],
@@ -842,19 +1019,29 @@ pub fn verify_hash_with_transport(
     }
     // 3-5. Algoritmos HW por la extensión (orden de mtkclient:
     // V3, V4, V2).
-    let calculated = seccfg_header_hash(header)?;
-    for algo in [SeccfgAlgo::HwV4, SeccfgAlgo::HwV3, SeccfgAlgo::Hw] {
-        match transport.sej_decrypt(algo, stored) {
-            Ok(decrypted) => {
-                if decrypted == calculated {
-                    return Ok(Some(algo));
-                }
-            }
-            Err(SejExtError::UnsupportedAlgo(_)) => continue,
-            Err(error) => return Err(SeccfgError::Extension(error.to_string())),
-        }
-    }
-    Ok(None)
+    let mut ops = TransportHwCryptOps { transport };
+    verify_hash_with_hw(header, stored, &mut |algo, data| {
+        ops.decrypt_hw(algo, data)
+    })
+}
+
+/// Núcleo de parseo V4 (P0-7): campos + verificación del hash
+/// con el paso que le den. Los envoltorios solo eligen la vía
+/// de verificación (host, sesión o transporte).
+fn parse_seccfg_with_hw(
+    data: &[u8],
+    verify: &mut (dyn FnMut(&[u8], &[u8; SECCFG_HASH_LEN]) -> Result<Option<SeccfgAlgo>, SeccfgError>
+             + '_),
+) -> Result<Seccfg, SeccfgError> {
+    let (lock, dm_verity, sboot_runtime, stored) = parse_seccfg_fields(data)?;
+    let algo = verify(&data[..SECCFG_HEADER_LEN], &stored)?.ok_or(SeccfgError::HashMismatch)?;
+    Ok(Seccfg {
+        lock,
+        dm_verity,
+        sboot_runtime,
+        algo,
+        raw: data.to_vec(),
+    })
 }
 
 /// Como `parse_seccfg_with_session`, pero verifica el hash
@@ -865,15 +1052,8 @@ pub fn parse_seccfg_with_transport(
     data: &[u8],
     transport: &mut dyn SejAesTransport,
 ) -> Result<Seccfg, SeccfgError> {
-    let (lock, dm_verity, sboot_runtime, stored) = parse_seccfg_fields(data)?;
-    let algo = verify_hash_with_transport(transport, &data[..SECCFG_HEADER_LEN], &stored)?
-        .ok_or(SeccfgError::HashMismatch)?;
-    Ok(Seccfg {
-        lock,
-        dm_verity,
-        sboot_runtime,
-        algo,
-        raw: data.to_vec(),
+    parse_seccfg_with_hw(data, &mut |header, stored| {
+        verify_hash_with_transport(transport, header, stored)
     })
 }
 
@@ -886,15 +1066,8 @@ pub fn parse_seccfg_with_session(
     session: &mut DaSession,
     data: &[u8],
 ) -> Result<Seccfg, SeccfgError> {
-    let (lock, dm_verity, sboot_runtime, stored) = parse_seccfg_fields(data)?;
-    let algo = verify_hash_with_session(session, &data[..SECCFG_HEADER_LEN], &stored)?
-        .ok_or(SeccfgError::HashMismatch)?;
-    Ok(Seccfg {
-        lock,
-        dm_verity,
-        sboot_runtime,
-        algo,
-        raw: data.to_vec(),
+    parse_seccfg_with_hw(data, &mut |header, stored| {
+        verify_hash_with_session(session, header, stored)
     })
 }
 
@@ -1025,11 +1198,22 @@ pub fn build_seccfg_bytes(
 /// En dry-run la verificación SEJ corre en vivo (el motor es
 /// volátil, no escribe flash): es lo que permite validar el
 /// plan antes de la escritura real.
-pub fn build_seccfg_bytes_with_session(
-    session: &mut DaSession,
+/// Núcleo de construcción V4 (P0-7): prepara los bytes,
+/// cifra el hash nuevo con el algoritmo actual (host si es
+/// Sha/SW, motor si es HW) y lo verifica antes de
+/// devolverlos. El cifrado HW va por `ops` (un solo objeto
+/// con descifrar y cifrar: dos closures `HwCrypt` no pueden
+/// compartir el `&mut` sesión o transporte); la verificación
+/// reusa el mismo paso HW que la verificación normal: primero
+/// los algoritmos del host y luego el bucle HW por `ops`. El
+/// chequeo de 32 bytes tras cifrar es el de
+/// `build_seccfg_bytes_with_transport` (la vía sesión devuelve
+/// `[u8; 32]` por tipo, así que ahí es vacuo).
+fn build_seccfg_bytes_with_hw(
     current: &Seccfg,
     desired: SeccfgLockState,
     critical: bool,
+    ops: &mut (dyn HwCryptOps + '_),
 ) -> Result<Vec<u8>, SeccfgError> {
     let mut bytes = prepare_seccfg_bytes(current, desired, critical)?;
     let new_hash = seccfg_header_hash(&bytes)?;
@@ -1038,24 +1222,48 @@ pub fn build_seccfg_bytes_with_session(
         SeccfgAlgo::Sha => {}
         SeccfgAlgo::Sw => aes256_cbc_encrypt_sw(&mut stored)?,
         SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
-            let variant = current
-                .algo
-                .sej_variant()
-                .ok_or(SejError::SessionRequired)?;
-            let sej = Sej::for_session(session)?;
-            stored = sej.encrypt(session, variant, &new_hash)?;
+            let encrypted = ops.encrypt_hw(current.algo, &new_hash)?.ok_or_else(|| {
+                SeccfgError::Extension(format!(
+                    "hardware encryption with {} returned no data",
+                    current.algo.display()
+                ))
+            })?;
+            if encrypted.len() != SECCFG_HASH_LEN {
+                return Err(SeccfgError::Extension(format!(
+                    "sej_aes returned {} bytes for a 32-byte hash",
+                    encrypted.len()
+                )));
+            }
+            stored.copy_from_slice(&encrypted);
         }
     }
     bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN].copy_from_slice(&stored);
     // Verificar el hash nuevo con el mismo algoritmo antes de
     // devolver los bytes (con el motor si es HW): si no cuadra,
     // no se escribe.
-    let check = verify_hash_with_session(session, &bytes[..SECCFG_HEADER_LEN], &stored)?
-        .ok_or(SeccfgError::HashMismatch)?;
+    let check = match verify_hash(&bytes[..SECCFG_HEADER_LEN], &stored) {
+        Some(algo) => Some(algo),
+        None => verify_hash_with_hw(
+            &bytes[..SECCFG_HEADER_LEN],
+            &stored,
+            &mut |algo, data| ops.decrypt_hw(algo, data),
+        )?,
+    }
+    .ok_or(SeccfgError::HashMismatch)?;
     if check != current.algo {
         return Err(SeccfgError::HashMismatch);
     }
     Ok(bytes)
+}
+
+pub fn build_seccfg_bytes_with_session(
+    session: &mut DaSession,
+    current: &Seccfg,
+    desired: SeccfgLockState,
+    critical: bool,
+) -> Result<Vec<u8>, SeccfgError> {
+    let mut ops = SessionHwCryptOps { session };
+    build_seccfg_bytes_with_hw(current, desired, critical, &mut ops)
 }
 
 /// Como `build_seccfg_bytes_with_session`, pero con la
@@ -1071,33 +1279,8 @@ pub fn build_seccfg_bytes_with_transport(
     desired: SeccfgLockState,
     critical: bool,
 ) -> Result<Vec<u8>, SeccfgError> {
-    let mut bytes = prepare_seccfg_bytes(current, desired, critical)?;
-    let new_hash = seccfg_header_hash(&bytes)?;
-    let mut stored = new_hash;
-    match current.algo {
-        SeccfgAlgo::Sha => {}
-        SeccfgAlgo::Sw => aes256_cbc_encrypt_sw(&mut stored)?,
-        SeccfgAlgo::Hw | SeccfgAlgo::HwV3 | SeccfgAlgo::HwV4 => {
-            let encrypted = transport.sej_encrypt(current.algo, &new_hash)?;
-            if encrypted.len() != SECCFG_HASH_LEN {
-                return Err(SeccfgError::Extension(format!(
-                    "sej_aes returned {} bytes for a 32-byte hash",
-                    encrypted.len()
-                )));
-            }
-            stored.copy_from_slice(&encrypted);
-        }
-    }
-    bytes[SECCFG_HASH_OFFSET..SECCFG_HASH_OFFSET + SECCFG_HASH_LEN].copy_from_slice(&stored);
-    // Verificar el hash nuevo con el mismo algoritmo antes de
-    // devolver los bytes (por la extensión si es HW): si no
-    // cuadra, no se escribe.
-    let check = verify_hash_with_transport(&mut *transport, &bytes[..SECCFG_HEADER_LEN], &stored)?
-        .ok_or(SeccfgError::HashMismatch)?;
-    if check != current.algo {
-        return Err(SeccfgError::HashMismatch);
-    }
-    Ok(bytes)
+    let mut ops = TransportHwCryptOps { transport };
+    build_seccfg_bytes_with_hw(current, desired, critical, &mut ops)
 }
 
 /// Escribe los bytes del seccfg por el camino que corresponda:

@@ -12,8 +12,8 @@
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
 //                   show_odin_lz4, show_odin_erase_userdata,
 //                   show_odin_zero_partitions
-//                   (note_pit_partition_line: centinelas del job
-//                   de particiones PIT -> estado del panel).
+//                   (JobEvent::PitPartition: particiones PIT
+//                   del job -> estado del panel).
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
 //                   (open_firehose compartido).
 //   panels_edl_firehose: show_edl_read, show_edl_program,
@@ -48,8 +48,13 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceIdentity, DeviceMode, SelectionMemory, UsbDevice};
 use crate::gui::logos::{BRAND_BUTTON_SIZE, Brand};
+use crate::gui::panels_frp::FrpAtPhase;
+use crate::gui::panels_mtk::{SeccfgBackupRecord, SeccfgCurrentInfo};
+use crate::gui::panels_mtk_seccfg::{SECCFG_BACKUP_SENTINEL, SECCFG_CURRENT_SENTINEL};
 use crate::gui::settings::AppSettings;
 use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
+use crate::mtk::da_chain::MtkTableKind;
+use crate::samsung::PitEntry;
 use crate::gui::panels_adb::AdbState;
 use crate::gui::panels_apk_manager::ApkManagerState;
 use crate::gui::panels_devices::DevicesState;
@@ -127,11 +132,95 @@ pub enum Panel {
     XiaomiEdl,
 }
 
-/// Marcador que el hilo de un trabajo manda por el canal al
-/// terminar (tras su última línea): logic() lo usa para
-/// limpiar `busy`. Empieza por NUL para no confundirse con
-/// ninguna línea real del equipo.
-pub const JOB_DONE: &str = "\0DONE";
+/// Evento estructurado que un job manda por el canal a la UI
+/// (P1-4): sustituye al IPC por líneas de texto parseadas
+/// (`log_job_line` + los `note_*_line`). Cada evento lleva
+/// sus datos tipados; el texto que se ve en el registro y en
+/// la salida del panel sale de `log_line()` (la misma línea
+/// que antes, para que el registro no cambie ni una línea),
+/// y el estado del panel se actualiza desde los datos, no
+/// parseando el texto.
+///
+/// - `Log`: una línea de texto tal cual (el caso general:
+///   casi todos los jobs solo mandan texto).
+/// - `Done`: fin del trabajo; lo manda `DoneGuard` al salir
+///   del hilo, también si el trabajo entra en pánico.
+/// - `PitPartitionsBegin` / `PitPartition`: la lista del
+///   panel de limpieza con ceros (antes, las líneas
+///   "[pit-partitions-begin]" y "[pit-partition]\t...").
+/// - `MtkPartitions`: nombres de la GPT/PMT leídos por la
+///   cadena DA (antes, las líneas "MTK-GPT:" / "MTK-PMT:").
+///   La línea de texto la sigue emitiendo la cadena por el
+///   sumidero de log, así que este evento no renderiza
+///   ninguna: solo actualiza la lista del desplegable.
+/// - `FrpAtPhase`: fase del flujo FRP por AT (antes, las
+///   líneas "[frp-at] ...").
+/// - `SeccfgBackup` / `SeccfgCurrent`: copia guardada y
+///   estado actual del seccfg (antes, las líneas
+///   "SECCFG-BACKUP:" / "SECCFG-CURRENT:").
+#[derive(Clone, Debug)]
+pub enum JobEvent {
+    /// Una línea de log.
+    Log(String),
+    /// Fin del trabajo (lo manda `DoneGuard`).
+    Done,
+    /// La lista de particiones PIT empieza de nuevo: vaciar
+    /// la lista del panel antes de rellenarla (un reintento
+    /// no duplica entradas).
+    PitPartitionsBegin,
+    /// Una partición del PIT para la lista del panel.
+    PitPartition(PitEntry),
+    /// Nombres de particiones de una tabla leída por la
+    /// cadena DA (GPT o PMT).
+    MtkPartitions {
+        // La cadena lo produce y documenta el origen, pero
+        // el dispatch mezcla GPT y PMT en la misma lista,
+        // como antes: no se lee.
+        #[allow(dead_code)]
+        kind: MtkTableKind,
+        names: Vec<String>,
+    },
+    /// Cambio de fase del flujo FRP por AT.
+    FrpAtPhase(FrpAtPhase),
+    /// Copia de seccfg guardada en disco.
+    SeccfgBackup(SeccfgBackupRecord),
+    /// Estado actual del seccfg leído del equipo.
+    SeccfgCurrent(SeccfgCurrentInfo),
+}
+
+impl JobEvent {
+    /// Línea de texto que este evento deja en el registro y
+    /// en la salida del panel, si tiene: la misma que el job
+    /// mandaba antes como línea centinela. None = el evento
+    /// no deja línea (`Done`, o `MtkPartitions`, cuya línea
+    /// ya la emitió la cadena DA por el sumidero de log).
+    pub(crate) fn log_line(&self) -> Option<String> {
+        match self {
+            JobEvent::Log(line) => Some(line.clone()),
+            JobEvent::Done => None,
+            JobEvent::PitPartitionsBegin => Some("[pit-partitions-begin]".to_string()),
+            JobEvent::PitPartition(entry) => Some(format!(
+                "[pit-partition]\t{}\t{}\t{}\t{}\t{}\t{}",
+                entry.name,
+                entry.binary_type,
+                entry.device_type,
+                entry.partition_id,
+                entry.block_size,
+                entry.block_count
+            )),
+            JobEvent::MtkPartitions { .. } => None,
+            JobEvent::FrpAtPhase(phase) => Some(phase.log_line()),
+            JobEvent::SeccfgBackup(record) => Some(format!(
+                "{SECCFG_BACKUP_SENTINEL} {} | sha256={} | {} | lock={} | at=0x{:x}",
+                record.path, record.sha256, record.format, record.lock, record.address
+            )),
+            JobEvent::SeccfgCurrent(info) => Some(format!(
+                "{SECCFG_CURRENT_SENTINEL} {} | lock={} | algo={} | at=0x{:x}",
+                info.format, info.lock, info.algo, info.address
+            )),
+        }
+    }
+}
 
 /// Máximo de líneas de la salida propia de un panel: al
 /// superarlo se descartan las más antiguas de ESE panel, sin
@@ -142,7 +231,7 @@ const MAX_PANEL_OUTPUT_LINES: usize = 2000;
 /// lanzó. Solo hay un trabajo a la vez (lo garantiza `busy`),
 /// así que basta un único destino activo: cada línea del
 /// trabajo va al registro global y a la salida propia de su
-/// panel, y al terminar (JOB_DONE) el destino se limpia. La
+/// panel, y al terminar (JobEvent::Done) el destino se limpia. La
 /// salida de cada panel vive en su estado (p. ej.
 /// `AdbState::shell_output`), separada de `GuiApp::log`: el
 /// truncado del registro global ya no puede desplazar ni
@@ -262,7 +351,7 @@ impl JobOutcome {
 /// resultado y última línea con contenido. Lo calculan la
 /// barra superior y la Portada a partir de la salida del
 /// panel que lanzó el trabajo, sin tocar el contrato de
-/// trabajos (spawn_job / JOB_DONE / drain_jobs).
+/// trabajos (spawn_job / JobEvent::Done / drain_jobs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastJobSummary {
     /// Etiqueta del trabajo (la de spawn_job).
@@ -762,9 +851,9 @@ pub struct GuiApp {
     pub confirm_device: Option<PinnedDevice>,
     /// Extremo emisor del canal de trabajos (se clona uno
     /// por trabajo; el receptor se vacía en logic()).
-    tx: Sender<String>,
+    tx: Sender<JobEvent>,
     /// Extremo receptor del canal de trabajos.
-    rx: Receiver<String>,
+    rx: Receiver<JobEvent>,
     /// Panel destino de las líneas del trabajo en curso (None
     /// si no hay trabajo): su salida propia recibe cada línea
     /// además del registro global.
@@ -979,7 +1068,7 @@ impl GuiApp {
         &mut self,
         label: &str,
         target: JobOutput,
-        job: impl FnOnce(Sender<String>) + Send + 'static,
+        job: impl FnOnce(Sender<JobEvent>) + Send + 'static,
     ) {
         if let Some(running) = &self.busy {
             let message = format!("Ya hay un trabajo en curso ({running}); espera a que termine.");
@@ -995,10 +1084,10 @@ impl GuiApp {
         self.busy = Some(label.to_string());
         self.job_output = Some(target);
         self.output_for_mut(target).clear();
-        self.log_job_line(format!(">>> {label}"));
+        self.log_job_event(JobEvent::Log(format!(">>> {label}")));
         let tx = self.tx.clone();
         thread::spawn(move || {
-            // El guarda manda JOB_DONE al salir del hilo,
+            // El guarda manda JobEvent::Done al salir del hilo,
             // también si el trabajo entra en pánico: si no,
             // `busy` quedaría puesto para siempre.
             let _done = DoneGuard { tx: tx.clone() };
@@ -1125,48 +1214,93 @@ impl GuiApp {
         }
     }
 
-    /// Añade una línea al archivo de registro de la sesión
-    /// y, si hay un trabajo en curso, a la salida propia de
-    /// su panel. Las líneas del trabajo FRP por AT se
-    /// registran además como centinelas de fase al llegar,
-    /// antes de cualquier truncado.
-    fn log_job_line(&mut self, line: String) {
+    /// Registra un evento de un job: su línea de texto va al
+    /// archivo de registro de la sesión y, si hay un trabajo
+    /// en curso, a la salida propia de su panel; sus datos
+    /// estructurados actualizan el estado del panel que los
+    /// usa. Es el sustituto de `log_job_line` + los
+    /// `note_*_line` (P1-4): antes, el estado se sacaba
+    /// parseando el texto; ahora viaja tipado en el evento y
+    /// la línea solo se registra. El destino es el del trabajo
+    /// en curso (lo fija spawn_job): cada evento se aplica
+    /// solo si su panel es el que lanzó el trabajo, con los
+    /// mismos destinos que tenía cada `note_*_line`.
+    fn log_job_event(&mut self, event: JobEvent) {
         let target = self.job_output;
-        self.log_line(line.clone());
+        if let Some(line) = event.log_line() {
+            self.log_line(line.clone());
+            if let Some(target) = target {
+                push_panel_line(self.output_for_mut(target), line);
+            }
+        }
         if let Some(target) = target {
-            if target == JobOutput::Mtp {
-                panels_frp::note_frp_at_line(&mut self.frp_state, &line);
+            self.apply_job_event(target, &event);
+        }
+    }
+
+    /// Actualiza el estado del panel desde los datos de un
+    /// evento de job (P1-4): la parte estructurada de
+    /// log_job_event, separada del registro de la línea para
+    /// poder probarla sin escribir en el archivo de sesión.
+    /// Cada evento se aplica solo si su panel es el que lanzó
+    /// el trabajo, con los mismos destinos que tenía cada
+    /// `note_*_line`.
+    fn apply_job_event(&mut self, target: JobOutput, event: &JobEvent) {
+        match event {
+            JobEvent::FrpAtPhase(phase) if target == JobOutput::Mtp => {
+                panels_frp::apply_frp_at_phase(&mut self.frp_state, phase);
             }
-            if target == JobOutput::OdinZeroPartitions {
-                panels_samsung::note_pit_partition_line(&mut self.samsung_state, &line);
+            JobEvent::PitPartitionsBegin if target == JobOutput::OdinZeroPartitions => {
+                self.samsung_state.pit_partitions.clear();
+                self.samsung_state.pit_selected.clear();
             }
-            if matches!(
-                target,
-                JobOutput::MtkSeccfgRead
-                    | JobOutput::MtkSeccfgWrite
-                    | JobOutput::MtkSeccfgBackup
-            ) {
-                panels_mtk_seccfg::note_seccfg_line(&mut self.mtk_state, &line);
+            JobEvent::PitPartition(entry) if target == JobOutput::OdinZeroPartitions => {
+                self.samsung_state.pit_partitions.push(entry.clone());
+                self.samsung_state.pit_selected.push(false);
             }
-            if matches!(
-                target,
-                JobOutput::MtkProcedures
-                    | JobOutput::MtkDa
-                    | JobOutput::MtkSeccfgRead
-                    | JobOutput::MtkSeccfgWrite
-                    | JobOutput::MtkSeccfgBackup
-                    | JobOutput::MtkErase
-                    | JobOutput::MtkRestore
-            ) {
-                panels_mtk::note_mtk_da_line(&mut self.mtk_state, &line);
+            JobEvent::MtkPartitions { names, .. }
+                if matches!(
+                    target,
+                    JobOutput::MtkProcedures
+                        | JobOutput::MtkDa
+                        | JobOutput::MtkSeccfgRead
+                        | JobOutput::MtkSeccfgWrite
+                        | JobOutput::MtkSeccfgBackup
+                        | JobOutput::MtkErase
+                        | JobOutput::MtkRestore
+                ) =>
+            {
+                if !names.is_empty() {
+                    self.mtk_state.gpt_partition_names = names.clone();
+                }
             }
-            push_panel_line(self.output_for_mut(target), line);
+            JobEvent::SeccfgBackup(record)
+                if matches!(
+                    target,
+                    JobOutput::MtkSeccfgRead
+                        | JobOutput::MtkSeccfgWrite
+                        | JobOutput::MtkSeccfgBackup
+                ) =>
+            {
+                self.mtk_state.seccfg_backup = Some(record.clone());
+            }
+            JobEvent::SeccfgCurrent(info)
+                if matches!(
+                    target,
+                    JobOutput::MtkSeccfgRead
+                        | JobOutput::MtkSeccfgWrite
+                        | JobOutput::MtkSeccfgBackup
+                ) =>
+            {
+                self.mtk_state.seccfg_current = Some(info.clone());
+            }
+            _ => {}
         }
     }
 
     /// Escribe una línea al archivo de registro de la sesión
     /// (file_log). Es el embudo único de todo lo que se
-    /// registra — líneas de trabajos (vía log_job_line) y
+    /// registra — líneas de trabajos (vía log_job_event) y
     /// mensajes directos de los paneles (app.log_line) — así
     /// que el archivo recibe cada línea una sola vez. El
     /// panel Registro inferior ya no existe (quitado
@@ -1181,17 +1315,17 @@ impl GuiApp {
         self.busy.is_some()
     }
 
-    /// Vacía el canal de trabajos: cada línea va al registro
-    /// y a la salida propia de su panel, y JOB_DONE limpia
-    /// `busy` y el destino. Se llama desde logic(), una vez
-    /// por frame.
+    /// Vacía el canal de trabajos: cada evento va al registro
+    /// y a la salida propia de su panel, y JobEvent::Done
+    /// limpia `busy` y el destino. Se llama desde logic(),
+    /// una vez por frame.
     fn drain_jobs(&mut self) {
-        while let Ok(line) = self.rx.try_recv() {
-            if line == JOB_DONE {
+        while let Ok(event) = self.rx.try_recv() {
+            if matches!(event, JobEvent::Done) {
                 self.busy = None;
                 self.job_output = None;
             } else {
-                self.log_job_line(line);
+                self.log_job_event(event);
             }
         }
     }
@@ -1252,14 +1386,14 @@ impl GuiApp {
     /// barra: detecta el paso de ocupado a libre (con
     /// last_seen_busy) y resume la salida del panel que
     /// lanzó el trabajo, una sola vez. El contrato de
-    /// trabajos no se toca: ni spawn_job, ni JOB_DONE, ni
-    /// drain_jobs, ni el envío de líneas por canal.
+    /// trabajos no se toca: ni spawn_job, ni JobEvent::Done, ni
+    /// drain_jobs, ni el envío de eventos por canal.
     fn show_top_bar(&mut self, ui: &mut egui::Ui) {
         if let Some(label) = &self.busy {
             if self.last_seen_busy.as_deref() != Some(label.as_str()) {
                 self.last_seen_busy = Some(label.clone());
                 // El destino se guarda AHORA: al terminar,
-                // drain_jobs ya limpió job_output (JOB_DONE).
+                // drain_jobs ya limpió job_output (JobEvent::Done).
                 self.last_seen_busy_target = self.job_output;
             }
         } else if let Some(label) = self.last_seen_busy.take() {
@@ -1580,7 +1714,7 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     /// Trabajo por frame sin pintar: vaciar el canal de
-    /// trabajos (líneas al registro, JOB_DONE limpia busy) y
+    /// trabajos (eventos al registro, JobEvent::Done limpia busy) y
     /// mantener la lista de dispositivos al día en TODA la
     /// app, no solo en el panel de dispositivos. Antes solo
     /// se refrescaba allí (y en Vigilar): tras un reboot a
@@ -1663,15 +1797,15 @@ fn push_panel_line(output: &mut Vec<String>, line: String) {
     }
 }
 
-/// Guarda que manda JOB_DONE por el canal al salir del hilo
+/// Guarda que manda JobEvent::Done por el canal al salir del hilo
 /// del trabajo (también si el trabajo entra en pánico).
 struct DoneGuard {
-    tx: Sender<String>,
+    tx: Sender<JobEvent>,
 }
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
-        let _ = self.tx.send(JOB_DONE.to_string());
+        let _ = self.tx.send(JobEvent::Done);
     }
 }
 
@@ -2204,5 +2338,184 @@ mod tests {
         assert_eq!(summary.detail.chars().count(), 121);
         assert!(summary.detail.ends_with('…'));
         assert_eq!(summary.target, None);
+    }
+
+    /// Los eventos estructurados actualizan el estado del
+    /// panel (P1-4): la lista PIT se vacía y se rellena, la
+    /// lista de particiones MTK se guarda y la copia y el
+    /// estado actual del seccfg quedan en el estado.
+    #[test]
+    fn job_events_update_panel_state() {
+        use super::JobEvent;
+        use crate::gui::panels_mtk::{SeccfgBackupRecord, SeccfgCurrentInfo};
+        use crate::mtk::da_chain::MtkTableKind;
+        let mut app = super::GuiApp::new();
+
+        // PIT: begin vacía la lista (un reintento no duplica)
+        // y cada partición se añade con su checkbox en false.
+        app.samsung_state.pit_partitions.push(pit_entry_for_test("old"));
+        app.apply_job_event(
+            super::JobOutput::OdinZeroPartitions,
+            &JobEvent::PitPartitionsBegin,
+        );
+        assert!(app.samsung_state.pit_partitions.is_empty());
+        assert!(app.samsung_state.pit_selected.is_empty());
+        app.apply_job_event(
+            super::JobOutput::OdinZeroPartitions,
+            &JobEvent::PitPartition(pit_entry_for_test("frp")),
+        );
+        assert_eq!(app.samsung_state.pit_partitions.len(), 1);
+        assert_eq!(app.samsung_state.pit_partitions[0].name, "frp");
+        assert_eq!(app.samsung_state.pit_selected, vec![false]);
+
+        // MTK: los nombres de la tabla van al desplegable.
+        app.apply_job_event(
+            super::JobOutput::MtkDa,
+            &JobEvent::MtkPartitions {
+                kind: MtkTableKind::Gpt,
+                names: vec!["boot".to_string(), "system".to_string()],
+            },
+        );
+        assert_eq!(
+            app.mtk_state.gpt_partition_names,
+            vec!["boot".to_string(), "system".to_string()]
+        );
+
+        // Seccfg: copia y estado actual quedan en el estado.
+        app.apply_job_event(
+            super::JobOutput::MtkSeccfgRead,
+            &JobEvent::SeccfgBackup(SeccfgBackupRecord {
+                path: "seccfg.bin".to_string(),
+                sha256: "aa".to_string(),
+                format: "SecCfg V4".to_string(),
+                lock: "unlock".to_string(),
+                address: 0x1000,
+            }),
+        );
+        assert_eq!(
+            app.mtk_state.seccfg_backup.as_ref().map(|record| record.path.as_str()),
+            Some("seccfg.bin")
+        );
+        app.apply_job_event(
+            super::JobOutput::MtkSeccfgRead,
+            &JobEvent::SeccfgCurrent(SeccfgCurrentInfo {
+                format: "SecCfg V4".to_string(),
+                lock: "unlock".to_string(),
+                algo: "Hw".to_string(),
+                address: 0x1000,
+            }),
+        );
+        assert_eq!(
+            app.mtk_state.seccfg_current.as_ref().map(|info| info.lock.as_str()),
+            Some("unlock")
+        );
+    }
+
+    /// Un evento fuera de su panel no toca el estado: la
+    /// partición PIT de un job MTK no entra en la lista de
+    /// limpieza, y los nombres MTK de un job Samsung no van
+    /// al desplegable. Es el mismo blindaje por destino que
+    /// tenían los `note_*_line` (P1-4).
+    #[test]
+    fn job_events_ignore_other_panels() {
+        use super::JobEvent;
+        use crate::mtk::da_chain::MtkTableKind;
+        let mut app = super::GuiApp::new();
+        app.apply_job_event(
+            super::JobOutput::MtkDa,
+            &JobEvent::PitPartition(pit_entry_for_test("frp")),
+        );
+        assert!(app.samsung_state.pit_partitions.is_empty());
+        app.apply_job_event(
+            super::JobOutput::OdinTar,
+            &JobEvent::MtkPartitions {
+                kind: MtkTableKind::Gpt,
+                names: vec!["boot".to_string()],
+            },
+        );
+        assert!(app.mtk_state.gpt_partition_names.is_empty());
+        // Una lista vacía no borra la anterior.
+        app.mtk_state.gpt_partition_names = vec!["kept".to_string()];
+        app.apply_job_event(
+            super::JobOutput::MtkDa,
+            &JobEvent::MtkPartitions {
+                kind: MtkTableKind::Pmt,
+                names: vec![],
+            },
+        );
+        assert_eq!(app.mtk_state.gpt_partition_names, vec!["kept".to_string()]);
+    }
+
+    /// Las líneas de registro que renderiza cada evento son
+    /// las mismas que el job mandaba antes como centinela de
+    /// texto: el log no cambia al migrar a eventos (P1-4).
+    #[test]
+    fn job_event_log_lines_match_the_old_sentinels() {
+        use super::JobEvent;
+        use crate::gui::panels_mtk::{SeccfgBackupRecord, SeccfgCurrentInfo};
+        assert_eq!(
+            JobEvent::PitPartitionsBegin.log_line().as_deref(),
+            Some("[pit-partitions-begin]")
+        );
+        assert_eq!(
+            JobEvent::PitPartition(pit_entry_for_test("frp")).log_line().as_deref(),
+            Some("[pit-partition]\tfrp\t0\t2\t24\t0\t2048")
+        );
+        assert_eq!(
+            JobEvent::SeccfgBackup(SeccfgBackupRecord {
+                path: "seccfg.bin".to_string(),
+                sha256: "aa".to_string(),
+                format: "SecCfg V4".to_string(),
+                lock: "unlock".to_string(),
+                address: 0x1000,
+            })
+            .log_line()
+            .as_deref(),
+            Some("SECCFG-BACKUP: seccfg.bin | sha256=aa | SecCfg V4 | lock=unlock | at=0x1000")
+        );
+        assert_eq!(
+            JobEvent::SeccfgCurrent(SeccfgCurrentInfo {
+                format: "SecCfg V4".to_string(),
+                lock: "unlock".to_string(),
+                algo: "Hw".to_string(),
+                address: 0x1000,
+            })
+            .log_line()
+            .as_deref(),
+            Some("SECCFG-CURRENT: SecCfg V4 | lock=unlock | algo=Hw | at=0x1000")
+        );
+        assert_eq!(
+            JobEvent::Log("hello".to_string()).log_line().as_deref(),
+            Some("hello")
+        );
+        assert_eq!(JobEvent::Done.log_line(), None);
+        // Las particiones MTK no dejan línea (la emite la
+        // cadena por el sumidero de log), pero el evento
+        // lleva la tabla y los nombres.
+        let tables = JobEvent::MtkPartitions {
+            kind: crate::mtk::da_chain::MtkTableKind::Gpt,
+            names: vec!["boot".to_string()],
+        };
+        assert_eq!(tables.log_line(), None);
+        let JobEvent::MtkPartitions { kind, names } = &tables else {
+            panic!("expected MtkPartitions, got {tables:?}");
+        };
+        assert_eq!(*kind, crate::mtk::da_chain::MtkTableKind::Gpt);
+        assert_eq!(names, &["boot".to_string()]);
+    }
+
+    fn pit_entry_for_test(name: &str) -> crate::samsung::PitEntry {
+        crate::samsung::PitEntry {
+            binary_type: 0,
+            device_type: 2,
+            partition_id: 24,
+            attributes: 0,
+            update_attributes: 0,
+            block_size: 0,
+            block_count: 2048,
+            name: name.to_string(),
+            flash_filename: String::new(),
+            fota_filename: String::new(),
+        }
     }
 }

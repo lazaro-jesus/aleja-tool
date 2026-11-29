@@ -28,6 +28,11 @@ use super::slots::FirmwareSlot;
 /// evento. Se detiene en el primer fallo (tras un fallo no se
 /// borra nada). En dry-run solo valida y anota el plan, sin
 /// escribir nada (lo hacen los métodos de OdinSession).
+/// Sin llamadores hoy (desde P1-1, la consola pasa por
+/// run_tar_flash con el plan ya inspeccionado): se conserva
+/// como entrada de conveniencia para quien tenga rutas sin
+/// inspeccionar, igual que OdinOpener::open_first.
+#[allow(dead_code)]
 pub fn flash_firmware_slots(
     session: &mut OdinSession,
     mapping: &MappingPit,
@@ -174,23 +179,33 @@ pub fn flash_firmware_slots_with_plans(
             break;
         }
     }
-    // Borrado GARANTIZADO (casilla encendida): aunque no se
-    // hayan flasheado CSC ni USERDATA, el borrado ocurre igual:
-    // al final de las particiones, dentro de la misma sesión y
-    // antes del reinicio final, se ejecuta el NandErase
-    // 0x64/0x07 verificado de OdinSession::erase_userdata()
-    // (la misma función que usa la acción separada "Erase
-    // userdata"; no se duplica la lógica). NO se usa la
-    // variante con reinicio (erase_userdata_and_reboot): este
-    // flujo cierra la sesión con end_session() y el reinicio lo
-    // hace el usuario a mano, así que aquí no se cierra ni se
-    // reinicia nada. Tras un fallo de flasheo no se borra nada.
-    // En dry-run erase_userdata() solo anota el plan ("odin
-    // erase userdata") y no envía nada.
-    // Ni tras un fallo ni tras un Stop: si el usuario paró
-    // durante la última partición y el flasheo llegó a
-    // terminar, el borrado no debe arrancar igual (Gemini
-    // tanda 8).
+    finish_nand_erase(session, erase, log, &mut report);
+    report
+}
+
+/// Borrado GARANTIZADO final (casilla encendida): aunque no se
+/// hayan flasheado CSC ni USERDATA, el borrado ocurre igual:
+/// al final de las particiones, dentro de la misma sesión y
+/// antes del reinicio final, se ejecuta el NandErase
+/// 0x64/0x07 verificado de OdinSession::erase_userdata()
+/// (la misma función que usa la acción separada "Erase
+/// userdata"; no se duplica la lógica). NO se usa la
+/// variante con reinicio (erase_userdata_and_reboot): este
+/// flujo cierra la sesión con end_session() y el reinicio lo
+/// hace el usuario a mano, así que aquí no se cierra ni se
+/// reinicia nada. Tras un fallo de flasheo no se borra nada.
+/// En dry-run erase_userdata() solo anota el plan ("odin
+/// erase userdata") y no envía nada.
+/// Ni tras un fallo ni tras un Stop: si el usuario paró
+/// durante la última partición y el flasheo llegó a
+/// terminar, el borrado no debe arrancar igual (Gemini
+/// tanda 8).
+fn finish_nand_erase(
+    session: &mut OdinSession,
+    erase: bool,
+    log: &mut dyn FnMut(&str),
+    report: &mut FirmwareFlashReport,
+) {
     if erase && report.failed.is_none() && !crate::core::cancel::cancel_requested() {
         log("  NandErase: erasing userdata (0x64/0x07) at the end of the flash — guaranteed wipe, even if neither CSC nor USERDATA was flashed.");
         match session.erase_userdata() {
@@ -205,11 +220,9 @@ pub fn flash_firmware_slots_with_plans(
             Err(error) => {
                 report.failed =
                     Some(format!("erasing userdata (NandErase) failed: {error}"));
-                return report;
             }
         }
     }
-    report
 }
 
 /// Flashea un solo fichero de firmware (un slot) con su plan

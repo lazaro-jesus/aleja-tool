@@ -1,7 +1,7 @@
 use crate::core::bulk_channel::ChannelError;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::samsung::frp::FrpAtSession;
-use crate::samsung::{MtpSession, OdinSession};
+use crate::samsung::{MtpSession, OdinOpener, OdinSession};
 use super::at::read_at_info;
 use crate::core::device::{finish, warn_on_close_error};
 use super::mtp::{merge_device_info, read_mtp_info};
@@ -234,7 +234,7 @@ pub fn read_samsung_device_info(device: &UsbDevice) -> Result<DeviceInfo, Channe
 /// 1. Módem AT (`FrpAtSession::open` + `read_at_info`): la única
 ///    fuente del IMEI y de la revisión de firmware (y de la
 ///    versión de software con AT+SWVER, si el módem contesta).
-/// 2. Odin (`OdinSession::begin_by_id` + `read_odin_info`):
+/// 2. Odin (`OdinOpener` + `read_odin_info`):
 ///    enriquece con la versión del protocolo y el modelo DVIF,
 ///    si abre. Si no abre (ni el COM serie ni el USB
 ///    bulk), se devuelve la info AT con un aviso, NO un
@@ -259,7 +259,7 @@ pub fn read_samsung_download_info(device: &UsbDevice) -> Result<DeviceInfo, Chan
         },
         Err(error) => (None, Some(error)),
     };
-    let (odin, odin_error) = match OdinSession::begin_by_id(device.id) {
+    let (odin, odin_error) = match OdinOpener::new().by_id(device.id).open() {
         Ok(mut session) => {
             let info = read_odin_info(&mut session);
             // Leer información no reinicia el equipo: solo se

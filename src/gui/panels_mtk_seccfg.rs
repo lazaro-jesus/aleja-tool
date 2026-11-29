@@ -10,7 +10,7 @@
 // DA2 de panels_mtk.rs (run_da_chain) y luego hace su
 // operación antes del finish(). Todo el trabajo USB que
 // bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
-// JOB_DONE lo manda solo spawn_job al salir del hilo
+// JobEvent::Done lo manda solo spawn_job al salir del hilo
 // (DoneGuard en app.rs): los jobs no lo mandan.
 
 use std::path::Path;
@@ -19,7 +19,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
 use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -30,94 +30,36 @@ use crate::mtk::seccfg_chain::{
     seccfg_address, write_seccfg_op, SeccfgBackup, SeccfgDetect, SeccfgMsg, SeccfgOut,
     SeccfgReadContext,
 };
-use super::panels_adb::{send_block, send_line};
+use super::panels_adb::{send_block, send_event, send_line};
 use super::panels_devices::{
     selected_device_in_modes, selected_device_line, show_output,
 };
 use crate::core::parse::parse_u64;
 use super::panels_mtk::{
-    resolve_mtk_brom_session, run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest, MtkState,
+    resolve_mtk_brom_session, run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest,
     SeccfgBackupRecord, SeccfgCurrentInfo,
 };
 
-/// Centinela del job al log: copia de seccfg guardada en
-/// disco. Formato:
+/// Prefijo de la línea de log de una copia de seccfg
+/// guardada en disco (P1-4): el evento estructurado
+/// `JobEvent::SeccfgBackup` la renderiza con este formato al
+/// registrarse, y GuiApp guarda la copia en
+/// MtkState::seccfg_backup: es lo que habilita el botón
+/// Write sin anulación. Formato:
 /// `SECCFG-BACKUP: <ruta> | sha256=<hex> | <formato> |
 /// lock=<estado> | at=0x<dirección>`.
-/// Lo parsea note_seccfg_line (llamada desde
-/// GuiApp::log_job_line) para guardar la copia en
-/// MtkState::seccfg_backup: es lo que habilita el botón
-/// Write sin anulación. La ruta no puede contener '|'.
+/// La ruta no puede contener '|'.
 pub(crate) const SECCFG_BACKUP_SENTINEL: &str = "SECCFG-BACKUP:";
-/// Centinela del job al log: estado actual leído del seccfg.
-/// Formato:
+/// Prefijo de la línea de log del estado actual leído del
+/// seccfg (P1-4): el evento estructurado
+/// `JobEvent::SeccfgCurrent` la renderiza con este formato al
+/// registrarse, y GuiApp lo guarda en
+/// MtkState::seccfg_current: la ventana de confirmación
+/// muestra el estado actual junto al objetivo, en vez de solo
+/// el objetivo. Formato:
 /// `SECCFG-CURRENT: <formato> | lock=<estado> |
 /// algo=<algoritmo> | at=0x<dirección>`.
-/// Lo parsea note_seccfg_line para MtkState::seccfg_current:
-/// la ventana de confirmación muestra el estado actual junto
-/// al objetivo, en vez de solo el objetivo.
 pub(crate) const SECCFG_CURRENT_SENTINEL: &str = "SECCFG-CURRENT:";
-
-/// Registra una línea de un job de seccfg: si es un
-/// centinela, actualiza el estado del panel (copia guardada o
-/// estado actual leído). La llama GuiApp al recibir la línea
-/// por el canal, antes de cualquier truncado: el centinela no
-/// se puede perder por recorte del registro ni de la salida
-/// del panel, y no hace falta reescanear el log en cada frame.
-/// Las líneas que no son centinelas se ignoran.
-pub(crate) fn note_seccfg_line(state: &mut MtkState, line: &str) {
-    if let Some(rest) = line.strip_prefix(SECCFG_BACKUP_SENTINEL) {
-        let parts: Vec<&str> = rest.split('|').collect();
-        if parts.len() < 5 {
-            return;
-        }
-        let Some(sha256) = parts[1].trim().strip_prefix("sha256=") else {
-            return;
-        };
-        let Some(lock) = parts[3].trim().strip_prefix("lock=") else {
-            return;
-        };
-        let Some(address) = parts[4]
-            .trim()
-            .strip_prefix("at=0x")
-            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        else {
-            return;
-        };
-        state.seccfg_backup = Some(SeccfgBackupRecord {
-            path: parts[0].trim().to_string(),
-            sha256: sha256.to_string(),
-            format: parts[2].trim().to_string(),
-            lock: lock.to_string(),
-            address,
-        });
-    } else if let Some(rest) = line.strip_prefix(SECCFG_CURRENT_SENTINEL) {
-        let parts: Vec<&str> = rest.split('|').collect();
-        if parts.len() < 4 {
-            return;
-        }
-        let Some(lock) = parts[1].trim().strip_prefix("lock=") else {
-            return;
-        };
-        let Some(algo) = parts[2].trim().strip_prefix("algo=") else {
-            return;
-        };
-        let Some(address) = parts[3]
-            .trim()
-            .strip_prefix("at=0x")
-            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        else {
-            return;
-        };
-        state.seccfg_current = Some(SeccfgCurrentInfo {
-            format: parts[0].trim().to_string(),
-            lock: lock.to_string(),
-            algo: algo.to_string(),
-            address,
-        });
-    }
-}
-
 
 /// MTK: seccfg en solo lectura primero, y escritura con sus
 /// guardas. La lectura verifica el hash (con el motor SEJ si
@@ -587,29 +529,30 @@ fn launch_seccfg_restore_job(
     );
 }
 
-/// Emite las líneas de una copia guardada: primero el
-/// centinela SECCFG-BACKUP (que actualiza el estado del
-/// panel) y luego la confirmación. La usan el job de copia
-/// y el job de escritura (que toma una copia fresca antes
-/// de escribir).
-fn emit_seccfg_backup_saved(tx: &Sender<String>, out: &mut SeccfgOut, backup: SeccfgBackup) {
-    send_line(
-        tx,
-        &format!(
-            "{SECCFG_BACKUP_SENTINEL} {} | sha256={} | {} | lock={} | at=0x{:x}",
-            backup.path, backup.sha256, backup.format.display(), backup.lock, backup.address
-        ),
-    );
-    out.say(SeccfgMsg::BackupSaved {
+/// Emite el evento de una copia guardada: primero el evento
+/// estructurado (que actualiza el estado del panel y deja su
+/// línea en el registro) y luego la confirmación. La usan el
+/// job de copia y el job de escritura (que toma una copia
+/// fresca antes de escribir).
+fn emit_seccfg_backup_saved(tx: &Sender<JobEvent>, out: &mut SeccfgOut, backup: SeccfgBackup) {
+    let record = SeccfgBackupRecord {
         path: backup.path,
         sha256: backup.sha256,
+        format: backup.format.display().to_string(),
+        lock: backup.lock,
+        address: backup.address,
+    };
+    send_event(tx, JobEvent::SeccfgBackup(record.clone()));
+    out.say(SeccfgMsg::BackupSaved {
+        path: record.path,
+        sha256: record.sha256,
     });
 }
 
 /// Trabajo del job de lectura de seccfg (hilo de trabajo,
 /// nunca UI): cadena DA, detección de formato y lectura con
 /// verificación. Solo lectura: no escribe nada en el equipo.
-fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
+fn seccfg_read_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
@@ -641,15 +584,14 @@ fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: Mt
                 chain.pmt.as_ref(),
                 request.explicit_address,
             ) {
-                send_line(
+                send_event(
                     tx,
-                    &format!(
-                        "{SECCFG_CURRENT_SENTINEL} {} | lock={} | algo={} | at=0x{:x}",
-                        format.display(),
-                        current.lock,
-                        current.algo,
-                        address
-                    ),
+                    JobEvent::SeccfgCurrent(SeccfgCurrentInfo {
+                        format: format.display().to_string(),
+                        lock: current.lock,
+                        algo: current.algo,
+                        address,
+                    }),
                 );
             }
         }
@@ -661,7 +603,7 @@ fn seccfg_read_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: Mt
 /// UI): cadena DA, detección de formato y copia a disco. Solo
 /// lectura del equipo + escritura en disco: no escribe nada
 /// en el equipo.
-fn seccfg_backup_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
+fn seccfg_backup_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
@@ -703,7 +645,7 @@ fn seccfg_backup_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: 
 /// equipo ya está en ese estado, y en dry-run solo validan y
 /// anotan el plan.
 fn seccfg_restore_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkSeccfgRestoreRequest,
     dry_run: bool,
@@ -742,7 +684,7 @@ fn seccfg_restore_job(
 /// (salvo anulación explícita del operador, o dry-run, donde
 /// no se escribe nada y se sigue con el plan avisando).
 fn seccfg_write_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkSeccfgRequest,
     dry_run: bool,
@@ -820,15 +762,16 @@ mod tests {
     use super::*;
     use crate::mtk::da::seccfg_v3::SecCfgFormat;
 
-    /// El centinela SECCFG-BACKUP: tiene que salir ANTES que
-    /// la línea de confirmación: note_seccfg_line actualiza
+    /// El evento SeccfgBackup tiene que salir ANTES que la
+    /// línea de confirmación: GuiApp actualiza
     /// MtkState::seccfg_backup al verlo, y la GUI lo lee para
-    /// la restauración.
+    /// la restauración. La línea de registro del evento es la
+    /// del centinela de antes.
     #[test]
-    fn backup_saved_emits_sentinel_before_confirmation() {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+    fn backup_saved_emits_event_before_confirmation() {
+        let (tx, rx) = std::sync::mpsc::channel::<JobEvent>();
         let mut emit = |line: String| {
-            let _ = tx.send(line);
+            let _ = tx.send(JobEvent::Log(line));
         };
         let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
         let backup = SeccfgBackup {
@@ -839,12 +782,23 @@ mod tests {
             address: 0x1000,
         };
         emit_seccfg_backup_saved(&tx, &mut out, backup);
-        let first = rx.recv().expect("sentinel line");
+        let first = rx.recv().expect("backup event");
         let second = rx.recv().expect("confirmation line");
-        assert!(
-            first.starts_with(SECCFG_BACKUP_SENTINEL),
-            "first line: {first}"
+        let JobEvent::SeccfgBackup(record) = first else {
+            panic!("first event is not SeccfgBackup: {first:?}");
+        };
+        assert_eq!(record.path, "seccfg-20261125.bin");
+        assert_eq!(record.sha256, "aa");
+        assert_eq!(record.format, "SecCfg V4");
+        assert_eq!(record.lock, "default (locked)");
+        assert_eq!(record.address, 0x1000);
+        assert_eq!(
+            JobEvent::SeccfgBackup(record).log_line().as_deref(),
+            Some("SECCFG-BACKUP: seccfg-20261125.bin | sha256=aa | SecCfg V4 | lock=default (locked) | at=0x1000")
         );
+        let JobEvent::Log(second) = second else {
+            panic!("second event is not a log line: {second:?}");
+        };
         assert!(
             second.starts_with("Seccfg backup saved:"),
             "second line: {second}"

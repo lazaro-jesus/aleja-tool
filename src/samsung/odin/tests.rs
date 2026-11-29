@@ -4,6 +4,8 @@
 
 use super::*;
 use super::fake_transport::FakeOdinTransport;
+use super::opener::OdinOpener;
+use super::super::transport::SerialTransport;
 use super::pit::{save_pit_backup_to, PIT_ENTRY_SIZE, PIT_HEADER_SIZE, PIT_MAGIC};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1666,7 +1668,7 @@ fn open_with_retries_succeeds_on_third_attempt() {
     use std::cell::Cell;
     use std::rc::Rc;
     let failures = Rc::new(Cell::new(0));
-    let session = OdinSession::open_with_retries(
+    let session = OdinOpener::open_with_retries(
         || {
             if failures.get() < 2 {
                 failures.set(failures.get() + 1);
@@ -1694,7 +1696,7 @@ fn open_with_retries_succeeds_on_third_attempt() {
 
 #[test]
 fn open_with_retries_gives_up_after_all_attempts() {
-    match OdinSession::open_with_retries(
+    match OdinOpener::open_with_retries(
         || {
             Err::<OdinSession, ChannelError>(ChannelError::Protocol(
                 "Odin handshake mismatch: expected LOKE, got \"\"".to_string(),

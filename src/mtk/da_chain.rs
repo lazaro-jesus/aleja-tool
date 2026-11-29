@@ -1,31 +1,43 @@
 // da_chain.rs — La cadena BROM -> DA1 -> setup -> DA2, UNA sola vez.
 //
-// Antes la cadena vivía dos veces, línea por línea: en la
-// consola (menu.rs::mtk_da_chain, en español) y en la GUI
-// (gui::panels_mtk::run_da_chain, en inglés). El algoritmo
-// es el mismo en las dos (handshake, chip info, selección
-// de DA por hw_code, SEND_AUTH, send_da/jump_da, EMI del
-// preloader, damode Legacy/XFlash/XML, DA2, flash info,
-// GPT/PMT); solo cambian el sumidero de salida y el idioma
-// de los mensajes. Esta función compartida hace el trabajo
-// y emite cada línea por el `emit` que le pasa el llamador,
-// en el idioma que le pide (`ChainLang`): la consola pasa
-// clog! en español y la GUI send_line en inglés. Las líneas
-// que ya eran iguales en los dos lados (p. ej. "DA finished",
-// "DA auto: ...", la info del chip) se emiten tal cual.
+// Antes la cadena vivía tres veces, línea por línea: en la
+// consola (menu.rs::mtk_da_chain, en español), en la GUI
+// (gui::panels_mtk::run_da_chain, en inglés) y en el probe
+// (main.rs::probe_da, en inglés con sangría de 4 espacios,
+// sin preloader ni auth y con la sesión ya conectada por
+// probe_mediatek). El algoritmo es el mismo en las tres
+// (handshake, chip info, selección de DA por hw_code,
+// SEND_AUTH, send_da/jump_da, EMI del preloader, damode
+// Legacy/XFlash/XML, DA2, flash info, GPT/PMT); solo
+// cambian el sumidero de salida y el idioma de los mensajes.
+// Esta función compartida hace el trabajo y emite cada línea
+// por el `emit` que le pasa el llamador, en el idioma que le
+// pide (`ChainLang`): la consola pasa clog! en español, la
+// GUI send_line en inglés y el probe clog! en inglés con
+// sangría de 4 espacios. Las líneas que ya eran iguales en
+// los tres lados (p. ej. "DA finished", "DA auto: ...", la
+// info del chip) se emiten tal cual.
 //
-// Los centinelas "MTK-GPT:" / "MTK-PMT:" (la lista de
-// nombres que lee el desplegable del panel de borrado) solo
+// Los nombres de las tablas ("MTK-GPT:" / "MTK-PMT:", la
+// lista que lee el desplegable del panel de borrado) solo
 // los emite la GUI (`table_sentinels = true`); la consola
-// no los usaba y no se le añaden líneas nuevas.
+// no los usaba y no se le añaden líneas nuevas. La línea de
+// texto sigue saliendo igual; además, la GUI recibe los
+// nombres estructurados por el callback `on_tables` de
+// `run_da_chain_with_table_sink` (P1-4): el panel ya no
+// parsea el texto.
 //
 // Lo que sigue siendo de cada lado (y NO está aquí): la
 // parte delantera — la consola elige sesión/dispositivo del
 // catálogo y pregunta las rutas con ask_or_cancel; la GUI
 // valida las extensiones (da_x/da_xml) y saca las rutas de
-// los campos del panel. El resultado (`DaChain`) tampoco
-// lleva dispositivo del catálogo: la consola lo añade al
-// envolverlo en su ConsoleDaChain.
+// los campos del panel; el probe (main.rs::probe_da, modo
+// --watch) ya hizo handshake + chip_info fuera y no lleva
+// preloader ni auth. El resultado (`DaChain`) lleva el
+// dispositivo del catálogo como `Option<MtkDevice>`: la
+// consola lo pone tras la llamada (su antiguo
+// `ConsoleDaChain` era esto + la sesión y las tablas); la
+// GUI y el probe lo dejan en None.
 //
 // Las marcas del stepper de la GUI ("DA2 running",
 // "DA finished", "DA: "/"DA auto: ", "hw code 0x") salen de
@@ -41,7 +53,7 @@ use super::da::{
     xf_user_area_params, DaBootMode, DaMode, DaSession, FlashKind, LegacyFlashType,
     XFlashSession, XmlSession,
 };
-use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession, TargetConfig};
+use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession, MtkDevice, TargetConfig};
 use crate::core::bulk_channel::ChannelError;
 
 /// Idioma de las líneas que emite la cadena: la GUI en
@@ -349,13 +361,29 @@ impl ChainMsg {
     }
 }
 
+/// Tabla de particiones de la que salen los nombres que lee
+/// el desplegable del panel de borrado (P1-4): la cadena los
+/// entrega estructurados por `on_tables`, además de la línea
+/// de texto de siempre ("MTK-GPT:" / "MTK-PMT:").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MtkTableKind {
+    Gpt,
+    Pmt,
+}
+
 /// Sumidero de salida de la cadena: el `emit` del llamador
 /// más el idioma. `say` emite un mensaje de la cadena;
 /// `line` emite una línea que ya es igual en los dos lados
 /// (display() del chip/flash, "DA finished", centinelas).
+/// `on_tables` es el sumidero estructurado de los nombres de
+/// particiones (P1-4): si está, `table_names` lo llama con la
+/// tabla y sus nombres, además de emitir la línea de texto.
+/// La consola no lo usa (pasa None): no recibe líneas nuevas
+/// ni cambios de comportamiento.
 struct ChainOut<'a> {
     emit: &'a mut dyn FnMut(String),
     lang: ChainLang,
+    on_tables: Option<&'a mut dyn FnMut(MtkTableKind, Vec<String>)>,
 }
 
 impl ChainOut<'_> {
@@ -367,6 +395,22 @@ impl ChainOut<'_> {
     fn line(&mut self, text: String) {
         (self.emit)(text);
     }
+
+    /// Nombres de una tabla de particiones leída: emite la
+    /// línea de texto de siempre ("MTK-GPT: ..." /
+    /// "MTK-PMT: ...") y, si hay sumidero estructurado, le
+    /// pasa la tabla con los nombres (el desplegable del
+    /// panel de borrado ya no parsea el texto).
+    fn table_names(&mut self, kind: MtkTableKind, names: Vec<String>) {
+        let sentinel = match kind {
+            MtkTableKind::Gpt => "MTK-GPT:",
+            MtkTableKind::Pmt => "MTK-PMT:",
+        };
+        (self.emit)(format!("{sentinel} {}", names.join(", ")));
+        if let Some(on_tables) = self.on_tables.as_mut() {
+            on_tables(kind, names);
+        }
+    }
 }
 
 /// El resultado de la cadena DA: la sesión DA2 en marcha con
@@ -377,6 +421,13 @@ pub(crate) struct DaChain {
     pub(crate) session: DaSession,
     pub(crate) gpt: Option<GptTable>,
     pub(crate) pmt: Option<PmtTable>,
+    /// Dispositivo del catálogo elegido para la cadena (None
+    /// = sin dispositivo: DA por defecto y conjunto "Wipe
+    /// data" por defecto). Solo lo pone la consola (sus
+    /// modos de borrado leen de aquí el conjunto del
+    /// modelo); la GUI no tiene catálogo y el probe tampoco,
+    /// así que lo dejan en None.
+    pub(crate) device: Option<MtkDevice>,
 }
 
 /// Sesión mínima que necesita el paso SEND_AUTH: leer el
@@ -472,32 +523,142 @@ fn send_auth_step(
 /// es válido). El paso vive en send_auth_step, que usa la misma
 /// cadena para la consola, la GUI y los jobs legacy
 /// (erase/seccfg/restore), que pasan su propio auth_path.
-pub(crate) fn run_da_chain(
-    emit: &mut dyn FnMut(String),
+pub(crate) fn run_da_chain<'a>(
+    emit: &'a mut dyn FnMut(String),
     lang: ChainLang,
-    mut session: MtkBromSession,
+    session: MtkBromSession,
     da_path: &str,
     preloader_path: &str,
     auth_path: &str,
     table_sentinels: bool,
 ) -> Option<DaChain> {
-    let mut out = ChainOut { emit, lang };
-    if let Err(error) = session.handshake() {
-        out.say(ChainMsg::HandshakeFailed(error.to_string()));
-        return None;
-    }
+    run_da_chain_with_table_sink(
+        emit,
+        lang,
+        session,
+        da_path,
+        preloader_path,
+        auth_path,
+        table_sentinels,
+        None,
+    )
+}
+
+/// Como `run_da_chain`, con sumidero estructurado para los
+/// nombres de las tablas de particiones (P1-4): la GUI pasa
+/// aquí el callback que manda `JobEvent::MtkPartitions` al
+/// canal del job. La consola usa `run_da_chain` (sin
+/// callback) y no cambia nada para ella.
+pub(crate) fn run_da_chain_with_table_sink<'a>(
+    emit: &'a mut dyn FnMut(String),
+    lang: ChainLang,
+    session: MtkBromSession,
+    da_path: &str,
+    preloader_path: &str,
+    auth_path: &str,
+    table_sentinels: bool,
+    on_tables: Option<&'a mut dyn FnMut(MtkTableKind, Vec<String>)>,
+) -> Option<DaChain> {
+    run_da_chain_inner(
+        emit,
+        lang,
+        ChainStart::Fresh,
+        session,
+        da_path,
+        preloader_path,
+        auth_path,
+        table_sentinels,
+        on_tables,
+    )
+}
+
+/// Como `run_da_chain_with_table_sink`, pero con la sesión
+/// BROM ya conectada: el llamador hizo handshake + chip_info
+/// y pasa el hw_code leído (el probe de main.rs: su
+/// probe_mediatek ya hizo handshake, chip_info,
+/// target_config y read_mtk_info antes de llamar). La cadena
+/// no repite el handshake ni la lectura del chip: un segundo
+/// handshake sobre el BROM ya conectado es tráfico de más y
+/// la línea del chip saldría dos veces. Sin preloader no hay
+/// EMI: `preloader_path` vacío deja el blob en None y el
+/// setup va por `send_setup_with_dram` sin blob (ver el
+/// comentario del EMI en el núcleo).
+pub(crate) fn run_da_chain_preconnected<'a>(
+    emit: &'a mut dyn FnMut(String),
+    lang: ChainLang,
+    session: MtkBromSession,
+    hw_code: u16,
+    da_path: &str,
+    preloader_path: &str,
+    auth_path: &str,
+    table_sentinels: bool,
+    on_tables: Option<&'a mut dyn FnMut(MtkTableKind, Vec<String>)>,
+) -> Option<DaChain> {
+    run_da_chain_inner(
+        emit,
+        lang,
+        ChainStart::Preconnected { hw_code },
+        session,
+        da_path,
+        preloader_path,
+        auth_path,
+        table_sentinels,
+        on_tables,
+    )
+}
+
+/// Cómo empieza la cadena: sesión BROM fresca (handshake +
+/// chip_info dentro, lo que hacen la GUI y la consola) o
+/// sesión ya conectada por el llamador (el probe: handshake
+/// + chip_info ya hechos fuera, con el hw_code leído).
+enum ChainStart {
+    Fresh,
+    Preconnected { hw_code: u16 },
+}
+
+/// El núcleo único de la cadena BROM -> DA1 -> setup -> DA2
+/// (ver `run_da_chain_with_table_sink`): las entradas
+/// públicas solo eligen el arranque y delegan aquí.
+fn run_da_chain_inner<'a>(
+    emit: &'a mut dyn FnMut(String),
+    lang: ChainLang,
+    start: ChainStart,
+    mut session: MtkBromSession,
+    da_path: &str,
+    preloader_path: &str,
+    auth_path: &str,
+    table_sentinels: bool,
+    on_tables: Option<&'a mut dyn FnMut(MtkTableKind, Vec<String>)>,
+) -> Option<DaChain> {
+    let mut out = ChainOut {
+        emit,
+        lang,
+        on_tables,
+    };
+    // Arranque: sesión fresca (handshake + chip_info dentro)
+    // o ya conectada por el llamador (probe: el hw_code viene
+    // leído y la línea del chip ya salió fuera).
+    let hw_code = match start {
+        ChainStart::Fresh => {
+            if let Err(error) = session.handshake() {
+                out.say(ChainMsg::HandshakeFailed(error.to_string()));
+                return None;
+            }
+            match session.chip_info() {
+                Ok(info) => {
+                    out.line(info.display());
+                    info.hw_code
+                }
+                Err(error) => {
+                    out.say(ChainMsg::ChipInfoFailed(error.to_string()));
+                    return None;
+                }
+            }
+        }
+        ChainStart::Preconnected { hw_code } => hw_code,
+    };
     // Versiones para el setup de la DA1 (se leen en BROM, antes
     // de jump_da: después ya no hay BROM que preguntar).
-    let hw_code = match session.chip_info() {
-        Ok(info) => {
-            out.line(info.display());
-            info.hw_code
-        }
-        Err(error) => {
-            out.say(ChainMsg::ChipInfoFailed(error.to_string()));
-            return None;
-        }
-    };
     let brom_ver = match session.brom_version() {
         Ok(version) => version,
         Err(error) => {
@@ -719,6 +880,10 @@ pub(crate) fn run_da_chain(
                     session: da_session,
                     gpt,
                     pmt,
+                    // La consola lo pone tras la llamada (su
+                    // dispositivo del catálogo); la GUI y el
+                    // probe no lo tienen.
+                    device: None,
                 });
             }
             match da_session.finish() {
@@ -863,14 +1028,14 @@ fn read_gpt_table(
     );
     if table_sentinels {
         if let Some(table) = &table {
-            // Centinela con los nombres, para el desplegable del
-            // panel de borrado.
+            // Nombres para el desplegable del panel de
+            // borrado (línea de texto + evento estructurado).
             let names: Vec<String> = table
                 .partitions
                 .iter()
                 .map(|partition| partition.name.clone())
                 .collect();
-            out.line(format!("MTK-GPT: {}", names.join(", ")));
+            out.table_names(MtkTableKind::Gpt, names);
         }
     }
     table
@@ -921,14 +1086,14 @@ fn read_gpt_table_xflash(
     );
     if table_sentinels {
         if let Some(table) = &table {
-            // Centinela con los nombres, para el desplegable del
-            // panel de borrado (igual que la GPT legacy).
+            // Nombres para el desplegable del panel de
+            // borrado (línea de texto + evento estructurado).
             let names: Vec<String> = table
                 .partitions
                 .iter()
                 .map(|partition| partition.name.clone())
                 .collect();
-            out.line(format!("MTK-GPT: {}", names.join(", ")));
+            out.table_names(MtkTableKind::Gpt, names);
         }
     }
     table
@@ -959,14 +1124,14 @@ fn read_pmt_table(
     );
     if table_sentinels {
         if let Some(table) = &table {
-            // Centinela con los nombres, para el desplegable del
-            // panel de borrado (igual que la GPT).
+            // Nombres para el desplegable del panel de
+            // borrado (línea de texto + evento estructurado).
             let names: Vec<String> = table
                 .partitions
                 .iter()
                 .map(|partition| partition.name.clone())
                 .collect();
-            out.line(format!("MTK-PMT: {}", names.join(", ")));
+            out.table_names(MtkTableKind::Pmt, names);
         }
     }
     table
@@ -980,6 +1145,54 @@ mod tests {
     /// las líneas exactas que emitían la consola y la GUI
     /// antes de la unificación (incluida la indentación de
     /// la consola en tablas y XML).
+    /// Los nombres de las tablas salen por los dos sumideros
+    /// a la vez (P1-4): la línea de texto de siempre y el
+    /// callback estructurado con la tabla y los nombres. Sin
+    /// callback, solo sale la línea (el caso de la consola).
+    #[test]
+    fn table_names_emits_text_line_and_structured_callback() {
+        let mut lines: Vec<String> = Vec::new();
+        let mut seen: Vec<(MtkTableKind, Vec<String>)> = Vec::new();
+        {
+            let mut out = ChainOut {
+                emit: &mut |line| lines.push(line),
+                lang: ChainLang::English,
+                on_tables: Some(&mut |kind, names| seen.push((kind, names))),
+            };
+            out.table_names(
+                MtkTableKind::Gpt,
+                vec!["boot".to_string(), "system".to_string()],
+            );
+            out.table_names(MtkTableKind::Pmt, vec!["nvram".to_string()]);
+        }
+        assert_eq!(
+            lines,
+            vec!["MTK-GPT: boot, system", "MTK-PMT: nvram"]
+        );
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    MtkTableKind::Gpt,
+                    vec!["boot".to_string(), "system".to_string()]
+                ),
+                (MtkTableKind::Pmt, vec!["nvram".to_string()]),
+            ]
+        );
+        // Sin callback: la línea sale igual y no hay nada más
+        // que comprobar (no hay pánico por el None).
+        let mut lines: Vec<String> = Vec::new();
+        {
+            let mut out = ChainOut {
+                emit: &mut |line| lines.push(line),
+                lang: ChainLang::English,
+                on_tables: None,
+            };
+            out.table_names(MtkTableKind::Gpt, vec!["boot".to_string()]);
+        }
+        assert_eq!(lines, vec!["MTK-GPT: boot"]);
+    }
+
     #[test]
     fn chain_messages_render_both_languages() {
         assert_eq!(
@@ -1129,6 +1342,74 @@ mod tests {
         );
     }
 
+    /// El probe (main.rs::probe_da) emite la cadena en
+    /// inglés con sangría de 4 espacios: cada línea que
+    /// emitía la tercera copia es el render inglés con el
+    /// prefijo "    " (su envoltorio lo añade cuando la
+    /// línea no lo trae ya: las de display traen 4 y las de
+    /// partición 2, y quedan en 4 y 6 como antes). Si un
+    /// mensaje cambia, este test lo caza.
+    #[test]
+    fn probe_lines_match_english_render_with_indent() {
+        let probe = |msg: ChainMsg| format!("    {}", msg.render(ChainLang::English));
+        assert_eq!(
+            probe(ChainMsg::DaSelectFailed("boom".to_string())),
+            "    DA select failed: boom"
+        );
+        assert_eq!(
+            probe(ChainMsg::DaAutoSelected {
+                path: "MTK_DA_V5.bin".to_string()
+            }),
+            "    DA auto: MTK_DA_V5.bin (la ruta pedida no cubría el chip)"
+        );
+        assert_eq!(probe(ChainMsg::NoDaEntry(0x0766)), "    no DA entry for hw_code 0x0766");
+        assert_eq!(
+            probe(ChainMsg::DaUploaded(0x0020_0000)),
+            "    DA uploaded, jumping to 0x00200000"
+        );
+        assert_eq!(
+            probe(ChainMsg::DaSetupFailed("boom".to_string())),
+            "    DA setup failed: boom"
+        );
+        assert_eq!(probe(ChainMsg::Da2Running), "    DA2 running");
+        assert_eq!(probe(ChainMsg::DaFinished), "    DA finished");
+        assert_eq!(
+            probe(ChainMsg::XFlashSetupFailed("boom".to_string())),
+            "    XFlash DA1 setup failed: boom"
+        );
+        assert_eq!(
+            probe(ChainMsg::XFlashNandNoPmt),
+            "    NAND: PMT read on XFlash is not implemented yet."
+        );
+        assert_eq!(probe(ChainMsg::XmlReady), "    XML DA ready");
+        assert_eq!(
+            probe(ChainMsg::XmlStartFailed("boom".to_string())),
+            "    XML DA start failed: boom"
+        );
+        assert_eq!(
+            probe(ChainMsg::GptFound {
+                partition_count: 3,
+                sector_size: 512
+            }),
+            "    GPT (3 partitions, sector 512):"
+        );
+        // Las líneas de partición traen 2 espacios en el
+        // render inglés; con el prefijo del probe quedan en
+        // 6, como las emitía probe_gpt/probe_pmt.
+        assert_eq!(
+            format!("    {}", ChainMsg::GptPartition("boot".to_string()).render(ChainLang::English)),
+            "      boot"
+        );
+        assert_eq!(
+            probe(ChainMsg::PmtFound { partition_count: 2 }),
+            "    PMT (2 partitions):"
+        );
+        assert_eq!(
+            probe(ChainMsg::BromVersionFailed("boom".to_string())),
+            "    BROM version read failed: boom (using 0)"
+        );
+    }
+
     /// Las líneas de lectura de tablas, en los dos idiomas.
     #[test]
     fn table_event_messages_render_both_languages() {
@@ -1228,6 +1509,7 @@ mod tests {
             let mut out = ChainOut {
                 emit: &mut |line| lines.push(line),
                 lang: ChainLang::English,
+                on_tables: None,
             };
             send_auth_step(&mut out, session, auth_path)
         };

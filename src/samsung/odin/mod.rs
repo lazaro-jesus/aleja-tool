@@ -21,23 +21,18 @@
 // verificado, limites de tamaño y pruebas solo de lectura.
 
 use std::io::{Cursor, Read};
-use std::thread;
 use std::time::{Duration, Instant};
 
-use nusb::DeviceInfo;
-
-use crate::core::bulk_channel::{find_first_device_info, ChannelError};
+use crate::core::bulk_channel::ChannelError;
 use crate::core::dry_run::DryRun;
 use crate::core::format::human_size;
-use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 use crate::core::partition_names::is_critical_partition_name;
 
-use super::transport::{
-    find_unique_samsung_serial_port, BulkTransport, OdinTransport, SerialTransport, TransportKind,
-    ODIN_EMPTY_PACKET_TIMEOUT,
-};
+use super::transport::{OdinTransport, ODIN_EMPTY_PACKET_TIMEOUT};
 
+mod discovery;
 mod lz4;
+mod opener;
 mod pit;
 
 #[cfg(test)]
@@ -62,6 +57,11 @@ pub use self::pit::{
     is_userdata_partition, parse_partition_selection, parse_pit, save_pit_backup,
     validate_partition_zero_selection, zeroable_partitions, PitData, PitEntry,
 };
+// La apertura (OdinOpener) y el descubrimiento de equipos en
+// Download Mode viven en sus propios módulos; la sesión se
+// queda con protocolo + PIT + flash + cierre (P1-3).
+pub use self::discovery::{find_devices, find_download_device, wait_for_download_device};
+pub use self::opener::OdinOpener;
 // Internos del crate: los usan la sesión (mod.rs) y los tests.
 pub(crate) use self::lz4::{
     lz4_compressed_slices, lz4_frame_info, parse_lz4_frame_header, Lz4CompressedSlice,
@@ -133,8 +133,6 @@ pub const ODIN_OPEN_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// Download Mode tras reiniciar a Download (0x67/0x02): el
 /// equipo desaparece y re-enumera con otro DeviceId.
 pub const ODIN_REAPPEAR_TIMEOUT: Duration = Duration::from_secs(30);
-/// Intervalo de sondeo de la reaparición en Download Mode.
-const ODIN_REAPPEAR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Tamaño máximo de una imagen de ceros para limpiar una
 /// partición (256 MiB): una imagen mayor no tiene sentido
 /// como "limpieza", aunque el flasheo ya es por streaming
@@ -788,7 +786,7 @@ impl FlashProgressTracker {
 
 pub struct OdinSession {
     transport: Box<dyn OdinTransport>,
-    /// Versión del protocolo negociada (1, 2, 3...). 0 antes de begin().
+    /// Versión del protocolo negociada (1, 2, 3...). 0 antes de abrirse (OdinOpener::open).
     pub protocol_version: u32,
     /// True si el equipo acepta descarga comprimida LZ4.
     pub lz4_supported: bool,
@@ -945,32 +943,10 @@ impl OdinSession {
     #[allow(dead_code)]
     pub const MAX_SLICE_SIZE: usize = ODIN_MAX_SLICE_SIZE;
 
-    /// Abre el transporte Odin por USB bulk, hace el handshake
-    /// ODIN/LOKE e inicia la sesión (0x64/0x00). Negocia la
-    /// versión y, si es >= 2, el tamaño de trozo de 1 MiB. El
-    /// equipo debe estar en Download Mode. NO hace reset USB del
-    /// equipo: nusb no lo soporta en Windows (samloader sí
-    /// resetea el transporte antes del handshake).
-    pub fn begin(info: &DeviceInfo) -> Result<Self, ChannelError> {
-        let transport = BulkTransport::open(info, TransportKind::Odin)?;
-        Self::begin_with_transport(Box::new(transport))
-    }
-
-    /// Abre el transporte Odin por el puerto serie indicado
-    /// (COM de Download Mode) y hace el mismo inicio de sesión
-    /// que begin(). En Windows, el driver Samsung liga esa
-    /// interfaz CDC ACM y el bulk USB no puede reclamarla: este
-    /// es el camino que funciona ahí (brokkr-flash corre todo
-    /// Odin por ese COM).
-    pub fn begin_serial(port_name: &str) -> Result<Self, ChannelError> {
-        let transport = SerialTransport::open(port_name)?;
-        Self::begin_with_transport(Box::new(transport))
-    }
-
-    /// Inicio de sesión compartido por begin() y begin_serial():
-    /// intento DVIF (best-effort), handshake ODIN/LOKE, 0x64/0x00,
-    /// pausa de 3 s y 0x64/0x05 si el protocolo es >= 2. Idéntico
-    /// en los dos transportes.
+    /// Inicio de sesión compartido por OdinOpener (open_by_info
+    /// y open_serial): intento DVIF (best-effort), handshake
+    /// ODIN/LOKE, 0x64/0x00, pausa de 3 s y 0x64/0x05 si el
+    /// protocolo es >= 2. Idéntico en los dos transportes.
     pub(crate) fn begin_with_transport(mut transport: Box<dyn OdinTransport>) -> Result<Self, ChannelError> {
         // Antes del handshake: intento best-effort de leer la
         // información del equipo por DVIF (ver probe_download_info).
@@ -1095,218 +1071,10 @@ impl OdinSession {
         Ok(session)
     }
 
-    /// Inicia una sesión con el primer equipo en Download Mode.
-    /// Intenta PRIMERO el puerto serie (si hay exactamente un
-    /// candidato Samsung) y, si falla, cae al USB bulk. Si ambos
-    /// fallan, el error menciona los dos motivos. Sin llamadores
-    /// hoy (la consola y la GUI abren por id/puerto): se conserva
-    /// como apertura por primer equipo disponible.
-    #[allow(dead_code)]
-    pub fn begin_first() -> Result<Self, ChannelError> {
-        Self::begin_first_on_port(None)
-    }
-
-    /// Como begin_first(), pero con un puerto serie concreto
-    /// (p. ej. el elegido en la barra superior de la GUI):
-    /// primero ese COM y, si falla, el USB bulk. Con None es
-    /// begin_first() (candidato único, luego USB).
-    #[allow(dead_code)]
-    pub fn begin_first_on_port(port: Option<&str>) -> Result<Self, ChannelError> {
-        match port {
-            Some(port) => Self::begin_first_try_serial(port),
-            None => {
-                if let Some(port) = find_unique_samsung_serial_port() {
-                    return Self::begin_first_try_serial(&port);
-                }
-                Self::begin_first_usb()
-            }
-        }
-    }
-
-    /// Intento serie de begin_first(): el COM dado y, si falla,
-    /// el USB bulk, con el error combinado si ambos fallan.
-    #[allow(dead_code)]
-    fn begin_first_try_serial(port: &str) -> Result<Self, ChannelError> {
-        match Self::begin_serial(port) {
-            Ok(session) => Ok(session),
-            Err(serial_error) => match Self::begin_first_usb() {
-                Ok(session) => Ok(session),
-                Err(usb_error) => Err(ChannelError::Protocol(format!(
-                    "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
-                ))),
-            },
-        }
-    }
-
-    /// El camino USB de begin_first(), sin intento serie previo.
-    #[allow(dead_code)]
-    fn begin_first_usb() -> Result<Self, ChannelError> {
-        let info = find_first_device_info(DeviceMode::DownloadMode)
-            .ok_or_else(|| ChannelError::NotFound("no Download Mode device found".to_string()))?;
-        Self::begin(&info)
-    }
-
-    /// Inicia una sesión con el equipo en Download Mode de este
-    /// DeviceId (el del evento del watcher). Como begin_first():
-    /// primero el puerto serie si hay un único candidato, luego
-    /// el USB de este equipo; si ambos fallan, el error menciona
-    /// los dos motivos.
-    pub fn begin_by_id(id: nusb::DeviceId) -> Result<Self, ChannelError> {
-        Self::begin_by_id_on_port(id, None)
-    }
-
-    /// Como begin_by_id(), pero con un puerto serie concreto
-    /// (p. ej. el elegido en la barra superior de la GUI):
-    /// primero ese COM y, si falla, el USB de este equipo. Con
-    /// None es begin_by_id() (candidato único, luego USB).
-    pub fn begin_by_id_on_port(
-        id: nusb::DeviceId,
-        port: Option<&str>,
-    ) -> Result<Self, ChannelError> {
-        match port {
-            Some(port) => Self::begin_by_id_try_serial(id, port),
-            None => {
-                if let Some(port) = find_unique_samsung_serial_port() {
-                    return Self::begin_by_id_try_serial(id, &port);
-                }
-                Self::begin_by_id_usb(id)
-            }
-        }
-    }
-
-    /// Intento serie de begin_by_id(): el COM dado y, si falla,
-    /// el USB de este equipo, con el error combinado si ambos
-    /// fallan.
-    fn begin_by_id_try_serial(id: nusb::DeviceId, port: &str) -> Result<Self, ChannelError> {
-        match Self::begin_serial(port) {
-            Ok(session) => Ok(session),
-            Err(serial_error) => match Self::begin_by_id_usb(id) {
-                Ok(session) => Ok(session),
-                Err(usb_error) => Err(ChannelError::Protocol(format!(
-                    "Odin serial {port} failed: {serial_error}; USB failed: {usb_error}"
-                ))),
-            },
-        }
-    }
-
-    /// El camino USB de begin_by_id(), sin intento serie previo.
-    fn begin_by_id_usb(id: nusb::DeviceId) -> Result<Self, ChannelError> {
-        let info = find_device_info(id)
-            .ok_or_else(|| ChannelError::NotFound("device not found".to_string()))?;
-        Self::begin(&info)
-    }
-
-    /// Apertura con reintentos: llama a `open` hasta
-    /// `attempts` veces (mínimo 1), con una pausa corta entre
-    /// intentos. El handshake serie es inestable en hardware
-    /// real (A505G 2026-11-20: LOKE vacío en intentos sueltos
-    /// y éxito en el siguiente): rendirse al primer fallo
-    /// pierde sesiones que el segundo intento abre. Si todos
-    /// fallan, el error dice cuántos intentos se hicieron y
-    /// trae el último motivo.
-    fn open_with_retries<F>(mut open: F, attempts: u32) -> Result<Self, ChannelError>
-    where
-        F: FnMut() -> Result<Self, ChannelError>,
-    {
-        let attempts = attempts.max(1);
-        let mut last_error: Option<ChannelError> = None;
-        for attempt in 1..=attempts {
-            match open() {
-                Ok(session) => return Ok(session),
-                Err(error) => {
-                    last_error = Some(error);
-                    if attempt < attempts {
-                        // Stop entre intentos: no seguir abriendo
-                        // sesiones que el usuario ya no quiere.
-                        if crate::core::cancel::sleep_or_cancel(ODIN_OPEN_RETRY_DELAY) {
-                            return Err(ChannelError::Cancelled);
-                        }
-                    }
-                }
-            }
-        }
-        match last_error {
-            Some(error) => Err(ChannelError::Protocol(format!(
-                "Odin open failed after {attempts} attempts: {error}"
-            ))),
-            None => Err(ChannelError::Protocol(
-                "Odin open failed: no attempt ran".to_string(),
-            )),
-        }
-    }
-
-    /// Como begin_by_id(), con reintentos del handshake
-    /// (ODIN_OPEN_MAX_ATTEMPTS). Úsala en los flujos que no
-    /// pueden permitirse perder la sesión por un LOKE vacío
-    /// transitorio: lectura del PIT, reapertura tras el
-    /// reinicio a Download, y la apertura del flasheo de
-    /// firmware (cada intento reabre el puerto desde cero,
-    /// con su probe DVIF y su handshake con reintentos).
-    pub fn begin_by_id_with_retries(
-        id: nusb::DeviceId,
-        attempts: u32,
-    ) -> Result<Self, ChannelError> {
-        Self::begin_by_id_with_retries_on_port(id, attempts, None)
-    }
-
-    /// Como begin_by_id_with_retries(), pero con un puerto
-    /// serie concreto (p. ej. el elegido en la barra superior
-    /// de la GUI). Con None es begin_by_id_with_retries().
-    pub fn begin_by_id_with_retries_on_port(
-        id: nusb::DeviceId,
-        attempts: u32,
-        port: Option<&str>,
-    ) -> Result<Self, ChannelError> {
-        Self::open_with_retries(|| Self::begin_by_id_on_port(id, port), attempts)
-    }
-
-    /// El primer equipo en Download Mode de la lista dada, o
-    /// None si no hay ninguno. Función pura para poder probar
-    /// la selección sin USB; la espera la usa con listas
-    /// frescas en cada sondeo.
-    pub fn find_download_device(devices: &[UsbDevice]) -> Option<UsbDevice> {
-        devices
-            .iter()
-            .find(|device| device.mode == DeviceMode::DownloadMode)
-            .cloned()
-    }
-
-    /// Espera a que un equipo en Download Mode aparezca (o
-    /// reaparezca tras un reinicio a Download), sondeando cada
-    /// 500 ms hasta `timeout`. El equipo re-enumera con otro
-    /// DeviceId, así que se devuelve el UsbDevice fresco y el
-    /// que llama reabre la sesión con su id. Devuelve None si
-    /// se agota el timeout o el usuario pulsa Stop (el botón
-    /// Stop de la GUI pone el token de cancelación): en ese
-    /// caso el que llama no borra nada y lo dice claro.
-    pub fn wait_for_download_device(timeout: Duration) -> Option<UsbDevice> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(device) = Self::find_download_device(&list_devices()) {
-                return Some(device);
-            }
-            if Instant::now() >= deadline || crate::core::cancel::cancel_requested() {
-                return None;
-            }
-            thread::sleep(ODIN_REAPPEAR_POLL_INTERVAL);
-        }
-    }
-
     /// Descripción del transporte de esta sesión ("serial COM6"
     /// o "USB bulk"), para que la UI lo registre.
     pub fn transport_description(&self) -> String {
         self.transport.description()
-    }
-
-    /// Equipos en Download Mode conectados ahora mismo. Sin
-    /// llamadores hoy (la consola y la GUI seleccionan por id):
-    /// se conserva como listado directo del protocolo.
-    #[allow(dead_code)]
-    pub fn find_devices() -> Vec<UsbDevice> {
-        list_devices()
-            .into_iter()
-            .filter(|d| d.mode == DeviceMode::DownloadMode)
-            .collect()
     }
 
     /// Activa o desactiva el paquete vacío tras las cajas de comando
@@ -1328,9 +1096,10 @@ impl OdinSession {
     /// acción en el plan, sin tráfico USB. La sesión nace con
     /// dry-run DESACTIVADO.
     ///
-    /// Fuera del dry-run (no se guardan, por diseño): begin()
-    /// (el handshake es necesario para crear la sesión, como en
-    /// el DA), dump_pit() (solo lectura),
+    /// Fuera del dry-run (no se guardan, por diseño): la
+    /// apertura (OdinOpener::open) (el handshake es necesario
+    /// para crear la sesión, como en el DA), dump_pit() (solo
+    /// lectura),
     /// set_total_bytes() (solo actualiza el indicador de
     /// progreso del equipo) y end_session()/reboot_*/finish()
     /// (cierre y reinicio: no escriben flash, pero sí son

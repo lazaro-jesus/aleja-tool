@@ -83,6 +83,7 @@ mod inspect;
 mod mapping;
 mod md5;
 mod plan;
+mod run;
 mod slots;
 
 #[cfg(test)]
@@ -109,6 +110,10 @@ pub use self::md5::{
 pub use self::plan::{
     FirmwareFlashReport, FlashSelection, FlashedEntry, MappedEntry, MappedPlan,
     MappingPit, PlannedEntry, SkippedEntry, should_reboot_after_flash,
+};
+#[allow(unused_imports)]
+pub(crate) use self::run::{
+    run_tar_flash, FlashableEntry, TarFlashInput, TarFlashLang, TarFlashMsg, TarFlashUi,
 };
 #[allow(unused_imports)]
 pub use self::slots::{

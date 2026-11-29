@@ -22,7 +22,7 @@ use crate::device_info::{read_adb_info, read_fastboot_info};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::fastboot::{FastbootCli, FastbootRebootMode};
 
-use super::app::{GuiApp, JobOutput};
+use super::app::{GuiApp, JobEvent, JobOutput};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 
 /// Estado propio de los paneles ADB/Fastboot (lo guarda GuiApp
@@ -38,16 +38,24 @@ pub struct AdbState {
 
 /// Manda una línea al log (por el canal del job). Si el receptor
 /// ya no está, se ignora: el job sigue su curso.
-pub(crate) fn send_line(tx: &Sender<String>, line: &str) {
-    let _ = tx.send(line.to_string());
+pub(crate) fn send_line(tx: &Sender<JobEvent>, line: &str) {
+    send_event(tx, JobEvent::Log(line.to_string()));
 }
 
 /// Manda un bloque de texto línea a línea, para que cada línea
 /// sea una entrada propia del log.
-pub(crate) fn send_block(tx: &Sender<String>, block: &str) {
+pub(crate) fn send_block(tx: &Sender<JobEvent>, block: &str) {
     for line in block.lines() {
         send_line(tx, line);
     }
+}
+
+/// Manda un evento estructurado al canal del job (P1-4): los
+/// datos que la UI necesita (una partición, una fase, el
+/// estado del seccfg...) viajan tipados, no parseando el
+/// texto del log. Si el receptor ya no está, se ignora.
+pub(crate) fn send_event(tx: &Sender<JobEvent>, event: JobEvent) {
+    let _ = tx.send(event);
 }
 
 /// Abre una shell ADB para el equipo elegido con `adb.exe`
@@ -55,7 +63,7 @@ pub(crate) fn send_block(tx: &Sender<String>, block: &str) {
 /// La usan también panels_devices, panels_frp y panels_xiaomi.
 pub(crate) fn open_adb_shell_for(
     device: &UsbDevice,
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
 ) -> Result<OpenedAdbShell, ChannelError> {
     let serial = device.serial_number.clone().unwrap_or_default();
     let mut log = |line: &str| send_line(tx, line);
@@ -137,7 +145,7 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// localiza adb.exe (incluido primero) y manda
 /// `adb reboot <modo>` para la serie del equipo. No abre
 /// shell ni toca el USB propio.
-fn adb_reboot_job(tx: &Sender<String>, display: &str, serial: &str, mode: AdbRebootMode) {
+fn adb_reboot_job(tx: &Sender<JobEvent>, display: &str, serial: &str, mode: AdbRebootMode) {
     let Some(location) = cli::find_adb() else {
         send_line(tx, "No hay adb.exe (ni incluido ni instalado).");
         return;
@@ -216,7 +224,7 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_output(ui, &app.adb_state.fastboot_reboot_output, app.is_busy());
 }
 
-fn fastboot_reboot_job(tx: &Sender<String>, display: &str, serial: &str, mode: FastbootRebootMode) {
+fn fastboot_reboot_job(tx: &Sender<JobEvent>, display: &str, serial: &str, mode: FastbootRebootMode) {
     send_line(
         tx,
         &format!(

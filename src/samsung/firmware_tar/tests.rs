@@ -1371,3 +1371,136 @@ fn slots_are_ordered_bl_ap_cp_csc_userdata() {
     let labels: Vec<&str> = FirmwareSlot::ALL.iter().map(|s| s.label()).collect();
     assert_eq!(labels, vec!["BL", "AP", "CP", "CSC", "USERDATA"]);
 }
+
+/// Los mensajes del flujo tar, en los dos idiomas, con las
+/// líneas exactas que emitían la consola y la GUI antes de
+/// la unificación (P1-1). Si cambia una línea visible hay
+/// que cambiarla aquí también: el test es el registro.
+#[test]
+fn tar_flash_messages_render_both_languages() {
+    use TarFlashLang::*;
+    assert_eq!(
+        TarFlashMsg::OpenFailed("boom".to_string()).render(English),
+        "Could not open Download/Odin: boom"
+    );
+    assert_eq!(
+        TarFlashMsg::OpenFailed("boom".to_string()).render(Spanish),
+        "No se pudo abrir Download/Odin: boom"
+    );
+    assert_eq!(
+        TarFlashMsg::DryRunEnabled.render(English),
+        "DRY-RUN enabled: nothing is written to the device."
+    );
+    assert_eq!(
+        TarFlashMsg::DryRunEnabled.render(Spanish),
+        "DRY-RUN activado: no se escribe nada en el equipo."
+    );
+    assert_eq!(
+        TarFlashMsg::PitDumpFailed("boom".to_string()).render(English),
+        "Could not back up PIT file: boom"
+    );
+    assert_eq!(
+        TarFlashMsg::PitDumpFailed("boom".to_string()).render(Spanish),
+        "No se pudo respaldar el archivo PIT: boom"
+    );
+    assert_eq!(
+        TarFlashMsg::WrongModelAbort("why".to_string()).render(English),
+        "ABORTED: refusing to repartition: why — flash the firmware for this phone model instead."
+    );
+    assert_eq!(
+        TarFlashMsg::WrongModelAbort("why".to_string()).render(Spanish),
+        "ABORTADO: no se reparticiona: why — flashea el firmware de este modelo."
+    );
+    assert_eq!(
+        TarFlashMsg::NothingToFlash { repartition: true }.render(English),
+        "Nothing to flash: no entry has a partition in the PIT, and no .pit was found for the requested repartition."
+    );
+    assert_eq!(
+        TarFlashMsg::NothingToFlash { repartition: false }.render(Spanish),
+        "Nada que flashear: ninguna entrada tiene partición en el PIT."
+    );
+    assert_eq!(
+        TarFlashMsg::EraseLine(true).render(English),
+        "  Erase user data: YES — userdata erase (NandErase) will run at the end of the flash, even if neither CSC nor USERDATA is flashed"
+    );
+    assert_eq!(
+        TarFlashMsg::EraseLine(false).render(Spanish),
+        "  Borrar datos: NO"
+    );
+    assert_eq!(
+        TarFlashMsg::RepartitionLine(true).render(English),
+        "  Re-partition: YES — the .pit from the CSC file will be sent first (0x65), before the partitions"
+    );
+    assert_eq!(
+        TarFlashMsg::RepartitionLine(false).render(Spanish),
+        "  Repartición: NO"
+    );
+    assert_eq!(
+        TarFlashMsg::RepartitionEntry("A125U1.pit".to_string()).render(English),
+        "    A125U1.pit: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)"
+    );
+    assert_eq!(
+        TarFlashMsg::SkippedEntry {
+            name: "x.img".to_string(),
+            reason: "deselected by user".to_string(),
+        }
+        .render(Spanish),
+        "    x.img: se salta (deselected by user)"
+    );
+    assert_eq!(
+        TarFlashMsg::Md5Line(true).render(English),
+        "  The md5 of .tar.md5 files was verified in this job before opening the Odin session."
+    );
+    assert_eq!(
+        TarFlashMsg::Md5Line(false).render(Spanish),
+        "  Los md5 de los .tar.md5 NO se verifican (solo se quita el trailer): verificarlos demora como en Odin 3."
+    );
+    assert_eq!(
+        TarFlashMsg::NoBackup.render(English),
+        "  Odin cannot read partition contents back: no backup of the original content, only the PIT was backed up."
+    );
+    assert_eq!(
+        TarFlashMsg::NoBackup.render(Spanish),
+        "  ATENCIÓN: en Odin no hay backup del contenido original (no hay comando de lectura verificado); solo se respaldó el PIT."
+    );
+    assert_eq!(
+        TarFlashMsg::RepartitionWarning.render(English),
+        "  WARNING: the plan includes repartition with the .pit: ALL DATA WILL BE WIPED."
+    );
+    assert_eq!(
+        TarFlashMsg::RepartitionNoPit.render(Spanish),
+        "  ATENCIÓN: pediste repartición pero no hay ningún .pit en el CSC: el flasheo seguirá SIN reparticionar."
+    );
+    assert_eq!(
+        TarFlashMsg::UserdataWarning.render(English),
+        "  WARNING: flashing USERDATA erases all user data (factory image)."
+    );
+    assert_eq!(
+        TarFlashMsg::EraseWarning.render(Spanish),
+        "  ATENCIÓN: con el borrado activado se ejecutará NandErase al final del flasheo (borra todos los datos), aunque no se flasheen CSC ni USERDATA."
+    );
+    assert_eq!(
+        TarFlashMsg::CancelledTail.render(English),
+        "Stopped by user: the flash was interrupted. The partitions listed above as flashed are already written; run the flash again for the rest (the partition selector lets you skip the ones already done)."
+    );
+    assert_eq!(
+        TarFlashMsg::DryRunOk.render(Spanish),
+        "Dry-run OK (nada escrito):"
+    );
+    assert_eq!(
+        TarFlashMsg::RebootSent.render(English),
+        "Flash OK. Reboot order sent to the phone."
+    );
+    assert_eq!(
+        TarFlashMsg::RebootFailed("boom".to_string()).render(Spanish),
+        "Flasheo OK, pero falló la orden de reinicio: boom"
+    );
+    assert_eq!(
+        TarFlashMsg::ManualReboot.render(English),
+        "Flash OK. Reboot the phone by hand to apply the change."
+    );
+    assert_eq!(
+        TarFlashMsg::NothingWritten.render(Spanish),
+        "Flasheo OK: no se escribió nada (todo saltado)."
+    );
+}

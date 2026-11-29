@@ -20,7 +20,7 @@
 // (SpdSession::connect la detecta por el checksum). Las
 // direcciones de carga dependen del chipset (ver el panel de
 // FDL) y un FDL o una dirección equivocados pueden dejar el
-// equipo inservible. JOB_DONE lo manda solo spawn_job al salir
+// equipo inservible. JobEvent::Done lo manda solo spawn_job al salir
 // del hilo (DoneGuard en app.rs): los jobs no lo mandan.
 
 use std::sync::mpsc::Sender;
@@ -28,7 +28,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
 use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -164,7 +164,7 @@ pub struct SpdEraseRequest {
 /// Conecta con el equipo Spreadtrum (hilo de trabajo, nunca
 /// UI) y anota versión y fase. Devuelve None (tras mandar el
 /// error al log) si el equipo se desconectó o no conecta.
-fn connect_spd(tx: &Sender<String>, device: &UsbDevice) -> Option<SpdSession> {
+fn connect_spd(tx: &Sender<JobEvent>, device: &UsbDevice) -> Option<SpdSession> {
     let Some(info) = find_device_info(device.id) else {
         send_line(tx, "The device disconnected.");
         return None;
@@ -187,7 +187,7 @@ fn connect_spd(tx: &Sender<String>, device: &UsbDevice) -> Option<SpdSession> {
 /// en BootRom el equipo no sabe leer, borrar ni listar
 /// particiones. Devuelve false (tras mandar el aviso al log)
 /// si hay que subir los FDL primero.
-fn require_fdl(tx: &Sender<String>, session: &SpdSession) -> bool {
+fn require_fdl(tx: &Sender<JobEvent>, session: &SpdSession) -> bool {
     if session.stage() == SpdStage::BootRom {
         send_line(
             tx,
@@ -318,7 +318,7 @@ fn upload_fdl_clicked(app: &mut GuiApp, first: bool) {
 /// Trabajo del job de subida de FDL (hilo de trabajo, nunca
 /// UI). Tras FDL1 el equipo se re-enumera y la sesión vuelve
 /// en FDL1; tras FDL2 no hay que reconectar.
-fn upload_fdl_job(tx: &Sender<String>, device: UsbDevice, path: String, address: u32, first: bool) {
+fn upload_fdl_job(tx: &Sender<JobEvent>, device: UsbDevice, path: String, address: u32, first: bool) {
     let data = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {

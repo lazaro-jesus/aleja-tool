@@ -6,9 +6,9 @@
 // que bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 // Los resultados del job llegan al log de GuiApp por el canal y
 // a la salida propia del panel (ver show_output): el truncado
-// del registro global no puede desplazarla. JOB_DONE lo manda solo
-// spawn_job al salir del hilo (DoneGuard en app.rs): los jobs
-// no lo mandan.
+// del registro global no puede desplazarla. JobEvent::Done lo
+// manda solo spawn_job al salir del hilo (DoneGuard en
+// app.rs): los jobs no lo mandan.
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -19,22 +19,24 @@ use eframe::egui;
 use crate::core::format::human_size;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::core::partition_names::is_critical_partition_name;
-use crate::samsung::firmware_tar::{compare_pit_with_device, verify_tar_md5_with_progress};
+use crate::samsung::firmware_tar::{
+    run_tar_flash, verify_tar_md5_with_progress, FlashableEntry, TarFlashInput, TarFlashLang,
+    TarFlashUi,
+};
 use crate::samsung::{
     autofill_slots, collect_enabled_slots, default_scatter_dir, disable_system_updates,
-    flash_firmware_slots_with_plans, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    restore_system_updates, scatter_file_name, scatter_from_tars, should_reboot_after_flash,
-    FirmwareSlot, FlashProgress, FlashSelection, PlannedEntry,
-    progress_callback, ProgressCallbackConfig, is_userdata_partition, OdinSession,
-    OdinSessionSlot, PitEntry, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    inspect_firmware_file, restore_system_updates, scatter_file_name, scatter_from_tars,
+    FirmwareSlot, FlashProgress, FlashSelection, PlannedEntry, progress_callback,
+    ProgressCallbackConfig, is_userdata_partition, OdinOpener, OdinSession, OdinSessionSlot,
+    PitData, PitEntry, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, wait_for_download_device,
     ZERO_OVERWRITE_NOT_AN_ERASE, DEFAULT_PLATFORM,
 };
 
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
 use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
-use super::panels_adb::{open_adb_shell_for, send_block, send_line};
+use super::panels_adb::{open_adb_shell_for, send_block, send_event, send_line};
 use super::panels_devices::{
     read_device_info_job, selected_device, selected_device_in_mode, selected_device_line,
     show_output,
@@ -68,7 +70,7 @@ pub struct SamsungState {
     pub disable_updates_output: Vec<String>,
     /// Particiones del PIT leído por el job de limpieza con
     /// ceros (en orden del PIT; las rellena el job con
-    /// líneas centinela, ver note_pit_partition_line).
+    /// eventos JobEvent::PitPartition).
     pub pit_partitions: Vec<PitEntry>,
     /// Checkbox por partición de `pit_partitions` (mismo
     /// índice): true si está seleccionada para limpiar con
@@ -347,8 +349,8 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
     refresh_adb_scan(app);
     ui.ctx().request_repaint_after(Duration::from_secs(2));
     // Aviso VISIBLE mientras el job espera al ADB (no solo
-    // una línea del registro): lo pone y lo quita el job con los
-    // centinelas FRP_AT_WAITING_FOR_ADB / FRP_AT_ADB_FOUND.
+    // una línea del registro): lo pone y lo quita el job con
+    // las fases FrpAtPhase::WaitingForAdb / FrpAtPhase::AdbFound.
     if app.frp_state.at_waiting_for_adb {
         ui.colored_label(
             warning_text_color(ui.visuals().dark_mode),
@@ -385,7 +387,7 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// un OK no confirma el reinicio a Download (ver
 /// samsung::suddlemod). No toca la lectura de información ni el
 /// flujo FRP.
-fn suddlemod_reboot_job(tx: &Sender<String>, port: Option<String>) {
+fn suddlemod_reboot_job(tx: &Sender<JobEvent>, port: Option<String>) {
     send_line(
         tx,
         "AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research; verified on A125U1, 2026-11-22). The phone reboots into Download mode.",
@@ -470,7 +472,7 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// termina la sesión Odin y pide el reinicio a Download
 /// (0x67/0x02). El equipo vuelve a Download, no al sistema.
 fn odin_reboot_to_download_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     port: Option<String>,
 ) {
@@ -478,7 +480,7 @@ fn odin_reboot_to_download_job(
         tx,
         &format!("Odin: rebooting {} to Download Mode", device.display()),
     );
-    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
+    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -509,12 +511,12 @@ fn odin_reboot_to_download_job(
 /// Trabajo del job de respaldo exclusivo del archivo PIT.
 /// `port` es el puerto serie elegido en la barra superior
 /// (None = Automático): se usa en vez de la autodetección.
-fn odin_dump_pit_job(tx: &Sender<String>, device: UsbDevice, port: Option<String>) {
+fn odin_dump_pit_job(tx: &Sender<JobEvent>, device: UsbDevice, port: Option<String>) {
     send_line(
         tx,
         &format!("Odin: backing up PIT file of {}", device.display()),
     );
-    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
+    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -670,7 +672,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// sesión y reinicia el equipo al sistema si el borrado fue
 /// real. Si el borrado falla, no se reinicia.
 fn odin_erase_userdata_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     dry_run: bool,
     port: Option<String>,
@@ -679,7 +681,7 @@ fn odin_erase_userdata_job(
         tx,
         &format!("Odin: erasing userdata of {}", device.display()),
     );
-    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
+    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -906,7 +908,7 @@ fn launch_lz4_job(app: &mut GuiApp, device: UsbDevice, request: Lz4FlashRequest)
 /// partición, decide passthrough o descompresión en el host, y
 /// flashea (o anota el plan en dry-run). No reinicia el equipo.
 fn odin_flash_lz4_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     request: Lz4FlashRequest,
     dry_run: bool,
@@ -923,7 +925,7 @@ fn odin_flash_lz4_job(
             return;
         }
     };
-    let mut session = match OdinSession::begin_by_id_on_port(device.id, port.as_deref()) {
+    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -2034,7 +2036,7 @@ fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest)
 /// (reutilización de lo inspeccionado) tocará este mismo job
 /// y debe poder encontrar y mover este paso sin reescribirlo.
 fn verify_tar_md5_step(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     slots: &[(FirmwareSlot, String)],
 ) -> Result<(), String> {
     for (slot, path) in slots {
@@ -2105,12 +2107,12 @@ fn verify_tar_md5_step(
 }
 
 /// Trabajo del job de flasheo de firmware (hilo de trabajo, nunca UI).
-/// Espejo de menu.rs::odin_flash_firmware: vuelca el PIT (y lo
-/// respalda), muestra el plan definitivo por archivo, y flashea
-/// en una sola sesión en orden de slot (o anota el plan en
-/// dry-run). No reinicia el equipo.
+/// Valida las huellas del plan y el MD5 (si la casilla está
+/// encendida) y delega el flujo en firmware_tar::run_tar_flash
+/// (núcleo compartido con la consola, P1-1). No reinicia el
+/// equipo: el reinicio lo decide la casilla Reboot.
 fn odin_flash_firmware_tar_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     mut request: TarFlashRequest,
     dry_run: bool,
@@ -2200,208 +2202,6 @@ fn odin_flash_firmware_tar_job(
             }
         }
     }
-    // Apertura con reintentos (ODIN_OPEN_MAX_ATTEMPTS): un
-    // LOKE vacío transitorio o un puerto serie que aún está
-    // enumerando no puede tumbar el flasheo; cada intento
-    // reabre el puerto desde cero, con su probe DVIF y su
-    // handshake con reintentos (odin4 #284).
-    let mut session = match OdinSession::begin_by_id_with_retries_on_port(
-        device.id,
-        ODIN_OPEN_MAX_ATTEMPTS,
-        port.as_deref(),
-    ) {
-        Ok(session) => session,
-        Err(error) => {
-            send_line(tx, &format!("Could not open Download/Odin: {error}"));
-            return;
-        }
-    };
-    send_line(
-        tx,
-        &format!(
-            "Odin protocol v{} ({})",
-            session.protocol_version,
-            session.transport_description()
-        ),
-    );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
-    }
-    let pit = match session.dump_pit() {
-        Ok(pit) => pit,
-        Err(error) => {
-            send_line(tx, &format!("Could not back up PIT file: {error}"));
-            let _ = session.end_session();
-            return;
-        }
-    };
-    match crate::samsung::odin::save_pit_backup(&pit) {
-        Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
-        Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
-    }
-    // PIT de mapeo: si repartition está encendido y algún tar
-    // trae un .pit, ese es el PIT con el que se mapea y el que
-    // se envía por 0x65. Un .pit corrupto aborta antes de escribir.
-    let mapping = match resolve_mapping_pit(&pit, &request.plan, request.repartition) {
-        Ok(mapping) => mapping,
-        Err(error) => {
-            send_line(tx, &error);
-            let _ = session.end_session();
-            return;
-        }
-    };
-    // Comparación con el PIT del teléfono (revisión profunda,
-    // ítem 5): un .pit de otro modelo que parsee bien se
-    // enviaría por 0x65 y reformatearía el teléfono. El diff
-    // se registra ANTES de enviar nada; si parece de otro
-    // modelo, el job se aborta aquí, con la sesión cerrada y
-    // sin escribir. Si solo cambian tamaños (lo normal al
-    // re-flashear el mismo modelo), el diff queda en el log y
-    // se sigue: la confirmación extra ya la dio el usuario en
-    // la ventana "Confirm Odin firmware flash" antes de lanzar
-    // el job, y el job no tiene ida y vuelta con la UI para
-    // preguntar de nuevo (el canal solo lleva líneas al log).
-    if mapping.pit_bytes.is_some() {
-        let diff = compare_pit_with_device(&mapping.pit, &pit);
-        send_block(tx, &diff.describe());
-        if let Some(reason) = diff.wrong_model_reason() {
-            send_line(
-                tx,
-                &format!("ABORTED: refusing to repartition: {reason} — flash the firmware for this phone model instead."),
-            );
-            let _ = session.end_session();
-            return;
-        }
-    }
-    // Plan definitivo por archivo (mapeo al PIT) antes de escribir.
-    let mut total_mapped = 0usize;
-    // Total en bytes del plan, para la barra de progreso: suma
-    // de los tamaños que se muestran arriba (el fichero para
-    // las crudas, el .lz4 para las comprimidas).
-    let mut total_bytes = 0u64;
-    let mut any_userdata = false;
-    send_line(
-        tx,
-        &format!(
-            "  Erase user data: {}",
-            if request.erase {
-                "YES — userdata erase (NandErase) will run at the end of the flash, even if neither CSC nor USERDATA is flashed"
-            } else {
-                "NO"
-            }
-        ),
-    );
-    send_line(
-        tx,
-        &format!(
-            "  Re-partition: {}",
-            if request.repartition {
-                "YES — the .pit from the CSC file will be sent first (0x65), before the partitions"
-            } else {
-                "NO — the flash uses the phone's current PIT table"
-            }
-        ),
-    );
-    for (slot, file, plan) in &request.plan {
-        let mapped = map_plan_to_pit(&mapping.pit, plan, request.erase, request.repartition, &request.selection);
-        total_mapped += mapped.partitions.len();
-        total_bytes += mapped
-            .partitions
-            .iter()
-            .map(|entry| entry.planned.size_bytes)
-            .sum::<u64>();
-        send_line(tx, &format!("  [{}] {}:", slot.label(), file));
-        if let Some(pit_entry) = &mapped.pit {
-            send_line(
-                tx,
-                &format!(
-                    "    {}: REPARTITION — flashing the PIT wipes ALL data (the bootloader applies the new partition table and reformats)",
-                    pit_entry.entry_name
-                ),
-            );
-        }
-        for entry in &mapped.partitions {
-            if is_userdata_partition(&entry.pit_entry) {
-                any_userdata = true;
-            }
-            send_line(
-                tx,
-                &format!(
-                    "    {} -> {} ({} bytes{})",
-                    entry.planned.entry_name,
-                    entry.pit_name,
-                    entry.planned.size_bytes,
-                    if entry.planned.compressed { ", lz4" } else { "" }
-                ),
-            );
-        }
-        for entry in &mapped.skipped {
-            send_line(
-                tx,
-                &format!(
-                    "    {}: skipped ({})",
-                    entry.planned.entry_name, entry.reason
-                ),
-            );
-        }
-    }
-    // Si solo hay un .pit y nada más que flashear, igual hay
-    // algo que hacer (la repartición): total_mapped no lo cuenta.
-    // Con el borrado encendido también hay algo que hacer aunque
-    // nada mapee al PIT: el NandErase garantizado al final.
-    let has_pit = mapping.pit_bytes.is_some();
-    if total_mapped == 0 && !has_pit && !request.erase {
-        send_line(
-            tx,
-            if request.repartition {
-                "Nothing to flash: no entry has a partition in the PIT, and no .pit was found for the requested repartition."
-            } else {
-                "Nothing to flash: no entry has a partition in the PIT."
-            },
-        );
-        let _ = session.end_session();
-        return;
-    }
-    if request.check_md5 {
-        send_line(
-            tx,
-            "  The md5 of .tar.md5 files was verified in this job before opening the Odin session.",
-        );
-    } else {
-        send_line(
-            tx,
-            "  The md5 of .tar.md5 files is NOT verified (only stripped).",
-        );
-    }
-    send_line(
-        tx,
-        "  Odin cannot read partition contents back: no backup of the original content, only the PIT was backed up.",
-    );
-    if has_pit {
-        send_line(
-            tx,
-            "  WARNING: the plan includes repartition with the .pit: ALL DATA WILL BE WIPED.",
-        );
-    }
-    if request.repartition && !has_pit {
-        send_line(
-            tx,
-            "  WARNING: repartition requested but no .pit was found in the CSC file — flashing WITHOUT repartition.",
-        );
-    }
-    if any_userdata {
-        send_line(
-            tx,
-            "  WARNING: flashing USERDATA erases all user data (factory image).",
-        );
-    }
-    if request.erase {
-        send_line(
-            tx,
-            "  WARNING: with erase ON, NandErase runs at the end of the flash (wipes all user data), even if neither CSC nor USERDATA is flashed.",
-        );
-    }
     // El plan ya viene inspeccionado en la UI y validado por
     // huella al arrancar el job (re-inspección una sola vez si
     // el fichero cambió): se pasa tal cual, sin re-inspeccionar
@@ -2413,12 +2213,94 @@ fn odin_flash_firmware_tar_job(
         .iter()
         .map(|(slot, file, entries)| (*slot, PathBuf::from(file), Ok(entries.clone())))
         .collect();
-    // Barra de progreso (solo flasheo real, no dry-run): el
-    // callback actualiza el estado compartido que lee el panel
-    // y escribe una línea de progreso cada 5% del total. Sin
-    // esto, un super de 2,5 GB no muestra nada durante minutos
-    // y parece trabado (log 2026-11-23 13:15 UTC).
-    if !dry_run {
+    // El resto del flujo (abrir → PIT → plan → avisos →
+    // flashear → colas) es el núcleo compartido con la
+    // consola (firmware_tar::run_tar_flash, P1-1): la
+    // apertura lleva los reintentos de la GUI y el puerto
+    // elegido; la selección, el reinicio y las confirmaciones
+    // ya se decidieron en el panel y en la ventana.
+    let mut ui = GuiTarFlashUi {
+        tx: tx.clone(),
+        selection: request.selection.clone(),
+        reboot: request.reboot,
+        progress,
+    };
+    run_tar_flash(
+        TarFlashInput {
+            opener: OdinOpener::new()
+                .by_id(device.id)
+                .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
+                .on_port(port.as_deref()),
+            plans,
+            display_selection: request.selection.clone(),
+            erase: request.erase,
+            repartition: request.repartition,
+            md5_verified: request.check_md5,
+            dry_run,
+        },
+        TarFlashLang::English,
+        &mut ui,
+    );
+}
+
+/// Interfaz de UI del flasheo tar para la GUI (ver
+/// firmware_tar::TarFlashUi): el sumidero es el canal del
+/// job (send_line/send_block, en inglés) y las decisiones ya
+/// se tomaron en el panel y en la ventana de confirmación:
+/// la selección viene de los checkboxes, la confirmación
+/// final y la del cambio de tamaños del PIT ya las dio el
+/// usuario en la ventana "Confirm Odin firmware flash" (el
+/// job no tiene ida y vuelta con la UI para preguntar de
+/// nuevo), y el reinicio lo dice la casilla Reboot.
+struct GuiTarFlashUi {
+    tx: Sender<JobEvent>,
+    selection: FlashSelection,
+    reboot: bool,
+    progress: Arc<Mutex<FlashProgress>>,
+}
+
+impl TarFlashUi for GuiTarFlashUi {
+    fn log(&mut self, line: &str) {
+        send_line(&self.tx, line);
+    }
+
+    fn log_block(&mut self, block: &str) {
+        send_block(&self.tx, block);
+    }
+
+    fn show_pit(&mut self, _pit: &PitData) {
+        // La GUI no vuelca el PIT en el log del job: el panel
+        // PIT lo muestra aparte.
+    }
+
+    fn confirm_pit_resize(&mut self) -> bool {
+        true
+    }
+
+    fn select_partitions(
+        &mut self,
+        _flashable: &[FlashableEntry],
+        _has_pit: bool,
+        _erase: bool,
+    ) -> Option<FlashSelection> {
+        Some(self.selection.clone())
+    }
+
+    fn confirm_flash(&mut self) -> bool {
+        true
+    }
+
+    fn setup_progress(
+        &mut self,
+        session: &mut OdinSession,
+        total_bytes: u64,
+        total_mapped: usize,
+    ) {
+        // Barra de progreso (solo flasheo real, no dry-run): el
+        // callback actualiza el estado compartido que lee el panel
+        // y escribe una línea de progreso cada 5% del total. Sin
+        // esto, un super de 2,5 GB no muestra nada durante minutos
+        // y parece trabado (log 2026-11-23 13:15 UTC).
         let callback = progress_callback(ProgressCallbackConfig {
             step_percent: 5,
             show_overall: true,
@@ -2426,143 +2308,19 @@ fn odin_flash_firmware_tar_job(
             sink: {
                 // Sender ya es Clone + Send: sin Arc<Mutex> de
                 // por medio (Gemini, revisión del lote 3).
-                let tx = tx.clone();
+                let tx = self.tx.clone();
                 Arc::new(move |line: &str| {
-                    let _ = tx.send(line.to_string());
+                    let _ = tx.send(JobEvent::Log(line.to_string()));
                 })
             },
-            progress_state: Some(Arc::clone(&progress)),
+            progress_state: Some(Arc::clone(&self.progress)),
         });
         session.set_flash_progress(callback, total_bytes, total_mapped);
     }
-    let mut report = flash_firmware_slots_with_plans(
-        &mut session,
-        &mapping,
-        &plans,
-        request.erase,
-        request.repartition,
-        &request.selection,
-        &mut |line: &str| send_line(tx, line),
-    );
-    session.clear_flash_progress();
-    if crate::core::cancel::cancel_requested() {
-        // El informe marcaría la partición interrumpida como
-        // FAILED ("... failed: cancelled by user") y luego
-        // vendría la línea de parado: dos mensajes para lo
-        // mismo. Si el fallo ES la cancelación, se quita el
-        // FAILED y queda una sola línea clara; si el fallo es
-        // real (otro error con Stop pulsado a la vez), se
-        // conserva y la línea de parado va detrás (Gemini
-        // tanda 8).
-        if report
-            .failed
-            .as_ref()
-            .is_some_and(|error| error.contains("cancelled by user"))
-        {
-            report.failed = None;
-        }
-        send_block(tx, &report.display());
-        send_line(
-            tx,
-            "Stopped by user: the flash was interrupted. The partitions listed above as flashed are already written; run the flash again for the rest (the partition selector lets you skip the ones already done).",
-        );
-        // Cancelado: se cierra sin reiniciar.
-        let _ = session.end_session();
-    } else {
-        send_block(tx, &report.display());
-        if dry_run {
-            send_line(tx, "Dry-run OK (nothing written):");
-            send_block(tx, &session.dry_run_plan());
-            let _ = session.end_session();
-        } else if report.is_success() {
-            if should_reboot_after_flash(
-                &report,
-                dry_run,
-                crate::core::cancel::cancel_requested(),
-            ) {
-                // Éxito con trabajo: con Reboot ON, cerrar
-                // (0x67/0x00) y pedir el reinicio (0x67/0x01).
-                // El Ok solo dice que la orden se envió, no que
-                // el teléfono reinició. Con Reboot OFF, solo se
-                // cierra la sesión (comportamiento anterior a
-                // b18bf554) y hay que reiniciar a mano.
-                if request.reboot {
-                    match session.finish(true) {
-                        Ok(()) => send_line(tx, "Flash OK. Reboot order sent to the phone."),
-                        Err(error) => send_line(
-                            tx,
-                            &format!("Flash OK, but the reboot order failed: {error}"),
-                        ),
-                    }
-                } else {
-                    let _ = session.end_session();
-                    send_line(
-                        tx,
-                        "Flash OK. Reboot the phone by hand to apply the change.",
-                    );
-                }
-            } else {
-                // Éxito sin trabajo (todo saltado): nada cambió,
-                // no hay nada que reiniciar.
-                let _ = session.end_session();
-                send_line(tx, "Flash OK: nothing was written (all entries skipped).");
-            }
-        } else {
-            // Fallo real: se cierra sin reiniciar.
-            let _ = session.end_session();
-        }
-    }
-}
 
-/// Centinelas del job de limpieza con ceros (ver
-/// show_odin_zero_partitions): el job no puede devolver el
-/// PIT al hilo de UI por el canal de texto, así que manda una
-/// línea centinela por partición y GuiApp las registra al
-/// vaciar el canal (note_pit_partition_line, llamada desde
-/// app.rs::log_job_line), igual que las de FRP por AT
-/// (panels_frp::note_frp_at_line). Formato por partición:
-///   [pit-partition]\t<nombre>\t<binary_type>\t<device_type>
-///     \t<partition_id>\t<block_size>\t<block_count>
-/// La línea "[pit-partitions-begin]" vacía la lista antes de
-/// rellenarla (un reintento no duplica entradas).
-pub(crate) fn note_pit_partition_line(state: &mut SamsungState, line: &str) {
-    if line == "[pit-partitions-begin]" {
-        state.pit_partitions.clear();
-        state.pit_selected.clear();
-        return;
+    fn reboot_after_flash(&self) -> bool {
+        self.reboot
     }
-    let Some(rest) = line.strip_prefix("[pit-partition]\t") else {
-        return;
-    };
-    let fields: Vec<&str> = rest.split('\t').collect();
-    if fields.len() != 6 {
-        return;
-    }
-    let parsed: Option<(u32, u32, u32, u32, u32)> = (|| {
-        Some((
-            fields[1].parse().ok()?,
-            fields[2].parse().ok()?,
-            fields[3].parse().ok()?,
-            fields[4].parse().ok()?,
-            fields[5].parse().ok()?,
-        ))
-    })();
-    let Some((binary_type, device_type, partition_id, block_size, block_count)) = parsed else {
-        return;
-    };
-    state.pit_partitions.push(PitEntry {
-        binary_type,
-        device_type,
-        partition_id,
-        attributes: 0,
-        update_attributes: 0,
-        block_size,
-        block_count,
-        name: fields[0].to_string(),
-        flash_filename: String::new(),
-        fota_filename: String::new(),
-    });
-    state.pit_selected.push(false);
 }
 
 /// Download/Odin: leer el PIT y limpiar particiones con ceros, como
@@ -2577,7 +2335,8 @@ pub(crate) fn note_pit_partition_line(state: &mut SamsungState, line: &str) {
 ///      sesión para comprobarlo. Esa sesión reabierta se
 ///      GUARDA en el hueco y el job termina: el puerto queda
 ///      en manos de la sesión guardada, no abierto dos veces.
-///      La lista de particiones llega al panel por centinelas.
+///      La lista de particiones llega al panel por eventos
+///      JobEvent::PitPartition.
 ///   2. "Overwrite selected partitions with zeros": TOMA la
 ///      sesión guardada y llama a
 ///      overwrite_partitions_with_zeros_and_reboot(), que
@@ -2679,7 +2438,7 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     // Lista de particiones con checkboxes (userdata
     // deshabilitada). Vacía hasta que el job de lectura
-    // mande sus centinelas.
+    // mande sus eventos JobEvent::PitPartition.
     if !app.samsung_state.pit_partitions.is_empty() {
         ui.separator();
         ui.label(format!(
@@ -2831,7 +2590,8 @@ fn show_zero_partitions_confirm_window(
 
 /// Trabajo del job de lectura (hilo de trabajo, nunca UI):
 /// abre la sesión con reintentos, lee el PIT y lo respalda,
-/// manda la lista por centinelas, reinicia a Download,
+/// manda la lista por eventos JobEvent::PitPartition, reinicia
+/// a Download,
 /// espera la reaparición (30 s, Stop-aware), suelta la
 /// sesión vieja y reabre la sesión. La sesión reabierta se
 /// GUARDA en el hueco para el job de escritura: no se cierra
@@ -2840,7 +2600,7 @@ fn show_zero_partitions_confirm_window(
 /// nada (la lista queda visible, pero la limpieza tendrá que
 /// abrir una sesión nueva y lo dirá en el log).
 fn odin_zero_partitions_read_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     slot: Arc<OdinSessionSlot>,
     port: Option<String>,
@@ -2861,11 +2621,11 @@ fn odin_zero_partitions_read_job(
             device.display()
         ),
     );
-    let mut session = match OdinSession::begin_by_id_with_retries_on_port(
-        device.id,
-        ODIN_OPEN_MAX_ATTEMPTS,
-        port.as_deref(),
-    ) {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
+        .on_port(port.as_deref())
+        .open() {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -2892,21 +2652,10 @@ fn odin_zero_partitions_read_job(
         Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
         Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),
     }
-    send_line(tx, "[pit-partitions-begin]");
+    send_event(tx, JobEvent::PitPartitionsBegin);
     send_block(tx, &pit.display());
     for entry in &pit.entries {
-        send_line(
-            tx,
-            &format!(
-                "[pit-partition]\t{}\t{}\t{}\t{}\t{}\t{}",
-                entry.name,
-                entry.binary_type,
-                entry.device_type,
-                entry.partition_id,
-                entry.block_size,
-                entry.block_count
-            ),
-        );
+        send_event(tx, JobEvent::PitPartition(entry.clone()));
     }
     send_line(
         tx,
@@ -2925,7 +2674,7 @@ fn odin_zero_partitions_read_job(
     // sobre el mismo puerto a la vez. Si la espera se cancela
     // con Stop, tampoco queda nada abierto.
     drop(session);
-    let Some(device) = OdinSession::wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
+    let Some(device) = wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
         send_line(
             tx,
             "The device did not come back in Download Mode within 30 s (or the wait was stopped): nothing written, try again.",
@@ -2936,11 +2685,11 @@ fn odin_zero_partitions_read_job(
         tx,
         &format!("Device is back in Download Mode: {}", device.display()),
     );
-    match OdinSession::begin_by_id_with_retries_on_port(
-        device.id,
-        ODIN_OPEN_MAX_ATTEMPTS,
-        port.as_deref(),
-    ) {
+    match OdinOpener::new()
+        .by_id(device.id)
+        .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
+        .on_port(port.as_deref())
+        .open() {
         Ok(reopened) => {
             send_line(
                 tx,
@@ -2968,7 +2717,7 @@ fn odin_zero_partitions_read_job(
 /// claro en el log: escribir sin sesión no es una opción.
 /// En dry-run se muestra además el plan validado.
 fn odin_zero_partitions_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     selected: Vec<PitEntry>,
     dry_run: bool,
@@ -2985,11 +2734,11 @@ fn odin_zero_partitions_job(
         ),
     );
     let (session, kept) = match slot.take_or_open(|| {
-        OdinSession::begin_by_id_with_retries_on_port(
-            device.id,
-            ODIN_OPEN_MAX_ATTEMPTS,
-            port.as_deref(),
-        )
+        OdinOpener::new()
+            .by_id(device.id)
+            .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
+            .on_port(port.as_deref())
+            .open()
     }) {
         Ok(pair) => pair,
         Err(error) => {
@@ -3022,7 +2771,7 @@ fn odin_zero_partitions_job(
 /// necesita un UsbDevice (no fabricable en un test) y este
 /// núcleo solo la sesión y la selección.
 fn run_zero_overwrite_with_session(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     selected: Vec<PitEntry>,
     dry_run: bool,
     mut session: OdinSession,
@@ -3152,7 +2901,7 @@ pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Trabajo del job de quitar/restaurar actualizaciones (hilo de
 /// trabajo, nunca UI): abre la shell ADB del equipo elegido y
 /// corre la función compartida con la consola.
-fn samsung_disable_updates_job(tx: &Sender<String>, device: UsbDevice, restore: bool) {
+fn samsung_disable_updates_job(tx: &Sender<JobEvent>, device: UsbDevice, restore: bool) {
     let mut opened = match open_adb_shell_for(&device, tx) {
         Ok(opened) => opened,
         Err(error) => {
@@ -3240,10 +2989,12 @@ mod tests {
     }
 
     /// Vacía el receptor del canal del job en líneas.
-    fn drain_lines(rx: &mpsc::Receiver<String>) -> Vec<String> {
+    fn drain_lines(rx: &mpsc::Receiver<JobEvent>) -> Vec<String> {
         let mut lines = Vec::new();
-        while let Ok(line) = rx.try_recv() {
-            lines.push(line);
+        while let Ok(event) = rx.try_recv() {
+            if let Some(line) = event.log_line() {
+                lines.push(line);
+            }
         }
         lines
     }

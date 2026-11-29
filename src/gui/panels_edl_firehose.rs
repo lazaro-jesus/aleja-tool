@@ -18,7 +18,7 @@
 // ventana de confirmación, y el job llama a la variante
 // explícita program_critical()/erase_critical() — esa doble
 // confirmación es lo que autoriza a la sesión a tocarlas.
-// JOB_DONE lo manda solo spawn_job al salir del hilo (DoneGuard
+// JobEvent::Done lo manda solo spawn_job al salir del hilo (DoneGuard
 // en app.rs): los jobs no lo mandan.
 
 use std::sync::mpsc::Sender;
@@ -26,7 +26,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use crate::qualcomm::{
     edl_critical_reason, is_critical_edl_partition_name, FirehoseSession,
 };
@@ -108,7 +108,7 @@ pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job de lectura (hilo de trabajo, nunca UI).
 fn edl_read_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     loader_path: String,
     memory_name: String,
@@ -158,7 +158,7 @@ fn edl_read_job(
 /// copia, en userdata). Se llama tras un program/erase con
 /// éxito; si la operación falló, el propio error ya dice
 /// desde dónde restaurar.
-fn send_backup_line(tx: &Sender<String>, session: &FirehoseSession) {
+fn send_backup_line(tx: &Sender<JobEvent>, session: &FirehoseSession) {
     match session.last_backup() {
         Some(backup) => send_line(
             tx,
@@ -353,7 +353,7 @@ fn launch_program_job(app: &mut GuiApp, device: UsbDevice, request: FirehoseProg
 
 /// Trabajo del job de programar (hilo de trabajo, nunca UI).
 fn edl_program_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     loader_path: String,
     memory_name: String,
@@ -563,7 +563,7 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, partition: String) {
 
 /// Trabajo del job de borrar (hilo de trabajo, nunca UI).
 fn edl_erase_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     loader_path: String,
     memory_name: String,

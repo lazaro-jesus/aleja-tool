@@ -19,11 +19,11 @@
 // parte delantera — la consola elige el estado con un Select
 // y pregunta las confirmaciones con ask_yes_no; la GUI saca
 // el objetivo de los campos del panel y confirma en
-// ventanas. Los centinelas "SECCFG-BACKUP:" y
-// "SECCFG-CURRENT:" (que lee note_seccfg_line para el estado
-// del panel) los emite la GUI desde el resultado tipado que
-// le devuelven estas funciones, no la cadena: son
-// presentación del panel, no del flujo.
+// ventanas. Las líneas "SECCFG-BACKUP:" y "SECCFG-CURRENT:"
+/// (que renderiza JobEvent al registrarse, para el estado del
+/// panel) las emite la GUI desde el resultado tipado que
+/// le devuelven estas funciones, no la cadena: son
+/// presentación del panel, no del flujo.
 //
 // Regla de backup: la escritura en vivo toma una copia
 // exacta del seccfg actual ANTES de escribir; si la copia
@@ -792,17 +792,15 @@ mod tests {
         );
     }
 
-    /// Las marcas que lee el panel de seccfg de la GUI
-    /// (`note_seccfg_line` en panels_mtk_seccfg.rs) no
-    /// cambian: los centinelas van con el formato exacto que
-    /// parsea, y la copia guardada sale en inglés en la rama
-    /// que lee la GUI.
+    /// Las líneas que registra el panel de seccfg de la GUI
+    /// (`JobEvent::log_line` en gui/app.rs) no cambian: van
+    /// con el formato exacto de antes, y la copia guardada
+    /// sale en inglés en la rama que lee la GUI.
     #[test]
     fn seccfg_sentinel_lines_stay_stable() {
-        // El centinela de copia lo emite la GUI desde el
-        // registro tipado; el formato es el que parsea
-        // note_seccfg_line: ruta | sha256= | formato |
-        // lock= | at=0x.
+        // La línea de copia la emite la GUI desde el
+        // registro tipado; el formato es el que renderiza
+        // JobEvent: ruta | sha256= | formato | lock= | at=0x.
         let backup = SeccfgBackup {
             path: "C:\\backups\\seccfg-v4-x.bin".to_string(),
             sha256: "ab12".to_string(),

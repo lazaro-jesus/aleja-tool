@@ -19,7 +19,7 @@
 // se saltan Sahara y la subida y se arranca Firehose directo
 // sobre el equipo (FirehoseSession::start_on_device): es el
 // caso del equipo que re-enumeró tras subir el loader, o de
-// un programmer que ya estaba corriendo. JOB_DONE lo manda
+// un programmer que ya estaba corriendo. JobEvent::Done lo manda
 // solo spawn_job al salir del hilo (DoneGuard en app.rs): los
 // jobs no lo mandan.
 
@@ -28,7 +28,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
 use crate::gui::pickers;
 use crate::qualcomm::{FirehoseConfig, FirehoseSession, SaharaMode, SaharaSession};
@@ -131,7 +131,7 @@ pub struct FirehoseProgramRequest {
 /// handshake Sahara, subida del loader y arranque. Devuelve
 /// None (tras mandar el error al log) si algo falla.
 pub(crate) fn open_firehose(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: &UsbDevice,
     loader_path: &str,
     memory_name: &str,
@@ -254,7 +254,7 @@ pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Trabajo del job del handshake (hilo de trabajo, nunca UI).
-fn edl_sahara_job(tx: &Sender<String>, device: UsbDevice) {
+fn edl_sahara_job(tx: &Sender<JobEvent>, device: UsbDevice) {
     send_line(
         tx,
         &format!("EDL: Sahara handshake on {}", device.display()),
@@ -359,7 +359,7 @@ pub fn show_edl_gpt(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job del GPT (hilo de trabajo, nunca UI).
 fn edl_gpt_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     device: UsbDevice,
     loader_path: String,
     memory_name: String,

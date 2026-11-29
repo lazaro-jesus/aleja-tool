@@ -16,7 +16,7 @@
 // varios GB como userdata: solo spot-check). En dry-run no
 // se copia ni se borra nada: solo se valida y se anota el
 // plan. Todo el trabajo USB que bloquea va por
-// GuiApp::spawn_job, nunca en el hilo de UI. JOB_DONE lo
+// GuiApp::spawn_job, nunca en el hilo de UI. JobEvent::Done lo
 // manda solo spawn_job al salir del hilo (DoneGuard en
 // app.rs): los jobs no lo mandan.
 
@@ -28,7 +28,7 @@ use eframe::egui;
 use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
 use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -335,7 +335,7 @@ fn launch_mtk_restore_job(app: &mut GuiApp, device: Option<UsbDevice>, request: 
 /// escritura por tramos con readback por tramo). En dry-run
 /// solo se valida y se anota el plan: no se escribe nada.
 fn mtk_restore_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkRestoreRequest,
     dry_run: bool,
@@ -688,7 +688,7 @@ fn launch_mtk_erase_modes_job(
 
 /// Termina la sesión DA2 (hilo de trabajo): lo que repiten
 /// todos los jobs de borrado al salir, también al cancelar.
-fn finish_chain(tx: &Sender<String>, mut chain: DaChain) {
+fn finish_chain(tx: &Sender<JobEvent>, mut chain: DaChain) {
     match chain.session.finish() {
         Ok(()) => send_line(tx, "DA finished"),
         Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
@@ -705,7 +705,7 @@ fn finish_chain(tx: &Sender<String>, mut chain: DaChain) {
 /// llamador cancela el borrado. `dir` es None en dry-run
 /// (no se copia nada).
 fn backup_partition_for_erase(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     session: &mut DaSession,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
@@ -757,7 +757,7 @@ fn backup_partition_for_erase(
 /// spot-check). Err si el borrado falló; el spot-check
 /// fallido solo es un aviso en el log, no un error.
 fn erase_partition_with_spot_check(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     session: &mut DaSession,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
@@ -801,7 +801,7 @@ fn erase_partition_with_spot_check(
 /// sin copia si no), borrado por erase_partition_any y
 /// comprobación puntual tras el borrado. En dry-run no se
 /// copia ni se borra nada: solo se valida y se anota el plan.
-fn mtk_erase_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkEraseRequest, dry_run: bool) {
+fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkEraseRequest, dry_run: bool) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
@@ -896,7 +896,7 @@ fn mtk_erase_job(tx: &Sender<String>, selected: Option<UsbDevice>, request: MtkE
 /// plan. En dry-run no se copia ni se borra nada: solo se
 /// valida y se anota el plan.
 fn mtk_erase_modes_job(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkEraseModesRequest,
     dry_run: bool,

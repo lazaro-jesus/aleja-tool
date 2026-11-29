@@ -27,7 +27,7 @@ use crate::mtk::open_mtk_brom;
 use crate::qualcomm::SaharaSession;
 use crate::spreadtrum::SpdSession;
 
-use super::app::{GuiApp, JobOutput};
+use super::app::{GuiApp, JobEvent, JobOutput};
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 
 /// Estado propio de los paneles de dispositivos (lo guarda
@@ -493,7 +493,7 @@ pub fn show_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// UI): abre el equipo con el lector de su modo, como
 /// menu.rs::show_device_info, y manda el resultado al log.
 /// Solo lectura: no escribe nada en el equipo.
-pub(crate) fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
+pub(crate) fn read_device_info_job(device: &UsbDevice, tx: &Sender<JobEvent>) {
     match device.mode {
         DeviceMode::Adb => {
             match open_adb_shell_for(device, tx) {
@@ -648,7 +648,7 @@ pub(crate) fn read_device_info_job(device: &UsbDevice, tx: &Sender<String>) {
 pub(crate) fn launch_read_info(app: &mut GuiApp, device: UsbDevice) {
     app.spawn_job("Device info", JobOutput::Info, move |tx| {
         read_device_info_job(&device, &tx);
-        // JOB_DONE lo manda el guarda de spawn_job al salir
+        // JobEvent::Done lo manda el guarda de spawn_job al salir
         // del hilo (también si el trabajo entra en pánico).
     });
 }

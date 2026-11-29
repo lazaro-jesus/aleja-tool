@@ -17,7 +17,7 @@
 // un preloader con EMI), leer la flash info y la GPT/PMT. La
 // sesión DA no sobrevive entre jobs, así que cada job de
 // seccfg repite la cadena entera y luego hace su operación
-// antes del finish(). El panel de DA es solo lectura. JOB_DONE
+// antes del finish(). El panel de DA es solo lectura. JobEvent::Done
 // lo manda solo
 // spawn_job al salir del hilo (DoneGuard en app.rs): los jobs
 // no lo mandan.
@@ -34,7 +34,7 @@ use eframe::egui;
 use crate::device_info::read_mtk_info;
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobOutput, Panel};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput, Panel};
 use super::logos::Brand;
 use crate::gui::pickers;
 use crate::mtk::da::assets::{
@@ -44,14 +44,16 @@ use crate::mtk::da::assets::{
 use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
 use crate::mtk::da::{BackupInspection, SecCfgFormat, SeccfgLockState};
 use crate::mtk::devices::{embedded_devices, MtkDevice};
-use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang};
+use crate::mtk::da_chain::{
+    run_da_chain_with_table_sink as run_da_chain_shared, ChainLang,
+};
 use crate::mtk::procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 use crate::mtk::{
     find_mtk_serial_port, open_mtk_brom, wait_for_mtk_port, BromSerialSession,
     MtkBromSession, MTK_PORT_WAIT_TIMEOUT,
 };
 
-use super::panels_adb::{send_block, send_line};
+use super::panels_adb::{send_block, send_event, send_line};
 use super::panels_mtk_erase::mtk_erase_modes_clicked;
 use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
 use super::stepper;
@@ -242,8 +244,8 @@ impl Default for MtkState {
 
 /// Una copia de seguridad de seccfg guardada en disco: lo que
 /// la ventana de confirmación y el botón Write necesitan saber
-/// de ella. La rellenan los centinelas SECCFG-BACKUP del log
-/// (véase panels_mtk_seccfg::note_seccfg_line).
+/// de ella. La rellena el evento estructurado
+/// JobEvent::SeccfgBackup (véase panels_mtk_seccfg).
 #[derive(Debug, Clone)]
 pub struct SeccfgBackupRecord {
     /// Ruta completa del .bin guardado.
@@ -274,8 +276,8 @@ impl SeccfgBackupRecord {
 
 /// Estado actual del seccfg leído del equipo: lo que la
 /// ventana de confirmación muestra junto al estado objetivo.
-/// Lo rellenan los centinelas SECCFG-CURRENT del log (véase
-/// panels_mtk_seccfg::note_seccfg_line).
+/// Lo rellena el evento estructurado JobEvent::SeccfgCurrent
+/// (véase panels_mtk_seccfg).
 #[derive(Debug, Clone)]
 pub struct SeccfgCurrentInfo {
     /// Formato leído ("V3" / "V4").
@@ -365,38 +367,13 @@ pub struct MtkRestoreRequest {
     pub partition_name: String,
 }
 
-/// Centinela del job al log: nombres de la GPT leída.
-/// Formato: `MTK-GPT: <nombre>, <nombre>, ...`. Lo parsea
-/// note_mtk_da_line (llamada desde GuiApp::log_job_line) para
-/// guardar la lista en MtkState::gpt_partition_names: el
-/// desplegable del panel de borrado la ofrece para no tener
-/// que escribir el nombre a mano.
-pub(crate) const MTK_GPT_SENTINEL: &str = "MTK-GPT:";
-/// Centinela del job al log: nombres de la PMT leída (NAND).
-/// Formato: `MTK-PMT: <nombre>, <nombre>, ...`. Igual que
-/// MTK-GPT, pero para la tabla PMT.
-pub(crate) const MTK_PMT_SENTINEL: &str = "MTK-PMT:";
-
-/// Registra una línea de un job MTK con cadena DA: si es un
-/// centinela de tabla de particiones, actualiza la lista de
-/// nombres del panel de borrado. La llama GuiApp al recibir la
-/// línea por el canal, antes de cualquier truncado. Las líneas
-/// que no son centinelas se ignoran.
-pub(crate) fn note_mtk_da_line(state: &mut MtkState, line: &str) {
-    for sentinel in [MTK_GPT_SENTINEL, MTK_PMT_SENTINEL] {
-        if let Some(rest) = line.strip_prefix(sentinel) {
-            let names: Vec<String> = rest
-                .split(',')
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
-                .collect();
-            if !names.is_empty() {
-                state.gpt_partition_names = names;
-            }
-            return;
-        }
-    }
-}
+/// Nombres de la GPT/PMT leída por la cadena DA: llegan
+/// al estado como evento estructurado `JobEvent::MtkPartitions`
+/// (P1-4) y se guardan en MtkState::gpt_partition_names: el
+/// desplegable del panel de borrado los ofrece para no tener
+/// que escribir el nombre a mano. La línea de texto
+/// ("MTK-GPT: ..." / "MTK-PMT: ...") sigue saliendo igual en
+/// el registro: la emite la cadena por el sumidero de log.
 /// Una petición de seccfg ya validada en el hilo de UI: lo que
 /// necesitan los jobs de lectura y escritura además de la
 /// cadena DA (que se repite dentro de cada job).
@@ -693,7 +670,7 @@ pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// que apareció) y de mtk_brom_job (Read Info). Hilo de trabajo,
 /// nunca UI.
 fn wait_for_mtk_device(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
 ) -> Option<PortAppearance> {
     if let Some(device) = selected {
@@ -742,7 +719,7 @@ fn wait_for_mtk_device(
 /// apareció. La comparten los jobs de DA, borrado, restauración,
 /// seccfg y Read Info.
 pub(crate) fn resolve_mtk_brom_session(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
 ) -> Option<MtkBromSession> {
     let appearance = wait_for_mtk_device(tx, selected)?;
@@ -770,7 +747,7 @@ pub(crate) fn resolve_mtk_brom_session(
 /// resolve_mtk_brom_session): la información se lee igual por los
 /// dos (handshake + chip info + target config + ME ID + el bloque
 /// DeviceInfo de read_mtk_info).
-pub(crate) fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
+pub(crate) fn mtk_brom_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>) {
     let Some(mut session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
@@ -781,7 +758,7 @@ pub(crate) fn mtk_brom_job(tx: &Sender<String>, selected: Option<UsbDevice>) {
 /// (handshake + chip info + target config + ME ID + DeviceInfo):
 /// lo mismo por USB que por serie, con las mismas líneas. La
 /// comparten el Read Info y el panel BROM por COM.
-fn print_mtk_brom_info(tx: &Sender<String>, session: &mut MtkBromSession) {
+fn print_mtk_brom_info(tx: &Sender<JobEvent>, session: &mut MtkBromSession) {
     send_line(tx, &format!("MTK: BROM handshake on {}", session.display()));
     if let Err(error) = session.handshake() {
         send_line(tx, &format!("BROM handshake failed: {error}"));
@@ -837,7 +814,7 @@ pub fn show_mtk_serial(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Trabajo del job del BROM por serie (hilo de trabajo, nunca UI).
-fn mtk_serial_job(tx: &Sender<String>, manual_port: String) {
+fn mtk_serial_job(tx: &Sender<JobEvent>, manual_port: String) {
     let session = match BromSerialSession::open() {
         Ok(session) => session,
         Err(error) => {
@@ -860,21 +837,13 @@ fn mtk_serial_job(tx: &Sender<String>, manual_port: String) {
     print_mtk_brom_info(tx, &mut session);
 }
 
-/// Lee la GPT del equipo (34 sectores: MBR + cabecera +
-/// entradas) con la DA2 y la parsea, como main.rs::probe_gpt.
-/// Se prueba primero con sector de 512 bytes y, si no hay
-/// GPT, con 4096. Solo se llama con el tamaño del flash ya
-/// conocido: si el flash es más pequeño que los 34 sectores,
-/// no se lee nada.
-
-
 /// Valida los ficheros de extensión (da_x.bin / da_xml.bin)
 /// en el host y deja el resultado en el log del job
 /// ("da_x.bin OK, PTRT presente" o el motivo claro del
 /// fallo). Nunca bloquea la cadena: un fichero inválido solo
 /// se reporta, y un campo vacío (extensión no configurada)
 /// no se valida.
-fn validate_extension_paths(tx: &Sender<String>, da_x_path: &str, da_xml_path: &str) {
+fn validate_extension_paths(tx: &Sender<JobEvent>, da_x_path: &str, da_xml_path: &str) {
     for (kind, path) in [
         (ExtensionKind::XFlash, da_x_path),
         (ExtensionKind::Xml, da_xml_path),
@@ -893,10 +862,12 @@ fn validate_extension_paths(tx: &Sender<String>, da_x_path: &str, da_xml_path: &
 /// Cadena BROM -> DA1 -> setup -> DA2 (hilo de trabajo, nunca
 /// UI). Envoltorio delgado de `mtk::da_chain::run_da_chain` (la
 /// cadena única para consola y GUI): valida las extensiones
-/// en el host antes de tocar el equipo y emite en inglés, con
-/// los centinelas "MTK-GPT:"/"MTK-PMT:" que lee el desplegable
-/// del panel de borrado. La firma no cambia: los jobs de este
-/// panel y los de borrado/seccfg la llaman igual que antes.
+/// en el host antes de tocar el equipo y emite en inglés; los
+/// nombres de la GPT/PMT llegan al estado como evento
+/// estructurado JobEvent::MtkPartitions (P1-4), que lee el
+/// desplegable del panel de borrado. La firma no cambia: los
+/// jobs de este panel y los de borrado/seccfg la llaman igual
+/// que antes.
 /// `da_x_path` / `da_xml_path` solo se validan en el host al
 /// inicio (sin USB, sin bloquear); los jobs legacy pasan
 /// cadenas vacías (extensiones no configuradas).
@@ -909,7 +880,7 @@ fn validate_extension_paths(tx: &Sender<String>, da_x_path: &str, da_xml_path: &
 /// es válido). Los jobs legacy (erase/seccfg/restore) pasan su
 /// propio auth_path (campo auth_path de su request).
 pub(crate) fn run_da_chain(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     session: MtkBromSession,
     da_path: &str,
     preloader_path: &str,
@@ -928,6 +899,9 @@ pub(crate) fn run_da_chain(
         preloader_path,
         auth_path,
         true,
+        Some(&mut |kind, names| {
+            send_event(tx, JobEvent::MtkPartitions { kind, names });
+        }),
     )
 }
 

@@ -30,16 +30,13 @@ use crate::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
-use crate::core::gpt::GptTable;
 use crate::core::parse::parse_u32;
-use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
 };
 use crate::fastboot::FastbootCli;
 use crate::mtk::da::{
-    default_backup_dir, inspect_backup, restore_partition_backup, DaSession, SecCfgFormat,
-    SeccfgLockState,
+    default_backup_dir, inspect_backup, restore_partition_backup, SecCfgFormat, SeccfgLockState,
 };
 use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
@@ -56,21 +53,21 @@ use crate::mtk::{
     find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, BromSerialSession,
     MtkBromSession, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
 };
-use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang};
+use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang, DaChain};
 use crate::navigation::Section;
 use crate::qualcomm::SaharaSession;
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::scatter::{
     default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,
 };
-use crate::samsung::firmware_tar::compare_pit_with_device;
+use crate::samsung::firmware_tar::{
+    run_tar_flash, FlashableEntry, TarFlashInput, TarFlashLang, TarFlashUi,
+};
 use crate::samsung::{
-    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
-    should_reboot_after_flash, FirmwareSlot,
-    FlashSelection, PlannedEntry, is_userdata_partition, parse_partition_selection,
-    progress_callback, ProgressCallbackConfig,
-    zeroable_partitions, OdinSession, ODIN_OPEN_MAX_ATTEMPTS,
-    ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
+    inspect_firmware_file, FirmwareSlot, FlashSelection, PlannedEntry, is_userdata_partition,
+    parse_partition_selection, progress_callback, ProgressCallbackConfig, zeroable_partitions,
+    OdinOpener, OdinSession, PitData, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    wait_for_download_device, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
@@ -859,7 +856,7 @@ fn odin_backup_pit() {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
-    let mut session = match OdinSession::begin_by_id(device.id) {
+    let mut session = match OdinOpener::new().by_id(device.id).open() {
         Ok(session) => session,
         Err(error) => {
             clog!("No se pudo abrir Download/Odin: {error}");
@@ -967,7 +964,7 @@ fn odin_reboot_to_download() {
         clog!("Cancelado.");
         return;
     }
-    let mut session = match OdinSession::begin_by_id(device.id) {
+    let mut session = match OdinOpener::new().by_id(device.id).open() {
         Ok(session) => session,
         Err(error) => {
             clog!("No se pudo abrir Download/Odin: {error}");
@@ -996,7 +993,7 @@ fn odin_flash_lz4(dry_run: bool) {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
-    let mut session = match OdinSession::begin_by_id(device.id) {
+    let mut session = match OdinOpener::new().by_id(device.id).open() {
         Ok(session) => session,
         Err(error) => {
             clog!("No se pudo abrir Download/Odin: {error}");
@@ -1148,8 +1145,10 @@ fn odin_flash_lz4(dry_run: bool) {
 /// (como samloader-rs); apagada, el .pit se omite y se flashea con
 /// la tabla PIT actual del teléfono (como HOME_CSC). Con dry-run
 /// activado solo valida y anota el plan, sin escribir en el equipo.
-/// No reinicia el equipo: tras un flasheo real hay que reiniciarlo
-/// a mano.
+/// Tras un flasheo real con trabajo, se envía la orden de reinicio
+/// al teléfono. El flujo (abrir → PIT → plan → avisos → flashear
+/// → colas) es el núcleo compartido firmware_tar::run_tar_flash
+/// (P1-1); aquí solo quedan las preguntas y la interfaz de consola.
 fn odin_flash_firmware(dry_run: bool) {
     // 1. Rutas de los 5 slots (vacío = ese slot no se flashea).
     let mut slots: Vec<(FirmwareSlot, PathBuf)> = Vec::new();
@@ -1206,241 +1205,161 @@ fn odin_flash_firmware(dry_run: bool) {
             }
         }
     }
-    // 3. Equipo, sesión y PIT (el PIT también se respalda a disco).
+    // 3. Equipo en Download Mode (la sesión y el PIT los
+    // abre y lee el núcleo, run_tar_flash).
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
-    let mut session = match OdinSession::begin_by_id(device.id) {
-        Ok(session) => session,
-        Err(error) => {
-            clog!("No se pudo abrir Download/Odin: {error}");
-            return;
-        }
-    };
-    clog!(
-        "Odin protocol v{} ({})",
-        session.protocol_version,
-        session.transport_description()
+    // El plan ya inspeccionado se pasa tal cual al núcleo
+    // (sin re-inspeccionar al flashear: la consola antes
+    // pasaba por flash_firmware_slots, que inspecciona de
+    // nuevo; con los ficheros sin cambiar, el plan es el
+    // mismo). La consola no verifica MD5.
+    let plans: Vec<(FirmwareSlot, PathBuf, Result<Vec<PlannedEntry>, String>)> = plans
+        .iter()
+        .map(|(slot, path, entries)| (*slot, PathBuf::from(path), Ok(entries.clone())))
+        .collect();
+    // El resto del flujo (abrir → PIT → plan → avisos →
+    // flashear → colas) es el núcleo compartido con la GUI
+    // (firmware_tar::run_tar_flash, P1-1): la apertura es de
+    // un solo intento, sin reintentos ni puerto; la selección
+    // por números, las confirmaciones y el progreso los pone
+    // la interfaz de consola.
+    let mut ui = ConsoleTarFlashUi { dry_run };
+    run_tar_flash(
+        TarFlashInput {
+            opener: OdinOpener::new().by_id(device.id),
+            plans,
+            display_selection: FlashSelection::default(),
+            erase,
+            repartition,
+            md5_verified: false,
+            dry_run,
+        },
+        TarFlashLang::Spanish,
+        &mut ui,
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
+}
+
+/// Interfaz de UI del flasheo tar para la consola (ver
+/// firmware_tar::TarFlashUi): el sumidero es clog! (en
+/// español) y las decisiones se preguntan aquí: la selección
+/// por números, la confirmación del cambio de tamaños del
+/// PIT y la confirmación final. El reinicio tras un éxito
+/// con trabajo siempre se envía (la consola no tiene
+/// casilla Reboot).
+struct ConsoleTarFlashUi {
+    dry_run: bool,
+}
+
+impl TarFlashUi for ConsoleTarFlashUi {
+    fn log(&mut self, line: &str) {
+        clog!("{line}");
     }
-    let pit = match session.dump_pit() {
-        Ok(pit) => pit,
-        Err(error) => {
-            clog!("No se pudo respaldar el archivo PIT: {error}");
-            let _ = session.end_session();
-            return;
-        }
-    };
-    clog!("{}", pit.display());
-    match crate::samsung::odin::save_pit_backup(&pit) {
-        Ok(path) => clog!("PIT backup saved: {}", path.display()),
-        Err(error) => clog!("PIT read, but backup failed: {error}"),
+
+    fn log_block(&mut self, block: &str) {
+        clog!("{block}");
     }
-    // PIT de mapeo: si repartition está encendido y algún tar
-    // trae un .pit, ese es el PIT con el que se mapea y el que
-    // se envía por 0x65. Un .pit corrupto aborta antes de escribir.
-    let mapping = match resolve_mapping_pit(&pit, &plans, repartition) {
-        Ok(mapping) => mapping,
-        Err(error) => {
-            clog!("{error}");
-            let _ = session.end_session();
-            return;
-        }
-    };
-    // Comparación con el PIT del teléfono (revisión profunda,
-    // ítem 5): un .pit de otro modelo que parsee bien se
-    // enviaría por 0x65 y reformatearía el teléfono. El diff
-    // se muestra ANTES de enviar nada; si parece de otro
-    // modelo, se aborta aquí, con la sesión cerrada y sin
-    // escribir (también en dry-run: el flasheo real se
-    // abortaría en este mismo punto). Si solo cambian tamaños
-    // (lo normal al re-flashear el mismo modelo), se exige
-    // una confirmación extra aparte de la confirmación final
-    // del flasheo; en dry-run no se pregunta porque no se
-    // escribe nada.
-    if mapping.pit_bytes.is_some() {
-        let diff = compare_pit_with_device(&mapping.pit, &pit);
-        clog!("{}", diff.describe());
-        if let Some(reason) = diff.wrong_model_reason() {
-            clog!("ABORTADO: no se reparticiona: {reason} — flashea el firmware de este modelo.");
-            let _ = session.end_session();
-            return;
-        }
-        if !diff.is_empty() && !dry_run {
-            let answer = ask("El .pit del CSC cambia tamaños de particiones respecto al PIT del teléfono (ver el diff arriba). ¿Seguir con la repartición? (s para sí): ");
-            if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
-                clog!("Cancelado.");
-                let _ = session.end_session();
-                return;
+
+    fn show_pit(&mut self, pit: &PitData) {
+        clog!("{}", pit.display());
+    }
+
+    fn confirm_pit_resize(&mut self) -> bool {
+        let answer = ask("El .pit del CSC cambia tamaños de particiones respecto al PIT del teléfono (ver el diff arriba). ¿Seguir con la repartición? (s para sí): ");
+        matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí")
+    }
+
+    fn select_partitions(
+        &mut self,
+        flashable: &[FlashableEntry],
+        has_pit: bool,
+        erase: bool,
+    ) -> Option<FlashSelection> {
+        // Selección por partición: la lista numerada son las
+        // entradas que se van a flashear; el usuario quita las
+        // que no quiera por número (vacío = flashear todo). El
+        // .pit no se ofrece: lo controla la opción de
+        // repartition.
+        let mut selection = FlashSelection::default();
+        if !flashable.is_empty() {
+            clog!("  Particiones a flashear (número para quitar):");
+            for (index, entry) in flashable.iter().enumerate() {
+                clog!("    {}. [{}] {}", index + 1, entry.slot.label(), entry.name);
             }
-        }
-    }
-    // 4. Plan completo por archivo (mapeo definitivo al PIT).
-    let mut total_mapped = 0usize;
-    // Entradas que se pueden flashear, en orden de muestra:
-    // (slot, nombre de entrada, es imagen userdata).
-    let mut flashable: Vec<(FirmwareSlot, String, bool)> = Vec::new();
-    clog!(
-        "  Borrar datos: {}",
-        if erase {
-            "SÍ — se ejecutará el borrado de userdata (NandErase) al final del flasheo, aunque no se flasheen CSC ni USERDATA"
-        } else {
-            "NO"
-        }
-    );
-    clog!(
-        "  Repartición: {}",
-        if repartition {
-            "SÍ — se enviará el .pit del CSC por 0x65 antes de las particiones"
-        } else {
-            "NO"
-        }
-    );
-    for (slot, file, plan) in &plans {
-        let mapped = map_plan_to_pit(&mapping.pit, plan, erase, repartition, &FlashSelection::default());
-        total_mapped += mapped.partitions.len();
-        clog!("  [{}] {}:", slot.label(), file);
-        if let Some(pit_entry) = &mapped.pit {
-            clog!(
-                "    {}: REPARTICIÓN — flashear el PIT borra TODOS los datos (el bootloader aplica la tabla nueva y reformatea)",
-                pit_entry.entry_name
+            let answer = ask(
+                "¿Quitar alguna partición del flasheo? (números separados por comas, o vacío para flashear todo): ",
             );
-        }
-        for entry in &mapped.partitions {
-            flashable.push((
-                *slot,
-                entry.planned.entry_name.clone(),
-                entry.planned.is_userdata_image(),
-            ));
-            clog!(
-                "    {} -> {} ({} bytes{})",
-                entry.planned.entry_name,
-                entry.pit_name,
-                entry.planned.size_bytes,
-                if entry.planned.compressed { ", lz4" } else { "" }
-            );
-        }
-        for entry in &mapped.skipped {
-            clog!(
-                "    {}: se salta ({})",
-                entry.planned.entry_name,
-                entry.reason
-            );
-        }
-    }
-    // Si solo hay un .pit y nada más que flashear, igual hay
-    // algo que hacer (la repartición): total_mapped no lo cuenta.
-    // Con el borrado encendido también hay algo que hacer aunque
-    // nada mapee al PIT: el NandErase garantizado al final.
-    let has_pit = mapping.pit_bytes.is_some();
-    if total_mapped == 0 && !has_pit && !erase {
-        if repartition {
-            clog!("Nada que flashear: ninguna entrada tiene partición en el PIT, y no se encontró ningún .pit para la repartición pedida.");
-        } else {
-            clog!("Nada que flashear: ninguna entrada tiene partición en el PIT.");
-        }
-        let _ = session.end_session();
-        return;
-    }
-    // 4b. Selección por partición: la lista numerada son las
-    // entradas que se van a flashear; el usuario quita las que
-    // no quiera por número (vacío = flashear todo). El .pit no
-    // se ofrece: lo controla la opción de repartition.
-    let mut selection = FlashSelection::default();
-    if !flashable.is_empty() {
-        clog!("  Particiones a flashear (número para quitar):");
-        for (index, (slot, name, _)) in flashable.iter().enumerate() {
-            clog!("    {}. [{}] {}", index + 1, slot.label(), name);
-        }
-        let answer = ask(
-            "¿Quitar alguna partición del flasheo? (números separados por comas, o vacío para flashear todo): ",
-        );
-        for token in answer.split(',') {
-            let token = token.trim();
-            if token.is_empty() {
-                continue;
-            }
-            match token.parse::<usize>() {
-                Ok(number) if number >= 1 && number <= flashable.len() => {
-                    let (slot, name, _) = &flashable[number - 1];
-                    selection.deselect(*slot, name);
+            for token in answer.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
                 }
-                _ => clog!("  Se ignora: {token:?} (no es un número de la lista)."),
-            }
-        }
-        if !selection.is_empty() {
-            clog!("  No se flashea (desmarcado):");
-            for (slot, name, _) in &flashable {
-                if !selection.is_selected_named(*slot, name) {
-                    clog!("    [{}] {}", slot.label(), name);
+                match token.parse::<usize>() {
+                    Ok(number) if number >= 1 && number <= flashable.len() => {
+                        let entry = &flashable[number - 1];
+                        selection.deselect(entry.slot, &entry.name);
+                    }
+                    _ => clog!("  Se ignora: {token:?} (no es un número de la lista)."),
                 }
             }
-            // AVB: boot y vbmeta van juntos; dejar uno viejo y
-            // el otro nuevo puede dejar el teléfono sin arrancar.
-            let deselected_avb = flashable.iter().any(|(slot, name, _)| {
-                !selection.is_selected_named(*slot, name)
-                    && {
-                        let lower = name.to_lowercase();
+            if !selection.is_empty() {
+                clog!("  No se flashea (desmarcado):");
+                for entry in flashable {
+                    if !selection.is_selected_named(entry.slot, &entry.name) {
+                        clog!("    [{}] {}", entry.slot.label(), entry.name);
+                    }
+                }
+                // AVB: boot y vbmeta van juntos; dejar uno viejo y
+                // el otro nuevo puede dejar el teléfono sin arrancar.
+                let deselected_avb = flashable.iter().any(|entry| {
+                    !selection.is_selected_named(entry.slot, &entry.name) && {
+                        let lower = entry.name.to_lowercase();
                         lower.contains("boot") || lower.contains("vbmeta")
                     }
-            });
-            if deselected_avb {
-                clog!("  ATENCIÓN: desmarcaste boot o vbmeta: el arranque verificado (AVB) los ata; si uno queda viejo y el otro es nuevo, el teléfono puede no arrancar.");
-            }
-            let deselected_userdata = flashable
-                .iter()
-                .any(|(slot, name, is_ud)| *is_ud && !selection.is_selected_named(*slot, name));
-            if deselected_userdata && erase {
-                clog!("  ATENCIÓN: la imagen USERDATA no se flashea (desmarcada), pero el NandErase final sigue borrando todos los datos.");
-            }
-            if selection.deselected_count() == flashable.len() && !has_pit && !erase {
-                clog!("Nada que flashear: todas las particiones están desmarcadas.");
-                let _ = session.end_session();
-                return;
+                });
+                if deselected_avb {
+                    clog!("  ATENCIÓN: desmarcaste boot o vbmeta: el arranque verificado (AVB) los ata; si uno queda viejo y el otro es nuevo, el teléfono puede no arrancar.");
+                }
+                let deselected_userdata = flashable.iter().any(|entry| {
+                    entry.is_userdata && !selection.is_selected_named(entry.slot, &entry.name)
+                });
+                if deselected_userdata && erase {
+                    clog!("  ATENCIÓN: la imagen USERDATA no se flashea (desmarcada), pero el NandErase final sigue borrando todos los datos.");
+                }
+                if selection.deselected_count() == flashable.len() && !has_pit && !erase {
+                    clog!("Nada que flashear: todas las particiones están desmarcadas.");
+                    return None;
+                }
             }
         }
+        Some(selection)
     }
-    // El aviso de USERDATA solo vale si su imagen se flashea.
-    let any_userdata = flashable
-        .iter()
-        .any(|(slot, name, is_ud)| *is_ud && selection.is_selected_named(*slot, name));
-    // 5. Avisos honestos y UNA sola confirmación para todo.
-    clog!("  Los md5 de los .tar.md5 NO se verifican (solo se quita el trailer): verificarlos demora como en Odin 3.");
-    clog!("  ATENCIÓN: en Odin no hay backup del contenido original (no hay comando de lectura verificado); solo se respaldó el PIT.");
-    if has_pit {
-        clog!("  ATENCIÓN: el plan incluye repartición con el .pit: BORRA TODOS LOS DATOS.");
+
+    fn confirm_flash(&mut self) -> bool {
+        // La línea de modo solo la tenía la consola: va justo
+        // antes de la pregunta final, como antes.
+        clog!(
+            "  {}",
+            if self.dry_run {
+                "dry-run: solo se valida y se anota el plan"
+            } else {
+                "ATENCIÓN: se flashea de verdad"
+            }
+        );
+        let answer = ask("¿Flashear todo lo listado? (s para sí): ");
+        matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí")
     }
-    if repartition && !has_pit {
-        clog!("  ATENCIÓN: pediste repartición pero no hay ningún .pit en el CSC: el flasheo seguirá SIN reparticionar.");
-    }
-    if any_userdata {
-        clog!("  ATENCIÓN: flashear USERDATA borra todos los datos del usuario (imagen de fábrica).");
-    }
-    if erase {
-        clog!("  ATENCIÓN: con el borrado activado se ejecutará NandErase al final del flasheo (borra todos los datos), aunque no se flasheen CSC ni USERDATA.");
-    }
-    clog!(
-        "  {}",
-        if dry_run {
-            "dry-run: solo se valida y se anota el plan"
-        } else {
-            "ATENCIÓN: se flashea de verdad"
-        }
-    );
-    let answer = ask("¿Flashear todo lo listado? (s para sí): ");
-    if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
-        clog!("Cancelado.");
-        let _ = session.end_session();
-        return;
-    }
-    // 6. Flasheo en una sola sesión, en orden de slot.
-    // Progreso en consola: una línea cada 10% de la partición
-    // (sin total general: la consola no suma el plan aquí).
-    // La sesión informa por trozo, igual que en la GUI.
-    if !dry_run {
+
+    fn setup_progress(
+        &mut self,
+        session: &mut OdinSession,
+        _total_bytes: u64,
+        _total_mapped: usize,
+    ) {
+        // Progreso en consola: una línea cada 10% de la partición
+        // (sin total general: la consola no suma el plan aquí).
+        // La sesión informa por trozo, igual que en la GUI.
         let callback = progress_callback(ProgressCallbackConfig {
             step_percent: 10,
             show_overall: false,
@@ -1450,64 +1369,9 @@ fn odin_flash_firmware(dry_run: bool) {
         });
         session.set_flash_progress(callback, 0, 0);
     }
-    let mut report = flash_firmware_slots(
-        &mut session,
-        &mapping,
-        &slots,
-        erase,
-        repartition,
-        &selection,
-        &mut |line: &str| clog!("{line}"),
-    );
-    session.clear_flash_progress();
-    if crate::core::cancel::cancel_requested() {
-        // Como en la GUI: si el fallo ES la cancelación, no
-        // se muestra como FAILED; queda una sola línea clara
-        // con el estado y el siguiente paso (Gemini tanda 8).
-        if report
-            .failed
-            .as_ref()
-            .is_some_and(|error| error.contains("cancelled by user"))
-        {
-            report.failed = None;
-        }
-        clog!("{}", report.display());
-        clog!("Stopped by user: el flasheo se interrumpió. Las particiones listadas arriba como flasheadas ya están escritas; vuelve a flashear para el resto (el selector de particiones permite saltar las ya hechas).");
-        // Cancelado: se cierra sin reiniciar.
-        let _ = session.end_session();
-    } else {
-        clog!("{}", report.display());
-        if dry_run {
-            clog!("Dry-run OK (nada escrito):");
-            clog!("{}", session.dry_run_plan());
-            let _ = session.end_session();
-        } else if report.is_success() {
-            if should_reboot_after_flash(
-                &report,
-                dry_run,
-                crate::core::cancel::cancel_requested(),
-            ) {
-                // Éxito con trabajo: cerrar (0x67/0x00) y pedir
-                // el reinicio (0x67/0x01). El Ok solo dice que
-                // la orden se envió, no que el teléfono reinició.
-                match session.finish(true) {
-                    Ok(()) => {
-                        clog!("Flasheo OK. Orden de reinicio enviada al teléfono.")
-                    }
-                    Err(error) => {
-                        clog!("Flasheo OK, pero falló la orden de reinicio: {error}")
-                    }
-                }
-            } else {
-                // Éxito sin trabajo (todo saltado): nada cambió,
-                // no hay nada que reiniciar.
-                let _ = session.end_session();
-                clog!("Flasheo OK: no se escribió nada (todo saltado).");
-            }
-        } else {
-            // Fallo real: se cierra sin reiniciar.
-            let _ = session.end_session();
-        }
+
+    fn reboot_after_flash(&self) -> bool {
+        true
     }
 }
 
@@ -1522,7 +1386,7 @@ fn odin_erase_userdata(dry_run: bool) {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
-    let mut session = match OdinSession::begin_by_id(device.id) {
+    let mut session = match OdinOpener::new().by_id(device.id).open() {
         Ok(session) => session,
         Err(error) => {
             clog!("No se pudo abrir Download/Odin: {error}");
@@ -1597,10 +1461,10 @@ fn odin_zero_partitions(dry_run: bool) {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
-    let mut session = match OdinSession::begin_by_id_with_retries(
-        device.id,
-        ODIN_OPEN_MAX_ATTEMPTS,
-    ) {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
+        .open() {
         Ok(session) => session,
         Err(error) => {
             clog!("No se pudo abrir Download/Odin: {error}");
@@ -1634,15 +1498,15 @@ fn odin_zero_partitions(dry_run: bool) {
             "No se pudo devolver el equipo a Download Mode ({error}); esperando igualmente a que reaparezca..."
         ),
     }
-    let Some(device) = OdinSession::wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
+    let Some(device) = wait_for_download_device(ODIN_REAPPEAR_TIMEOUT) else {
         clog!("El equipo no reapareció en Download Mode en 30 s (o se canceló la espera): sin escribir nada, vuelve a intentarlo.");
         return;
     };
     clog!("Equipo de vuelta en Download Mode: {}", device.display());
-    let mut session = match OdinSession::begin_by_id_with_retries(
-        device.id,
-        ODIN_OPEN_MAX_ATTEMPTS,
-    ) {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
+        .open() {
         Ok(session) => session,
         Err(error) => {
             clog!("El equipo reapareció, pero no se pudo reabrir Download/Odin: {error}. Sin escribir nada.");
@@ -2201,19 +2065,6 @@ fn mtk_brom_serial_info() {
     print_mtk_brom_info(&mut session);
 }
 
-/// Cadena DA de consola, con sus tablas: la sesión DA2 en
-/// marcha con la GPT/PMT leída, lista para operar. Quien la
-/// recibe hace su operación y luego llama a finish().
-struct ConsoleDaChain {
-    session: DaSession,
-    gpt: Option<GptTable>,
-    pmt: Option<PmtTable>,
-    /// Dispositivo del catálogo elegido para la cadena (None
-    /// = sin dispositivo: DA por defecto y conjunto "Wipe
-    /// data" por defecto). Lo usan los modos de borrado.
-    device: Option<MtkDevice>,
-}
-
 /// Elige un dispositivo del catálogo MTK para el
 /// procedimiento (su DA/preloader y su conjunto "Wipe
 /// data"). None exterior = cancelado (Esc/Ctrl+C): no se
@@ -2236,18 +2087,19 @@ fn pick_mtk_catalog_device() -> Option<Option<MtkDevice>> {
     }
 }
 
-/// Cadena DA de consola (espejo de main.rs::probe_da y de
-/// panels_mtk.rs::run_da_chain): elige el equipo en
+/// Cadena DA de consola: elige el equipo en
 /// BROM/Preloader, abre el BROM, lee el chip info, sube la
 /// DA1, arranca la DA2 y lee la flash info + GPT/PMT. Antes
 /// pregunta el dispositivo del catálogo (su DA y su
 /// preloader son la sugerencia) y el preloader (para el EMI
 /// si la DA pide configuración DRAM). La cadena en sí vive
-/// en mtk::da_chain (una sola vez para consola y GUI) y
-/// cubre Legacy, XFlash y XML. None si algo falló (el motivo
-/// ya quedó en el log). Sin DA2 corriendo y sin flash info
-/// no hay cadena: sin límites no se escribe ni se borra nada.
-fn mtk_da_chain() -> Option<ConsoleDaChain> {
+/// en mtk::da_chain (una sola vez para consola, GUI y
+/// probe) y cubre Legacy, XFlash y XML. None si algo falló
+/// (el motivo ya quedó en el log). Sin DA2 corriendo y sin
+/// flash info no hay cadena: sin límites no se escribe ni
+/// se borra nada. El dispositivo del catálogo va en el
+/// `device` del resultado (lo usan los modos de borrado).
+fn mtk_da_chain() -> Option<DaChain> {
     let Some(session) = pick_mtk_brom_session() else {
         return None;
     };
@@ -2294,10 +2146,10 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
     };
     let auth_path = auth_path.trim().to_string();
     // La cadena en sí vive en mtk::da_chain (una sola vez
-    // para consola y GUI): se emite en español por clog!, sin
-    // los centinelas MTK-GPT:/MTK-PMT: (los usa el desplegable
-    // del panel de borrado de la GUI).
-    let chain = run_da_chain_shared(
+    // para consola, GUI y probe): se emite en español por
+    // clog!, sin los centinelas MTK-GPT:/MTK-PMT: (los usa
+    // el desplegable del panel de borrado de la GUI).
+    let mut chain = run_da_chain_shared(
         &mut |line| clog!("{line}"),
         ChainLang::Spanish,
         session,
@@ -2306,17 +2158,11 @@ fn mtk_da_chain() -> Option<ConsoleDaChain> {
         &auth_path,
         false,
     )?;
-    Some(ConsoleDaChain {
-        session: chain.session,
-        gpt: chain.gpt,
-        pmt: chain.pmt,
-        device: catalog_device,
-    })
+    // Dispositivo del catálogo: la cadena no lo conoce (la
+    // GUI no lo tiene); la consola lo añade al resultado.
+    chain.device = catalog_device;
+    Some(chain)
 }
-
-
-
-
 
 /// MTK: listar particiones (GPT/PMT) del equipo por la DA.
 /// Solo lectura: la cadena ya imprime las tablas al leerlas.
@@ -2393,7 +2239,7 @@ fn mtk_partition_manager(dry_run: bool) {
 /// llamador cancela el borrado. `dir` es None en dry-run
 /// (no se copia nada).
 fn console_backup_partition(
-    chain: &mut ConsoleDaChain,
+    chain: &mut DaChain,
     name: &str,
     sparse_userdata: bool,
     dir: Option<&Path>,
@@ -2438,7 +2284,7 @@ fn console_backup_partition(
 /// completa: en particiones de varios GB no es viable).
 /// Envoltorio de procedures::spot_check_partition, que hace
 /// la lectura; aquí solo se anota el resultado en español.
-fn console_spot_check(chain: &mut ConsoleDaChain, name: &str) {
+fn console_spot_check(chain: &mut DaChain, name: &str) {
     let Some((address, _size)) =
         partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name)
     else {
@@ -2775,7 +2621,7 @@ fn mtk_restore_partition_backup(dry_run: bool) {
 /// con sidecar JSON y deja la ruta en el log. Devuelve true
 /// si la copia quedó guardada; false (con el motivo en el
 /// log) si algo falló.
-fn console_backup_seccfg(chain: &mut ConsoleDaChain, format: SecCfgFormat) -> bool {
+fn console_backup_seccfg(chain: &mut DaChain, format: SecCfgFormat) -> bool {
     let mut emit = |line: String| clog!("{line}");
     let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
     match backup_current_seccfg(

@@ -9,15 +9,16 @@
 // pero todo el trabajo que bloquea (serie, USB, ADB) va por
 // GuiApp::spawn_job, nunca en el hilo de UI.
 //
-// Los jobs solo pueden mandar líneas de texto al log (Sender),
-// así que el estado que depende del resultado de un job se
-// deriva al recibir cada línea: cada job manda una línea
-// centinela legible ("[frp-at] waiting for ADB: ...") y GuiApp
-// la registra al vaciar el canal (note_frp_at_line), antes de
-// cualquier truncado, para que el centinela no se pueda perder.
-// Los resultados completos se muestran en la salida propia del
-// panel. JOB_DONE lo manda solo spawn_job al salir del hilo
-// (DoneGuard en app.rs): los jobs no lo mandan.
+// Los jobs mandan eventos estructurados al log (JobEvent):
+// el estado que depende del resultado de un job viaja tipado
+// en el evento (FrpAtPhase) y GuiApp lo aplica al vaciar el
+// canal (apply_frp_at_phase), antes de cualquier truncado,
+// para que la fase no se pueda perder. La línea de texto
+// legible ("[frp-at] waiting for ADB: ...") sigue saliendo
+// igual en el registro. Los resultados completos se muestran
+// en la salida propia del panel. JobEvent::Done lo manda solo
+// spawn_job al salir del hilo (DoneGuard en app.rs): los jobs
+// no lo mandan.
 //
 // El flujo FRP por AT es UNO SOLO, sin fases: el botón
 // "Enable ADB (MTP) (Test Mode)" abre una ventana emergente
@@ -60,9 +61,9 @@ use crate::samsung::frp::{
     AtStatus, EnableAdbReport, FrpAtSession, MAX_ENABLE_ADB_ROUNDS,
 };
 
-use super::panels_adb::{open_adb_shell_for, send_block, send_line};
+use super::panels_adb::{open_adb_shell_for, send_block, send_event, send_line};
 use super::panels_devices::{selected_device, show_output};
-use crate::gui::app::{GuiApp, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::theme::{error_text_color, warning_text_color};
 
 /// Estado propio de los paneles FRP. Vive en GuiApp::frp_state.
@@ -76,19 +77,18 @@ pub struct FrpState {
     /// "Enable ADB (MTP) (Test Mode)" la abre; Continuar
     /// lanza el job y la cierra, Cancelar solo la cierra).
     pub test_mode_popup: bool,
-    /// El bypass manual por ADB se entregó (centinela
-    /// FRP_AT_BYPASS_OK): el panel muestra la confirmación y
-    /// el paso manual siguiente (factory reset).
+    /// El bypass manual por ADB se entregó (fase
+    /// FrpAtPhase::BypassOk): el panel muestra la confirmación
+    /// y el paso manual siguiente (factory reset).
     pub bypass_done: bool,
     /// True mientras el job espera a que aparezca la interfaz
     /// ADB: el panel muestra entonces el aviso visible
     /// (revisar la pantalla del teléfono, tocar Permitir en
     /// el diálogo de depuración USB; si no aparece,
     /// desconectar y volver a conectar el cable). Lo pone y
-    /// lo quita el job con los centinelas
-    /// FRP_AT_WAITING_FOR_ADB / FRP_AT_ADB_FOUND (y
-    /// FRP_AT_SESSION_LOST / FRP_AT_BYPASS_OK al terminar el
-    /// flujo).
+    /// lo quita el job con las fases FrpAtPhase::WaitingForAdb
+    /// / FrpAtPhase::AdbFound (y FrpAtPhase::SessionLost /
+    /// FrpAtPhase::BypassOk al terminar el flujo).
     pub at_waiting_for_adb: bool,
     /// Último escaneo en vivo de la interfaz ADB en este panel.
     pub adb_last_scan: Option<Instant>,
@@ -99,9 +99,10 @@ pub struct FrpState {
     pub frp14_output: Vec<String>,
 }
 
-/// Centinelas que los jobs de FRP por AT mandan al log para
-/// que el panel actualice su estado (ver la cabecera del
-/// fichero).
+/// Textos de log de las fases FRP por AT (P1-4): el job
+/// manda la fase como evento estructurado y GuiApp renderiza
+/// esta misma línea en el registro, así que el log no cambia.
+/// Ver FrpAtPhase::log_line.
 const FRP_AT_ADB_ENABLED: &str = "[frp-at] ADB enabled: enable-ADB sequence sent";
 const FRP_AT_BYPASS_OK: &str = "[frp-at] bypass OK: manual FRP bypass delivered";
 /// El flujo terminó sin bypass (sin ADB, parado por el usuario
@@ -116,6 +117,9 @@ const FRP_AT_WAITING_FOR_ADB: &str = "[frp-at] waiting for ADB: ";
 /// La interfaz ADB apareció en el bus: se quita el aviso de
 /// espera. Sufijo: el equipo encontrado y su clasificación.
 const FRP_AT_ADB_FOUND: &str = "[frp-at] ADB found: ";
+/// Instrucción legible que acompaña a la espera del ADB (la
+/// que el panel muestra en el aviso visible).
+const FRP_AT_WAITING_INSTRUCTION: &str = "check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in.";
 
 /// Tope de rondas del modo rápido: `MAX_ENABLE_ADB_ROUNDS`
 /// de frp/mod.rs (única fuente; SamFw manda la secuencia ~18
@@ -354,29 +358,80 @@ pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Registra una línea del trabajo FRP por AT: si es un
-/// centinela, actualiza el estado del panel (aviso de espera,
-/// bypass entregado). La llama GuiApp al recibir la línea por
-/// el canal, antes de cualquier truncado: el centinela no se
-/// puede perder por recorte del registro ni de la salida del
-/// panel, y no hace falta reescanear el log en cada frame.
-pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
-    if line.starts_with(FRP_AT_WAITING_FOR_ADB) {
-        // El job entró en la espera del ADB: el aviso visible
-        // del panel se enciende hasta que el ADB aparezca o el
-        // flujo termine.
-        state.at_waiting_for_adb = true;
-    } else if line.starts_with(FRP_AT_ADB_FOUND) {
-        state.at_waiting_for_adb = false;
-    } else if line.starts_with(FRP_AT_ADB_ENABLED) {
-        state.at_waiting_for_adb = false;
-    } else if line.starts_with(FRP_AT_BYPASS_OK) {
-        state.bypass_done = true;
-        state.at_waiting_for_adb = false;
-    } else if line.starts_with(FRP_AT_SESSION_LOST) {
-        // El flujo terminó sin bypass: se quita el aviso de
-        // espera; el reintento es volver a pulsar el botón.
-        state.at_waiting_for_adb = false;
+/// Fase del flujo FRP por AT (P1-4): el job la manda como
+/// evento estructurado (`JobEvent::FrpAtPhase`) y la UI
+/// actualiza el estado del panel desde ella, sin parsear el
+/// texto del log. `log_line()` da la línea que el evento deja
+/// en el registro: la misma que mandaba el job antes.
+#[derive(Clone, Debug)]
+pub(crate) enum FrpAtPhase {
+    /// El job entró en la espera del ADB (modo rápido): el
+    /// panel muestra el aviso visible de revisar la pantalla
+    /// del teléfono.
+    WaitingForAdb,
+    /// La interfaz ADB apareció en el bus: se quita el aviso
+    /// de espera.
+    AdbFound {
+        /// Equipo encontrado (`UsbDevice::display()`).
+        device: String,
+        /// Clasificación del equipo (`DeviceMode::label()`).
+        classification: String,
+    },
+    /// La secuencia enable-ADB se mandó: se quita el aviso.
+    AdbEnabled,
+    /// El bypass manual por ADB se entregó: el panel muestra
+    /// la confirmación y el paso manual siguiente.
+    BypassOk,
+    /// El flujo terminó sin bypass (sin ADB, parado por el
+    /// usuario o sesión perdida): se quita el aviso de
+    /// espera; el reintento es volver a pulsar el botón.
+    SessionLost,
+}
+
+impl FrpAtPhase {
+    /// Línea de log del evento: la misma que el job mandaba
+    /// antes como centinela de texto.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            FrpAtPhase::WaitingForAdb => {
+                format!("{FRP_AT_WAITING_FOR_ADB}{FRP_AT_WAITING_INSTRUCTION}")
+            }
+            FrpAtPhase::AdbFound {
+                device,
+                classification,
+            } => format!("{FRP_AT_ADB_FOUND}{device} (classified as {classification})"),
+            FrpAtPhase::AdbEnabled => FRP_AT_ADB_ENABLED.to_string(),
+            FrpAtPhase::BypassOk => FRP_AT_BYPASS_OK.to_string(),
+            FrpAtPhase::SessionLost => FRP_AT_SESSION_LOST.to_string(),
+        }
+    }
+}
+
+/// Aplica una fase FRP por AT al estado del panel. La llama
+/// GuiApp al recibir el evento por el canal, antes de
+/// cualquier truncado: la fase no se puede perder por recorte
+/// del registro ni de la salida del panel, y no hace falta
+/// reescanear el log en cada frame.
+pub(crate) fn apply_frp_at_phase(state: &mut FrpState, phase: &FrpAtPhase) {
+    match phase {
+        FrpAtPhase::WaitingForAdb => {
+            // El job entró en la espera del ADB: el aviso
+            // visible del panel se enciende hasta que el ADB
+            // aparezca o el flujo termine.
+            state.at_waiting_for_adb = true;
+        }
+        FrpAtPhase::AdbFound { .. }
+        | FrpAtPhase::AdbEnabled
+        | FrpAtPhase::SessionLost => {
+            // El flujo terminó sin bypass: se quita el aviso
+            // de espera; el reintento es volver a pulsar el
+            // botón.
+            state.at_waiting_for_adb = false;
+        }
+        FrpAtPhase::BypassOk => {
+            state.bypass_done = true;
+            state.at_waiting_for_adb = false;
+        }
     }
 }
 
@@ -413,10 +468,10 @@ pub(crate) fn note_frp_at_line(state: &mut FrpState, line: &str) {
 /// por ronda, y 10 rondas como máximo.
 ///
 /// Mientras dura la espera del ADB, el panel muestra el aviso
-/// visible de revisar la pantalla del teléfono (centinela
-/// FRP_AT_WAITING_FOR_ADB); se quita cuando el ADB aparece o el
-/// flujo termina.
-fn frp_at_enable_adb_job(tx: &Sender<String>, port: Option<String>) {
+/// visible de revisar la pantalla del teléfono (fase
+/// FrpAtPhase::WaitingForAdb); se quita cuando el ADB aparece
+/// o el flujo termina.
+fn frp_at_enable_adb_job(tx: &Sender<JobEvent>, port: Option<String>) {
     send_line(
         tx,
         "FRP AT: the device must already expose its modem/AT port (modem mode)",
@@ -470,11 +525,9 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, port: Option<String>) {
         Err(error) => send_line(tx, &format!("device info failed: {error}")),
     }
     let mut session = Some(session);
-    send_line(
+    send_event(
         tx,
-        &format!(
-            "{FRP_AT_WAITING_FOR_ADB}check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in."
-        ),
+        JobEvent::FrpAtPhase(FrpAtPhase::WaitingForAdb),
     );
     let mut rounds = RapidRounds::new();
     let mut adb_device = None;
@@ -516,7 +569,7 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, port: Option<String>) {
     drop(session.take());
     if stopped {
         send_line(tx, "stopped by user");
-        send_line(tx, FRP_AT_SESSION_LOST);
+        send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::SessionLost));
         return;
     }
     send_line(
@@ -536,31 +589,30 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, port: Option<String>) {
             tx,
             "no ADB device appeared: no ADB interface (ff:42:01) was seen on the bus — the phone did not expose ADB. Check *#0*# was entered and the AT replies above.",
         );
-        send_line(tx, FRP_AT_SESSION_LOST);
+        send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::SessionLost));
         return;
     };
-    send_line(
+    send_event(
         tx,
-        &format!(
-            "{FRP_AT_ADB_FOUND}{} (classified as {})",
-            device.display(),
-            device.mode.label()
-        ),
+        JobEvent::FrpAtPhase(FrpAtPhase::AdbFound {
+            device: device.display(),
+            classification: device.mode.label().to_string(),
+        }),
     );
-    send_line(tx, FRP_AT_ADB_ENABLED);
+    send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::AdbEnabled));
     let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         // open_adb_shell_for ya registró el error y el reintento CLI.
-        send_line(tx, FRP_AT_SESSION_LOST);
+        send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::SessionLost));
         return;
     };
     match run_manual_frp_bypass(&mut opened.shell) {
         Ok(report) => {
             send_block(tx, &report.display());
-            send_line(tx, FRP_AT_BYPASS_OK);
+            send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::BypassOk));
         }
         Err(error) => {
             send_line(tx, &format!("manual FRP bypass failed: {error}"));
-            send_line(tx, FRP_AT_SESSION_LOST);
+            send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::SessionLost));
         }
     }
 }
@@ -576,7 +628,7 @@ fn frp_at_enable_adb_job(tx: &Sender<String>, port: Option<String>) {
 /// aparece el ADB. Si no hay sesión viva (la ronda anterior la
 /// perdió), la ronda es solo el intento de reapertura.
 fn rapid_round(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     session: &mut Option<FrpAtSession>,
     port_name: &str,
     round: u8,
@@ -625,7 +677,7 @@ fn rapid_round(
 /// queda vacía y la ronda siguiente lo vuelve a intentar — una
 /// reapertura por ronda, con el tope de rondas del modo rápido.
 fn reopen_round(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     session: &mut Option<FrpAtSession>,
     port_name: &str,
     round: u8,
@@ -695,7 +747,7 @@ fn wait_for_adb_interface(wait: Duration) -> Option<UsbDevice> {
 /// secuencia igualmente (el sondeo no es fiable en todos los
 /// Samsung).
 fn reopen_probe_enable(
-    tx: &Sender<String>,
+    tx: &Sender<JobEvent>,
     port_name: &str,
 ) -> Option<(EnableAdbReport, FrpAtSession)> {
     let mut session = match FrpAtSession::open_named(port_name) {
@@ -755,7 +807,7 @@ fn reopen_probe_enable(
 /// el ADB ya está activo y el módem no pinta nada aquí. Si la
 /// conexión se niega, open_adb_shell_for registra el error y la
 /// pista sobre adb.exe o la autorización USB.
-fn frp_at_adb_bypass_job(tx: &Sender<String>, device: UsbDevice) {
+fn frp_at_adb_bypass_job(tx: &Sender<JobEvent>, device: UsbDevice) {
     send_line(tx, &format!("ADB bypass: device {}", device.display()));
     if device.mode != DeviceMode::Adb {
         send_line(
@@ -772,7 +824,7 @@ fn frp_at_adb_bypass_job(tx: &Sender<String>, device: UsbDevice) {
     match run_manual_frp_bypass(&mut opened.shell) {
         Ok(report) => {
             send_block(tx, &report.display());
-            send_line(tx, FRP_AT_BYPASS_OK);
+            send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::BypassOk));
         }
         Err(error) => send_line(tx, &format!("manual FRP bypass failed: {error}")),
     }
@@ -929,7 +981,7 @@ pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job de sonda de versión (hilo de trabajo, nunca
 /// UI): lee release, SDK y parche de seguridad por ADB.
-fn frp14_probe_version_job(tx: &Sender<String>, device: UsbDevice) {
+fn frp14_probe_version_job(tx: &Sender<JobEvent>, device: UsbDevice) {
     let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         return;
     };
@@ -953,7 +1005,7 @@ fn frp14_probe_version_job(tx: &Sender<String>, device: UsbDevice) {
 /// UI): sonda la versión y reutiliza el bypass manual por
 /// settings de frp/mod.rs. El reinicio corta la conexión ADB: la
 /// verificación de lectura la hace el usuario tras reconectar.
-fn frp14_adb_bypass_job(tx: &Sender<String>, device: UsbDevice) {
+fn frp14_adb_bypass_job(tx: &Sender<JobEvent>, device: UsbDevice) {
     let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         return;
     };
@@ -974,7 +1026,7 @@ fn frp14_adb_bypass_job(tx: &Sender<String>, device: UsbDevice) {
 /// Trabajo del job de verificación de flags (hilo de trabajo,
 /// nunca UI): lee los flags de setup tras reconectar después del
 /// reinicio. Solo lectura.
-fn frp14_verify_flags_job(tx: &Sender<String>, device: UsbDevice) {
+fn frp14_verify_flags_job(tx: &Sender<JobEvent>, device: UsbDevice) {
     let Ok(mut opened) = open_adb_shell_for(&device, tx) else {
         return;
     };
@@ -1031,27 +1083,27 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_adb_sentinel_shows_and_clears_the_banner() {
+    fn waiting_for_adb_phase_shows_and_clears_the_banner() {
         let mut state = FrpState::default();
         assert!(!state.at_waiting_for_adb);
-        note_frp_at_line(
-            &mut state,
-            "[frp-at] waiting for ADB: check the phone screen",
-        );
+        apply_frp_at_phase(&mut state, &FrpAtPhase::WaitingForAdb);
         assert!(state.at_waiting_for_adb);
-        note_frp_at_line(&mut state, "[frp-at] ADB found: device (classified as ADB)");
+        apply_frp_at_phase(
+            &mut state,
+            &FrpAtPhase::AdbFound {
+                device: "device".to_string(),
+                classification: "ADB".to_string(),
+            },
+        );
         assert!(!state.at_waiting_for_adb);
     }
 
     #[test]
     fn adb_enabled_clears_the_waiting_banner() {
         let mut state = FrpState::default();
-        note_frp_at_line(
-            &mut state,
-            "[frp-at] waiting for ADB: check the phone screen",
-        );
+        apply_frp_at_phase(&mut state, &FrpAtPhase::WaitingForAdb);
         assert!(state.at_waiting_for_adb);
-        note_frp_at_line(&mut state, FRP_AT_ADB_ENABLED);
+        apply_frp_at_phase(&mut state, &FrpAtPhase::AdbEnabled);
         assert!(!state.at_waiting_for_adb);
         assert!(!state.bypass_done);
     }
@@ -1060,7 +1112,7 @@ mod tests {
     fn session_lost_clears_the_waiting_banner() {
         let mut state = FrpState::default();
         state.at_waiting_for_adb = true;
-        note_frp_at_line(&mut state, FRP_AT_SESSION_LOST);
+        apply_frp_at_phase(&mut state, &FrpAtPhase::SessionLost);
         assert!(!state.at_waiting_for_adb);
         assert!(!state.bypass_done);
     }
@@ -1069,17 +1121,39 @@ mod tests {
     fn bypass_ok_marks_bypass_done_and_clears_the_waiting_banner() {
         let mut state = FrpState::default();
         state.at_waiting_for_adb = true;
-        note_frp_at_line(&mut state, FRP_AT_BYPASS_OK);
+        apply_frp_at_phase(&mut state, &FrpAtPhase::BypassOk);
         assert!(!state.at_waiting_for_adb);
         assert!(state.bypass_done);
     }
 
     #[test]
-    fn unrelated_lines_do_not_change_the_state() {
-        let mut state = FrpState::default();
-        note_frp_at_line(&mut state, "round 1: enable-ADB report:");
-        note_frp_at_line(&mut state, "rapid mode finished: 3 of 10 rounds used");
-        assert!(!state.at_waiting_for_adb);
-        assert!(!state.bypass_done);
+    fn phase_log_lines_match_the_old_sentinel_text() {
+        // La línea que cada fase deja en el registro es la
+        // misma que el job mandaba antes como centinela de
+        // texto: el log no cambia al migrar a eventos.
+        assert_eq!(
+            FrpAtPhase::WaitingForAdb.log_line(),
+            "[frp-at] waiting for ADB: check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in."
+        );
+        assert_eq!(
+            FrpAtPhase::AdbFound {
+                device: "device".to_string(),
+                classification: "ADB".to_string(),
+            }
+            .log_line(),
+            "[frp-at] ADB found: device (classified as ADB)"
+        );
+        assert_eq!(
+            FrpAtPhase::AdbEnabled.log_line(),
+            "[frp-at] ADB enabled: enable-ADB sequence sent"
+        );
+        assert_eq!(
+            FrpAtPhase::BypassOk.log_line(),
+            "[frp-at] bypass OK: manual FRP bypass delivered"
+        );
+        assert_eq!(
+            FrpAtPhase::SessionLost.log_line(),
+            "[frp-at] flow ended: run Enable ADB again to retry"
+        );
     }
 }

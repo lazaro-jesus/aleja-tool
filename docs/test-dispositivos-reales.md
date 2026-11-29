@@ -535,7 +535,7 @@ borrado real es NandErase 0x64/0x07 solo para userdata. Lo demás es cero-fill
   correcto se abre (nunca el primero a ciegas). 🟢 LECTURA
 - [ ] **7.5 Modo consola `--frp`.** *Para qué:* comprobar que el flujo AT
   funciona también desde consola, no solo desde la GUI. 🔴 DESTRUCTIVO
-- [ ] **7.6 Borrado FRP por PIT alias en Download (método MTK 2023, EFT
+- [ ] **7.6 Borrado FRP por PIT alias en Download (método MTK 2026, EFT
   Pro Method 5).** En el **A125U1** en Download. *Origen:* log público
   de EFT Pro 5.6.9 (GsmZone, SM-A156U1, MT6789, A156U1UEU3BXG8,
   2026-11-28): el PIT modificado reescribe la entrada `userdata` para
@@ -547,17 +547,24 @@ borrado real es NandErase 0x64/0x07 solo para userdata. Lo demás es cero-fill
   el "[frp] partition is not allowed download" que ALEJA chocó con el
   cero-fill (2026-11-20, LOKE error en 0x66/0x03). Las direcciones salen
   del PIT real del equipo (leerlo primero; 101 entradas en el A156U1);
-  la userdata real no se toca. *Pasos:* 1) leer y respaldar el PIT;
-  2) PIT modificado con `userdata` → bloques de `frp`; 3) mandar PIT;
-  4) NandErase sobre `userdata`; 5) repetir con `persistent`; 6)
-  reinicio y reset manual, confirmar FRP quitado. 🔴 DESTRUCTIVO
-  (borra frp y persistent; el PIT se respalda, pero por Odin no hay
-  lectura de esas particiones para respaldarlas antes).
-  > **Nota de Lachi 2026-11-29:** este debe ser el método MTK 2023 (el
-  > que reinicia el teléfono en 2 veces, cree). El método nuevo de DFT
-  > Pro debe ser otro: no reinicia siquiera, lo hace en 1 segundo y ya,
-  > como si tuviesen la instrucción exacta. La captura USBPcap (§14)
-  > sigue pendiente para identificar ese comando directo.
+  la userdata real no se toca. *Pasos (todo en UNA sesión, sin reinicios
+  a Download en el medio):* 1) leer y respaldar el PIT; 2) PIT
+  modificado con `userdata` → bloques de `persistent`, mandar PIT
+  (SetPit) y NandErase 100/7 sobre `userdata`, intercalados SetPit,
+  erase, SetPit, erase, SetPit; 3) lo mismo con `userdata` → bloques de
+  `frp`; 4) reinicio normal y reset manual, confirmar FRP quitado. El
+  log NO restaura el PIT original ni reinicia a Download entre pasos —
+  verificar tras el reinicio que el PIT del teléfono sigue intacto
+  (leerlo de nuevo y comparar). 🔴 DESTRUCTIVO (borra frp y persistent;
+  el PIT se respalda, pero por Odin no hay lectura de esas particiones
+  para respaldarlas antes).
+  > **Nota de Lachi 2026-11-29 (revisada):** al ver que el log no
+  > reinicia a Download en el medio, puede que este sea el método nuevo
+  > MTK 2026, el que usa DFT Pro (el log es MT6789, el grupo V6/2026).
+  > Matiz: EFT sí reinicia al final (6 s) y DFT Pro no reinicia siquiera
+  > (~1 s); el reinicio final puede ser solo un paso de EFT. La captura
+  > USBPcap (§14) sigue pendiente para confirmar si DFT Pro usa este
+  > alias o un comando directo distinto.
 
 ## 8. Qualcomm EDL (Sahara + Firehose)
 
@@ -824,9 +831,10 @@ de laboratorio definido todavía.**
   no. Plan: TFT primero ("[ODIN] MTK Erase FRP 2024", A12 listado), SamFlash
   v4.1 como alternativa. Sin garantía en CWL1: el método 2023 murió con
   firmware parcheado tras mayo 2024, aunque DFT Pro borró en ese firmware
-  en nov 2026. El alias PIT de EFT (7.6) ya explica un método, pero el de
-  DFT Pro es otro según Lachi (sin reinicio, ~1 s): la captura sigue siendo
-  la vía para identificar su instrucción exacta.
+  en nov 2026. El alias PIT de EFT (7.6) puede ser ese mismo método
+  (hipótesis de Lachi 2026-11-29), pero DFT Pro no reinicia siquiera
+  (~1 s) mientras EFT sí reinicia al final: la captura sigue siendo
+  la vía para confirmar si es el mismo alias o un comando directo distinto.
 - [ ] **Wireshark no muestra las interfaces USBPcap en tu PC** (sin resolver):
   probar como administrador, comprobar `USBPcapCMD.exe` en
   `C:\Program Files\USBPcap`, y si hace falta reinstalar la última versión

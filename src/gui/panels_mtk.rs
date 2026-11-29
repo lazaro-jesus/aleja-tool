@@ -31,7 +31,7 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::device_info::read_mtk_info;
+use crate::device_info::read_mtk_info;
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput, Panel};

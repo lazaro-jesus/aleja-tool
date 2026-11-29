@@ -2,7 +2,10 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use crate::samsung::odin::{PitData, PitEntry};
-use super::inspect::planned_session_total_bytes;
+use super::mapping::compare_pit_with_device;
+use super::inspect::{
+    inspect_tar_with_reader, planned_session_total_bytes_with_plans,
+};
 
 // El crate md5, no el submódulo local `md5` (que `use super::*`
 // también trae a la vista): la ruta absoluta lo desambigua.
@@ -19,6 +22,8 @@ fn md5_hex(data: &[u8]) -> String {
 }
 
 use super::*;
+use std::io::Read;
+use std::io::Seek;
 use std::io::Write;
 
 /// Una entrada ustar mínima en memoria (cabecera de 512
@@ -112,6 +117,31 @@ fn test_pit() -> PitData {
     }
 }
 
+/// Entrada PIT de test con id y bloques propios (MMC:
+/// device_type 2, 512 B por bloque), para
+/// compare_pit_with_device.
+fn pit_entry_sized(name: &str, id: u32, blocks: u32) -> PitEntry {
+    PitEntry {
+        binary_type: 0,
+        device_type: 2,
+        partition_id: id,
+        attributes: 0,
+        update_attributes: 0,
+        block_size: 0,
+        block_count: blocks,
+        name: name.to_string(),
+        flash_filename: String::new(),
+        fota_filename: String::new(),
+    }
+}
+
+fn pit_data(entries: Vec<PitEntry>) -> PitData {
+    PitData {
+        raw: Vec::new(),
+        entries,
+    }
+}
+
 fn planned(
     entry_name: &str,
     partition_base: &str,
@@ -125,10 +155,36 @@ fn planned(
         partition_base: partition_base.to_string(),
         size_bytes,
         compressed,
+        // Sin tamaño descomprimido guardado: los tests que
+        // usan este helper ejercen la lectura perezosa del
+        // total (ver planned_with_size para el camino con
+        // tamaño guardado).
+        decompressed_size_bytes: None,
         is_pit,
         source_file: "AP.tar.md5".to_string(),
         slot,
     }
+}
+
+/// Como `planned()`, con el tamaño descomprimido ya guardado
+/// (el que deja la inspección en la misma pasada).
+fn planned_with_size(
+    entry_name: &str,
+    partition_base: &str,
+    size_bytes: u64,
+    compressed: bool,
+    decompressed_size_bytes: Option<u64>,
+) -> PlannedEntry {
+    let mut entry = planned(
+        entry_name,
+        partition_base,
+        size_bytes,
+        compressed,
+        false,
+        FirmwareSlot::Ap,
+    );
+    entry.decompressed_size_bytes = decompressed_size_bytes;
+    entry
 }
 
 #[test]
@@ -407,6 +463,95 @@ fn inspect_tar_with_no_files_errors() {
 }
 
 #[test]
+fn inspect_tar_with_seek_stores_decompressed_sizes() {
+    // Mismos resultados que antes (nombre, base, tamaño,
+    // comprimido, .pit) y además el tamaño descomprimido
+    // guardado en la misma pasada: .lz4 con content size
+    // 100, crudo con su tamaño, .lz4 sin content size None.
+    let header = lz4_frame_header_with_content_size(100);
+    let no_size = lz4_frame_header_without_content_size();
+    let tar = ustar_archive(&[
+        ("boot.img.lz4", header.as_slice()),
+        ("system.img", &[0u8; 50]),
+        ("other.img.lz4", no_size.as_slice()),
+    ]);
+    let path = temp_file("seek-sizes", "AP.tar", &tar);
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    assert_eq!(plan.len(), 3);
+    assert_eq!(plan[0].entry_name, "boot.img.lz4");
+    assert_eq!(plan[0].partition_base, "boot");
+    assert_eq!(plan[0].size_bytes, header.len() as u64);
+    assert!(plan[0].compressed);
+    assert!(!plan[0].is_pit);
+    assert_eq!(plan[0].decompressed_size_bytes, Some(100));
+    assert_eq!(plan[1].entry_name, "system.img");
+    assert_eq!(plan[1].decompressed_size_bytes, Some(50));
+    assert_eq!(plan[2].decompressed_size_bytes, None);
+    let _ = std::fs::remove_file(path);
+}
+
+/// Lector que cuenta los bytes LEÍDOS (los seeks no
+/// cuentan): para demostrar que la inspección con seek no
+/// lee el contenido de las entradas.
+struct CountingReader<R> {
+    inner: R,
+    read_bytes: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes
+            .set(self.read_bytes.get() + n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for CountingReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn inspect_tar_reads_only_headers_not_entry_data() {
+    // Una entrada de 1 MiB seguida de otras pequeñas: con
+    // entries() la inspección leería el MiB entero al saltar
+    // a la siguiente cabecera; con seek solo se leen las
+    // cabeceras (512 B por entrada + el bloque cero del
+    // final) y los 19 bytes de la cabecera LZ4.
+    let big = vec![0xAAu8; 1024 * 1024];
+    let header = lz4_frame_header_with_content_size(100);
+    let tar = ustar_archive(&[
+        ("super.img", big.as_slice()),
+        ("boot.img.lz4", header.as_slice()),
+        ("system.img", b"tiny"),
+    ]);
+    let read_bytes = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let reader = CountingReader {
+        inner: std::io::Cursor::new(tar),
+        read_bytes: std::rc::Rc::clone(&read_bytes),
+    };
+    let plan = inspect_tar_with_reader(FirmwareSlot::Ap, reader, "AP.tar").unwrap();
+    assert_eq!(plan.len(), 3);
+    assert_eq!(plan[0].entry_name, "super.img");
+    assert_eq!(plan[0].size_bytes, 1024 * 1024);
+    assert_eq!(plan[0].decompressed_size_bytes, Some(1024 * 1024));
+    assert_eq!(plan[1].entry_name, "boot.img.lz4");
+    assert_eq!(plan[1].decompressed_size_bytes, Some(100));
+    assert_eq!(plan[2].entry_name, "system.img");
+    assert_eq!(plan[2].decompressed_size_bytes, Some(4));
+    // Cabeceras (3×512) + prefijo LZ4 (19) + bloque cero
+    // (512) = 2067 B; el MiB de super.img no se lee. Margen
+    // generoso: menos de 64 KiB leídos de un tar de 1 MiB.
+    assert!(
+        read_bytes.get() < 64 * 1024,
+        "inspection read {} bytes of a 1 MiB tar",
+        read_bytes.get()
+    );
+}
+
+#[test]
 fn inspect_single_image_is_one_entry() {
     let path = temp_file("f", "boot.img.lz4", b"fake-lz4");
     let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
@@ -574,30 +719,58 @@ fn session_total_sums_decompressed_sizes_and_skips_the_rest() {
     ]);
     let path = temp_file("total", "AP.tar.md5", &tar);
     let pit = test_pit();
-    let slots = vec![(FirmwareSlot::Ap, path.clone())];
-    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
-        .expect("total computation must not fail");
+    // Una sola inspección: las cinco combinaciones se
+    // calculan sobre el mismo plan (el total ya no
+    // re-inspecciona por su cuenta).
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    let plans = vec![(FirmwareSlot::Ap, path.clone(), plan)];
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        false,
+        false,
+        &FlashSelection::default(),
+    )
+    .expect("total computation must not fail");
     assert_eq!(total, Some(150));
     let mut selection = FlashSelection::default();
     selection.deselect(FirmwareSlot::Ap, "boot.img");
-    let total = planned_session_total_bytes(&slots, &pit, false, false, &selection)
+    let total = planned_session_total_bytes_with_plans(&plans, &pit, false, false, &selection)
         .expect("total computation must not fail");
     assert_eq!(total, Some(100));
     // Con repartition encendido el .pit va a mapped.pit, no
     // a partitions: el total sigue siendo 150 (el .pit no se
     // cuenta, se envía por 0x65).
-    let total = planned_session_total_bytes(&slots, &pit, false, true, &FlashSelection::default())
-        .expect("total computation must not fail");
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        false,
+        true,
+        &FlashSelection::default(),
+    )
+    .expect("total computation must not fail");
     assert_eq!(total, Some(150));
     // Con borrado encendido y repartition apagado, userdata
     // se mapea (300) y el .pit sigue fuera: 450.
-    let total = planned_session_total_bytes(&slots, &pit, true, false, &FlashSelection::default())
-        .expect("total computation must not fail");
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        true,
+        false,
+        &FlashSelection::default(),
+    )
+    .expect("total computation must not fail");
     assert_eq!(total, Some(450));
     // Con los dos encendidos: userdata mapeada (300) y .pit
     // en mapped.pit, fuera del total: 450.
-    let total = planned_session_total_bytes(&slots, &pit, true, true, &FlashSelection::default())
-        .expect("total computation must not fail");
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        true,
+        true,
+        &FlashSelection::default(),
+    )
+    .expect("total computation must not fail");
     assert_eq!(total, Some(450));
     let _ = std::fs::remove_file(path);
 }
@@ -611,9 +784,16 @@ fn session_total_is_none_without_lz4_content_size() {
     let tar = ustar_archive(&[("boot.img.lz4", header.as_slice())]);
     let path = temp_file("total-none", "AP.tar.md5", &tar);
     let pit = test_pit();
-    let slots = vec![(FirmwareSlot::Ap, path.clone())];
-    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
-        .expect("total computation must not fail");
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    let plans = vec![(FirmwareSlot::Ap, path.clone(), plan)];
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        false,
+        false,
+        &FlashSelection::default(),
+    )
+    .expect("total computation must not fail");
     assert_eq!(total, None);
     let _ = std::fs::remove_file(path);
 }
@@ -627,10 +807,72 @@ fn session_total_errors_on_corrupt_lz4_header() {
     let tar = ustar_archive(&[("boot.img.lz4", b"not-an-lz4-frame-at-all")]);
     let path = temp_file("total-corrupt", "AP.tar.md5", &tar);
     let pit = test_pit();
-    let slots = vec![(FirmwareSlot::Ap, path.clone())];
-    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default());
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    let plans = vec![(FirmwareSlot::Ap, path.clone(), plan)];
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        false,
+        false,
+        &FlashSelection::default(),
+    );
     assert!(total.is_err());
     assert!(total.unwrap_err().contains("invalid LZ4 header"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn session_total_with_plans_uses_stored_sizes_without_reopening_files() {
+    // Planes con tamaños guardados y rutas que NO existen:
+    // si el total re-abriera los ficheros, fallaría; con los
+    // tamaños guardados no toca el disco. El .lz4 sin tamaño
+    // guardado sí re-lee su prefijo: ese caso lo cubre
+    // session_total_is_none_without_lz4_content_size.
+    let pit = test_pit();
+    let plans = vec![(
+        FirmwareSlot::Ap,
+        PathBuf::from("no-such-file.tar"),
+        vec![
+            planned_with_size("boot.img.lz4", "boot", 15, true, Some(100)),
+            planned_with_size("system.img", "system", 50, false, Some(50)),
+        ],
+    )];
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        false,
+        false,
+        &FlashSelection::default(),
+    )
+    .expect("total must not fail");
+    assert_eq!(total, Some(150));
+}
+
+#[test]
+fn session_total_with_plans_matches_expected_total() {
+    // El total sobre el plan ya inspeccionado es el mismo
+    // que daba el total que re-inspeccionaba (mismo tar,
+    // mismos resultados): la reutilización no cambia el
+    // número. (borrado SÍ, repartition SÍ: userdata mapeada
+    // 300 + boot 100 + boot crudo 50 = 450; el .pit y lo
+    // saltado, fuera.)
+    let header = lz4_frame_header_with_content_size(100);
+    let userdata_header = lz4_frame_header_with_content_size(300);
+    let tar = ustar_archive(&[
+        ("boot.img.lz4", header.as_slice()),
+        ("boot.img", &[0u8; 50]),
+        ("userdata.img.lz4", userdata_header.as_slice()),
+        ("fota.zip", &[0u8; 10]),
+        ("A11Q_EUR_OPEN.pit", &[0u8; 20]),
+    ]);
+    let path = temp_file("total-plans", "AP.tar.md5", &tar);
+    let pit = test_pit();
+    let selection = FlashSelection::default();
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    let plans = vec![(FirmwareSlot::Ap, path.clone(), plan)];
+    let reused =
+        planned_session_total_bytes_with_plans(&plans, &pit, true, true, &selection).unwrap();
+    assert_eq!(reused, Some(450));
     let _ = std::fs::remove_file(path);
 }
 
@@ -720,9 +962,19 @@ fn session_total_counts_single_lz4_image() {
     let header = lz4_frame_header_with_content_size(777);
     let path = temp_file("total-single", "boot.img.lz4", &header);
     let pit = test_pit();
-    let slots = vec![(FirmwareSlot::Ap, path.clone())];
-    let total = planned_session_total_bytes(&slots, &pit, false, false, &FlashSelection::default())
-        .expect("total computation must not fail");
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).unwrap();
+    // La imagen suelta ya trae su tamaño descomprimido
+    // guardado en la inspección (777).
+    assert_eq!(plan[0].decompressed_size_bytes, Some(777));
+    let plans = vec![(FirmwareSlot::Ap, path.clone(), plan)];
+    let total = planned_session_total_bytes_with_plans(
+        &plans,
+        &pit,
+        false,
+        false,
+        &FlashSelection::default(),
+    )
+    .expect("total computation must not fail");
     assert_eq!(total, Some(777));
     let _ = std::fs::remove_file(path);
 }
@@ -874,6 +1126,186 @@ fn resolve_mapping_pit_rejects_corrupt_pit() {
 }
 
 #[test]
+fn compare_pit_identical_pits_have_no_diff() {
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+    ]);
+    let csc = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+    ]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert!(diff.is_empty());
+    assert!(diff.wrong_model_reason().is_none());
+    assert_eq!(diff.unchanged.len(), 2);
+    assert!(diff.describe().contains("no differences"));
+}
+
+#[test]
+fn compare_pit_size_only_change_warns_without_abort() {
+    // El caso normal al re-flashear el mismo modelo: mismos
+    // nombres e ids, solo cambian los tamaños. Aviso, no aborto.
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+    ]);
+    let csc = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 300),
+    ]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert!(!diff.is_empty());
+    assert!(diff.wrong_model_reason().is_none());
+    assert_eq!(diff.changed.len(), 1);
+    assert_eq!(diff.changed[0].name, "SYSTEM");
+    assert_eq!(diff.changed[0].device_blocks, 200);
+    assert_eq!(diff.changed[0].csc_blocks, 300);
+    // MMC: 512 B por bloque.
+    assert_eq!(diff.changed[0].device_bytes, Some(200 * 512));
+    assert_eq!(diff.changed[0].csc_bytes, Some(300 * 512));
+    assert_eq!(diff.unchanged, vec!["BOOT".to_string()]);
+    assert!(diff.describe().contains("SYSTEM"));
+}
+
+#[test]
+fn compare_pit_id_change_is_a_warning_not_an_abort() {
+    let device = pit_data(vec![pit_entry_sized("BOOT", 1, 100)]);
+    let csc = pit_data(vec![pit_entry_sized("BOOT", 5, 100)]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert_eq!(diff.changed.len(), 1);
+    assert_eq!(diff.changed[0].device_partition_id, 1);
+    assert_eq!(diff.changed[0].csc_partition_id, 5);
+    assert!(diff.wrong_model_reason().is_none());
+}
+
+#[test]
+fn compare_pit_missing_device_partition_aborts() {
+    // El .pit del CSC no trae PARAM, que el teléfono sí
+    // tiene: la repartición la sacaría de la tabla.
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+        pit_entry_sized("PARAM", 3, 10),
+    ]);
+    let csc = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+    ]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert_eq!(diff.missing_from_csc, vec!["PARAM".to_string()]);
+    let reason = diff.wrong_model_reason().expect("must abort");
+    assert!(reason.contains("PARAM"));
+    assert!(diff.describe().contains("ABORT"));
+}
+
+#[test]
+fn compare_pit_other_model_names_abort() {
+    // Nombres totalmente distintos: otro modelo.
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+        pit_entry_sized("PARAM", 3, 10),
+        pit_entry_sized("MODEM", 4, 50),
+    ]);
+    let csc = pit_data(vec![
+        pit_entry_sized("KERNEL", 1, 100),
+        pit_entry_sized("ROOTFS", 2, 200),
+        pit_entry_sized("DATA", 3, 10),
+        pit_entry_sized("RADIO", 4, 50),
+    ]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert_eq!(diff.missing_from_csc.len(), 4);
+    assert_eq!(diff.new_in_csc.len(), 4);
+    assert!(diff.wrong_model_reason().is_some());
+}
+
+#[test]
+fn compare_pit_majority_new_names_aborts_even_when_nothing_is_missing() {
+    // Nada desaparece, pero 3 de las 5 entradas del .pit del
+    // CSC son nombres que el teléfono no conoce: parece la
+    // tabla de otro modelo que por casualidad contiene los
+    // nombres del teléfono.
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+    ]);
+    let csc = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+        pit_entry_sized("NEW1", 3, 10),
+        pit_entry_sized("NEW2", 4, 10),
+        pit_entry_sized("NEW3", 5, 10),
+    ]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert!(diff.missing_from_csc.is_empty());
+    assert_eq!(diff.new_in_csc.len(), 3);
+    assert!(diff.wrong_model_reason().is_some());
+}
+
+#[test]
+fn compare_pit_minority_new_names_only_warn() {
+    // Una partición nueva en minoría (una revisión de
+    // firmware que añade una partición al mismo modelo):
+    // aviso, no aborto.
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+        pit_entry_sized("PARAM", 3, 10),
+        pit_entry_sized("MODEM", 4, 50),
+    ]);
+    let csc = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+        pit_entry_sized("PARAM", 3, 10),
+        pit_entry_sized("MODEM", 4, 50),
+        pit_entry_sized("EXTRA", 5, 10),
+    ]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert_eq!(diff.new_in_csc, vec!["EXTRA".to_string()]);
+    assert!(diff.wrong_model_reason().is_none());
+    assert!(diff.describe().contains("warn only"));
+}
+
+#[test]
+fn compare_pit_names_match_without_case() {
+    // El PIT trae los nombres en mayúsculas o minúsculas
+    // según el equipo: "BOOT" y "boot" son la misma partición.
+    let device = pit_data(vec![pit_entry_sized("BOOT", 1, 100)]);
+    let csc = pit_data(vec![pit_entry_sized("boot", 1, 100)]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert!(diff.is_empty());
+    assert_eq!(diff.unchanged, vec!["BOOT".to_string()]);
+}
+
+#[test]
+fn compare_pit_empty_pit_aborts() {
+    // Un .pit vacío (0 entradas) nunca es "sin diff": si el
+    // CSC no trae nada, desaparecen todas las del teléfono;
+    // si el teléfono no trae nada, todo lo del CSC es nuevo
+    // (más de la mitad). Un .pit corrupto ni siquiera llega
+    // aquí: resolve_mapping_pit lo rechaza con parse_pit
+    // (ver resolve_mapping_pit_rejects_corrupt_pit).
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized("SYSTEM", 2, 200),
+    ]);
+    let empty = pit_data(vec![]);
+    let diff = compare_pit_with_device(&empty, &device);
+    assert_eq!(diff.missing_from_csc.len(), 2);
+    assert!(diff.wrong_model_reason().is_some());
+    let diff = compare_pit_with_device(&device, &empty);
+    assert_eq!(diff.new_in_csc.len(), 2);
+    assert!(diff.wrong_model_reason().is_some());
+    // Los dos vacíos: sin diff (degenerado; parse_pit no
+    // acepta un PIT con 0 entradas, así que no ocurre en el
+    // flujo real).
+    let diff = compare_pit_with_device(&empty, &empty);
+    assert!(diff.is_empty());
+    assert!(diff.wrong_model_reason().is_none());
+}
+
+#[test]
 fn read_firmware_entry_bytes_roundtrip() {
     let tar = ustar_archive(&[
         ("boot.img.lz4", b"fake-lz4-data"),
@@ -889,6 +1321,22 @@ fn read_firmware_entry_bytes_roundtrip() {
         b"fake-raw"
     );
     assert!(read_firmware_entry_bytes(&path, "nope.img").is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn read_firmware_entry_bytes_finds_pit_after_large_entry() {
+    // El .pit NO es la primera entrada del CSC: va detrás de
+    // una de 1 MiB. Con entries() se leería y descartaría el
+    // MiB entero para llegar a él; con seek se salta.
+    let big = vec![0xAAu8; 1024 * 1024];
+    let pit = minimal_pit_bytes();
+    let tar = ustar_archive(&[("super.img", big.as_slice()), ("A125U1.pit", &pit)]);
+    let path = temp_file("pit-after-big", "CSC.tar.md5", &tar);
+    assert_eq!(
+        read_firmware_entry_bytes(&path, "A125U1.pit").unwrap(),
+        pit
+    );
     let _ = std::fs::remove_file(path);
 }
 

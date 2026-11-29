@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::core::usb_monitor::{SelectionMemory, UsbDevice};
+use crate::core::usb_monitor::{DeviceIdentity, DeviceMode, SelectionMemory, UsbDevice};
 use crate::gui::logos::{BRAND_BUTTON_SIZE, Brand};
 use crate::gui::settings::AppSettings;
 use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
@@ -66,6 +66,22 @@ use crate::gui::{
     panels_tested_devices, panels_xiaomi,
 };
 use crate::navigation::Section;
+
+/// Equipo destino fijado al abrir una ventana de
+/// confirmación (revisión profunda, ítem 4, segunda
+/// defensa): la identidad estable es la misma que usa la
+/// memoria de selección (`DeviceIdentity`: serie + VID;
+/// el DeviceId cambia al re-enumerar y no sirve para
+/// seguir al mismo equipo). El texto es el que muestra la
+/// ventana, para que el operador vea a qué equipo va la
+/// operación antes de confirmar.
+#[derive(Clone, Debug)]
+pub struct PinnedDevice {
+    /// Identidad estable del equipo fijado.
+    pub identity: DeviceIdentity,
+    /// Texto del equipo (`UsbDevice::display()` al fijarlo).
+    pub display: String,
+}
 
 /// Paneles de la barra lateral (uno por operación del menú).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -731,6 +747,19 @@ pub struct GuiApp {
     /// Puertos serie Samsung presentes, refrescados en el mismo
     /// tick de 2 s que los dispositivos USB.
     pub samsung_ports: Vec<crate::samsung::frp::SerialCandidate>,
+    /// Equipo destino fijado al abrir la ventana de
+    /// confirmación que esté abierta (revisión profunda,
+    /// ítem 4: las confirmaciones no eran modales y el
+    /// equipo se re-resolvía al confirmar, así que cambiar
+    /// de equipo detrás de la ventana flasheaba el equipo
+    /// nuevo, no el validado). None = ninguna confirmación
+    /// abierta, o la abierta se abrió sin equipo: en MTK el
+    /// job espera a que aparezca el puerto, así que no hay
+    /// equipo que fijar. Solo puede haber una confirmación
+    /// abierta a la vez (el modal bloquea el resto de la UI),
+    /// así que basta un solo hueco; se fija al abrir y se
+    /// olvida al cerrar la ventana.
+    pub confirm_device: Option<PinnedDevice>,
     /// Extremo emisor del canal de trabajos (se clona uno
     /// por trabajo; el receptor se vacía en logic()).
     tx: Sender<String>,
@@ -785,6 +814,7 @@ impl GuiApp {
             tested_devices_state: TestedDevicesState::default(),
             port_selection: PortSelection::default(),
             samsung_ports: Vec::new(),
+            confirm_device: None,
             tx,
             rx,
             job_output: None,
@@ -797,6 +827,105 @@ impl GuiApp {
     /// El puerto serie elegido, si no es Automático.
     pub fn selected_samsung_port(&self) -> Option<String> {
         resolve_port_selection(&self.port_selection)
+    }
+
+    /// Fija el equipo destino de la confirmación que se
+    /// abre: se llama en el clic que abre la ventana, con
+    /// el equipo ya validado. None = la confirmación se
+    /// abre sin equipo (MTK: el job espera a que aparezca
+    /// el puerto); en ese caso al confirmar no hay nada
+    /// que comparar y se acepta lo que haya seleccionado.
+    pub fn pin_confirm_device(&mut self, device: Option<&UsbDevice>) {
+        self.confirm_device = device.map(|device| PinnedDevice {
+            identity: device.identity(),
+            display: device.display(),
+        });
+    }
+
+    /// Olvida el equipo fijado: se llama al cerrar la
+    /// ventana de confirmación (confirmada, cancelada o
+    /// cerrada con Esc/fondo), para que un pin viejo no
+    /// sobreviva a la siguiente confirmación.
+    pub fn clear_confirm_device(&mut self) {
+        self.confirm_device = None;
+    }
+
+    /// Texto del equipo fijado para la ventana de
+    /// confirmación: el equipo destino, no la selección
+    /// actual (que es justo lo que puede haber cambiado).
+    pub fn confirm_device_label(&self) -> String {
+        match &self.confirm_device {
+            Some(pinned) => format!("Device: {}", pinned.display),
+            None => {
+                "Device: none selected yet — the job waits for the device to appear."
+                    .to_string()
+            }
+        }
+    }
+
+    /// Resuelve el equipo seleccionado exigiendo que siga
+    /// siendo el fijado al abrir la ventana de
+    /// confirmación, y que esté en el modo dado. Si la
+    /// selección cambió (u otro equipo ocupa su lugar),
+    /// devuelve un error y NO se ejecuta nada: el llamador
+    /// lo muestra en el panel y la operación se cancela.
+    /// Sin equipo fijado se comporta como la resolución
+    /// de siempre (solo exige equipo + modo).
+    pub fn resolve_pinned_device_in_mode(
+        &self,
+        mode: DeviceMode,
+    ) -> Result<UsbDevice, String> {
+        match self.resolve_pinned_device_in_modes(&[mode])? {
+            Some(device) => Ok(device),
+            None => Err(
+                "No device selected: select the connected device in the Devices panel. Mode changes may re-enumerate it."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Como `resolve_pinned_device_in_mode`, con varios
+    /// modos aceptados y el equipo como Option (MTK: sin
+    /// equipo seleccionado el job espera a que aparezca
+    /// el puerto; si se fijó uno al abrir, tiene que
+    /// seguir siendo ese).
+    pub fn resolve_pinned_device_in_modes(
+        &self,
+        modes: &[DeviceMode],
+    ) -> Result<Option<UsbDevice>, String> {
+        let current = panels_devices::selected_device(self);
+        if let Some(pinned) = &self.confirm_device {
+            match &current {
+                Some(device) => {
+                    if device.identity() != pinned.identity {
+                        return Err(format!(
+                            "The selected device changed while the confirmation was open (was {}, now {}). Nothing was executed: confirm again for the new device.",
+                            pinned.display,
+                            device.display()
+                        ));
+                    }
+                }
+                None => {
+                    return Err(format!(
+                        "The device ({}) is no longer selected. Nothing was executed: select the device again and confirm.",
+                        pinned.display
+                    ));
+                }
+            }
+        }
+        if let Some(device) = &current {
+            if !modes.contains(&device.mode) {
+                let wanted: Vec<&str> =
+                    modes.iter().map(|mode| mode.label()).collect();
+                return Err(format!(
+                    "Selected device is in mode {} ({}), expected one of {}.",
+                    device.mode.label(),
+                    device.display(),
+                    wanted.join(", ")
+                ));
+            }
+        }
+        Ok(current)
     }
 
     /// Texto del desplegable de puertos: "Automático" o la
@@ -1699,7 +1828,7 @@ mod tests {
             assert!(destination.panels().contains(&destination.entry_panel()));
             assert_eq!(destination.entry_panel().destination(), destination);
         }
-        assert_eq!(total, 37);
+        assert_eq!(total, 36);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -1724,8 +1853,8 @@ mod tests {
     }
 
     /// Reparto de paneles por destino: Portada 1, Equipos 3,
-    /// Probados 1, ADB/Fastboot 3, Samsung 9, Qualcomm 5,
-    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 37.
+    /// Probados 1, ADB/Fastboot 3, Samsung 8, Qualcomm 5,
+    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 36.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
@@ -1733,7 +1862,7 @@ mod tests {
         assert_eq!(count(super::NavDestination::Equipos), 3);
         assert_eq!(count(super::NavDestination::TestedDevices), 1);
         assert_eq!(count(super::NavDestination::AdbFastboot), 3);
-        assert_eq!(count(super::NavDestination::Samsung), 9);
+        assert_eq!(count(super::NavDestination::Samsung), 8);
         assert_eq!(count(super::NavDestination::QualcommEdl), 5);
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);

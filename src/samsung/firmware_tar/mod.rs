@@ -58,10 +58,11 @@
 //   desmarcar: la repartición la controla la casilla de repartition.
 // - El flasheo se detiene en el primer fallo: tras una partición
 //   fallida (o un PIT rechazado) no se sigue escribiendo.
-// - La imagen de cada entrada vive entera en RAM al flashearla,
-//   igual que el flasheo de un .lz4 suelto ya exige la imagen
-//   cruda entera. Los tars se leen por entradas (streaming), no
-//   el fichero entero de golpe.
+// - El flasheo va por streaming: cada entrada se lee por slices
+//   de 30 MiB desde el tar o el fichero, sin cargar la imagen
+//   entera en RAM (tampoco en LZ4: se descomprime por bloques
+//   al slice en curso). Los tars se leen por entradas
+//   (streaming), no el fichero entero de golpe.
 //
 // El lector de tar es el crate `tar` (0.4.46, última estable):
 // maneja ustar, GNU longname y pax, y se detiene en los dos
@@ -90,15 +91,19 @@ mod tests;
 #[allow(unused_imports)]
 pub use self::flash::flash_firmware_slots;
 #[allow(unused_imports)]
+pub use self::flash::flash_firmware_slots_with_plans;
+#[allow(unused_imports)]
 pub use self::inspect::inspect_firmware_file;
 #[allow(unused_imports)]
 pub use self::mapping::{
-    find_pit_entry_for, map_plan_to_pit, partition_base_from_entry_name,
-    read_firmware_entry_bytes, resolve_mapping_pit,
+    compare_pit_with_device, find_pit_entry_for, map_plan_to_pit,
+    partition_base_from_entry_name, read_firmware_entry_bytes, resolve_mapping_pit,
+    PitDiff, PitPartitionChange,
 };
 #[allow(unused_imports)]
 pub use self::md5::{
-    firmware_tar_effective_len, md5_trailer_len, verify_tar_md5, MD5_TRAILER_LEN,
+    firmware_tar_effective_len, md5_trailer_len, verify_tar_md5, verify_tar_md5_with_progress,
+    MD5_TRAILER_LEN,
 };
 #[allow(unused_imports)]
 pub use self::plan::{

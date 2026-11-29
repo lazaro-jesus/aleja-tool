@@ -19,11 +19,12 @@ use eframe::egui;
 use crate::core::format::human_size;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::core::partition_names::is_critical_partition_name;
+use crate::samsung::firmware_tar::{compare_pit_with_device, verify_tar_md5_with_progress};
 use crate::samsung::{
     autofill_slots, collect_enabled_slots, default_scatter_dir, disable_system_updates,
-    flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
+    flash_firmware_slots_with_plans, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
     restore_system_updates, scatter_file_name, scatter_from_tars, should_reboot_after_flash,
-    verify_tar_md5, FirmwareSlot, FlashProgress, FlashSelection, PlannedEntry,
+    FirmwareSlot, FlashProgress, FlashSelection, PlannedEntry,
     progress_callback, ProgressCallbackConfig, is_userdata_partition, OdinSession,
     OdinSessionSlot, PitEntry, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     ZERO_OVERWRITE_NOT_AN_ERASE, DEFAULT_PLATFORM,
@@ -123,9 +124,10 @@ pub struct SamsungState {
     /// sesión y hay que reiniciar a mano. Por defecto ON.
     pub tar_reboot: bool,
     /// Casilla "Check MD5": con ella encendida, cada .tar.md5
-    /// se verifica antes de flashear (verify_tar_md5); un md5
-    /// que no coincide rechaza el fichero. Por defecto OFF:
-    /// hashear un AP de 2,5 GB cuesta tiempo, que sea opt-in.
+    /// se verifica en el job de flasheo, antes de abrir la
+    /// sesión Odin (verify_tar_md5_step); un md5 que no
+    /// coincide rechaza el fichero. Por defecto OFF: hashear
+    /// un AP de 2,5 GB cuesta tiempo, que sea opt-in.
     pub tar_check_md5: bool,
     /// Carpeta del último "Autocompletar" (la que se muestra
     /// en el combo); vacía si aún no se usó.
@@ -263,6 +265,14 @@ pub struct TarFlashRequest {
     /// El mapeo definitivo al PIT lo hace el job al leer el PIT;
     /// aquí van las entradas tal cual vienen en cada fichero.
     pub plan: Vec<(FirmwareSlot, String, Vec<PlannedEntry>)>,
+    /// Huella de cada fichero en el momento de la inspección
+    /// (slot, ruta, tamaño, fecha de modificación): el job
+    /// valida que el fichero no cambió desde que se
+    /// inspeccionó en la UI y, si cambió, lo re-inspecciona
+    /// UNA sola vez antes de abrir la sesión (revisión
+    /// profunda, ítem 6). Sin huella, o si el fichero ya no
+    /// se puede leer, también se re-inspecciona.
+    pub plan_fingerprints: Vec<(FirmwareSlot, String, u64, std::time::SystemTime)>,
     /// Casilla "NAND erase": con ella encendida se incluye la
     /// imagen userdata y se ejecuta NandErase al final del
     /// flasheo; apagada (por defecto), la imagen se omite y no
@@ -280,8 +290,9 @@ pub struct TarFlashRequest {
     /// que reiniciar a mano. Por defecto ON.
     pub reboot: bool,
     /// Casilla "Check MD5": con ella encendida, cada .tar.md5 se
-    /// verificó en el panel antes de construir la petición.
-    /// Por defecto OFF (sin verificación, regla vigente).
+    /// verifica en el job de flasheo, antes de abrir la sesión
+    /// Odin (un mismatch aborta antes de escribir nada). Por
+    /// defecto OFF (sin verificación, regla vigente).
     pub check_md5: bool,
     /// Particiones desmarcadas por el usuario (checkboxes del
     /// panel, bajo cada selector): no se flashean. Vacía = todo.
@@ -571,7 +582,10 @@ pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
-            Ok(_) => app.samsung_state.confirm_erase = true,
+            Ok(device) => {
+                app.pin_confirm_device(Some(&device));
+                app.samsung_state.confirm_erase = true;
+            }
             Err(message) => app.log_line(message),
         }
     }
@@ -587,15 +601,19 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         return;
     }
     let dry_run = app.dry_run;
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm erase userdata")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-erase-userdata")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm erase userdata");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This erases ALL user data on the device (factory reset). There is no undo.",
@@ -619,22 +637,30 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.samsung_state.confirm_erase = false;
     }
     if confirmed {
-        // El equipo puede haber cambiado mientras la ventana
-        // estaba abierta: se vuelve a resolver la selección.
-        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::DownloadMode) {
             Ok(device) => {
                 let port = app.selected_samsung_port();
                 app.spawn_job("Odin erase userdata", JobOutput::OdinErase, move |tx| {
                     odin_erase_userdata_job(&tx, device, dry_run, port);
                 });
             }
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.samsung_state.erase_output.push(message.clone());
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -789,7 +815,9 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
             launch_lz4_job(app, device, request);
         } else {
             // Flasheo real: se guarda la petición validada y se
-            // abre la ventana de confirmación.
+            // abre la ventana de confirmación, con el equipo
+            // destino fijado (revisión profunda, ítem 4).
+            app.pin_confirm_device(Some(&device));
             app.samsung_state.lz4_pending = Some(request);
             app.samsung_state.confirm_flash = true;
         }
@@ -807,17 +835,22 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.samsung_state.lz4_pending.clone() else {
         app.samsung_state.confirm_flash = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm Odin flash")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-odin-flash")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm Odin flash");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This writes to the device for real. After a successful flash, the reboot order is sent to the phone.",
@@ -836,17 +869,25 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.samsung_state.confirm_flash = false;
     }
     if confirmed {
-        // El equipo puede haber cambiado mientras la ventana
-        // estaba abierta: se vuelve a resolver la selección.
-        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::DownloadMode) {
             Ok(device) => launch_lz4_job(app, device, request),
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.samsung_state.lz4_error = message.clone();
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -1089,6 +1130,70 @@ fn tar_slot_inspected_ok(state: &SamsungState, slot: FirmwareSlot) -> bool {
             *cached_slot == slot && cached_path == path && result.is_ok()
         },
     )
+}
+
+/// Huella (tamaño, fecha de modificación) del fichero de un
+/// slot: de la caché de `refresh_tar_slot_plan` si la tiene
+/// para esa ruta, o de un stat directo si no (respaldo de la
+/// inspección fuera de caché). Es la misma clave que usa la
+/// caché para invalidarse.
+fn tar_slot_fingerprint(
+    state: &SamsungState,
+    slot: FirmwareSlot,
+    path: &str,
+) -> Option<(u64, std::time::SystemTime)> {
+    if let Some((_, _, len, mtime, _)) = state.tar_slot_plan.iter().find(
+        |(cached_slot, cached_path, _, _, _)| *cached_slot == slot && cached_path == path,
+    ) {
+        return Some((*len, *mtime));
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    Some((
+        meta.len(),
+        meta.modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+    ))
+}
+
+/// Huellas de un plan inspeccionado (slot, ruta, tamaño,
+/// fecha): una por entrada del plan, para
+/// `TarFlashRequest::plan_fingerprints`. Sin huella (fichero
+/// que ya no se puede leer al pulsar FLASH), tamaño 0 y fecha
+/// de época: el job lo detecta como cambio y re-inspecciona.
+fn tar_plan_fingerprints(
+    state: &SamsungState,
+    plan: &[(FirmwareSlot, String, Vec<PlannedEntry>)],
+) -> Vec<(FirmwareSlot, String, u64, std::time::SystemTime)> {
+    plan.iter()
+        .map(|(slot, path, _)| {
+            let (len, mtime) = tar_slot_fingerprint(state, *slot, path)
+                .unwrap_or((0, std::time::SystemTime::UNIX_EPOCH));
+            (*slot, path.clone(), len, mtime)
+        })
+        .collect()
+}
+
+/// Entradas inspeccionadas de un slot desde la caché de
+/// `refresh_tar_slot_plan` (sin I/O): el resultado guardado
+/// (entradas o error) para la ruta actual del slot. None si
+/// la caché no tiene entrada para esa ruta — no debería pasar
+/// (el panel refresca la caché cada frame antes de pintar),
+/// pero el llamador cae entonces a `inspect_firmware_file`.
+/// El handler de FLASH usa esto en vez de re-inspeccionar el
+/// tar (revisión profunda, ítem 7): la inspección ya se hizo
+/// en este mismo frame, y el md5 ya NO se verifica aquí.
+fn cached_tar_slot_entries(
+    state: &SamsungState,
+    slot: FirmwareSlot,
+    path: &str,
+) -> Option<Result<Vec<PlannedEntry>, String>> {
+    state
+        .tar_slot_plan
+        .iter()
+        .find(|(cached_slot, cached_path, _, _, _)| {
+            *cached_slot == slot && cached_path == path
+        })
+        .map(|(_, _, _, _, result)| result.clone())
 }
 
 /// Desplegable de particiones de UN slot, bajo su propio
@@ -1528,17 +1633,17 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             if path.is_empty() {
                 continue;
             }
-            // Check MD5 opt-in: el .tar.md5 entero se verifica
-            // antes de flashear (lento en un AP de 2,5 GB); un
-            // md5 que no coincide rechaza el fichero.
-            if app.samsung_state.tar_check_md5 {
-                if let Err(error) = verify_tar_md5(std::path::Path::new(&path)) {
-                    app.samsung_state.tar_error =
-                        format!("MD5 check failed for {}: {error}", slot.label());
-                    return;
-                }
-            }
-            match inspect_firmware_file(slot, PathBuf::from(&path).as_path()) {
+            // Sin MD5 aquí y sin re-inspeccionar (revisión
+            // profunda, ítem 7): el md5 se verifica en el job
+            // de flasheo, y las entradas salen de la caché de
+            // refresh_tar_slot_plan (ya inspeccionadas en este
+            // mismo frame). Solo si la caché no tiene la ruta
+            // se inspecciona aquí como respaldo.
+            let inspected = match cached_tar_slot_entries(&app.samsung_state, slot, &path) {
+                Some(result) => result,
+                None => inspect_firmware_file(slot, PathBuf::from(&path).as_path()),
+            };
+            match inspected {
                 Ok(entries) => {
                     slots.push((slot, path.clone()));
                     plan.push((slot, path, entries));
@@ -1556,9 +1661,15 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
                     .to_string();
             return;
         }
+        // Huella de cada fichero al inspeccionarlo: el job
+        // la usa para validar que el fichero no cambió entre
+        // el clic y el flasheo (misma clave —ruta, tamaño,
+        // fecha— que la caché de slots).
+        let fingerprints = tar_plan_fingerprints(&app.samsung_state, &plan);
         let request = TarFlashRequest {
             slots,
             plan,
+            plan_fingerprints: fingerprints,
             erase: app.samsung_state.tar_erase_userdata,
             repartition: app.samsung_state.tar_repartition,
             reboot: app.samsung_state.tar_reboot,
@@ -1576,7 +1687,9 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             launch_tar_job(app, device, request);
         } else {
             // Flasheo real: se guarda la petición validada y se
-            // abre la ventana de confirmación.
+            // abre la ventana de confirmación, con el equipo
+            // destino fijado (revisión profunda, ítem 4).
+            app.pin_confirm_device(Some(&device));
             app.samsung_state.tar_pending = Some(request);
             app.samsung_state.confirm_tar_flash = true;
         }
@@ -1712,9 +1825,10 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(mut request) = app.samsung_state.tar_pending.clone() else {
         app.samsung_state.confirm_tar_flash = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
     let has_pit = request
@@ -1724,18 +1838,21 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let has_userdata_image = request.plan.iter().any(|(_, _, entries)| {
         entries.iter().any(|entry| entry.is_userdata_image())
     });
-    egui::Window::new("Confirm Odin firmware flash")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        // Red de seguridad para pantallas bajas o DPI alto: si
-        // el contenido (avisos + ficheros + botones) supera
-        // 640 px, la ventana entera hace scroll y los botones
-        // se alcanzan.
-        .max_height(640.0)
-        .vscroll(true)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-odin-firmware-flash")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm Odin firmware flash");
+            ui.label(device_line.as_str());
+            // Red de seguridad para pantallas bajas o DPI alto: si
+            // el contenido (avisos + ficheros + botones) supera
+            // 640 px, el modal entero hace scroll y los botones
+            // se alcanzan.
+            let _ = egui::ScrollArea::vertical().max_height(640.0).show(ui, |ui| {
             if request.reboot {
                 ui.colored_label(
                     error_text_color(ui.visuals().dark_mode),
@@ -1774,7 +1891,7 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label(format!(
                 "Check MD5: {}",
                 if request.check_md5 {
-                    "ON — the .tar.md5 files were verified before flashing"
+                    "ON — the .tar.md5 files will be verified in the flash job, before opening the Odin session (a mismatch aborts the flash)"
                 } else {
                     "OFF — the md5 of .tar.md5 files is not verified"
                 }
@@ -1856,20 +1973,29 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+            });
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.samsung_state.confirm_tar_flash = false;
     }
     if confirmed {
         // La selección de checkboxes se aplica al lanzar: la
         // petición se construyó antes de abrir la ventana.
         request.selection = app.samsung_state.tar_deselected.clone();
-        // El equipo puede haber cambiado mientras la ventana
-        // estaba abierta: se vuelve a resolver la selección.
-        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::DownloadMode) {
             Ok(device) => launch_tar_job(app, device, request),
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.samsung_state.tar_error = message.clone();
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -1888,6 +2014,96 @@ fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest)
     });
 }
 
+/// Paso MD5 del job de flasheo (revisión profunda, ítem 7):
+/// verifica cada .tar.md5 de los slots ANTES de abrir la
+/// sesión Odin, en el hilo del job (nunca en UI: hashear un
+/// AP de 2,5 GB congelaba la ventana minutos, sin progreso
+/// ni cancelación).
+///
+/// - Progreso: una línea por slot al empezar ("verifying…",
+///   con el tamaño) y cada 10% del hasheo, más "OK" al
+///   terminarlo. Un .tar puro se salta (no trae md5).
+/// - Cancelación: el callback de progreso comprueba el Stop
+///   (`core::cancel::cancel_requested()`) tras cada trozo de
+///   1 MiB; el error resultante contiene "cancelled by user".
+/// - Un mismatch (o cualquier error de lectura) aborta el
+///   job entero: el llamador NO abre la sesión, así que un
+///   fichero corrupto no escribe nada en el teléfono.
+///
+/// Sección delimitada a propósito: otro trabajo posterior
+/// (reutilización de lo inspeccionado) tocará este mismo job
+/// y debe poder encontrar y mover este paso sin reescribirlo.
+fn verify_tar_md5_step(
+    tx: &Sender<String>,
+    slots: &[(FirmwareSlot, String)],
+) -> Result<(), String> {
+    for (slot, path) in slots {
+        if crate::core::cancel::cancel_requested() {
+            return Err("md5 check cancelled by user".to_string());
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        if !name.to_lowercase().ends_with(".md5") {
+            // .tar puro: no hay nada que verificar (mismo
+            // criterio que verify_tar_md5).
+            send_line(
+                tx,
+                &format!(
+                    "  MD5 [{}] {name}: skipped (plain .tar, no md5 to check)",
+                    slot.label()
+                ),
+            );
+            continue;
+        }
+        let total = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        send_line(
+            tx,
+            &format!(
+                "  MD5 [{}] {name}: verifying{}…",
+                slot.label(),
+                if total > 0 {
+                    format!(" ({} to hash)", human_size(total))
+                } else {
+                    String::new()
+                }
+            ),
+        );
+        // Progreso cada 10% del hasheo (un AP: ~10 líneas) y
+        // chequeo del Stop tras cada trozo de 1 MiB.
+        let tx_progress = tx.clone();
+        let label = slot.label().to_string();
+        let mut last_reported_percent: u64 = 0;
+        let mut progress = |hashed: u64, total: u64| -> bool {
+            if total > 0 {
+                let percent = hashed.saturating_mul(100) / total;
+                if hashed == total || percent >= last_reported_percent + 10 {
+                    last_reported_percent = percent;
+                    send_line(
+                        &tx_progress,
+                        &format!(
+                            "  MD5 [{}] {name}: {percent}% ({} / {})",
+                            label,
+                            human_size(hashed),
+                            human_size(total)
+                        ),
+                    );
+                }
+            }
+            !crate::core::cancel::cancel_requested()
+        };
+        match verify_tar_md5_with_progress(std::path::Path::new(path), Some(&mut progress)) {
+            Ok(()) => send_line(
+                tx,
+                &format!("  MD5 [{}] {name}: OK", slot.label()),
+            ),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Trabajo del job de flasheo de firmware (hilo de trabajo, nunca UI).
 /// Espejo de menu.rs::odin_flash_firmware: vuelca el PIT (y lo
 /// respalda), muestra el plan definitivo por archivo, y flashea
@@ -1896,7 +2112,7 @@ fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest)
 fn odin_flash_firmware_tar_job(
     tx: &Sender<String>,
     device: UsbDevice,
-    request: TarFlashRequest,
+    mut request: TarFlashRequest,
     dry_run: bool,
     port: Option<String>,
     progress: Arc<Mutex<FlashProgress>>,
@@ -1905,6 +2121,85 @@ fn odin_flash_firmware_tar_job(
         tx,
         "Odin: flashing firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)...",
     );
+    // --- Validación del plan (revisión profunda, ítem 6) ---
+    // El plan se inspeccionó en la UI; entre el clic y este
+    // job el fichero pudo cambiar (misma ruta, otro
+    // contenido). Se valida por (ruta, tamaño, fecha) — la
+    // misma clave de la caché — y solo el slot cambiado se
+    // re-inspecciona UNA sola vez, antes de abrir la sesión
+    // (y antes del paso MD5 y de la comparación del PIT, que
+    // usan este mismo plan). Si el fichero ya no se puede
+    // leer, el job se aborta aquí, sin escribir nada en el
+    // teléfono. Sin cambio no se re-inspecciona nada: el
+    // mapeo, el plan mostrado y el total de sesión usan las
+    // entradas que ya trae la petición.
+    for (slot, file, plan) in request.plan.iter_mut() {
+        let fingerprint = request
+            .plan_fingerprints
+            .iter()
+            .find(|(fp_slot, fp_path, _, _)| *fp_slot == *slot && fp_path == file);
+        let current = std::fs::metadata(file.as_str())
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (meta.len(), mtime)));
+        let matches = match (fingerprint, current) {
+            (Some((_, _, len, mtime)), Some((cur_len, cur_mtime))) => {
+                *len == cur_len && *mtime == cur_mtime
+            }
+            _ => false,
+        };
+        if matches {
+            continue;
+        }
+        send_line(
+            tx,
+            &format!(
+                "  [{}] {file}: file changed since inspection, re-inspecting once…",
+                slot.label()
+            ),
+        );
+        match inspect_firmware_file(*slot, std::path::Path::new(file)) {
+            Ok(entries) => {
+                send_line(
+                    tx,
+                    &format!(
+                        "  [{}] re-inspected: {} entries.",
+                        slot.label(),
+                        entries.len()
+                    ),
+                );
+                *plan = entries;
+            }
+            Err(error) => {
+                send_line(
+                    tx,
+                    &format!("ABORTED: could not re-read {file}: {error}"),
+                );
+                return;
+            }
+        }
+    }
+    // --- Paso MD5 (revisión profunda, ítem 7) ---
+    // Verificación puramente local, ANTES de abrir la sesión
+    // Odin: un fichero corrupto (o un Stop durante el hasheo)
+    // aborta aquí, sin escribir nada en el teléfono. Va antes
+    // de la comparación del PIT del ítem 5 (que necesita la
+    // sesión abierta) y no la mueve ni la toca.
+    if request.check_md5 {
+        match verify_tar_md5_step(tx, &request.slots) {
+            Ok(()) => send_line(tx, "MD5 check passed for all .tar.md5 files."),
+            Err(error) => {
+                if error.contains("cancelled by user") {
+                    send_line(
+                        tx,
+                        "Stopped by user: MD5 verification cancelled before opening the Odin session; nothing was written to the phone.",
+                    );
+                } else {
+                    send_line(tx, &format!("ABORTED: MD5 check failed: {error}"));
+                }
+                return;
+            }
+        }
+    }
     // Apertura con reintentos (ODIN_OPEN_MAX_ATTEMPTS): un
     // LOKE vacío transitorio o un puerto serie que aún está
     // enumerando no puede tumbar el flasheo; cada intento
@@ -1956,6 +2251,29 @@ fn odin_flash_firmware_tar_job(
             return;
         }
     };
+    // Comparación con el PIT del teléfono (revisión profunda,
+    // ítem 5): un .pit de otro modelo que parsee bien se
+    // enviaría por 0x65 y reformatearía el teléfono. El diff
+    // se registra ANTES de enviar nada; si parece de otro
+    // modelo, el job se aborta aquí, con la sesión cerrada y
+    // sin escribir. Si solo cambian tamaños (lo normal al
+    // re-flashear el mismo modelo), el diff queda en el log y
+    // se sigue: la confirmación extra ya la dio el usuario en
+    // la ventana "Confirm Odin firmware flash" antes de lanzar
+    // el job, y el job no tiene ida y vuelta con la UI para
+    // preguntar de nuevo (el canal solo lleva líneas al log).
+    if mapping.pit_bytes.is_some() {
+        let diff = compare_pit_with_device(&mapping.pit, &pit);
+        send_block(tx, &diff.describe());
+        if let Some(reason) = diff.wrong_model_reason() {
+            send_line(
+                tx,
+                &format!("ABORTED: refusing to repartition: {reason} — flash the firmware for this phone model instead."),
+            );
+            let _ = session.end_session();
+            return;
+        }
+    }
     // Plan definitivo por archivo (mapeo al PIT) antes de escribir.
     let mut total_mapped = 0usize;
     // Total en bytes del plan, para la barra de progreso: suma
@@ -2048,7 +2366,7 @@ fn odin_flash_firmware_tar_job(
     if request.check_md5 {
         send_line(
             tx,
-            "  The md5 of .tar.md5 files was verified before flashing.",
+            "  The md5 of .tar.md5 files was verified in this job before opening the Odin session.",
         );
     } else {
         send_line(
@@ -2084,10 +2402,16 @@ fn odin_flash_firmware_tar_job(
             "  WARNING: with erase ON, NandErase runs at the end of the flash (wipes all user data), even if neither CSC nor USERDATA is flashed.",
         );
     }
-    let slots: Vec<(FirmwareSlot, PathBuf)> = request
-        .slots
+    // El plan ya viene inspeccionado en la UI y validado por
+    // huella al arrancar el job (re-inspección una sola vez si
+    // el fichero cambió): se pasa tal cual, sin re-inspeccionar
+    // (revisión profunda, ítem 6). Cada entrada es Ok: el
+    // handler solo mete en la petición los slots cuya
+    // inspección tuvo éxito.
+    let plans: Vec<(FirmwareSlot, PathBuf, Result<Vec<PlannedEntry>, String>)> = request
+        .plan
         .iter()
-        .map(|(slot, path)| (*slot, PathBuf::from(path)))
+        .map(|(slot, file, entries)| (*slot, PathBuf::from(file), Ok(entries.clone())))
         .collect();
     // Barra de progreso (solo flasheo real, no dry-run): el
     // callback actualiza el estado compartido que lee el panel
@@ -2111,10 +2435,10 @@ fn odin_flash_firmware_tar_job(
         });
         session.set_flash_progress(callback, total_bytes, total_mapped);
     }
-    let mut report = flash_firmware_slots(
+    let mut report = flash_firmware_slots_with_plans(
         &mut session,
         &mapping,
-        &slots,
+        &plans,
         request.erase,
         request.repartition,
         &request.selection,
@@ -2403,7 +2727,10 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
-            Ok(_) => app.samsung_state.confirm_zero_partitions = true,
+            Ok(device) => {
+                app.pin_confirm_device(Some(&device));
+                app.samsung_state.confirm_zero_partitions = true;
+            }
             Err(message) => app.log_line(message),
         }
     }
@@ -2426,15 +2753,19 @@ fn show_zero_partitions_confirm_window(
         return;
     }
     let dry_run = app.dry_run;
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm overwrite partitions with zeros")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-zero-partitions")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm overwrite partitions with zeros");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This would overwrite the selected partitions with zeros. The original content is lost and cannot be recovered. There is no undo.",
@@ -2466,14 +2797,16 @@ fn show_zero_partitions_confirm_window(
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.samsung_state.confirm_zero_partitions = false;
     }
     if confirmed {
-        // El equipo puede haber cambiado mientras la ventana
-        // estaba abierta: se vuelve a resolver la selección.
-        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::DownloadMode) {
             Ok(device) => {
                 let slot = app.samsung_state.odin_zero_session.clone();
                 let port = app.selected_samsung_port();
@@ -2485,8 +2818,14 @@ fn show_zero_partitions_confirm_window(
                     },
                 );
             }
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.samsung_state.partitions_output.push(message.clone());
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 

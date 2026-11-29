@@ -18,7 +18,7 @@ use eframe::egui;
 use crate::adb::cli::{self, AdbRebootMode};
 use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::core::bulk_channel::ChannelError;
-use crate::core::device_info::{read_adb_info, read_fastboot_info};
+use crate::device_info::{read_adb_info, read_fastboot_info};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::fastboot::{FastbootCli, FastbootRebootMode};
 

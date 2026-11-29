@@ -1,15 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use crate::samsung::odin::{is_userdata_partition, OdinSession, PitData};
+use crate::samsung::odin::{
+    is_userdata_partition, OdinSession, PitData, ODIN_LZ4_MAX_HEADER_LEN,
+};
 use super::inspect::{
-    firmware_kind_of, inspect_firmware_file, planned_session_total_bytes, FirmwareFileKind,
+    firmware_kind_of, inspect_firmware_file, planned_session_total_bytes_with_plans,
+    FirmwareFileKind,
 };
 use super::mapping::map_plan_to_pit;
 use super::md5::firmware_tar_effective_len;
-use super::plan::{FirmwareFlashReport, FlashSelection, FlashedEntry, MappedEntry, MappingPit};
+use super::plan::{
+    FirmwareFlashReport, FlashSelection, FlashedEntry, MappedEntry, MappingPit, PlannedEntry,
+};
 use super::slots::FirmwareSlot;
 
 /// Flashea los ficheros de firmware dados en una sola sesión Odin
@@ -27,6 +32,38 @@ pub fn flash_firmware_slots(
     session: &mut OdinSession,
     mapping: &MappingPit,
     slots: &[(FirmwareSlot, PathBuf)],
+    erase: bool,
+    repartition: bool,
+    selection: &FlashSelection,
+    log: &mut dyn FnMut(&str),
+) -> FirmwareFlashReport {
+    // Una sola inspección por fichero (con seek: solo
+    // cabeceras): el total de sesión y el flasheo por slot
+    // comparten ese plan en vez de re-inspeccionar cada uno
+    // (revisión profunda, ítem 6). El resultado por slot se
+    // guarda, también el error: si un fichero no se puede
+    // leer, el total avisa como antes y el flasheo se detiene
+    // en ese slot, tras flashear los anteriores.
+    let mut plans: Vec<(FirmwareSlot, PathBuf, Result<Vec<PlannedEntry>, String>)> = Vec::new();
+    for (slot, path) in slots {
+        plans.push((*slot, path.clone(), inspect_firmware_file(*slot, path)));
+    }
+    flash_firmware_slots_with_plans(session, mapping, &plans, erase, repartition, selection, log)
+}
+
+/// Como `flash_firmware_slots`, pero sobre planes ya
+/// inspeccionados: (slot, fichero, entradas o error de
+/// inspección). Es el punto de entrada para quien ya tiene el
+/// plan (la GUI: su petición trae el plan inspeccionado en
+/// la UI y validado contra el fichero); la consola pasa por
+/// `flash_firmware_slots`, que inspecciona una sola vez por
+/// fichero. Un plan con error no bloquea el total ni los
+/// slots anteriores: el total avisa y el flasheo se detiene
+/// en ese slot, como antes.
+pub fn flash_firmware_slots_with_plans(
+    session: &mut OdinSession,
+    mapping: &MappingPit,
+    plans: &[(FirmwareSlot, PathBuf, Result<Vec<PlannedEntry>, String>)],
     erase: bool,
     repartition: bool,
     selection: &FlashSelection,
@@ -63,7 +100,32 @@ pub fn flash_firmware_slots(
     // no se puede calcular (algún .lz4 sin content size, o
     // error leyendo un fichero), se sigue con el anuncio por
     // partición de siempre: el pre-pase nunca bloquea el flasheo.
-    match planned_session_total_bytes(slots, &mapping.pit, erase, repartition, selection) {
+    // El total se calcula sobre el plan ya inspeccionado, sin
+    // re-abrir ningún tar (los tamaños descomprimidos van
+    // guardados en cada PlannedEntry).
+    let mut inspected: Vec<(FirmwareSlot, PathBuf, Vec<PlannedEntry>)> = Vec::new();
+    let mut inspect_error: Option<String> = None;
+    for (slot, path, plan) in plans {
+        match plan {
+            Ok(entries) => inspected.push((*slot, path.clone(), entries.clone())),
+            Err(error) => {
+                if inspect_error.is_none() {
+                    inspect_error = Some(error.clone());
+                }
+            }
+        }
+    }
+    let total_result = match inspect_error {
+        Some(error) => Err(error),
+        None => planned_session_total_bytes_with_plans(
+            &inspected,
+            &mapping.pit,
+            erase,
+            repartition,
+            selection,
+        ),
+    };
+    match total_result {
         Ok(Some(total)) => {
             log(&format!(
                 "  Session total: {total} bytes (decompressed) announced once for the phone progress bar."
@@ -85,14 +147,23 @@ pub fn flash_firmware_slots(
     }
     // Slots en orden BL, AP, CP, CSC, USERDATA, venga como venga
     // la lista del que llama.
-    let mut ordered: Vec<&(FirmwareSlot, PathBuf)> = slots.iter().collect();
-    ordered.sort_by_key(|(slot, _)| slot.order());
-    for (slot, path) in ordered {
+    let mut ordered: Vec<&(FirmwareSlot, PathBuf, Result<Vec<PlannedEntry>, String>)> =
+        plans.iter().collect();
+    ordered.sort_by_key(|(slot, _, _)| slot.order());
+    for (slot, path, plan) in ordered {
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                report.failed = Some(error.clone());
+                break;
+            }
+        };
         if let Err(error) = flash_one_firmware_file(
             session,
             &mapping.pit,
             *slot,
             path,
+            plan,
             erase,
             repartition,
             selection,
@@ -141,24 +212,27 @@ pub fn flash_firmware_slots(
     report
 }
 
-/// Flashea un solo fichero de firmware (un slot): inspecciona,
-/// mapea al PIT (con la política de borrado y la selección del
-/// usuario), salta lo que no tiene partición y flashea el resto
-/// por el camino que le toca a cada entrada. El .pit no se
-/// flashea aquí: ya se envió antes, en flash_firmware_slots.
+/// Flashea un solo fichero de firmware (un slot) con su plan
+/// ya inspeccionado: mapea al PIT (con la política de borrado
+/// y la selección del usuario), salta lo que no tiene
+/// partición y flashea el resto por el camino que le toca a
+/// cada entrada. El .pit no se flashea aquí: ya se envió
+/// antes, en flash_firmware_slots. El plan viene de fuera
+/// (una sola inspección por fichero, compartida con el total
+/// de sesión): aquí no se re-inspecciona nada.
 fn flash_one_firmware_file(
     session: &mut OdinSession,
     pit: &PitData,
     slot: FirmwareSlot,
     path: &Path,
+    plan: &[PlannedEntry],
     erase: bool,
     repartition: bool,
     selection: &FlashSelection,
     log: &mut dyn FnMut(&str),
     report: &mut FirmwareFlashReport,
 ) -> Result<(), String> {
-    let plan = inspect_firmware_file(slot, path)?;
-    let mapped = map_plan_to_pit(pit, &plan, erase, repartition, selection);
+    let mapped = map_plan_to_pit(pit, plan, erase, repartition, selection);
     for skipped_entry in &mapped.skipped {
         log(&format!(
             "  [{}] {}: skipped ({})",
@@ -182,10 +256,17 @@ fn flash_one_firmware_file(
         }
         FirmwareFileKind::SingleImage => {
             // Una imagen suelta es una sola entrada mapeada.
+            // Se flashea por streaming desde el fichero (sin
+            // cargarlo entero en RAM, como el tar): el lector
+            // es el File abierto y el tamaño, su metadata.
             let mapped_entry = &mapped.partitions[0];
-            let data = std::fs::read(path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            let flashed = flash_planned_entry(session, mapped_entry, &data, log)?;
+            let mut file =
+                File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+            let total_len = file
+                .metadata()
+                .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
+                .len();
+            let flashed = flash_planned_entry(session, mapped_entry, &mut file, total_len, log)?;
             report.flashed.push(flashed);
             Ok(())
         }
@@ -194,7 +275,14 @@ fn flash_one_firmware_file(
 
 /// Flashea las entradas mapeadas de un tar, leyéndolas por
 /// orden del fichero (streaming: cada entrada se lee, se
-/// flashea y se suelta antes de pasar a la siguiente).
+/// flashea y se suelta antes de pasar a la siguiente). Con
+/// `entries_with_seek()`, las entradas que no se flashean
+/// (sin partición en el PIT, o desmarcadas) se SALTAN con
+/// seek en vez de leerse y descartarse: antes, con
+/// `entries()`, saltar un super de 2,5 GB sin mapear leía el
+/// fichero entero del disco (revisión profunda, ítem 6). El
+/// streaming no cambia: la entrada mapeada sigue siendo el
+/// lector y solo vive en RAM el slice en curso (30 MiB).
 fn flash_tar_data(
     session: &mut OdinSession,
     path: &Path,
@@ -216,7 +304,7 @@ fn flash_tar_data(
         File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
     let mut archive = tar::Archive::new(file.take(effective));
     let entries = archive
-        .entries()
+        .entries_with_seek()
         .map_err(|error| format!("cannot read tar {}: {error}", path.display()))?;
     // Una entrada duplicada no se flashea dos veces.
     let mut flashed_names: HashSet<String> = HashSet::new();
@@ -240,25 +328,35 @@ fn flash_tar_data(
             log(&format!("  {name}: duplicate entry, already flashed, skipped"));
             continue;
         }
-        // La imagen de la entrada vive entera en RAM al
-        // flashearla, igual que el flasheo de un .lz4 suelto.
-        let mut data = Vec::new();
-        entry
-            .read_to_end(&mut data)
-            .map_err(|error| format!("cannot read tar entry {name} in {}: {error}", path.display()))?;
-        let flashed = flash_planned_entry(session, mapped_entry, &data, log)?;
+        // La entrada se flashea por streaming desde el tar:
+        // el lector es la entrada misma y solo vive en RAM
+        // el slice en curso (30 MiB), nunca la imagen entera.
+        // Antes era Vec::new() + read_to_end por entrada.
+        let size = entry
+            .header()
+            .entry_size()
+            .map_err(|error| format!("cannot read tar entry size of {name} in {}: {error}", path.display()))?;
+        let flashed = flash_planned_entry(session, mapped_entry, &mut entry, size, log)?;
         report.flashed.push(flashed);
     }
     Ok(())
 }
 
 /// Flashea una entrada ya mapeada por el camino que le toca:
-/// .img crudo -> flash(); .img.lz4 -> passthrough comprimido si
-/// el equipo lo admite, si no descompresión en el host.
+/// .img crudo -> flash_from_reader(); .img.lz4 -> passthrough
+/// comprimido si el equipo lo admite, si no descompresión en
+/// el host por bloques. El lector solo se lee hacia delante,
+/// en orden, y `total_len` es su longitud exacta (tamaño de
+/// la entrada en el tar o del fichero suelto).
+/// Para decidir el passthrough basta la cabecera del frame
+/// (19 bytes como mucho): se leen esos bytes, se comprueba
+/// el sobre con accepts_lz4_passthrough() y se reinyectan
+/// delante del resto del flujo, sin leer el frame entero.
 fn flash_planned_entry(
     session: &mut OdinSession,
     mapped: &MappedEntry,
-    data: &[u8],
+    reader: &mut dyn Read,
+    total_len: u64,
     log: &mut dyn FnMut(&str),
 ) -> Result<FlashedEntry, String> {
     let slot = mapped.planned.slot;
@@ -270,19 +368,33 @@ fn flash_planned_entry(
         slot.label(),
         mapped.planned.entry_name,
         mapped.pit_name,
-        data.len(),
+        total_len,
         if mapped.planned.compressed { ", lz4" } else { "" },
     ));
     let result = if mapped.planned.compressed {
-        if session.accepts_lz4_passthrough(data) {
+        let mut header = Vec::new();
+        (&mut *reader)
+            .take(ODIN_LZ4_MAX_HEADER_LEN as u64)
+            .read_to_end(&mut header)
+            .map_err(|error| {
+                format!(
+                    "cannot read LZ4 header of {}: {error}",
+                    mapped.planned.entry_name
+                )
+            })?;
+        // accepts_lz4_passthrough() solo parsea la cabecera,
+        // así que el prefijo leído basta para decidir.
+        let passthrough = session.accepts_lz4_passthrough(&header);
+        let mut chained = Cursor::new(header).chain(reader);
+        if passthrough {
             log("    LZ4 passthrough: the device supports it and the frame fits; LOKE decompresses.");
-            session.flash_lz4_compressed(&mapped.pit_entry, data)
+            session.flash_lz4_compressed_from_reader(&mapped.pit_entry, &mut chained, total_len)
         } else {
             log("    No passthrough: decompressing on the host.");
-            session.flash_lz4(&mapped.pit_entry, data, None)
+            session.flash_lz4_from_reader(&mapped.pit_entry, &mut chained, total_len, None)
         }
     } else {
-        session.flash(&mapped.pit_entry, data)
+        session.flash_from_reader(&mapped.pit_entry, reader, total_len)
     };
     result.map_err(|error| {
         format!(
@@ -295,7 +407,7 @@ fn flash_planned_entry(
         partition: mapped.pit_name.clone(),
         entry_name: mapped.planned.entry_name.clone(),
         source_file: mapped.planned.source_file.clone(),
-        size_bytes: data.len() as u64,
+        size_bytes: total_len,
         compressed: mapped.planned.compressed,
     })
 }

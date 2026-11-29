@@ -230,6 +230,7 @@ fn mtk_restore_clicked(app: &mut GuiApp) {
     if app.dry_run {
         launch_mtk_restore_job(app, device, request);
     } else {
+        app.pin_confirm_device(device.as_ref());
         app.mtk_state.restore_pending = Some(request);
         app.mtk_state.confirm_mtk_restore = true;
     }
@@ -245,18 +246,23 @@ fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.mtk_state.restore_pending.clone() else {
         app.mtk_state.confirm_mtk_restore = false;
+        app.clear_confirm_device();
         return;
     };
     let inspection = app.mtk_state.restore_inspection.clone();
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm MTK restore")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-mtk-restore")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm MTK restore");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This writes the backup into the partition for real.",
@@ -286,14 +292,27 @@ fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.mtk_state.confirm_mtk_restore = false;
     }
     if confirmed {
-        let device =
-            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
-        launch_mtk_restore_job(app, device, request);
+        // El equipo es el fijado al abrir la ventana (si lo
+        // había: sin equipo el job espera a que aparezca el
+        // puerto); si la selección cambió, se rechaza sin
+        // ejecutar nada.
+        match app.resolve_pinned_device_in_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) {
+            Ok(device) => launch_mtk_restore_job(app, device, request),
+            Err(message) => {
+                app.mtk_state.restore_error = message.clone();
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -397,6 +416,7 @@ fn mtk_erase_clicked(app: &mut GuiApp) {
     if app.dry_run {
         launch_mtk_erase_job(app, device, request);
     } else {
+        app.pin_confirm_device(device.as_ref());
         app.mtk_state.erase_pending = Some(request);
         app.mtk_state.confirm_mtk_erase = true;
     }
@@ -412,17 +432,22 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.mtk_state.erase_pending.clone() else {
         app.mtk_state.confirm_mtk_erase = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm MTK erase")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-mtk-erase")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm MTK erase");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This erases the partition for real.",
@@ -457,14 +482,27 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.mtk_state.confirm_mtk_erase = false;
     }
     if confirmed {
-        let device =
-            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
-        launch_mtk_erase_job(app, device, request);
+        // El equipo es el fijado al abrir la ventana (si lo
+        // había: sin equipo el job espera a que aparezca el
+        // puerto); si la selección cambió, se rechaza sin
+        // ejecutar nada.
+        match app.resolve_pinned_device_in_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) {
+            Ok(device) => launch_mtk_erase_job(app, device, request),
+            Err(message) => {
+                app.mtk_state.erase_error = message.clone();
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -513,6 +551,7 @@ pub(crate) fn mtk_erase_modes_clicked(app: &mut GuiApp, mode: MtkEraseMode) {
     if app.dry_run {
         launch_mtk_erase_modes_job(app, device, request);
     } else {
+        app.pin_confirm_device(device.as_ref());
         app.mtk_state.erase_modes_pending = Some(request);
         app.mtk_state.confirm_mtk_erase_modes = true;
     }
@@ -533,21 +572,26 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.mtk_state.erase_modes_pending.clone() else {
         app.mtk_state.confirm_mtk_erase_modes = false;
+        app.clear_confirm_device();
         return;
     };
     let (proposed, confirmed) = request
         .mode
         .proposed_list(request.catalog_set.as_deref());
     let has_userdata = proposed.iter().any(|name| is_userdata_name(name));
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed_button = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm MTK wipe")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-mtk-wipe")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm MTK wipe");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This erases the partitions for real.",
@@ -601,14 +645,27 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed_button || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed_button || cancelled || response.should_close();
+    if closing {
         app.mtk_state.confirm_mtk_erase_modes = false;
     }
     if confirmed_button {
-        let device =
-            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
-        launch_mtk_erase_modes_job(app, device, request);
+        // El equipo es el fijado al abrir la ventana (si lo
+        // había: sin equipo el job espera a que aparezca el
+        // puerto); si la selección cambió, se rechaza sin
+        // ejecutar nada.
+        match app.resolve_pinned_device_in_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) {
+            Ok(device) => launch_mtk_erase_modes_job(app, device, request),
+            Err(message) => {
+                app.mtk_state.erase_error = message.clone();
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 

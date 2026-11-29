@@ -82,9 +82,10 @@ pub mod frp14;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+use crate::adb::device_info::read_adb_info;
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::{io_err, serial_err, ChannelError};
-use crate::core::device_info::{read_adb_info, DeviceInfo};
+use crate::core::device::DeviceInfo;
 use crate::core::usb_monitor::{is_phone_serial_port, list_devices, InterfaceSummary, UsbDevice};
 
 /// VID USB de Samsung (el mismo que usa el resto del proyecto).

@@ -10,6 +10,14 @@
 // luego hace su operación. Con dry-run solo se valida y se
 // anota el plan; sin dry-run, programar y borrar piden
 // confirmación en una ventana antes de escribir de verdad.
+// Antes de escribir/borrar, la sesión toma una copia de
+// seguridad exacta de la partición (misma convención que
+// MTK) y aborta si la copia falla; tras programar, relee y
+// compara SHA-256. Las particiones críticas (xbl, abl,
+// boot, modem, fsg, fsc, ...) se avisan en el panel y en la
+// ventana de confirmación, y el job llama a la variante
+// explícita program_critical()/erase_critical() — esa doble
+// confirmación es lo que autoriza a la sesión a tocarlas.
 // JOB_DONE lo manda solo spawn_job al salir del hilo (DoneGuard
 // en app.rs): los jobs no lo mandan.
 
@@ -19,6 +27,9 @@ use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobOutput};
+use crate::qualcomm::{
+    edl_critical_reason, is_critical_edl_partition_name, FirehoseSession,
+};
 use super::logos::Brand;
 use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -142,6 +153,29 @@ fn edl_read_job(
     }
 }
 
+/// Enseña en la salida del job la copia de seguridad que la
+/// sesión tomó antes de escribir/borrar (o que no tocaba
+/// copia, en userdata). Se llama tras un program/erase con
+/// éxito; si la operación falló, el propio error ya dice
+/// desde dónde restaurar.
+fn send_backup_line(tx: &Sender<String>, session: &FirehoseSession) {
+    match session.last_backup() {
+        Some(backup) => send_line(
+            tx,
+            &format!(
+                "Backup saved before writing: {} ({} bytes, sha256 {}).",
+                backup.path.display(),
+                backup.size,
+                backup.sha256
+            ),
+        ),
+        None => send_line(
+            tx,
+            "No backup was taken (userdata is excluded from automatic backups).",
+        ),
+    }
+}
+
 /// EDL: programa una partición desde un fichero, como
 /// FirehoseSession::program. Con dry-run solo valida y anota
 /// el plan. Sin dry-run, pide confirmación en una ventana
@@ -163,6 +197,14 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
     firehose_fields(app, ui);
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.program_partition);
+    if let Some(reason) = edl_critical_reason(app.edl_state.program_partition.trim()) {
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            format!(
+                "CRITICAL partition: {reason} A backup of the current contents is taken automatically before writing, and the confirmation window will ask again."
+            ),
+        );
+    }
     ui.label("Image file:");
     pickers::open_file_field(
         ui,
@@ -210,6 +252,7 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
         if app.dry_run {
             launch_program_job(app, device, request);
         } else {
+            app.pin_confirm_device(Some(&device));
             app.edl_state.program_pending = Some(request);
             app.edl_state.confirm_program = true;
         }
@@ -227,23 +270,37 @@ fn show_program_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.edl_state.program_pending.clone() else {
         app.edl_state.confirm_program = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm Firehose program")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-firehose-program")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm Firehose program");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This writes to the device for real.",
             );
             ui.label(format!("Partition: {}", request.partition));
             ui.label(format!("File: {}", request.path));
+            if let Some(reason) = edl_critical_reason(&request.partition) {
+                ui.colored_label(
+                    error_text_color(ui.visuals().dark_mode),
+                    format!(
+                        "CRITICAL partition: {reason} Confirming here is the second confirmation; the first was the Program button."
+                    ),
+                );
+            }
+            ui.label("A backup of the current contents is taken automatically before writing; its path is shown in the job output.");
             ui.horizontal(|ui| {
                 if ui.button("Program for real").clicked() {
                     confirmed = true;
@@ -252,15 +309,25 @@ fn show_program_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.edl_state.confirm_program = false;
     }
     if confirmed {
-        match selected_device_in_mode(app, DeviceMode::Edl) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::Edl) {
             Ok(device) => launch_program_job(app, device, request),
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.edl_state.program_error = message.clone();
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -315,12 +382,19 @@ fn edl_program_job(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| request.partition.clone());
-    match session.program(&request.partition, &filename, &data) {
+    let critical = is_critical_edl_partition_name(&request.partition);
+    let result = if critical {
+        session.program_critical(&request.partition, &filename, &data)
+    } else {
+        session.program(&request.partition, &filename, &data)
+    };
+    match result {
         Ok(()) => {
             if dry_run {
                 send_line(tx, "Dry-run OK (nothing written):");
                 send_block(tx, &session.dry_run_plan());
             } else {
+                send_backup_line(tx, &session);
                 send_line(
                     tx,
                     &format!("Partition \"{}\" programmed OK.", request.partition),
@@ -353,6 +427,14 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     firehose_fields(app, ui);
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.erase_partition);
+    if let Some(reason) = edl_critical_reason(app.edl_state.erase_partition.trim()) {
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            format!(
+                "CRITICAL partition: {reason} A backup of the current contents is taken automatically before erasing, and the confirmation window will ask again."
+            ),
+        );
+    }
     if !app.edl_state.erase_error.is_empty() {
         ui.colored_label(error_text_color(ui.visuals().dark_mode), app.edl_state.erase_error.clone());
     }
@@ -381,6 +463,7 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         if app.dry_run {
             launch_erase_job(app, device, partition);
         } else {
+            app.pin_confirm_device(Some(&device));
             app.edl_state.erase_pending = Some(partition);
             app.edl_state.confirm_erase = true;
         }
@@ -398,22 +481,36 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(partition) = app.edl_state.erase_pending.clone() else {
         app.edl_state.confirm_erase = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm Firehose erase")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-firehose-erase")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm Firehose erase");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This erases a partition on the device for real.",
             );
             ui.label(format!("Partition: {partition}"));
+            if let Some(reason) = edl_critical_reason(&partition) {
+                ui.colored_label(
+                    error_text_color(ui.visuals().dark_mode),
+                    format!(
+                        "CRITICAL partition: {reason} Confirming here is the second confirmation; the first was the Erase button."
+                    ),
+                );
+            }
+            ui.label("A backup of the current contents is taken automatically before erasing; its path is shown in the job output.");
             ui.horizontal(|ui| {
                 if ui.button("Erase for real").clicked() {
                     confirmed = true;
@@ -422,15 +519,25 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.edl_state.confirm_erase = false;
     }
     if confirmed {
-        match selected_device_in_mode(app, DeviceMode::Edl) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::Edl) {
             Ok(device) => launch_erase_job(app, device, partition),
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.edl_state.erase_error = message.clone();
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -472,12 +579,19 @@ fn edl_erase_job(
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
     }
-    match session.erase(&partition) {
+    let critical = is_critical_edl_partition_name(&partition);
+    let result = if critical {
+        session.erase_critical(&partition)
+    } else {
+        session.erase(&partition)
+    };
+    match result {
         Ok(()) => {
             if dry_run {
                 send_line(tx, "Dry-run OK (nothing written):");
                 send_block(tx, &session.dry_run_plan());
             } else {
+                send_backup_line(tx, &session);
                 send_line(tx, &format!("Partition \"{partition}\" erased OK."));
             }
         }

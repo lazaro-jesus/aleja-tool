@@ -64,7 +64,26 @@ pub fn firmware_tar_effective_len(path: &Path) -> std::io::Result<u64> {
 /// verificar — no trae md5 con el que comparar —; un .tar.md5 sin
 /// trailer válido se RECHAZA (dice traer md5 y no lo trae). Los
 /// errores son texto claro para tar_error del panel.
+/// La API simple sin progreso: la usan los tests de
+/// firmware_tar (y llamadores que no necesitan progreso);
+/// el job de flasheo usa `verify_tar_md5_with_progress`.
+#[allow(dead_code)]
 pub fn verify_tar_md5(path: &Path) -> Result<(), String> {
+    verify_tar_md5_with_progress(path, None)
+}
+
+/// Como `verify_tar_md5`, con progreso y cancelación opcionales:
+/// tras cada trozo de 1 MiB hasheado se llama a `on_progress`
+/// con (bytes hasheados, bytes totales del cuerpo); si devuelve
+/// false, la verificación se aborta con un error "cancelled by
+/// user". El llamador es el job de flasheo (hilo de trabajo,
+/// nunca UI): informa del avance por send_line y comprueba el
+/// Stop del usuario en el callback. Sin callback, el
+/// comportamiento es idéntico a `verify_tar_md5`.
+pub fn verify_tar_md5_with_progress(
+    path: &Path,
+    mut on_progress: Option<&mut dyn FnMut(u64, u64) -> bool>,
+) -> Result<(), String> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -115,6 +134,7 @@ pub fn verify_tar_md5(path: &Path) -> Result<(), String> {
     let mut reader = BufReader::new(file.take(trailer_start));
     let mut hasher = Md5::new();
     let mut buf = [0u8; 1024 * 1024];
+    let mut hashed: u64 = 0;
     loop {
         let read = reader
             .read(&mut buf)
@@ -123,6 +143,12 @@ pub fn verify_tar_md5(path: &Path) -> Result<(), String> {
             break;
         }
         hasher.update(&buf[..read]);
+        hashed += read as u64;
+        if let Some(progress) = on_progress.as_deref_mut() {
+            if !progress(hashed, trailer_start) {
+                return Err(format!("md5 check cancelled by user for {name}"));
+            }
+        }
     }
     let digest = hasher.finalize();
     let actual: String = digest

@@ -15,6 +15,16 @@ pub struct PlannedEntry {
     pub size_bytes: u64,
     /// True si es un frame .lz4.
     pub compressed: bool,
+    /// Tamaño DESCOMPRIMIDO que anuncia la cabecera LZ4 (o el
+    /// tamaño del fichero si no es .lz4): se lee en la misma
+    /// pasada de inspección que descubre la entrada, para que
+    /// el total de sesión no tenga que re-abrir el tar por
+    /// cada entrada .lz4. None si no se pudo saber en la
+    /// inspección (un .lz4 sin content size en la cabecera):
+    /// el total de sesión cae entonces a su lectura perezosa
+    /// de siempre (y un .lz4 con cabecera inválida sigue dando
+    /// error allí, no aquí).
+    pub decompressed_size_bytes: Option<u64>,
     /// True si es un archivo .pit: no es una partición, es la
     /// tabla de particiones en sí (repartición que borra).
     pub is_pit: bool,

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use crate::samsung::odin::{lz4_frame_content_size, PitData};
@@ -45,11 +45,22 @@ pub fn inspect_firmware_file(
             let size = std::fs::metadata(path)
                 .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
                 .len();
+            let compressed = name.to_lowercase().ends_with(".lz4");
+            // El tamaño descomprimido se lee aquí mismo (los
+            // primeros 19 bytes del fichero, la cabecera LZ4):
+            // una imagen suelta no vuelve a abrirse para el
+            // total de sesión.
+            let decompressed_size_bytes = if compressed {
+                lz4_content_size_of_file_prefix(path)
+            } else {
+                Some(size)
+            };
             Ok(vec![PlannedEntry {
                 entry_name: name.clone(),
                 partition_base: partition_base_from_entry_name(&name),
                 size_bytes: size,
-                compressed: name.to_lowercase().ends_with(".lz4"),
+                compressed,
+                decompressed_size_bytes,
                 is_pit: name.to_lowercase().ends_with(".pit"),
                 source_file: path.display().to_string(),
                 slot,
@@ -58,28 +69,50 @@ pub fn inspect_firmware_file(
     }
 }
 
-/// Lee solo las cabeceras del tar (streaming: no se lee el
+/// Lee solo las cabeceras del tar (con seek: no se lee el
 /// contenido de ninguna entrada). El lector se limita a la
 /// longitud efectiva, así el trailer md5 no llega al parser.
+/// Con `entries()` normal, `next_entry_raw` avanza con
+/// `skip(delta)` y para archivos no-seek `skip()` lee y
+/// descarta los datos en trozos de 32 KiB: inspeccionar un AP
+/// de 2,5 GB leía 2,5 GB del disco (revisión profunda, ítem 6).
+/// Con `entries_with_seek()` el salto es un seek de verdad.
 pub(crate) fn inspect_tar(slot: FirmwareSlot, path: &Path) -> Result<Vec<PlannedEntry>, String> {
     let effective = firmware_tar_effective_len(path)
         .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
     let file =
         File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let mut archive = tar::Archive::new(file.take(effective));
+    inspect_tar_with_reader(slot, file.take(effective), &path.display().to_string())
+}
+
+/// Inspecciona un tar desde un lector con seek (una sola
+/// pasada): solo se leen las cabeceras de 512 B y, de cada
+/// entrada .lz4, sus primeros 19 bytes (la cabecera del
+/// frame, para guardar su content size en la entrada). El
+/// resto de los datos se SALTA con seek, sin leerlo. La
+/// entrada .lz4 queda leída a medias y el iterador salta el
+/// resto al pasar a la siguiente: el `skip()` con seek de
+/// tar 0.4.46 descuenta lo ya leído de la posición, así que
+/// el salto cae justo en la cabecera siguiente.
+pub(crate) fn inspect_tar_with_reader<R: Read + Seek>(
+    slot: FirmwareSlot,
+    reader: R,
+    source_file: &str,
+) -> Result<Vec<PlannedEntry>, String> {
+    let mut archive = tar::Archive::new(reader);
     let mut planned = Vec::new();
     let entries = archive
-        .entries()
-        .map_err(|error| format!("cannot read tar {}: {error}", path.display()))?;
+        .entries_with_seek()
+        .map_err(|error| format!("cannot read tar {source_file}: {error}"))?;
     for entry in entries {
-        let entry = entry
-            .map_err(|error| format!("cannot read tar entry in {}: {error}", path.display()))?;
+        let mut entry = entry
+            .map_err(|error| format!("cannot read tar entry in {source_file}: {error}"))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
         let entry_path = entry
             .path()
-            .map_err(|error| format!("cannot read tar entry name in {}: {error}", path.display()))?;
+            .map_err(|error| format!("cannot read tar entry name in {source_file}: {error}"))?;
         let Some(file_name) = entry_path.file_name() else {
             continue;
         };
@@ -87,24 +120,56 @@ pub(crate) fn inspect_tar(slot: FirmwareSlot, path: &Path) -> Result<Vec<Planned
         let size = entry
             .header()
             .size()
-            .map_err(|error| format!("cannot read tar entry size in {}: {error}", path.display()))?;
+            .map_err(|error| format!("cannot read tar entry size in {source_file}: {error}"))?;
+        let compressed = name.to_lowercase().ends_with(".lz4");
+        // Tamaño descomprimido en la misma pasada: solo los
+        // primeros 19 bytes del frame. Una cabecera inválida
+        // o sin content size deja None: no es error de
+        // inspección (el total de sesión y el flasheo dirán
+        // lo suyo al leerla, como antes).
+        let decompressed_size_bytes = if compressed {
+            let prefix = read_prefix_from(&mut entry, LZ4_HEADER_PREFIX_LEN);
+            if prefix.is_empty() {
+                None
+            } else {
+                lz4_frame_content_size(&prefix).ok().flatten()
+            }
+        } else {
+            Some(size)
+        };
         planned.push(PlannedEntry {
             entry_name: name.clone(),
             partition_base: partition_base_from_entry_name(&name),
             size_bytes: size,
-            compressed: name.to_lowercase().ends_with(".lz4"),
+            compressed,
+            decompressed_size_bytes,
             is_pit: name.to_lowercase().ends_with(".pit"),
-            source_file: path.display().to_string(),
+            source_file: source_file.to_string(),
             slot,
         });
     }
     if planned.is_empty() {
         return Err(format!(
-            "no flashable files inside tar {}",
-            path.display()
+            "no flashable files inside tar {source_file}"
         ));
     }
     Ok(planned)
+}
+
+/// Primeros `len` bytes de un lector (hasta `len`, o menos si
+/// se acaba antes o si leer falla: nunca más de `len`).
+fn read_prefix_from<R: Read>(reader: &mut R, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let mut read = 0usize;
+    while read < len {
+        match reader.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => return Vec::new(),
+        }
+    }
+    buf.truncate(read);
+    buf
 }
 
 /// Cabecera máxima de un frame LZ4 (magic 4 + FLG 1 + BD 1 +
@@ -137,19 +202,27 @@ fn tar_entry_prefix(path: &Path, entry_name: &str, len: usize) -> Option<Vec<u8>
         if file_name.to_string_lossy() != entry_name {
             continue;
         }
-        let mut buf = vec![0u8; len];
-        let mut read = 0usize;
-        while read < len {
-            match entry.read(&mut buf[read..]) {
-                Ok(0) => break,
-                Ok(n) => read += n,
-                Err(_) => return None,
-            }
-        }
-        buf.truncate(read);
-        return Some(buf);
+        return Some(read_prefix_from(&mut entry, len));
     }
     None
+}
+
+/// Content size que anuncia la cabecera LZ4 de un fichero
+/// suelto (sus primeros 19 bytes): None si no se puede leer
+/// o la cabecera no trae content size (o es inválida: el
+/// error lo dará el total de sesión / el flasheo, no la
+/// inspección).
+fn lz4_content_size_of_file_prefix(path: &Path) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    if file
+        .take(LZ4_HEADER_PREFIX_LEN as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return None;
+    }
+    lz4_frame_content_size(&buf).ok().flatten()
 }
 
 /// Tamaño DESCOMPRIMIDO de una entrada ya mapeada: .lz4 -> el
@@ -165,6 +238,13 @@ fn mapped_entry_decompressed_size(
     path: &Path,
     mapped: &MappedEntry,
 ) -> Result<Option<u64>, String> {
+    // Tamaño guardado en la inspección (misma pasada que
+    // descubrió la entrada): no se re-abre el tar. Solo si
+    // la inspección no lo supo (un .lz4 sin content size, o
+    // un plan construido a mano) se lee la cabecera ahora.
+    if let Some(size) = mapped.planned.decompressed_size_bytes {
+        return Ok(Some(size));
+    }
     if !mapped.planned.compressed {
         return Ok(Some(mapped.planned.size_bytes));
     }
@@ -210,19 +290,26 @@ fn mapped_entry_decompressed_size(
 /// cabecera LZ4 es inválida: el que llama lo registra y sigue
 /// igual. El .pit NO se cuenta (se envía por 0x65, no es una
 /// partición flasheada).
-pub(crate) fn planned_session_total_bytes(
-    slots: &[(FirmwareSlot, PathBuf)],
+///
+/// Se calcula sobre un plan YA inspeccionado (p. ej. el que
+/// trae la petición de flasheo de la GUI, o el que
+/// `flash_firmware_slots` inspecciona una sola vez por
+/// fichero): no se re-inspecciona ningún fichero. Los tamaños
+/// descomprimidos salen de `PlannedEntry` (guardados en la
+/// inspección); solo un .lz4 sin content size en la cabecera
+/// re-lee su prefijo, una entrada y no el tar.
+pub(crate) fn planned_session_total_bytes_with_plans(
+    plans: &[(FirmwareSlot, PathBuf, Vec<PlannedEntry>)],
     pit: &PitData,
     erase: bool,
     repartition: bool,
     selection: &FlashSelection,
 ) -> Result<Option<u64>, String> {
-    let mut ordered: Vec<&(FirmwareSlot, PathBuf)> = slots.iter().collect();
-    ordered.sort_by_key(|(slot, _)| slot.order());
+    let mut ordered: Vec<&(FirmwareSlot, PathBuf, Vec<PlannedEntry>)> = plans.iter().collect();
+    ordered.sort_by_key(|(slot, _, _)| slot.order());
     let mut total: u64 = 0;
-    for (slot, path) in ordered {
-        let plan = inspect_firmware_file(*slot, path)?;
-        let mapped = map_plan_to_pit(pit, &plan, erase, repartition, selection);
+    for (_, path, plan) in ordered {
+        let mapped = map_plan_to_pit(pit, plan, erase, repartition, selection);
         for entry in &mapped.partitions {
             let Some(size) = mapped_entry_decompressed_size(path, entry)? else {
                 return Ok(None);

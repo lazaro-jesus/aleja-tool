@@ -9,7 +9,7 @@
 // en un submenú vuelve al principal. Solo pregunta, elige y
 // despacha: toda la lógica de cada operación vive en los
 // módulos (adb/ y fastboot/ CLI, samsung/, qualcomm/,
-// spreadtrum/, mtk/, xiaomi/, mtk/da/, core/device_info/),
+// spreadtrum/, mtk/, xiaomi/, mtk/da/, device_info/),
 // así la futura interfaz gráfica puede llamar a las mismas
 // funciones. Ninguna operación cierra el programa: si algo falla
 // se imprime el error y se vuelve al menú. Sin unwrap/expect/
@@ -26,7 +26,7 @@ use crate::adb::cli::{self, AdbRebootMode};
 use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::clog;
 use crate::core::bulk_channel::ChannelError;
-use crate::core::device_info::{
+use crate::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
@@ -63,6 +63,7 @@ use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, 
 use crate::samsung::scatter::{
     default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,
 };
+use crate::samsung::firmware_tar::compare_pit_with_device;
 use crate::samsung::{
     flash_firmware_slots, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
     should_reboot_after_flash, FirmwareSlot,
@@ -1249,6 +1250,34 @@ fn odin_flash_firmware(dry_run: bool) {
             return;
         }
     };
+    // Comparación con el PIT del teléfono (revisión profunda,
+    // ítem 5): un .pit de otro modelo que parsee bien se
+    // enviaría por 0x65 y reformatearía el teléfono. El diff
+    // se muestra ANTES de enviar nada; si parece de otro
+    // modelo, se aborta aquí, con la sesión cerrada y sin
+    // escribir (también en dry-run: el flasheo real se
+    // abortaría en este mismo punto). Si solo cambian tamaños
+    // (lo normal al re-flashear el mismo modelo), se exige
+    // una confirmación extra aparte de la confirmación final
+    // del flasheo; en dry-run no se pregunta porque no se
+    // escribe nada.
+    if mapping.pit_bytes.is_some() {
+        let diff = compare_pit_with_device(&mapping.pit, &pit);
+        clog!("{}", diff.describe());
+        if let Some(reason) = diff.wrong_model_reason() {
+            clog!("ABORTADO: no se reparticiona: {reason} — flashea el firmware de este modelo.");
+            let _ = session.end_session();
+            return;
+        }
+        if !diff.is_empty() && !dry_run {
+            let answer = ask("El .pit del CSC cambia tamaños de particiones respecto al PIT del teléfono (ver el diff arriba). ¿Seguir con la repartición? (s para sí): ");
+            if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
+                clog!("Cancelado.");
+                let _ = session.end_session();
+                return;
+            }
+        }
+    }
     // 4. Plan completo por archivo (mapeo definitivo al PIT).
     let mut total_mapped = 0usize;
     // Entradas que se pueden flashear, en orden de muestra:
@@ -1854,9 +1883,12 @@ fn spd_partitions() {
 
 /// 12. Spreadtrum: borra una zona de flash por dirección y
 /// tamaño. Pide confirmación; con dry-run solo valida y anota
-/// el plan. No borra por nombre. Nunca borres el bootloader
-/// (splloader/uboot): deja el equipo sin arranque. Lee la zona
-/// de vuelta tras borrar para confirmar.
+/// el plan. No borra por nombre. Antes de borrar valida el rango
+/// contra la tabla de particiones (rechaza el bootloader
+/// splloader/uboot y los rangos fuera de tabla) y guarda un backup
+/// de la zona en spd_erase_0x{address:08x}_{size}.bak; si el
+/// backup falla, no se borra nada. Tras borrar relee la zona y
+/// exige que esté a cero.
 fn spd_erase(dry_run: bool) {
     let Some(device) = pick_device_by_mode(DeviceMode::Spreadtrum) else {
         return;
@@ -1898,8 +1930,10 @@ fn spd_erase(dry_run: bool) {
             return;
         }
     };
+    let backup_path = SpdSession::erase_backup_path(address, size);
     clog!(
-        "  borrar 0x{address:08x} (+{size} bytes) {}",
+        "  borrar 0x{address:08x} (+{size} bytes) (backup en {}) {}",
+        backup_path.display(),
         if dry_run { "(dry-run)" } else { "DE VERDAD" }
     );
     let answer = ask("¿Borrar? (s para sí): ");
@@ -1907,13 +1941,20 @@ fn spd_erase(dry_run: bool) {
         clog!("Cancelado.");
         return;
     }
-    match session.erase(address, size) {
-        Ok(()) => {
+    match session.erase_guarded(address, size, &backup_path) {
+        Ok(backup_bytes) => {
             if dry_run {
                 clog!("Dry-run OK (nada escrito):");
                 clog!("{}", session.dry_run_plan());
             } else {
-                clog!("Borrado OK. Lee la zona de vuelta para confirmar.");
+                clog!(
+                    "Backup de 0x{address:08x} ({backup_bytes} bytes) guardado en {}.",
+                    backup_path.display()
+                );
+                clog!(
+                    "Borrado OK ({} bytes en 0x{address:08x}), readback a cero verificado.",
+                    size
+                );
             }
         }
         Err(error) => clog!("Borrado falló: {error}"),

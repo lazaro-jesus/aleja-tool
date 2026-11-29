@@ -2,7 +2,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::samsung::odin::{is_userdata_partition, parse_pit, PitData, PitEntry};
+use crate::samsung::odin::{
+    is_userdata_partition, parse_pit, PitData, PitEntry, PIT_DEVICE_TYPE_MMC,
+    PIT_DEVICE_TYPE_UFS, PIT_MMC_BLOCK_SIZE_BYTES, PIT_UFS_BLOCK_SIZE_BYTES,
+};
 use super::inspect::{firmware_kind_of, FirmwareFileKind};
 use super::md5::firmware_tar_effective_len;
 use super::plan::{
@@ -56,9 +59,274 @@ pub fn resolve_mapping_pit(
     })
 }
 
+/// Tamaño en bytes de una entrada PIT (block_count × tamaño
+/// de bloque según device_type: MMC 512 B, UFS 4096 B). None
+/// si el device_type no es MMC ni UFS o el producto desborda
+/// u64. Es la misma cuenta que `partition_capacity` en
+/// odin/mod.rs (allí privada y con Result); aquí basta None,
+/// porque la comparación usa los bloques cuando los bytes no
+/// se pueden inferir. OJO: el campo PIT `block_size` NO es el
+/// tamaño de bloque: es el bloque inicial de la partición.
+fn pit_entry_bytes(entry: &PitEntry) -> Option<u64> {
+    let block_size_bytes = match entry.device_type {
+        PIT_DEVICE_TYPE_MMC => PIT_MMC_BLOCK_SIZE_BYTES,
+        PIT_DEVICE_TYPE_UFS => PIT_UFS_BLOCK_SIZE_BYTES,
+        _ => return None,
+    };
+    (entry.block_count as u64).checked_mul(block_size_bytes)
+}
+
+/// Un cambio en una partición que existe en los dos PIT
+/// (mismo nombre, distinto tamaño, id o tipo de dispositivo).
+#[derive(Debug, Clone)]
+pub struct PitPartitionChange {
+    /// Nombre tal cual lo trae el PIT del teléfono.
+    pub name: String,
+    pub device_partition_id: u32,
+    pub csc_partition_id: u32,
+    pub device_blocks: u32,
+    pub csc_blocks: u32,
+    /// Tamaño en bytes según pit_entry_bytes; None si no se
+    /// puede inferir (ver pit_entry_bytes).
+    pub device_bytes: Option<u64>,
+    pub csc_bytes: Option<u64>,
+    /// True si cambió el device_type (MMC/UFS): cambio de
+    /// medio aunque los bloques coincidan.
+    pub device_type_changed: bool,
+}
+
+/// Diferencia entre el .pit del CSC y el PIT del teléfono.
+/// Campos del PIT que se comparan: nombre (sin distinguir
+/// mayúsculas: el PIT trae "BOOT" o "boot" según el equipo),
+/// partition_id, block_count (tamaño, en bloques y en bytes)
+/// y device_type. flash_filename / fota_filename NO se
+/// comparan: son el nombre del fichero a flashear, no la
+/// identidad de la partición (el mapeo ya los usa como alias
+/// del nombre en find_pit_entry_for).
+#[derive(Debug, Clone, Default)]
+pub struct PitDiff {
+    /// Particiones en ambos PIT que cambiaron de tamaño, de
+    /// id o de device_type.
+    pub changed: Vec<PitPartitionChange>,
+    /// Particiones del teléfono que NO existen en el .pit del
+    /// CSC: la repartición las sacaría de la tabla.
+    pub missing_from_csc: Vec<String>,
+    /// Particiones del .pit del CSC que NO existen en el PIT
+    /// del teléfono.
+    pub new_in_csc: Vec<String>,
+    /// Particiones iguales en nombre, id, bloques y tipo.
+    pub unchanged: Vec<String>,
+}
+
+impl PitDiff {
+    /// True si los dos PIT coinciden en todo lo comparado.
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.missing_from_csc.is_empty() && self.new_in_csc.is_empty()
+    }
+
+    /// Criterio de aborto (¿el .pit del CSC parece de OTRO
+    /// modelo?). Una repartición legítima con el CSC del
+    /// MISMO modelo cambia tamaños — eso es lo normal al
+    /// re-flashear y NO aborta. Lo que delata otro modelo es
+    /// el conjunto de nombres:
+    /// - Cualquier partición del teléfono que desaparece del
+    ///   .pit del CSC aborta: la repartición la sacaría de la
+    ///   tabla y el plan mapeado contra ese PIT ni siquiera
+    ///   vería su imagen. Un PIT del mismo modelo trae las
+    ///   mismas particiones en todas sus revisiones de
+    ///   firmware; solo se mueven los tamaños.
+    /// - Si más de la mitad de las entradas del .pit del CSC
+    ///   son nombres que el teléfono no conoce, aborta
+    ///   también: la tabla parece de otro modelo aunque por
+    ///   casualidad contenga los nombres del teléfono. Una o
+    ///   dos particiones nuevas en minoría (una revisión de
+    ///   firmware que añade una partición al mismo modelo)
+    ///   son solo aviso, no aborto.
+    /// El LOKE ya rechaza algunos PIT ajenos ("SECURE CHECK
+    /// FAIL : PIT", caso A115F), pero eso es defensa del
+    /// bootloader, no nuestra: si lo acepta, reformatea y
+    /// borra todo sin vuelta. Esta comparación es la defensa
+    /// en el host, ANTES de enviar nada por 0x65.
+    pub fn wrong_model_reason(&self) -> Option<String> {
+        if !self.missing_from_csc.is_empty() {
+            return Some(format!(
+                "the CSC .pit drops {} partition(s) the phone has ({}): repartition would remove them from the table",
+                self.missing_from_csc.len(),
+                join_limited(&self.missing_from_csc)
+            ));
+        }
+        let csc_total = self.new_in_csc.len() + self.changed.len() + self.unchanged.len();
+        if csc_total > 0 && self.new_in_csc.len() * 2 > csc_total {
+            return Some(format!(
+                "more than half of the CSC .pit entries ({} of {}) are partitions this phone does not have ({}): it looks like another model's PIT",
+                self.new_in_csc.len(),
+                csc_total,
+                join_limited(&self.new_in_csc)
+            ));
+        }
+        None
+    }
+
+    /// Resumen legible para el log, ANTES de enviar nada por
+    /// 0x65: una línea si no hay diferencias, o el diff
+    /// completo (qué cambia de tamaño, qué desaparece, qué
+    /// aparece nuevo) con el veredicto (aborto o solo aviso).
+    /// Las listas se capan a 20 nombres con "… and N more"
+    /// para que un PIT grande no inunde el log.
+    pub fn describe(&self) -> String {
+        let device_total = self.missing_from_csc.len() + self.changed.len() + self.unchanged.len();
+        let csc_total = self.new_in_csc.len() + self.changed.len() + self.unchanged.len();
+        if self.is_empty() {
+            return format!(
+                "PIT check: the CSC .pit matches the phone's PIT ({device_total} partitions, no differences)."
+            );
+        }
+        let mut out = format!(
+            "PIT check: the CSC .pit differs from the phone's PIT (phone: {device_total} partitions, CSC: {csc_total}):"
+        );
+        if !self.missing_from_csc.is_empty() {
+            out.push_str(&format!(
+                "\n  partitions the phone has but the CSC .pit drops ({}): {}",
+                self.missing_from_csc.len(),
+                join_limited(&self.missing_from_csc)
+            ));
+        }
+        if !self.new_in_csc.is_empty() {
+            out.push_str(&format!(
+                "\n  partitions only in the CSC .pit ({}): {}",
+                self.new_in_csc.len(),
+                join_limited(&self.new_in_csc)
+            ));
+        }
+        for change in &self.changed {
+            out.push_str(&format!("\n  {}", describe_pit_change(change)));
+        }
+        out.push_str(&format!(
+            "\n  unchanged: {} partition(s).",
+            self.unchanged.len()
+        ));
+        match self.wrong_model_reason() {
+            Some(reason) => out.push_str(&format!("\n  Verdict: ABORT — {reason}.")),
+            None if self.new_in_csc.is_empty() => out.push_str(
+                "\n  Verdict: same partition set, only sizes/ids changed — warn only, see above.",
+            ),
+            None => out.push_str(
+                "\n  Verdict: same partition set plus a few new partitions — warn only, see above.",
+            ),
+        }
+        out
+    }
+}
+
+/// Nombres unidos por ", ", capados a 20 con "… and N more".
+fn join_limited(names: &[String]) -> String {
+    const PIT_DIFF_LIST_LIMIT: usize = 20;
+    let mut out = names
+        .iter()
+        .take(PIT_DIFF_LIST_LIMIT)
+        .cloned()
+        .collect::<Vec<String>>()
+        .join(", ");
+    if names.len() > PIT_DIFF_LIST_LIMIT {
+        out.push_str(&format!(" … and {} more", names.len() - PIT_DIFF_LIST_LIMIT));
+    }
+    out
+}
+
+/// Una línea de cambio de tamaño/id/tipo: "BOOT: 200 blocks
+/// (102400 bytes) -> 300 blocks (153600 bytes)"; con id o
+/// device_type si cambiaron, y sin bytes si no se pudieron
+/// inferir.
+fn describe_pit_change(change: &PitPartitionChange) -> String {
+    let mut out = format!("{}: ", change.name);
+    if change.device_partition_id != change.csc_partition_id {
+        out.push_str(&format!(
+            "id {} -> {}, ",
+            change.device_partition_id, change.csc_partition_id
+        ));
+    }
+    out.push_str(&format!(
+        "{} blocks -> {} blocks",
+        change.device_blocks, change.csc_blocks
+    ));
+    match (change.device_bytes, change.csc_bytes) {
+        (Some(device), Some(csc)) => {
+            out.push_str(&format!(" ({device} -> {csc} bytes)"));
+        }
+        _ => out.push_str(" (size in bytes unknown: device_type is neither MMC nor UFS)"),
+    }
+    if change.device_type_changed {
+        out.push_str(" (device_type changed)");
+    }
+    out
+}
+
+/// Compara el .pit del CSC con el PIT del teléfono (puro,
+/// sin USB): nombres/ids/tamaños. Los nombres se comparan
+/// sin distinguir mayúsculas; si un PIT trae el mismo nombre
+/// dos veces con distinta mayúscula, gana la primera
+/// entrada (parse_pit no lo prohíbe, pero un PIT real no lo
+/// trae). Un PIT vacío en un lado no es "sin diff": todas
+/// sus particiones caen en missing_from_csc o new_in_csc y
+/// el veredicto es aborto (ver wrong_model_reason). Un .pit
+/// corrupto nunca llega aquí: resolve_mapping_pit lo rechaza
+/// antes con parse_pit.
+pub fn compare_pit_with_device(csc_pit: &PitData, device_pit: &PitData) -> PitDiff {
+    let mut diff = PitDiff::default();
+    // Nombre en minúsculas -> entrada del teléfono.
+    let mut device_by_name: Vec<(String, &PitEntry)> = Vec::with_capacity(device_pit.entries.len());
+    for entry in &device_pit.entries {
+        let lower = entry.name.to_lowercase();
+        if !device_by_name.iter().any(|(name, _)| *name == lower) {
+            device_by_name.push((lower, entry));
+        }
+    }
+    let mut matched_device_names: Vec<String> = Vec::with_capacity(csc_pit.entries.len());
+    for csc_entry in &csc_pit.entries {
+        let lower = csc_entry.name.to_lowercase();
+        match device_by_name
+            .iter()
+            .find(|(name, _)| *name == lower)
+            .map(|(_, entry)| entry)
+        {
+            Some(device_entry) => {
+                matched_device_names.push(lower);
+                let device_type_changed = device_entry.device_type != csc_entry.device_type;
+                if device_entry.partition_id != csc_entry.partition_id
+                    || device_entry.block_count != csc_entry.block_count
+                    || device_type_changed
+                {
+                    diff.changed.push(PitPartitionChange {
+                        name: device_entry.name.clone(),
+                        device_partition_id: device_entry.partition_id,
+                        csc_partition_id: csc_entry.partition_id,
+                        device_blocks: device_entry.block_count,
+                        csc_blocks: csc_entry.block_count,
+                        device_bytes: pit_entry_bytes(device_entry),
+                        csc_bytes: pit_entry_bytes(csc_entry),
+                        device_type_changed,
+                    });
+                } else {
+                    diff.unchanged.push(device_entry.name.clone());
+                }
+            }
+            None => diff.new_in_csc.push(csc_entry.name.clone()),
+        }
+    }
+    for entry in &device_pit.entries {
+        if !matched_device_names.contains(&entry.name.to_lowercase()) {
+            diff.missing_from_csc.push(entry.name.clone());
+        }
+    }
+    diff
+}
+
 /// Lee los bytes de una entrada de un fichero de firmware
 /// (host-only): del tar por nombre de entrada, o el fichero
-/// entero si es una imagen suelta (o un .pit suelto).
+/// entero si es una imagen suelta (o un .pit suelto). Del tar
+/// se lee con `entries_with_seek()`: si el .pit no es la
+/// primera entrada del CSC, las anteriores se SALTAN con seek
+/// en vez de leerse y descartarse (revisión profunda, ítem 6).
 pub fn read_firmware_entry_bytes(
     path: &Path,
     entry_name: &str,
@@ -71,7 +339,7 @@ pub fn read_firmware_entry_bytes(
                 .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
             let mut archive = tar::Archive::new(file.take(effective));
             let entries = archive
-                .entries()
+                .entries_with_seek()
                 .map_err(|error| format!("cannot read tar {}: {error}", path.display()))?;
             for entry in entries {
                 let mut entry = entry.map_err(|error| {

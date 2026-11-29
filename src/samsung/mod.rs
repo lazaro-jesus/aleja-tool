@@ -41,8 +41,9 @@ pub use self::disable_updates::{
 #[allow(unused_imports)]
 pub use self::firmware_tar::{
     autofill_slots, classify_firmware_file, collect_enabled_slots, flash_firmware_slots,
-    inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit, should_reboot_after_flash,
-    verify_tar_md5, FirmwareSlot, FlashSelection, PlannedEntry,
+    flash_firmware_slots_with_plans, inspect_firmware_file, map_plan_to_pit, resolve_mapping_pit,
+    should_reboot_after_flash, verify_tar_md5, verify_tar_md5_with_progress, FirmwareSlot,
+    FlashSelection, PlannedEntry,
 };
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]

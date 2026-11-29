@@ -93,6 +93,10 @@ const LZ4_SKIPPABLE_MAGIC_MAX: u32 = 0x184D_2A5F;
 /// Tamaño mínimo de una cabecera de frame LZ4 (sin opcionales).
 const LZ4_FRAME_MIN_HEADER_LEN: usize = 7;
 /// Tamaño del búfer de lectura durante la descompresión (64 KiB).
+// Se conserva: el flasheo ya no pasa por `decompress_lz4_frame`
+// (ahora va por streaming), pero la función sigue como API con
+// tests y usa este búfer.
+#[allow(dead_code)]
 const LZ4_DECODE_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Lee un u32 little-endian en `at`, o None si no hay bytes.
@@ -281,6 +285,12 @@ pub fn lz4_frame_content_size(data: &[u8]) -> Result<Option<u64>, ChannelError> 
 /// La reserva de memoria es incremental (no se pre-reserva el
 /// tamaño de la cabecera): una cabecera mentirosa no debe poder
 /// pedir una reserva gigante antes de fallar.
+//
+// Se conserva como API con tests: el flasheo ya no pasa por aquí
+// (va por streaming con `flash_lz4_from_reader`), pero la
+// descompresión completa sigue cubierta por los tests de este
+// módulo.
+#[allow(dead_code)]
 pub fn decompress_lz4_frame(data: &[u8], max_bytes: u64) -> Result<Vec<u8>, ChannelError> {
     let header_size = parse_lz4_frame_header(data)?;
     if let Some(size) = header_size {

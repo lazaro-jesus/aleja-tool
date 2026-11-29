@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::core::bulk_channel::ChannelError;
-use crate::core::device_info::read_at_info;
+use crate::device_info::read_at_info;
 use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
 use crate::samsung::frp::frp14::{
     probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide,

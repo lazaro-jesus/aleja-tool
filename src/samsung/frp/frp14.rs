@@ -557,7 +557,7 @@ impl Frp14Version {
 /// Sonda de versión por ADB: lee `ro.build.version.release`,
 /// `ro.build.version.sdk` y `ro.build.version.security_patch`
 /// con `getprop` (mismo patrón que `read_adb_info` en
-/// device_info.rs). Solo lectura. Una propiedad vacía no es un
+/// adb/device_info.rs). Solo lectura. Una propiedad vacía no es un
 /// error: queda vacía/None y el llamador decide.
 pub fn probe_android_version<S: AdbShell>(shell: &mut S) -> Result<Frp14Version, ChannelError> {
     let release = shell.shell("getprop ro.build.version.release")?;

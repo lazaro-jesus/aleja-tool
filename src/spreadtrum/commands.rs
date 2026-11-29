@@ -4,6 +4,9 @@
 // de FDL1/FDL2, lectura/escritura/borrado de flash, lista de
 // particiones) y los helpers de detección por VID/PID.
 
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nusb::transfer::TransferError;
@@ -30,6 +33,17 @@ const READ_CHUNK_SIZE: usize = 1024;
 /// Tamaño de cada trozo MIDST_DATA al escribir flash (máximo recomendado
 /// por el artículo de Opus Spreadtrum).
 const WRITE_CHUNK_SIZE: usize = 1024;
+
+/// Nombres de particiones del bootloader en la tabla FDL: borrarlas
+/// deja el equipo sin arranque. La comparación es sin distinción de
+/// mayúsculas (la tabla trae los nombres en minúscula, pero no se
+/// fía de ello).
+const SPD_CRITICAL_PARTITIONS: &[&str] = &["splloader", "uboot"];
+/// Tamaño de cada trozo al leer flash para el backup y el readback
+/// del borrado: read_flash() ya trocea por comando a 1 KiB; el trozo
+/// exterior solo limita la RAM (sin él, el backup de una zona grande
+/// viviría entero en memoria).
+const ERASE_IO_CHUNK: usize = 1024 * 1024;
 
 /// Tamaño de cada entrada de la tabla de particiones: nombre de 36 u16
 /// UTF-16LE (72 bytes) + tamaño u32 LE en 0x48 + palabra alta u32 LE en
@@ -84,6 +98,89 @@ pub fn parse_partition_table(data: &[u8]) -> Vec<PartitionInfo> {
         offset += PARTITION_ENTRY_SIZE;
     }
     out
+}
+
+/// Valida un rango de borrado contra la tabla de particiones que
+/// anuncia FDL2, sin tocar el equipo.
+///
+/// La tabla solo trae nombre y tamaño por partición, sin dirección:
+/// el layout se deriva como contiguo desde el offset 0 (las
+/// particiones van seguidas en el orden de la tabla; es el mismo
+/// layout que spd_dump escribe en su XML y que `repartition`
+/// aplica). Cada partición cubre [inicio, inicio + tamaño), con
+/// inicio = suma de los tamaños anteriores, en u64 con aritmética
+/// comprobada: dirección y tamaño son u32 tecleados a mano y su
+/// suma en u32 puede envolver.
+///
+/// Rechaza: tamaño cero, tabla vacía (sin tabla no se puede
+/// validar), tamaños que no son múltiplos de 1024 bytes (misma
+/// comprobación que spd_dump, commit 6ba15ed: la tabla podría venir
+/// en sectores de 4 KiB y entonces los offsets no cuadran), rangos
+/// fuera de la tabla y rangos que tocan una partición crítica
+/// (splloader/uboot). Un rango puede cruzar de una partición no
+/// crítica a otra y puede empezar a mitad de partición: solo se
+/// comprueba que caiga dentro de la tabla y no toque el bootloader.
+///
+/// Las direcciones de feature phone (ID de bloque 0x8000000x) y la
+/// base mapeada (0x10000000 en SC6531E) NO son offsets de este
+/// layout: quedan rechazadas como fuera de tabla. Si hace falta
+/// borrar por esas vías, habrá que añadir una excepción explícita.
+pub fn validate_erase_range(
+    address: u32,
+    size: u32,
+    partitions: &[PartitionInfo],
+) -> Result<(), SpdError> {
+    if size == 0 {
+        return Err(SpdError::Protocol("erase size is zero".to_string()));
+    }
+    if partitions.is_empty() {
+        return Err(SpdError::Protocol(
+            "partition table is empty: cannot validate the erase range without it".to_string(),
+        ));
+    }
+    // Misma comprobación que spd_dump (commit 6ba15ed): si algún
+    // tamaño no es múltiplo de 1024, la unidad no es el byte
+    // (probablemente sectores de 4 KiB) y los offsets derivados no
+    // valen nada.
+    let size_mask = partitions
+        .iter()
+        .fold(0u64, |mask, part| mask | part.size);
+    if size_mask & 0x3ff != 0 {
+        return Err(SpdError::Protocol(
+            "partition table sizes are not multiples of 1024 bytes: the table may use 4K sectors (see partition_list_4k in spd_dump); refusing to validate the erase range".to_string(),
+        ));
+    }
+    let range_start = u64::from(address);
+    let range_end = range_start.checked_add(u64::from(size)).ok_or_else(|| {
+        SpdError::Protocol("erase range overflows".to_string())
+    })?;
+    // Layout contiguo desde 0, con aritmética comprobada.
+    let mut part_start: u64 = 0;
+    let mut total: u64 = 0;
+    for part in partitions {
+        total = total.checked_add(part.size).ok_or_else(|| {
+            SpdError::Protocol("partition table sizes overflow".to_string())
+        })?;
+        let part_end = part_start.checked_add(part.size).ok_or_else(|| {
+            SpdError::Protocol("partition table sizes overflow".to_string())
+        })?;
+        if part_start < range_end && range_start < part_end {
+            let name = part.name.to_ascii_lowercase();
+            if SPD_CRITICAL_PARTITIONS.contains(&name.as_str()) {
+                return Err(SpdError::Protocol(format!(
+                    "erase range 0x{address:08x} (+{size} bytes) overlaps the bootloader partition '{}': refusing to erase the bootloader",
+                    part.name
+                )));
+            }
+        }
+        part_start = part_end;
+    }
+    if range_start >= total || range_end > total {
+        return Err(SpdError::Protocol(format!(
+            "erase range 0x{address:08x} (+{size} bytes) is outside the partition table (total {total} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 /// Una sesión con un equipo Unisoc / Spreadtrum en modo descarga.
@@ -529,6 +626,9 @@ impl SpdSession {
     /// borrado. El timeout de 30 s es conservador (borrar una zona
     /// grande tarda segundos) y no está verificado en hardware:
     /// es lo primero que hay que ajustar en la prueba real.
+    /// Primitiva sin guardas: los flujos de consola y GUI usan
+    /// erase_guarded() (validación contra la tabla, backup .bak y
+    /// readback a cero); esta función solo manda ERASE_FLASH.
     pub fn erase(&mut self, address: u32, size: u32) -> Result<(), SpdError> {
         if self.stage == SpdStage::BootRom {
             return Err(SpdError::WrongStage(
@@ -552,6 +652,125 @@ impl SpdSession {
         let reply =
             self.send_command_timeout(BSL_CMD_ERASE_FLASH, &params, Duration::from_secs(30))?;
         self.expect_ack(&reply)
+    }
+
+    /// Ruta del backup de un borrado: en el directorio actual,
+    /// `spd_erase_0x{address:08x}_{size}.bak`, misma convención que
+    /// spd_write (`<fichero>.bak` junto al fichero). El borrado no
+    /// tiene fichero de origen, así que el nombre se deriva de la
+    /// zona borrada.
+    pub fn erase_backup_path(address: u32, size: u32) -> PathBuf {
+        PathBuf::from(format!("spd_erase_0x{address:08x}_{size}.bak"))
+    }
+
+    /// Borra una zona de flash con las tres guardas del TOP 10
+    /// ítem 2: valida el rango contra la tabla de particiones,
+    /// respalda la zona antes de borrar y verifica con readback que
+    /// quedó a cero.
+    ///
+    /// 1. Lee la tabla con partition_list() y valida dirección y
+    ///    tamaño con validate_erase_range(): rechaza el bootloader
+    ///    (splloader/uboot) y los rangos fuera de tabla. Sin tabla
+    ///    no hay borrado (fail-closed).
+    /// 2. En dry-run solo valida y anota el plan, sin tocar la
+    ///    flash (la lectura de la tabla sí es una lectura real del
+    ///    equipo).
+    /// 3. Si no, lee la zona por trozos de 1 MiB y la guarda en
+    ///    `backup_path` (misma convención que spd_write:
+    ///    `<...>.bak`); si la lectura o la escritura del backup
+    ///    falla, no se borra nada.
+    /// 4. Borra con erase().
+    /// 5. Relee la zona por trozos y exige que esté toda a cero: si
+    ///    no lo está, o si el readback falla, devuelve error (el
+    ///    borrado ya se mandó: el mensaje dice que hay que
+    ///    restaurar el backup antes de reiniciar).
+    ///
+    /// Devuelve los bytes respaldados (0 en dry-run). El backup
+    /// puede pesar lo mismo que la zona borrada: hace falta ese
+    /// espacio libre en disco.
+    pub fn erase_guarded(
+        &mut self,
+        address: u32,
+        size: u32,
+        backup_path: &Path,
+    ) -> Result<u64, SpdError> {
+        if self.stage == SpdStage::BootRom {
+            return Err(SpdError::WrongStage(
+                "erase needs FDL1 or FDL2 running".to_string(),
+            ));
+        }
+        let partitions = self.partition_list()?;
+        validate_erase_range(address, size, &partitions)?;
+        if self.dry_run.is_enabled() {
+            self.dry_run.record(
+                "spd erase",
+                format!("0x{address:08x}"),
+                u64::from(size),
+            );
+            return Ok(0);
+        }
+        // Backup por trozos (fail-closed): si no se puede leer la
+        // zona o guardar la copia, no se borra nada.
+        let mut backup_file = File::create(backup_path).map_err(|error| {
+            SpdError::Protocol(format!(
+                "could not save backup {}: {error}",
+                backup_path.display()
+            ))
+        })?;
+        let mut done: u64 = 0;
+        while done < u64::from(size) {
+            let chunk = (u64::from(size) - done).min(ERASE_IO_CHUNK as u64);
+            let offset = u32::try_from(done).map_err(|_| {
+                SpdError::Protocol("erase offset does not fit in u32".to_string())
+            })?;
+            let data = self
+                .read_flash(address, offset, chunk as usize)
+                .map_err(|error| {
+                    SpdError::Protocol(format!(
+                        "backup read failed, nothing erased: {error}"
+                    ))
+                })?;
+            backup_file.write_all(&data).map_err(|error| {
+                SpdError::Protocol(format!(
+                    "could not save backup {}: {error}",
+                    backup_path.display()
+                ))
+            })?;
+            done += chunk;
+        }
+        self.erase(address, size).map_err(|error| {
+            SpdError::Protocol(format!(
+                "erase failed: {error}; the backup is at {}",
+                backup_path.display()
+            ))
+        })?;
+        // Readback por trozos: la zona borrada tiene que estar a
+        // cero. Si no lo está, el borrado ya se mandó: error real
+        // (no aviso) y el mensaje pide restaurar el backup antes
+        // de reiniciar.
+        let mut done: u64 = 0;
+        while done < u64::from(size) {
+            let chunk = (u64::from(size) - done).min(ERASE_IO_CHUNK as u64);
+            let offset = u32::try_from(done).map_err(|_| {
+                SpdError::Protocol("erase offset does not fit in u32".to_string())
+            })?;
+            let data = self
+                .read_flash(address, offset, chunk as usize)
+                .map_err(|error| {
+                    SpdError::Protocol(format!(
+                        "erase sent, but the readback failed: {error}; restore the backup at {} if the erase did not land",
+                        backup_path.display()
+                    ))
+                })?;
+            if data.iter().any(|byte| *byte != 0) {
+                return Err(SpdError::Protocol(format!(
+                    "erase sent, but the readback is NOT all zeros: the erase may not have landed; restore the backup at {} before rebooting",
+                    backup_path.display()
+                )));
+            }
+            done += chunk;
+        }
+        Ok(u64::from(size))
     }
 
     /// Devuelve la tabla de particiones que anuncia FDL2.
@@ -641,5 +860,188 @@ pub fn find_spreadtrum_download_info() -> Option<DeviceInfo> {
             info.vendor_id() == SPD_VENDOR_ID && info.product_id() == SPD_DOWNLOAD_PRODUCT_ID
         }),
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Construye una entrada de tabla sintética con el layout de
+    /// parse_partition_table (nombre UTF-16LE de 36 unidades +
+    /// tamaño u32 LE en 0x48 y palabra alta en 0x4c, stride 0x50).
+    fn table_entry_bytes(name: &str, size: u64) -> Vec<u8> {
+        let mut entry = vec![0u8; PARTITION_ENTRY_SIZE];
+        for (i, unit) in name.encode_utf16().enumerate() {
+            entry[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        entry[0x48..0x4c].copy_from_slice(&(size as u32).to_le_bytes());
+        entry[0x4c..0x50].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+        entry
+    }
+
+    /// Tabla sintética, pasada por el parser real:
+    /// splloader [0, 0x10000), uboot [0x10000, 0x30000),
+    /// boot [0x30000, 0x2030000), system [0x2030000, 0x82030000),
+    /// userdata [0x82030000, 0x182030000). Total 0x182030000.
+    fn test_partitions() -> Vec<PartitionInfo> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("uboot", 0x20000));
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x2000000));
+        raw.extend_from_slice(&table_entry_bytes("system", 0x80000000));
+        raw.extend_from_slice(&table_entry_bytes("userdata", 0x100000000));
+        parse_partition_table(&raw)
+    }
+
+    /// Mensaje del error Protocol, o pánico si no era ese error.
+    fn protocol_message(result: Result<(), SpdError>) -> String {
+        match result {
+            Ok(()) => panic!("expected an error"),
+            Err(SpdError::Protocol(message)) => message,
+            Err(other) => panic!("expected a Protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_partition_table_reads_names_and_sizes() {
+        let parts = test_partitions();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0].name, "splloader");
+        assert_eq!(parts[0].size, 0x10000);
+        assert_eq!(parts[2].name, "boot");
+        assert_eq!(parts[2].size, 0x2000000);
+        // La palabra alta (0x4c) también se lee: userdata > 4 GiB.
+        assert_eq!(parts[4].name, "userdata");
+        assert_eq!(parts[4].size, 0x100000000);
+    }
+
+    #[test]
+    fn validate_accepts_range_inside_one_partition() {
+        let parts = test_partitions();
+        validate_erase_range(0x30000, 0x1000, &parts).expect("range inside boot must pass");
+    }
+
+    #[test]
+    fn validate_accepts_range_spanning_non_critical_partitions() {
+        // De boot a system: cruza el límite, pero ninguna de las dos
+        // es crítica, así que se acepta.
+        let parts = test_partitions();
+        validate_erase_range(0x2000000, 0x5000000, &parts)
+            .expect("range across boot+system must pass");
+    }
+
+    #[test]
+    fn validate_accepts_range_ending_exactly_at_table_end() {
+        // Tabla con total 0x82030000 (cabe en u32): el rango que
+        // termina justo en el final de la tabla es válido.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("uboot", 0x20000));
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x2000000));
+        raw.extend_from_slice(&table_entry_bytes("system", 0x80000000));
+        let parts = parse_partition_table(&raw);
+        validate_erase_range(0x8202f000, 0x1000, &parts)
+            .expect("range ending exactly at the table end must pass");
+    }
+
+    #[test]
+    fn validate_rejects_range_overlapping_splloader() {
+        let parts = test_partitions();
+        let message = protocol_message(validate_erase_range(0, 0x1000, &parts));
+        assert!(message.contains("splloader"), "{message}");
+        assert!(message.contains("bootloader"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_range_extending_into_uboot() {
+        // Empieza dentro de uboot y se derrama en boot.
+        let parts = test_partitions();
+        let message = protocol_message(validate_erase_range(0x2f000, 0x2000, &parts));
+        assert!(message.contains("uboot"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_critical_name_case_insensitively() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("UBOOT", 0x20000));
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x1000000));
+        let parts = parse_partition_table(&raw);
+        let message = protocol_message(validate_erase_range(0x10000, 0x1000, &parts));
+        assert!(message.contains("UBOOT"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_range_starting_at_table_end() {
+        // Tabla pequeña (total 0x1030000): la dirección justo en el
+        // final de la tabla ya está fuera.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("uboot", 0x20000));
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x1000000));
+        let parts = parse_partition_table(&raw);
+        let message = protocol_message(validate_erase_range(0x1030000, 0x1000, &parts));
+        assert!(message.contains("outside the partition table"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_range_extending_past_table_end() {
+        // Tabla con total 0x82030000: el rango se derrama 0x1000
+        // más allá del final.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("uboot", 0x20000));
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x2000000));
+        raw.extend_from_slice(&table_entry_bytes("system", 0x80000000));
+        let parts = parse_partition_table(&raw);
+        let message = protocol_message(validate_erase_range(0x8202f000, 0x2000, &parts));
+        assert!(message.contains("outside the partition table"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_zero_size() {
+        let parts = test_partitions();
+        let message = protocol_message(validate_erase_range(0x30000, 0, &parts));
+        assert!(message.contains("zero"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_empty_table() {
+        let message = protocol_message(validate_erase_range(0x30000, 0x1000, &[]));
+        assert!(message.contains("empty"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_non_1024_multiple_sizes() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x100001));
+        let parts = parse_partition_table(&raw);
+        let message = protocol_message(validate_erase_range(0x10000, 0x1000, &parts));
+        assert!(message.contains("4K"), "{message}");
+    }
+
+    #[test]
+    fn validate_uses_checked_range_arithmetic() {
+        // Tabla pequeña (total 0x1030000). En u32, 0xffff0000 +
+        // 0x20000 envuelve a 0x10000 (dentro de uboot): con
+        // aritmética u32 el rechazo sería por bootloader; con u64
+        // el rango termina en 0x1_0001_0000, fuera de tabla.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("uboot", 0x20000));
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x1000000));
+        let parts = parse_partition_table(&raw);
+        let message = protocol_message(validate_erase_range(0xffff0000, 0x20000, &parts));
+        assert!(message.contains("outside the partition table"), "{message}");
+    }
+
+    #[test]
+    fn erase_backup_path_uses_address_and_size() {
+        assert_eq!(
+            SpdSession::erase_backup_path(0x1234, 5678),
+            PathBuf::from("spd_erase_0x00001234_5678.bak")
+        );
     }
 }

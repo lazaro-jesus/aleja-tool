@@ -1,6 +1,8 @@
 // core — Código compartido por todos los protocolos: detección USB
-// (usb_monitor), transporte bulk (bulk_channel), información del
-// equipo por modo (device_info), tabla de particiones GPT (gpt),
+// (usb_monitor), transporte bulk (bulk_channel), tipo de datos de
+// la información del equipo (device; los lectores por modo viven
+// en device_info/, fuera de core porque importan protocolos),
+// tabla de particiones GPT (gpt),
 // tabla de particiones PMT de MediaTek (pmt), modo dry-run
 // (dry_run) para los caminos de escritura/borrado y registro
 // persistente en archivo (file_log, logs/ junto al exe).
@@ -11,7 +13,7 @@
 pub mod assets;
 pub mod bulk_channel;
 pub mod cancel;
-pub mod device_info;
+pub mod device;
 pub mod dry_run;
 pub mod file_log;
 pub mod format;

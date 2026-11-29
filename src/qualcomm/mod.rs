@@ -47,13 +47,16 @@ mod transport;
 
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
-pub use self::firehose::{FirehoseConfig, FirehoseSession, Partition};
+pub use self::firehose::{
+    edl_backup_plan, edl_critical_reason, is_critical_edl_partition_name, EdlBackupInfo,
+    EdlBackupPlan, FirehoseConfig, FirehoseSession, Partition, CRITICAL_EDL_PARTITION_NAMES,
+};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::sahara::{ChipId, SaharaHello, SaharaMode, SaharaSession};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
-pub use self::transport::EdlTransport;
+pub use self::transport::{EdlChannel, EdlTransport};
 
 use nusb::{DeviceInfo, MaybeFuture};
 

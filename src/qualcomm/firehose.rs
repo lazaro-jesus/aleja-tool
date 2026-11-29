@@ -2,15 +2,23 @@
 // <configure>, <program>, <read>, <erase>, <patch>... El equipo
 // responde con líneas <log> y un <response value="ACK"|"NAK">.
 
+use std::io::Read;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nusb::DeviceInfo;
+use sha2::{Digest, Sha256};
 
 use crate::core::bulk_channel::ChannelError;
 use crate::core::dry_run::DryRun;
 use crate::core::gpt::parse_gpt_lenient;
+use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
+use crate::mtk::da::{
+    default_backup_dir, sha256_hex, write_partition_backup_bytes,
+    write_partition_backup_stream, BACKUP_WHOLE_READ_LIMIT,
+};
 
-use super::transport::EdlTransport;
+use super::transport::{EdlChannel, EdlTransport};
 
 const FIREHOSE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FIREHOSE_GREETING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,6 +26,234 @@ const FIREHOSE_SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const FIREHOSE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const FIREHOSE_FINAL_TIMEOUT: Duration = Duration::from_secs(30);
 const FIREHOSE_DATA_TIMEOUT: Duration = Duration::from_secs(30);
+/// Tamaño de trozo de las lecturas por streaming (backup y
+/// verificación tras programar): 1 MiB, el payload negociado
+/// habitual, para no cargar la partición entera en RAM.
+const FIREHOSE_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+/// Bytes que se releen tras un borrado para comprobar que la
+/// partición quedó a cero (mismo spot-check de 4 KiB que el
+/// borrado MTK).
+const FIREHOSE_ERASE_SPOT_CHECK_BYTES: usize = 4 * 1024;
+
+/// Particiones Qualcomm críticas: perder su contenido deja
+/// el equipo sin arranque o sin módem/calibración. La lista
+/// genérica de core::partition_names (preloader, pgpt,
+/// seccfg, ...) no las cubre — en GPT de Qualcomm no existe
+/// "boot" como crítico, pero aquí sí — así que van aparte:
+///
+/// - `xbl`: primary bootloader; sin él el equipo no pasa del
+///   PBL (ROM) y solo EDL lo recupera.
+/// - `xbl_config`: configuración del XBL (partición de
+///   arranque de la que depende el XBL).
+/// - `abl`: Android bootloader (fastboot); sin él no hay
+///   fastboot ni arranque normal.
+/// - `boot`: kernel + ramdisk; programar un boot malo deja el
+///   equipo sin arrancar (recuperable por EDL, pero es la
+///   partición que más se flashea por error).
+/// - `modem`: firmware de la banda base; sin él no hay red
+///   móvil.
+/// - `fsg`: copia dorada de los datos de calibración del
+///   módem; perderla (junto a modemst1/2) puede significar
+///   perder el IMEI y la calibración sin vuelta.
+/// - `fsc`: datos del sistema de ficheros del módem, misma
+///   familia que `fsg`.
+///
+/// `program()`/`erase()` las rechazan salvo confirmación
+/// explícita (ver `program_critical()`/`erase_critical()`):
+/// son el objetivo rutinario de un flasheo EDL, así que no
+/// se prohíben del todo, pero nunca se tocan con solo la
+/// confirmación genérica.
+pub const CRITICAL_EDL_PARTITION_NAMES: &[&str] = &[
+    "xbl",
+    "xbl_config",
+    "abl",
+    "boot",
+    "modem",
+    "fsg",
+    "fsc",
+];
+
+/// `true` si `name` es una partición crítica para EDL: una
+/// de CRITICAL_EDL_PARTITION_NAMES o una de la lista genérica
+/// de core::partition_names. Sin distinguir mayúsculas y sin
+/// espacios alrededor, como el helper genérico.
+pub fn is_critical_edl_partition_name(name: &str) -> bool {
+    let name = name.trim();
+    CRITICAL_EDL_PARTITION_NAMES
+        .iter()
+        .any(|critical| name.eq_ignore_ascii_case(critical))
+        || is_critical_partition_name(name)
+}
+
+/// Por qué una partición es crítica, en una frase, para
+/// enseñarlo en la confirmación de la GUI. `None` si no es
+/// crítica.
+pub fn edl_critical_reason(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "xbl" => Some("XBL, the primary bootloader: without it the phone cannot boot past the PBL ROM code."),
+        "xbl_config" => Some("XBL config: the XBL depends on it to boot."),
+        "abl" => Some("ABL, the Android bootloader (fastboot): without it there is no fastboot and no normal boot."),
+        "boot" => Some("boot (kernel + ramdisk): a bad boot image leaves the phone unable to boot."),
+        "modem" => Some("modem (baseband firmware): without it there is no mobile network."),
+        "fsg" => Some("FSG, the golden copy of the modem calibration data: losing it can mean losing IMEI and calibration."),
+        "fsc" => Some("FSC, modem filesystem data, in the same family as FSG."),
+        _ if is_critical_partition_name(name) => Some(
+            "critical partition from the shared list: losing it leaves the phone unbootable or without IMEI/calibration.",
+        ),
+        _ => None,
+    }
+}
+
+/// Qué copia de seguridad toca antes de escribir/borrar una
+/// partición EDL (regla del proyecto: copia exacta antes de
+/// escribir/borrar cualquier partición, userdata excluida).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdlBackupPlan {
+    /// Userdata: excluida de la copia obligatoria por la
+    /// regla del proyecto; se escribe/borra sin copia.
+    SkipUserdata,
+    /// Partición pequeña: se lee entera con read_partition()
+    /// y se guarda con write_partition_backup_bytes().
+    WholeRead,
+    /// Partición grande (por encima de
+    /// BACKUP_WHOLE_READ_LIMIT, 16 MiB, el mismo tope que
+    /// MTK): se vuelca por trozos con read_raw_sectors() y
+    /// write_partition_backup_stream(), sin cargarla en RAM.
+    Stream,
+}
+
+/// El plan de copia para una partición (función pura, para
+/// probar la decisión sin hardware).
+pub fn edl_backup_plan(partition_label: &str, size_bytes: u64) -> EdlBackupPlan {
+    if is_userdata_name(partition_label) {
+        EdlBackupPlan::SkipUserdata
+    } else if size_bytes <= BACKUP_WHOLE_READ_LIMIT {
+        EdlBackupPlan::WholeRead
+    } else {
+        EdlBackupPlan::Stream
+    }
+}
+
+/// Información de la copia de seguridad tomada antes de una
+/// escritura/borrado (la que el job enseña en la salida).
+#[derive(Debug, Clone)]
+pub struct EdlBackupInfo {
+    /// Ruta del .bin escrito (misma carpeta y nombre que los
+    /// backups MTK: %LOCALAPPDATA%\ALEJA Tool\
+    /// partition-backups\{nombre}-{YYYYMMDD-HHMMSS}.bin).
+    pub path: PathBuf,
+    /// SHA-256 del contenido volcado (del sidecar .json).
+    pub sha256: String,
+    /// Tamaño en bytes de la partición volcada.
+    pub size: u64,
+}
+
+/// Comprueba una relectura tras programar: el SHA-256 y la
+/// longitud leídos deben ser los de la imagen programada
+/// (con su relleno de ceros a sector). Si difieren, error de
+/// verificación con la ruta de la copia para restaurar.
+fn check_readback(
+    expected_sha256: &str,
+    expected_len: usize,
+    actual_sha256: &str,
+    actual_len: usize,
+    backup: Option<&EdlBackupInfo>,
+) -> Result<(), ChannelError> {
+    if expected_len != actual_len || expected_sha256 != actual_sha256 {
+        let restore = match backup {
+            Some(info) => format!(
+                " Restore the previous contents from the backup at {} (sha256 {}).",
+                info.path.display(),
+                info.sha256
+            ),
+            None => " No backup was taken (userdata is excluded from automatic backups).".to_string(),
+        };
+        return Err(ChannelError::Protocol(format!(
+            "program verification failed: read back {actual_len} bytes with sha256 {actual_sha256}, expected {expected_len} bytes with sha256 {expected_sha256}.{restore}"
+        )));
+    }
+    Ok(())
+}
+
+/// `true` si todos los bytes son cero (spot-check tras un
+/// borrado: la zona leída debe estar a cero).
+fn spot_check_zero(data: &[u8]) -> bool {
+    data.iter().all(|byte| *byte == 0)
+}
+
+/// Lector por trozos de una partición Firehose, para el
+/// backup por streaming de particiones grandes: cada
+/// read() devuelve lo que quede del trozo en curso (1 MiB)
+/// y pide el siguiente con read_raw_sectors() cuando se
+/// agota. Implementa `Read` para pasarlo tal cual a
+/// write_partition_backup_stream(), que ya exige leer
+/// exactamente `size` bytes (corto o largo es error).
+struct PartitionChunkReader<'a> {
+    session: &'a mut FirehoseSession,
+    physical_partition_number: u32,
+    next_sector: u64,
+    sectors_left: u64,
+    sector_size: usize,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> PartitionChunkReader<'a> {
+    fn new(session: &'a mut FirehoseSession, part: &Partition, sector_size: usize) -> Self {
+        Self {
+            session,
+            physical_partition_number: part.physical_partition_number,
+            next_sector: part.start_sector,
+            sectors_left: part.num_sectors,
+            sector_size,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for PartitionChunkReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.buf.len() {
+            if self.sectors_left == 0 {
+                return Ok(0);
+            }
+            let chunk_sectors =
+                ((FIREHOSE_STREAM_CHUNK_BYTES / self.sector_size).max(1)) as u64;
+            let take = self.sectors_left.min(chunk_sectors);
+            let data = self.session.read_raw_sectors(
+                self.physical_partition_number,
+                self.next_sector,
+                take,
+                self.sector_size,
+            ).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+            })?;
+            let want = take as usize * self.sector_size;
+            if data.len() != want {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "short Firehose read: got {} bytes, expected {want}",
+                        data.len()
+                    ),
+                ));
+            }
+            self.next_sector += take;
+            self.sectors_left -= take;
+            self.buf = data;
+            self.pos = 0;
+        }
+        let available = self.buf.len() - self.pos;
+        let take = available.min(out.len());
+        out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+        self.pos += take;
+        Ok(take)
+    }
+}
 
 /// Una partición del GPT.
 #[derive(Debug, Clone)]
@@ -116,7 +352,10 @@ fn extract_logs(text: &str) -> Vec<String> {
 /// Sesión Firehose: comandos XML sobre el mismo transporte bulk, una
 /// vez que el loader está corriendo.
 pub struct FirehoseSession {
-    transport: EdlTransport,
+    // Box<dyn> como OdinSession (samsung/odin): el transporte
+    // real es EdlTransport, pero los tests meten un
+    // FakeEdlTransport sin tocar el USB.
+    transport: Box<dyn EdlChannel>,
     pub memory_name: String,
     pub skip_storage_init: bool,
     /// Tamaño de payload negociado con el equipo (configure).
@@ -131,18 +370,41 @@ pub struct FirehoseSession {
     dry_run: DryRun,
     /// El saludo inicial del programmer (texto XML con sus logs).
     pub greeting: String,
+    /// Copia de seguridad tomada por el último program()/erase()
+    /// (None si no tocaba copia — userdata — o si la operación
+    /// fue un dry-run). El job la enseña en la salida para que
+    /// se sepa desde dónde restaurar.
+    last_backup: Option<EdlBackupInfo>,
 }
 
 // Sesión Firehose: métodos de arranque y transporte que se conservan a propósito.
 #[allow(dead_code)]
 impl FirehoseSession {
+    /// Sesión ya configurada sobre un transporte dado (solo tests:
+    /// en producción se arranca con start()/start_on_device(),
+    /// que leen el saludo y negocian el configure). Sector 512 y
+    /// payload 1 MiB, los valores habituales en eMMC.
+    #[cfg(test)]
+    pub(crate) fn from_transport(transport: Box<dyn EdlChannel>) -> Self {
+        Self {
+            transport,
+            memory_name: "emmc".to_string(),
+            skip_storage_init: false,
+            max_payload_size: 1024 * 1024,
+            sector_size: 512,
+            dry_run: DryRun::new(),
+            greeting: String::new(),
+            last_backup: None,
+        }
+    }
+
     /// Arranca Firehose sobre este transporte: lee el saludo del
     /// programmer (5 s), envía <configure> con negociación de tamaño
     /// de payload, y detecta el tamaño de sector por GPT si la
     /// configuración no lo fija. Si el equipo re-enumeró tras subir el
     /// loader, el saludo no llega y hay que reabrir el equipo por
     /// VID/PID y llamar a start() de nuevo.
-    pub fn start(transport: EdlTransport, config: FirehoseConfig) -> Result<Self, ChannelError> {
+    pub fn start(transport: Box<dyn EdlChannel>, config: FirehoseConfig) -> Result<Self, ChannelError> {
         let mut session = Self {
             transport,
             memory_name: config.memory_name.clone(),
@@ -151,6 +413,7 @@ impl FirehoseSession {
             sector_size: config.sector_size,
             dry_run: DryRun::new(),
             greeting: String::new(),
+            last_backup: None,
         };
         session.greeting = session.read_xml_text(FIREHOSE_GREETING_TIMEOUT)?;
         if session.greeting.trim().is_empty() {
@@ -172,12 +435,12 @@ impl FirehoseSession {
         info: &DeviceInfo,
         config: FirehoseConfig,
     ) -> Result<Self, ChannelError> {
-        Self::start(EdlTransport::open(info)?, config)
+        Self::start(Box::new(EdlTransport::open(info)?), config)
     }
 
     /// Devuelve el transporte (por ejemplo, para volver a Sahara o
     /// para reintentar el arranque).
-    pub fn into_transport(self) -> EdlTransport {
+    pub fn into_transport(self) -> Box<dyn EdlChannel> {
         self.transport
     }
 
@@ -199,6 +462,179 @@ impl FirehoseSession {
     /// El plan de dry-run en texto, una acción por línea.
     pub fn dry_run_plan(&self) -> String {
         self.dry_run.display()
+    }
+
+    /// Copia de seguridad tomada por el último program() /
+    /// erase() de esta sesión (None si no tocaba copia o si
+    /// fue un dry-run).
+    pub fn last_backup(&self) -> Option<&EdlBackupInfo> {
+        self.last_backup.as_ref()
+    }
+
+    /// Texto para los errores de verificación: desde dónde
+    /// restaurar, o que no se tomó copia (userdata).
+    fn backup_hint(&self) -> String {
+        match &self.last_backup {
+            Some(info) => format!(
+                " Restore the previous contents from the backup at {} (sha256 {}).",
+                info.path.display(),
+                info.sha256
+            ),
+            None => " No backup was taken (userdata is excluded from automatic backups)."
+                .to_string(),
+        }
+    }
+
+    /// Copia de seguridad de `part` antes de escribirla o
+    /// borrarla, con la misma convención que los backups MTK
+    /// (mismo directorio %LOCALAPPDATA%\ALEJA Tool\
+    /// partition-backups y mismo nombre
+    /// {nombre}-{YYYYMMDD-HHMMSS}.bin + sidecar .json con
+    /// SHA-256, vía write_partition_backup_bytes/stream, que
+    /// nunca sobrescriben). Si la copia falla, error: el
+    /// llamador aborta sin tocar el equipo. Userdata no se
+    /// copia (regla del proyecto) y devuelve Ok(None).
+    fn backup_partition_before_write(
+        &mut self,
+        part: &Partition,
+    ) -> Result<Option<EdlBackupInfo>, ChannelError> {
+        let size = part.size_bytes(self.sector_size);
+        let address = part.start_sector.checked_mul(self.sector_size as u64).ok_or_else(|| {
+            ChannelError::Protocol(format!(
+                "partition \"{}\" start sector {} overflows with sector size {}",
+                part.label, part.start_sector, self.sector_size
+            ))
+        })?;
+        match edl_backup_plan(&part.label, size) {
+            EdlBackupPlan::SkipUserdata => Ok(None),
+            EdlBackupPlan::WholeRead => {
+                let data = self.read_partition(&part.label)?;
+                let dir = default_backup_dir("partition-backups").map_err(|error| {
+                    ChannelError::Protocol(format!(
+                        "cannot locate backup directory, refusing to write partition \"{}\" without a backup: {error}",
+                        part.label
+                    ))
+                })?;
+                let info = write_partition_backup_bytes(&dir, &part.label, address, None, &data)
+                    .map_err(|error| {
+                        ChannelError::Protocol(format!(
+                            "backup of partition \"{}\" failed, refusing to write: {error}",
+                            part.label
+                        ))
+                    })?;
+                Ok(Some(EdlBackupInfo {
+                    path: info.path,
+                    sha256: info.sha256,
+                    size: info.size,
+                }))
+            }
+            EdlBackupPlan::Stream => {
+                let dir = default_backup_dir("partition-backups").map_err(|error| {
+                    ChannelError::Protocol(format!(
+                        "cannot locate backup directory, refusing to write partition \"{}\" without a backup: {error}",
+                        part.label
+                    ))
+                })?;
+                let mut reader = PartitionChunkReader::new(self, part, self.sector_size);
+                let info = write_partition_backup_stream(
+                    &dir, &part.label, address, None, &mut reader, size,
+                )
+                .map_err(|error| {
+                    ChannelError::Protocol(format!(
+                        "backup of partition \"{}\" failed, refusing to write: {error}",
+                        part.label
+                    ))
+                })?;
+                Ok(Some(EdlBackupInfo {
+                    path: info.path,
+                    sha256: info.sha256,
+                    size: info.size,
+                }))
+            }
+        }
+    }
+
+    /// Verificación tras programar: relee `num_sectors`
+    /// sectores desde el inicio de la partición, por trozos
+    /// de 1 MiB, y compara el SHA-256 con el de la imagen
+    /// programada (con su relleno de ceros a sector). Si
+    /// difiere, error con la ruta de la copia.
+    fn verify_programmed(
+        &mut self,
+        part: &Partition,
+        expected_sha256: &str,
+        num_sectors: u64,
+    ) -> Result<(), ChannelError> {
+        let backup_hint = self.backup_hint();
+        let expected_len = num_sectors as usize * self.sector_size;
+        let mut hasher = Sha256::new();
+        let mut remaining = num_sectors;
+        let mut sector = part.start_sector;
+        let mut actual_len = 0usize;
+        let chunk_sectors = ((FIREHOSE_STREAM_CHUNK_BYTES / self.sector_size).max(1)) as u64;
+        while remaining > 0 {
+            let take = remaining.min(chunk_sectors);
+            let data = self
+                .read_raw_sectors(part.physical_partition_number, sector, take, self.sector_size)
+                .map_err(|error| {
+                    ChannelError::Protocol(format!(
+                        "program verification read failed for partition \"{}\": {error}; the program command was acknowledged but the result could not be confirmed.{backup_hint}",
+                        part.label
+                    ))
+                })?;
+            actual_len += data.len();
+            hasher.update(&data);
+            sector += take;
+            remaining -= take;
+        }
+        let actual_sha256: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        check_readback(
+            expected_sha256,
+            expected_len,
+            &actual_sha256,
+            actual_len,
+            self.last_backup.as_ref(),
+        )
+    }
+
+    /// Comprobación puntual tras borrar: relee los primeros
+    /// 4 KiB de la partición y exige que estén a cero. Si no
+    /// lo están (o la relectura falla), error con la ruta de
+    /// la copia: el borrado ya se mandó, pero no se da por
+    /// bueno sin confirmar.
+    fn verify_erased(&mut self, part: &Partition) -> Result<(), ChannelError> {
+        let size = part.size_bytes(self.sector_size);
+        if size == 0 {
+            return Ok(());
+        }
+        let backup_hint = self.backup_hint();
+        let check_len = (FIREHOSE_ERASE_SPOT_CHECK_BYTES as u64).min(size) as usize;
+        let sectors = check_len.div_ceil(self.sector_size) as u64;
+        let data = self
+            .read_raw_sectors(
+                part.physical_partition_number,
+                part.start_sector,
+                sectors,
+                self.sector_size,
+            )
+            .map_err(|error| {
+                ChannelError::Protocol(format!(
+                    "erase verification read failed for partition \"{}\": {error}; the erase command was acknowledged but the result could not be confirmed.{backup_hint}",
+                    part.label
+                ))
+            })?;
+        let checked = &data[..check_len.min(data.len())];
+        if !spot_check_zero(checked) {
+            return Err(ChannelError::Protocol(format!(
+                "erase verification failed: the first {check_len} bytes of partition \"{}\" are not zero after erase.{backup_hint}",
+                part.label
+            )));
+        }
+        Ok(())
     }
 
     /// Lee texto XML hasta encontrar un documento completo (</data>)
@@ -473,12 +909,50 @@ impl FirehoseSession {
     /// la acción, sin mandar nada que escriba al equipo (la
     /// partición se resuelve leyendo el GPT, solo lectura, para
     /// poder validar que los datos caben).
+    ///
+    /// Antes de escribir, toma una copia de seguridad exacta de
+    /// la partición (misma convención que MTK) y aborta si la
+    /// copia falla; tras escribir, relee la partición y compara
+    /// SHA-256 y longitud con la imagen programada. La copia
+    /// queda en `last_backup()`. Userdata no se copia (regla
+    /// del proyecto).
+    ///
+    /// Guarda de críticas: una partición crítica (xbl,
+    /// xbl_config, abl, boot, modem, fsg, fsc, o la lista
+    /// genérica) se rechaza aquí; solo `program_critical()`
+    /// la escribe, y solo se llama tras la doble confirmación
+    /// de la GUI.
     pub fn program(
         &mut self,
         partition_label: &str,
         filename: &str,
         data: &[u8],
     ) -> Result<(), ChannelError> {
+        self.program_inner(partition_label, filename, data, false)
+    }
+
+    /// Como `program()`, pero para una partición crítica: el
+    /// llamador afirma que el usuario ya la confirmó dos veces
+    /// (aviso en el panel + ventana de confirmación con el
+    /// motivo). La copia de seguridad y la verificación
+    /// posterior se hacen igual.
+    pub fn program_critical(
+        &mut self,
+        partition_label: &str,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<(), ChannelError> {
+        self.program_inner(partition_label, filename, data, true)
+    }
+
+    fn program_inner(
+        &mut self,
+        partition_label: &str,
+        filename: &str,
+        data: &[u8],
+        critical_confirmed: bool,
+    ) -> Result<(), ChannelError> {
+        self.last_backup = None;
         let part = self.find_partition(partition_label)?;
         let sector_size = self.sector_size;
         let num_sectors = data.len().div_ceil(sector_size) as u64;
@@ -493,6 +967,8 @@ impl FirehoseSession {
         // Dry-run (§13.6 punto 9): la partición ya se resolvió y
         // los límites ya se validaron; se anota lo que se habría
         // escrito y se vuelve sin mandar <program> ni los datos.
+        // El dry-run no escribe nada, así que no toma copia ni
+        // aplica la guarda de críticas.
         if self.dry_run.is_enabled() {
             self.dry_run.record(
                 "firehose program",
@@ -504,6 +980,17 @@ impl FirehoseSession {
             );
             return Ok(());
         }
+        if !critical_confirmed && is_critical_edl_partition_name(&part.label) {
+            let reason = edl_critical_reason(&part.label)
+                .unwrap_or("critical partition");
+            return Err(ChannelError::Protocol(format!(
+                "refusing to program critical partition \"{}\": {reason} Confirm it explicitly (program_critical) after double confirmation.",
+                part.label
+            )));
+        }
+        // Copia de seguridad antes de escribir: si falla, se
+        // aborta sin mandar nada al equipo.
+        self.last_backup = self.backup_partition_before_write(&part)?;
         let xml = format!(
             "<program SECTOR_SIZE_IN_BYTES=\"{}\" file_sector_offset=\"0\" filename=\"{}\" label=\"{}\" num_partition_sectors=\"{}\" physical_partition_number=\"{}\" start_sector=\"{}\" />",
             sector_size,
@@ -517,6 +1004,7 @@ impl FirehoseSession {
         self.read_xml_response(FIREHOSE_SETUP_TIMEOUT)?;
         let mut padded = data.to_vec();
         padded.resize(total, 0);
+        let expected_sha256 = sha256_hex(&padded);
         let chunk_sectors = (self.max_payload_size / sector_size).max(1);
         let mut offset = 0usize;
         while offset < total {
@@ -526,6 +1014,9 @@ impl FirehoseSession {
             offset += chunk;
         }
         self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
+        // Verificación: releer y comparar SHA-256/longitud con
+        // la imagen programada (con su relleno a sector).
+        self.verify_programmed(&part, &expected_sha256, num_sectors)?;
         Ok(())
     }
 
@@ -549,11 +1040,41 @@ impl FirehoseSession {
     /// UFS el LUN importa. En dry-run solo se valida y se anota la
     /// acción, sin mandar nada que escriba al equipo (la partición
     /// se resuelve leyendo el GPT, solo lectura).
+    ///
+    /// Antes de borrar, toma una copia de seguridad exacta de
+    /// la partición (misma convención que MTK) y aborta si la
+    /// copia falla; tras borrar, relee los primeros 4 KiB y
+    /// exige que estén a cero. La copia queda en
+    /// `last_backup()`. Userdata no se copia (regla del
+    /// proyecto).
+    ///
+    /// Guarda de críticas: igual que `program()`: una
+    /// partición crítica se rechaza aquí; solo
+    /// `erase_critical()` la borra, tras doble confirmación.
     pub fn erase(&mut self, partition_label: &str) -> Result<(), ChannelError> {
+        self.erase_inner(partition_label, false)
+    }
+
+    /// Como `erase()`, pero para una partición crítica: el
+    /// llamador afirma que el usuario ya la confirmó dos veces
+    /// (aviso en el panel + ventana de confirmación con el
+    /// motivo). La copia de seguridad y la comprobación
+    /// posterior se hacen igual.
+    pub fn erase_critical(&mut self, partition_label: &str) -> Result<(), ChannelError> {
+        self.erase_inner(partition_label, true)
+    }
+
+    fn erase_inner(
+        &mut self,
+        partition_label: &str,
+        critical_confirmed: bool,
+    ) -> Result<(), ChannelError> {
+        self.last_backup = None;
         let part = self.find_partition(partition_label)?;
         // Dry-run (§13.6 punto 9): la partición ya se resolvió; se
         // anota lo que se habría borrado y se vuelve sin mandar
-        // <erase> al equipo.
+        // <erase> al equipo. El dry-run no escribe nada, así que
+        // no toma copia ni aplica la guarda de críticas.
         if self.dry_run.is_enabled() {
             self.dry_run.record(
                 "firehose erase",
@@ -565,6 +1086,17 @@ impl FirehoseSession {
             );
             return Ok(());
         }
+        if !critical_confirmed && is_critical_edl_partition_name(&part.label) {
+            let reason = edl_critical_reason(&part.label)
+                .unwrap_or("critical partition");
+            return Err(ChannelError::Protocol(format!(
+                "refusing to erase critical partition \"{}\": {reason} Confirm it explicitly (erase_critical) after double confirmation.",
+                part.label
+            )));
+        }
+        // Copia de seguridad antes de borrar: si falla, se
+        // aborta sin mandar nada al equipo.
+        self.last_backup = self.backup_partition_before_write(&part)?;
         let xml = format!(
             "<erase PAGES_PER_BLOCK=\"0\" SECTOR_SIZE_IN_BYTES=\"{}\" num_partition_sectors=\"{}\" physical_partition_number=\"{}\" start_sector=\"{}\" />",
             self.sector_size,
@@ -574,6 +1106,9 @@ impl FirehoseSession {
         );
         self.transport.write(wrap_xml(&xml).as_bytes())?;
         self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
+        // Comprobación puntual: los primeros 4 KiB deben estar
+        // a cero tras el borrado.
+        self.verify_erased(&part)?;
         Ok(())
     }
 
@@ -685,5 +1220,756 @@ impl FirehoseSession {
         )?;
         let _ = self.read_xml_text(Duration::from_secs(1));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::transport::FakeEdlTransport;
+    use super::*;
+    use crate::mtk::da::sha256_hex;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn critical_edl_names_are_all_critical() {
+        for name in CRITICAL_EDL_PARTITION_NAMES {
+            assert!(
+                is_critical_edl_partition_name(name),
+                "{name} must be critical"
+            );
+        }
+        // Los 7 nombres que pide la revisión están en la lista.
+        for name in ["xbl", "xbl_config", "abl", "boot", "modem", "fsg", "fsc"] {
+            assert!(
+                CRITICAL_EDL_PARTITION_NAMES.contains(&name),
+                "{name} must be in CRITICAL_EDL_PARTITION_NAMES"
+            );
+        }
+    }
+
+    #[test]
+    fn critical_edl_check_is_case_and_space_insensitive() {
+        assert!(is_critical_edl_partition_name("XBL"));
+        assert!(is_critical_edl_partition_name(" Boot "));
+        assert!(is_critical_edl_partition_name("MoDem"));
+        assert!(is_critical_edl_partition_name("FSG"));
+        assert!(is_critical_edl_partition_name("xbl_config"));
+    }
+
+    #[test]
+    fn critical_edl_check_also_covers_the_shared_list() {
+        // La lista genérica (preloader, pgpt, seccfg, ...) también
+        // protege en EDL aunque no sea de Qualcomm.
+        assert!(is_critical_edl_partition_name("preloader"));
+        assert!(is_critical_edl_partition_name("PGPT"));
+        assert!(is_critical_edl_partition_name("seccfg"));
+        assert!(is_critical_edl_partition_name("nvram"));
+    }
+
+    #[test]
+    fn critical_edl_check_rejects_non_critical_names() {
+        for name in ["system", "vendor", "super", "frp", "userdata", "persist", ""] {
+            assert!(
+                !is_critical_edl_partition_name(name),
+                "{name:?} must not be critical"
+            );
+        }
+    }
+
+    #[test]
+    fn critical_reason_names_the_risk_for_each_edl_name() {
+        for name in CRITICAL_EDL_PARTITION_NAMES {
+            let reason = edl_critical_reason(name);
+            assert!(reason.is_some(), "{name} must have a reason");
+            assert!(!reason.expect("reason").is_empty());
+        }
+        assert!(edl_critical_reason("system").is_none());
+        assert!(edl_critical_reason("userdata").is_none());
+        // La lista genérica también tiene motivo.
+        assert!(edl_critical_reason("preloader").is_some());
+    }
+
+    #[test]
+    fn backup_plan_skips_userdata_at_any_size() {
+        assert_eq!(
+            edl_backup_plan("userdata", 0),
+            EdlBackupPlan::SkipUserdata
+        );
+        assert_eq!(
+            edl_backup_plan("userdata", 64 * 1024 * 1024 * 1024),
+            EdlBackupPlan::SkipUserdata
+        );
+        assert_eq!(
+            edl_backup_plan("USRDATA", 1024),
+            EdlBackupPlan::SkipUserdata
+        );
+    }
+
+    #[test]
+    fn backup_plan_reads_small_partitions_whole_and_streams_large_ones() {
+        assert_eq!(
+            edl_backup_plan("boot", 1024),
+            EdlBackupPlan::WholeRead
+        );
+        assert_eq!(
+            edl_backup_plan("boot", BACKUP_WHOLE_READ_LIMIT),
+            EdlBackupPlan::WholeRead
+        );
+        assert_eq!(
+            edl_backup_plan("super", BACKUP_WHOLE_READ_LIMIT + 1),
+            EdlBackupPlan::Stream
+        );
+        assert_eq!(
+            edl_backup_plan("super", 4 * 1024 * 1024 * 1024),
+            EdlBackupPlan::Stream
+        );
+    }
+
+    #[test]
+    fn readback_check_accepts_matching_hash_and_length() {
+        let data = b"boot image bytes";
+        let hash = sha256_hex(data);
+        assert!(check_readback(&hash, data.len(), &hash, data.len(), None).is_ok());
+    }
+
+    #[test]
+    fn readback_check_rejects_a_different_hash_and_names_the_backup() {
+        let backup = EdlBackupInfo {
+            path: PathBuf::from("C:\\backups\\boot-20261126-120000.bin"),
+            sha256: "aa".to_string(),
+            size: 16,
+        };
+        let error = check_readback(
+            &sha256_hex(b"expected"),
+            8,
+            &sha256_hex(b"actual"),
+            8,
+            Some(&backup),
+        )
+        .expect_err("a different hash must fail verification");
+        let message = error.to_string();
+        assert!(message.contains("verification failed"), "{message}");
+        assert!(
+            message.contains("boot-20261126-120000.bin"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn readback_check_rejects_a_different_length() {
+        let hash = sha256_hex(b"same bytes");
+        let error = check_readback(&hash, 10, &hash, 11, None)
+            .expect_err("a different length must fail verification");
+        assert!(error.to_string().contains("verification failed"));
+    }
+
+    #[test]
+    fn readback_check_without_backup_says_there_is_none() {
+        let error = check_readback(
+            &sha256_hex(b"expected"),
+            8,
+            &sha256_hex(b"actual"),
+            8,
+            None,
+        )
+        .expect_err("a different hash must fail verification");
+        assert!(error.to_string().contains("No backup was taken"));
+    }
+
+    #[test]
+    fn spot_check_zero_only_accepts_zero_bytes() {
+        assert!(spot_check_zero(&[]));
+        assert!(spot_check_zero(&[0, 0, 0, 0]));
+        assert!(spot_check_zero(&vec![0u8; 4096]));
+        assert!(!spot_check_zero(&[0, 0, 1, 0]));
+        assert!(!spot_check_zero(&[1]));
+    }
+
+    // --- XML puro (helpers de firehose.rs) ---
+
+    #[test]
+    fn wrap_xml_wraps_bare_commands_and_passes_full_documents_through() {
+        assert_eq!(
+            wrap_xml("<nop />"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><nop /></data>"
+        );
+        let doc = "<?xml version=\"1.0\"?><data><nop /></data>";
+        assert_eq!(wrap_xml(doc), doc);
+        // Con espacios delante también se reconoce como documento.
+        assert_eq!(wrap_xml(&format!("  {doc}")), format!("  {doc}"));
+    }
+
+    #[test]
+    fn escape_xml_attr_escapes_ampersand_and_quote() {
+        assert_eq!(escape_xml_attr("plain"), "plain");
+        assert_eq!(escape_xml_attr("a&b"), "a&amp;b");
+        assert_eq!(escape_xml_attr("say \"hi\""), "say &quot;hi&quot;");
+        assert_eq!(escape_xml_attr("a&\"b"), "a&amp;&quot;b");
+    }
+
+    #[test]
+    fn xml_attr_finds_values_and_returns_none_when_absent() {
+        let text = "<response value=\"ACK\" MaxPayloadSizeToTargetInBytes=\"1048576\" />";
+        assert_eq!(xml_attr(text, "value"), Some("ACK"));
+        assert_eq!(
+            xml_attr(text, "MaxPayloadSizeToTargetInBytes"),
+            Some("1048576")
+        );
+        assert_eq!(xml_attr(text, "missing"), None);
+        assert_eq!(xml_attr("", "value"), None);
+        // El primer atributo con ese nombre gana.
+        assert_eq!(
+            xml_attr("<a value=\"first\" value=\"second\" />", "value"),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn response_value_reads_ack_nak_and_none() {
+        assert_eq!(
+            response_value("<data><response value=\"ACK\" /></data>"),
+            Some("ACK")
+        );
+        assert_eq!(
+            response_value("<data><log value=\"x\" /><response value=\"NAK\" /></data>"),
+            Some("NAK")
+        );
+        assert_eq!(response_value("<data><log value=\"x\" /></data>"), None);
+        assert_eq!(response_value(""), None);
+    }
+
+    #[test]
+    fn extract_logs_collects_all_log_lines() {
+        let text = concat!(
+            "<data>",
+            "<log value=\"first\" />",
+            "<log value=\"second: with spaces\" />",
+            "<response value=\"ACK\" />",
+            "</data>"
+        );
+        assert_eq!(
+            extract_logs(text),
+            vec!["first".to_string(), "second: with spaces".to_string()]
+        );
+        assert!(extract_logs("<data><response value=\"ACK\" /></data>").is_empty());
+        assert!(extract_logs("").is_empty());
+    }
+
+    #[test]
+    fn partition_size_bytes_multiplies_sectors() {
+        let part = Partition {
+            label: "system".to_string(),
+            start_sector: 100,
+            num_sectors: 8,
+            physical_partition_number: 0,
+        };
+        assert_eq!(part.size_bytes(512), 4096);
+        assert_eq!(part.size_bytes(4096), 32768);
+        let empty = Partition {
+            label: "x".to_string(),
+            start_sector: 0,
+            num_sectors: 0,
+            physical_partition_number: 0,
+        };
+        assert_eq!(empty.size_bytes(512), 0);
+    }
+
+    // --- Flujo Firehose con transporte falso ---
+
+    /// Candado para los tests que tocan LOCALAPPDATA: la
+    /// variable es global del proceso y los tests corren en
+    /// paralelo, así que estos tres se serializan entre sí.
+    static BACKUP_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn ack_packet() -> Vec<u8> {
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><response value=\"ACK\" /></data>"
+            .to_vec()
+    }
+
+    fn ack_with_payload_size(size: usize) -> Vec<u8> {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><response value=\"ACK\" MaxPayloadSizeToTargetInBytes=\"{size}\" MaxPayloadSizeToTargetInBytesSupported=\"{size}\" /></data>"
+        )
+        .into_bytes()
+    }
+
+    fn nak_packet(message: &str) -> Vec<u8> {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><log value=\"{message}\" /><response value=\"NAK\" /></data>"
+        )
+        .into_bytes()
+    }
+
+    fn greeting_packet() -> Vec<u8> {
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><log value=\"Firehose version 1.0\" /></data>"
+            .to_vec()
+    }
+
+    /// GPT mínima de 34 sectores (sector 512) con estas entradas
+    /// (nombre, primer LBA, nº de sectores), según el layout UEFI
+    /// que parsea core::gpt (parse_gpt_lenient no valida CRCs):
+    /// cabecera "EFI PART" en LBA1, array de entradas en LBA2,
+    /// entradas de 128 bytes con el nombre en UTF-16LE en +56.
+    fn gpt_bytes(entries: &[(&str, u64, u64)]) -> Vec<u8> {
+        const SECTOR: usize = 512;
+        let mut data = vec![0u8; 34 * SECTOR];
+        let header = SECTOR;
+        data[header..header + 8].copy_from_slice(b"EFI PART");
+        data[header + 12..header + 16].copy_from_slice(&92u32.to_le_bytes());
+        data[header + 24..header + 32].copy_from_slice(&1u64.to_le_bytes());
+        data[header + 72..header + 80].copy_from_slice(&2u64.to_le_bytes());
+        data[header + 80..header + 84]
+            .copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        data[header + 84..header + 88].copy_from_slice(&128u32.to_le_bytes());
+        for (index, (name, first_lba, num_sectors)) in entries.iter().enumerate() {
+            let entry = 2 * SECTOR + index * 128;
+            data[entry..entry + 16].copy_from_slice(&[1u8; 16]);
+            data[entry + 32..entry + 40].copy_from_slice(&first_lba.to_le_bytes());
+            data[entry + 40..entry + 48]
+                .copy_from_slice(&(first_lba + num_sectors - 1).to_le_bytes());
+            for (i, unit) in name.encode_utf16().enumerate() {
+                data[entry + 56 + i * 2..entry + 58 + i * 2]
+                    .copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+        data
+    }
+
+    /// Guion de respuestas enlatadas: paquetes XML en orden y
+    /// flujo de bytes exactos (datos crudos de read_raw_sectors)
+    /// en orden. Cada `raw_read`/`gpt_read` consume un ACK de
+    /// setup, los datos y un ACK final, como el equipo real.
+    #[derive(Default)]
+    struct Script {
+        packets: Vec<Vec<u8>>,
+        exact: Vec<u8>,
+    }
+
+    impl Script {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn packet(mut self, packet: Vec<u8>) -> Self {
+            self.packets.push(packet);
+            self
+        }
+
+        fn raw_read(mut self, data: &[u8]) -> Self {
+            self.packets.push(ack_packet());
+            self.exact.extend_from_slice(data);
+            self.packets.push(ack_packet());
+            self
+        }
+
+        fn gpt_read(self, entries: &[(&str, u64, u64)]) -> Self {
+            self.raw_read(&gpt_bytes(entries))
+        }
+
+        fn fake(self) -> FakeEdlTransport {
+            FakeEdlTransport::new(self.packets, self.exact)
+        }
+    }
+
+    fn session_from_script(
+        script: Script,
+    ) -> (FirehoseSession, Arc<Mutex<Vec<u8>>>) {
+        let fake = script.fake();
+        let written = fake.written_handle();
+        (
+            FirehoseSession::from_transport(Box::new(fake)),
+            written,
+        )
+    }
+
+    fn written_text(written: &Arc<Mutex<Vec<u8>>>) -> String {
+        String::from_utf8_lossy(&written.lock().expect("written")).into_owned()
+    }
+
+    /// Carpeta temporal de backups para los tests de flujo
+    /// completo: LOCALAPPDATA apuntando a un temp dir propio,
+    /// para no escribir en la carpeta real de backups. Se
+    /// borra al final de cada test que la usa.
+    fn temp_backup_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aleja-edl-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("LOCALAPPDATA", &dir);
+        dir
+    }
+
+    fn remove_backup(info: &EdlBackupInfo, root: &std::path::Path) {
+        let _ = std::fs::remove_file(&info.path);
+        let _ = std::fs::remove_file(info.path.with_extension("json"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn start_reads_greeting_and_configures() {
+        let script = Script::new()
+            .packet(greeting_packet())
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let session = FirehoseSession::start(
+            Box::new(fake),
+            FirehoseConfig {
+                sector_size: 512,
+                ..FirehoseConfig::default()
+            },
+        )
+        .expect("start");
+        assert!(session.greeting.contains("Firehose version 1.0"));
+        assert_eq!(session.max_payload_size, 1024 * 1024);
+        assert_eq!(session.memory_name, "emmc");
+        assert_eq!(session.sector_size, 512);
+        assert!(written_text(&written).contains("<configure"));
+    }
+
+    #[test]
+    fn start_negotiates_smaller_payload_size() {
+        let script = Script::new()
+            .packet(greeting_packet())
+            .packet(ack_with_payload_size(512 * 1024))
+            .packet(ack_with_payload_size(512 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let session = FirehoseSession::start(
+            Box::new(fake),
+            FirehoseConfig {
+                sector_size: 512,
+                ..FirehoseConfig::default()
+            },
+        )
+        .expect("start");
+        assert_eq!(session.max_payload_size, 512 * 1024);
+        // El configure se reenvía una vez con el tamaño negociado.
+        assert_eq!(written_text(&written).matches("<configure").count(), 2);
+        assert!(
+            written_text(&written)
+                .contains("MaxPayloadSizeToTargetInBytes=\"524288\"")
+        );
+    }
+
+    #[test]
+    fn start_retries_configure_with_other_memory_name() {
+        let script = Script::new()
+            .packet(greeting_packet())
+            .packet(nak_packet("Not support configure MemoryName"))
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let session = FirehoseSession::start(
+            Box::new(fake),
+            FirehoseConfig {
+                sector_size: 512,
+                ..FirehoseConfig::default()
+            },
+        )
+        .expect("start");
+        assert_eq!(session.memory_name, "ufs");
+        let text = written_text(&written);
+        assert!(text.contains("MemoryName=\"emmc\""));
+        assert!(text.contains("MemoryName=\"ufs\""));
+    }
+
+    #[test]
+    fn start_fails_when_no_greeting_arrives() {
+        // Sin paquetes enlatados el saludo agota sus 5 s: este
+        // test tarda ~5 s a propósito (es el único con espera).
+        let fake = FakeEdlTransport::new(vec![], vec![]);
+        let error = FirehoseSession::start(Box::new(fake), FirehoseConfig::default())
+            .err()
+            .expect("no greeting must fail");
+        assert!(
+            error.to_string().contains("timed out waiting for Firehose XML"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn send_xml_returns_ack_text_with_logs() {
+        let script = Script::new().packet(
+            b"<?xml version=\"1.0\"?><data><log value=\"hello\" /><response value=\"ACK\" /></data>"
+                .to_vec(),
+        );
+        let (mut session, written) = session_from_script(script);
+        let text = session.send_xml("<nop />").expect("nop");
+        assert!(text.contains("hello"));
+        assert!(text.contains("ACK"));
+        assert!(written_text(&written).contains("<nop />"));
+    }
+
+    #[test]
+    fn send_xml_reports_nak_with_logs() {
+        let script = Script::new().packet(nak_packet("sector 5 is bad"));
+        let (mut session, _) = session_from_script(script);
+        let error = session
+            .send_xml("<nop />")
+            .expect_err("NAK must fail");
+        assert!(
+            error.to_string().contains("firehose NAK: sector 5 is bad"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn read_raw_sectors_returns_data_between_acks() {
+        let data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let script = Script::new().raw_read(&data);
+        let (mut session, written) = session_from_script(script);
+        let out = session
+            .read_raw_sectors(0, 100, 2, 512)
+            .expect("read");
+        assert_eq!(out, data);
+        let text = written_text(&written);
+        assert!(text.contains("<read"));
+        assert!(text.contains("start_sector=\"100\""));
+        assert!(text.contains("num_partition_sectors=\"2\""));
+    }
+
+    #[test]
+    fn read_raw_sectors_fails_on_nak_setup() {
+        let script = Script::new().packet(nak_packet("read failed"));
+        let (mut session, _) = session_from_script(script);
+        let error = session
+            .read_raw_sectors(0, 0, 2, 512)
+            .expect_err("NAK on <read> must fail");
+        assert!(error.to_string().contains("firehose NAK: read failed"), "{error}");
+    }
+
+    #[test]
+    fn probe_sector_size_finds_512_from_gpt_header() {
+        let mut sector = vec![0u8; 512];
+        sector[..8].copy_from_slice(b"EFI PART");
+        let script = Script::new().raw_read(&sector);
+        let (mut session, _) = session_from_script(script);
+        assert_eq!(session.probe_sector_size(), 512);
+    }
+
+    #[test]
+    fn probe_sector_size_falls_back_to_4096() {
+        let junk = vec![0xAAu8; 512];
+        let mut sector = vec![0u8; 4096];
+        sector[..8].copy_from_slice(b"EFI PART");
+        let script = Script::new().raw_read(&junk).raw_read(&sector);
+        let (mut session, _) = session_from_script(script);
+        assert_eq!(session.probe_sector_size(), 4096);
+    }
+
+    #[test]
+    fn find_partition_finds_label_and_is_case_insensitive() {
+        let script = Script::new().gpt_read(&[("system", 100, 8), ("boot", 200, 16)]);
+        let (mut session, _) = session_from_script(script);
+        let part = session.find_partition("BOOT").expect("boot");
+        assert_eq!(part.label, "boot");
+        assert_eq!(part.start_sector, 200);
+        assert_eq!(part.num_sectors, 16);
+        assert_eq!(part.physical_partition_number, 0);
+    }
+
+    #[test]
+    fn find_partition_errors_when_label_missing() {
+        let mut script = Script::new().gpt_read(&[("system", 100, 8)]);
+        for _ in 0..7 {
+            script = script.packet(nak_packet("no gpt here"));
+        }
+        let (mut session, _) = session_from_script(script);
+        let error = session
+            .find_partition("modem")
+            .expect_err("modem is not in the GPT");
+        assert!(error.to_string().contains("modem"), "{error}");
+    }
+
+    #[test]
+    fn read_partition_returns_whole_partition() {
+        let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let script = Script::new()
+            .gpt_read(&[("boot", 200, 16)])
+            .raw_read(&data);
+        let (mut session, _) = session_from_script(script);
+        let out = session.read_partition("boot").expect("read boot");
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn program_rejects_critical_partition_before_backup() {
+        let script = Script::new().gpt_read(&[("xbl", 10, 4), ("system", 100, 8)]);
+        let (mut session, written) = session_from_script(script);
+        let error = session
+            .program("xbl", "xbl.img", &[1, 2, 3])
+            .expect_err("xbl is critical");
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to program critical partition"),
+            "{error}"
+        );
+        // La partición se resolvió por GPT, pero no se mandó
+        // <program> ni se tomó copia (no hay <read> de backup:
+        // solo la lectura de la GPT).
+        let text = written_text(&written);
+        assert!(text.contains("<read"));
+        assert!(!text.contains("<program"));
+    }
+
+    #[test]
+    fn program_critical_writes_verifies_and_backs_up() {
+        let _env_guard = BACKUP_ENV_LOCK.lock().expect("backup env lock");
+        let root = temp_backup_root("program");
+        let old_contents = vec![0xAAu8; 4096];
+        let image = vec![0x55u8; 1000];
+        let mut padded = image.clone();
+        padded.resize(1024, 0);
+        let script = Script::new()
+            .gpt_read(&[("system", 100, 8)])
+            .gpt_read(&[("system", 100, 8)])
+            .raw_read(&old_contents)
+            .packet(ack_packet())
+            .packet(ack_packet())
+            .raw_read(&padded);
+        let (mut session, written) = session_from_script(script);
+        session
+            .program_critical("system", "system.img", &image)
+            .expect("program system");
+        let backup = session
+            .last_backup()
+            .expect("a backup must have been taken");
+        assert_eq!(backup.size, 4096);
+        assert_eq!(
+            std::fs::read(&backup.path).expect("backup file"),
+            old_contents
+        );
+        let text = written_text(&written);
+        assert!(text.contains("<program"));
+        assert!(text.contains("label=\"system\""));
+        assert!(text.contains("num_partition_sectors=\"2\""));
+        // Los datos programados van en el cable, con el relleno
+        // de ceros hasta el sector completo.
+        let raw = written.lock().expect("written").clone();
+        assert!(raw.windows(image.len()).any(|w| w == image.as_slice()));
+        remove_backup(backup, &root);
+    }
+
+    #[test]
+    fn program_dry_run_records_plan_without_writes_or_backup() {
+        // program() y erase() resuelven la partición por GPT
+        // cada uno: dos lecturas enlatadas.
+        let script = Script::new()
+            .gpt_read(&[("xbl", 10, 4), ("system", 100, 8)])
+            .gpt_read(&[("xbl", 10, 4), ("system", 100, 8)]);
+        let (mut session, written) = session_from_script(script);
+        session.set_dry_run(true);
+        // En dry-run ni la guarda de críticas se aplica: solo se
+        // valida y se anota (el plan es lo que se habría hecho).
+        session
+            .program("xbl", "xbl.img", &[1, 2, 3])
+            .expect("dry-run program");
+        session.erase("xbl").expect("dry-run erase");
+        let plan = session.dry_run_plan();
+        assert!(plan.contains("firehose program"), "{plan}");
+        assert!(plan.contains("firehose erase"), "{plan}");
+        assert!(session.last_backup().is_none());
+        assert!(!written_text(&written).contains("<program"));
+        assert!(!written_text(&written).contains("<erase"));
+    }
+
+    #[test]
+    fn erase_rejects_critical_partition() {
+        let script = Script::new().gpt_read(&[("modem", 50, 8)]);
+        let (mut session, written) = session_from_script(script);
+        let error = session.erase("modem").expect_err("modem is critical");
+        assert!(
+            error.to_string().contains("refusing to erase critical partition"),
+            "{error}"
+        );
+        assert!(!written_text(&written).contains("<erase"));
+    }
+
+    #[test]
+    fn erase_writes_backup_and_spot_checks_zero() {
+        let _env_guard = BACKUP_ENV_LOCK.lock().expect("backup env lock");
+        let root = temp_backup_root("erase");
+        let old_contents = vec![0xBBu8; 8192];
+        let zeros = vec![0u8; 4096];
+        let script = Script::new()
+            .gpt_read(&[("frp", 50, 16)])
+            .gpt_read(&[("frp", 50, 16)])
+            .raw_read(&old_contents)
+            .packet(ack_packet())
+            .raw_read(&zeros);
+        let (mut session, written) = session_from_script(script);
+        session.erase("frp").expect("erase frp");
+        let backup = session
+            .last_backup()
+            .expect("a backup must have been taken");
+        assert_eq!(backup.size, 8192);
+        assert_eq!(
+            std::fs::read(&backup.path).expect("backup file"),
+            old_contents
+        );
+        assert!(written_text(&written).contains("<erase"));
+        remove_backup(backup, &root);
+    }
+
+    #[test]
+    fn erase_fails_verification_when_not_zero() {
+        let _env_guard = BACKUP_ENV_LOCK.lock().expect("backup env lock");
+        let root = temp_backup_root("erase-bad");
+        let old_contents = vec![0xBBu8; 8192];
+        let mut not_zero = vec![0u8; 4096];
+        not_zero[100] = 1;
+        let script = Script::new()
+            .gpt_read(&[("frp", 50, 16)])
+            .gpt_read(&[("frp", 50, 16)])
+            .raw_read(&old_contents)
+            .packet(ack_packet())
+            .raw_read(&not_zero);
+        let (mut session, _) = session_from_script(script);
+        let error = session.erase("frp").expect_err("spot-check must fail");
+        assert!(
+            error.to_string().contains("erase verification failed"),
+            "{error}"
+        );
+        // La copia sí se tomó antes de borrar: queda para restaurar.
+        let backup = session
+            .last_backup()
+            .expect("a backup must have been taken");
+        remove_backup(backup, &root);
+    }
+
+    #[test]
+    fn patch_rejects_zero_size_and_overflow() {
+        // Cada patch() resuelve la partición por GPT: dos
+        // lecturas enlatadas.
+        let script = Script::new()
+            .gpt_read(&[("system", 100, 8)])
+            .gpt_read(&[("system", 100, 8)]);
+        let (mut session, _) = session_from_script(script);
+        let error = session
+            .patch("system", 0, 0, "1")
+            .expect_err("size 0 must fail");
+        assert!(error.to_string().contains("must not be 0"), "{error}");
+        let error = session
+            .patch("system", 500, 100, "1")
+            .expect_err("500 + 100 overflows one sector");
+        assert!(error.to_string().contains("exceeds one sector"), "{error}");
+    }
+
+    #[test]
+    fn patch_sends_patch_xml() {
+        let script = Script::new()
+            .gpt_read(&[("system", 100, 8)])
+            .packet(ack_packet());
+        let (mut session, written) = session_from_script(script);
+        session
+            .patch("system", 0, 4, "ABCD")
+            .expect("patch");
+        let text = written_text(&written);
+        assert!(text.contains("<patch"));
+        assert!(text.contains("value=\"ABCD\""));
+        assert!(text.contains("filename=\"DISK\""));
     }
 }

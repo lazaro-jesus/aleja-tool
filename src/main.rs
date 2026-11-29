@@ -2,7 +2,9 @@
 // main.rs — punto de entrada del binario aleja-tool
 // (Cargo.toml lo declara con [[bin]] path = "src/main.rs")
 // y los módulos viven en src/, en carpetas por funcionalidad:
-//   core/ (usb_monitor, bulk_channel, device_info, gpt),
+//   core/ (usb_monitor, bulk_channel, device, gpt),
+//   device_info/ (lectores por modo: ADB, Fastboot, MTP,
+//   Samsung, AT, Download/Odin, EDL, Spreadtrum, MTK),
 //   adb/ (CLI + assets en disco), fastboot/ (CLI), samsung/ (mod, mtp, odin,
 //   frp, transport), qualcomm/ (mod, sahara, firehose, transport),
 //   spreadtrum/ (mod, protocol, transport, commands), mtk/ (mod, da/), xiaomi/ (mod, bootloader), menu.rs.
@@ -26,6 +28,7 @@
 
 mod adb;
 mod core;
+mod device_info;
 mod fastboot;
 mod gui;
 mod menu;
@@ -45,7 +48,7 @@ use std::time::Duration;
 
 use adb::transport::{open_adb_shell, AdbShell};
 use core::bulk_channel::ChannelError;
-use core::device_info::{
+use device_info::{
     read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
     read_samsung_device_info, read_samsung_mtp_info, read_spd_info,
 };

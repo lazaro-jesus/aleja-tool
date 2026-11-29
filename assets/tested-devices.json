@@ -45,6 +45,21 @@
       "tested_at": "2026-11-24 UTC",
       "notes": "FRP removed after manual factory reset; ADB enabled via test mode; CSC XAA (G986UOYN1CTLB); modem port gave 3x Access is denied before success on COM263",
       "session_log": ""
+    },
+    {
+      "manufacturer": "Samsung",
+      "model": "Galaxy J3 Prime",
+      "model_code": "SM-J327T1",
+      "variant": "J327T1UVS4ASH2",
+      "chipset": "Exynos 7570",
+      "android_version": "7.0",
+      "build": "NRD90M",
+      "security_patch": "2019-08-01",
+      "method": "samsung_frp_enable_adb_mtp_test_mode",
+      "outcome": "passed",
+      "tested_at": "2026-11-26 UTC",
+      "notes": "FRP removed after manual factory reset; ADB enabled via test mode; CSC TMK (J327T1TMK4ASH2); round 1 gave Access is denied and COM269 was lost on re-enumeration, ADB appeared anyway",
+      "session_log": ""
     }
   ]
 }

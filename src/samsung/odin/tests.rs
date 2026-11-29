@@ -1811,6 +1811,424 @@ fn compressed_slices_rejects_extra_block_after_content() {
     }
 }
 
+// --- Descompresión LZ4: round-trip con FrameEncoder ---
+// (TOP 10 ítem 9b: decompress_lz4_frame y parse_lz4_frame_header
+// no tenían ningún test; el divisor lz4_compressed_slices sí se
+// probaba, pero con synthetic_frame, que nunca pasa por el
+// parseo de cabecera. Los frames aquí los genera el encoder de
+// lz4_flex, no bytes escritos a mano. No hay ningún .img.lz4
+// real en el repo para usar como fixture: un fixture real sigue
+// pendiente.)
+
+/// Comprime `data` en un frame LZ4 con el `FrameEncoder` de
+/// lz4_flex (bloques de 64 KiB, content size opcional). El
+/// encoder es la fuente independiente del frame: si el
+/// content size declarado es mentira, `finish()` se niega
+/// (ContentLengthError), así que los frames mentirosos se
+/// construyen aparte (ver frame_with_lying_content_size).
+fn encode_lz4_frame(data: &[u8], content_size: Option<u64>) -> Vec<u8> {
+    encode_lz4_frame_with_block_size(
+        data,
+        content_size,
+        lz4_flex::frame::BlockSize::Max64KB,
+    )
+}
+
+/// Como encode_lz4_frame(), pero con el tamaño máximo de bloque
+/// elegido: Max1MB para los frames que deben cumplir el sobre
+/// del passthrough (LOKE solo acepta bloques de 1 MiB).
+fn encode_lz4_frame_with_block_size(
+    data: &[u8],
+    content_size: Option<u64>,
+    block_size: lz4_flex::frame::BlockSize,
+) -> Vec<u8> {
+    use std::io::Write;
+    let frame_info = lz4_flex::frame::FrameInfo::new()
+        .content_size(content_size)
+        .block_size(block_size);
+    let mut encoder =
+        lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
+    encoder
+        .write_all(data)
+        .expect("writing to an in-memory encoder cannot fail");
+    encoder
+        .finish()
+        .expect("finishing an encoder with a truthful content size cannot fail")
+}
+
+/// Bytes pseudoaleatorios deterministas (xorshift64*) para
+/// los datos incompresibles: sin dependencias externas y con
+/// la misma salida en cada pasada.
+fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
+        })
+        .collect()
+}
+
+/// xxhash32 (seed 0), mínimo, para recalcular el checksum de
+/// cabecera de un frame LZ4 tras retocar el content size: el
+/// decoder de lz4_flex verifica ese byte, así que mentir sin
+/// recalcularlo solo probaría el rechazo por checksum y no por
+/// el tamaño. Lo valida el test xxh32_matches_encoder_header_checksum.
+fn xxh32(data: &[u8]) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+    let len = data.len();
+    let mut pos = 0usize;
+    let mut hash: u32;
+    if len >= 16 {
+        let mut v1 = P1.wrapping_add(P2);
+        let mut v2 = P2;
+        let mut v3 = 0u32;
+        let mut v4 = P1.wrapping_neg();
+        while pos + 16 <= len {
+            let lane = |at: usize| {
+                u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+            };
+            v1 = v1
+                .wrapping_add(lane(pos).wrapping_mul(P2))
+                .rotate_left(13)
+                .wrapping_mul(P1);
+            v2 = v2
+                .wrapping_add(lane(pos + 4).wrapping_mul(P2))
+                .rotate_left(13)
+                .wrapping_mul(P1);
+            v3 = v3
+                .wrapping_add(lane(pos + 8).wrapping_mul(P2))
+                .rotate_left(13)
+                .wrapping_mul(P1);
+            v4 = v4
+                .wrapping_add(lane(pos + 12).wrapping_mul(P2))
+                .rotate_left(13)
+                .wrapping_mul(P1);
+            pos += 16;
+        }
+        hash = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+    } else {
+        hash = P5;
+    }
+    hash = hash.wrapping_add(len as u32);
+    while pos + 4 <= len {
+        let lane = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        hash = hash
+            .wrapping_add(lane.wrapping_mul(P3))
+            .rotate_left(17)
+            .wrapping_mul(P4);
+        pos += 4;
+    }
+    while pos < len {
+        hash = hash
+            .wrapping_add((data[pos] as u32).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
+        pos += 1;
+    }
+    hash ^= hash >> 15;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(P3);
+    hash ^= hash >> 16;
+    hash
+}
+
+/// Frame válido al que se le sustituye el content size por
+/// `lie` y se le recalcula el checksum de cabecera: cabecera
+/// válida, bloques válidos, solo el tamaño anunciado miente.
+fn frame_with_lying_content_size(data: &[u8], lie: u64) -> Vec<u8> {
+    let mut frame = encode_lz4_frame(data, Some(data.len() as u64));
+    let info = lz4_frame_info(&frame).expect("encoder frame must parse");
+    // Cabecera con content size: magic(4) + FLG(1) + BD(1)
+    // + content size(8) + checksum(1) = 15 bytes; el content
+    // size vive en los bytes 6..14 y el checksum es el último
+    // byte de la cabecera.
+    assert_eq!(info.header_len, 15, "header with content size is 15 bytes");
+    frame[6..14].copy_from_slice(&lie.to_le_bytes());
+    frame[info.header_len - 1] = (xxh32(&frame[4..info.header_len - 1]) >> 8) as u8;
+    frame
+}
+
+#[test]
+fn lz4_round_trip_small_with_content_size() {
+    let data = b"ALEJA Tool: Odin LZ4 round-trip, datos pequenos.";
+    let frame = encode_lz4_frame(data, Some(data.len() as u64));
+    let out = decompress_lz4_frame(&frame, u64::MAX).expect("valid frame must decode");
+    assert_eq!(out, data);
+}
+
+#[test]
+fn lz4_round_trip_zeros_multiblock() {
+    // 1 MiB de ceros con bloques de 64 KiB: 16 bloques y
+    // alta compresibilidad.
+    let data = vec![0u8; 1024 * 1024];
+    let frame = encode_lz4_frame(&data, Some(data.len() as u64));
+    let out = decompress_lz4_frame(&frame, u64::MAX).expect("valid frame must decode");
+    assert_eq!(out, data);
+}
+
+#[test]
+fn lz4_round_trip_random_incompressible() {
+    // 256 KiB pseudoaleatorios: el encoder los guarda casi
+    // sin comprimir; el round-trip debe devolver los bytes
+    // exactos igualmente.
+    let data = pseudo_random_bytes(256 * 1024, 0x1234_5678_9ABC_DEF0);
+    let frame = encode_lz4_frame(&data, Some(data.len() as u64));
+    let out = decompress_lz4_frame(&frame, u64::MAX).expect("valid frame must decode");
+    assert_eq!(out, data);
+}
+
+#[test]
+fn lz4_round_trip_pattern_multiblock() {
+    // 200 KiB de patrón repetido: cruza varios bloques de
+    // 64 KiB con matches entre bloques.
+    let mut data = Vec::with_capacity(200 * 1024);
+    while data.len() < 200 * 1024 {
+        data.extend_from_slice(b"0123456789abcdef");
+    }
+    let frame = encode_lz4_frame(&data, Some(data.len() as u64));
+    let out = decompress_lz4_frame(&frame, u64::MAX).expect("valid frame must decode");
+    assert_eq!(out, data);
+}
+
+#[test]
+fn lz4_round_trip_without_content_size() {
+    // Sin content size en la cabecera, el parseo devuelve
+    // None y la descompresión va solo por el EndMark.
+    let data = pseudo_random_bytes(100 * 1024, 42);
+    let frame = encode_lz4_frame(&data, None);
+    assert_eq!(
+        parse_lz4_frame_header(&frame).expect("valid header must parse"),
+        None
+    );
+    let out = decompress_lz4_frame(&frame, u64::MAX).expect("valid frame must decode");
+    assert_eq!(out, data);
+}
+
+#[test]
+fn lz4_round_trip_empty() {
+    for content_size in [Some(0u64), None] {
+        let frame = encode_lz4_frame(&[], content_size);
+        let out = decompress_lz4_frame(&frame, u64::MAX).expect("empty frame must decode");
+        assert!(out.is_empty(), "empty frame with {content_size:?} must decode to empty");
+    }
+}
+
+#[test]
+fn lz4_lying_content_size_larger_errors() {
+    // La cabecera anuncia 5000 bytes más de los que trae el
+    // frame: error, nunca un prefijo ni ceros de relleno.
+    let data = pseudo_random_bytes(1024, 7);
+    let lie = data.len() as u64 + 5000;
+    let frame = frame_with_lying_content_size(&data, lie);
+    // La cabecera, tal como la lee el código de producción,
+    // anuncia la mentira (no es un rechazo por checksum).
+    assert_eq!(
+        parse_lz4_frame_header(&frame).expect("lying header still parses"),
+        Some(lie)
+    );
+    match decompress_lz4_frame(&frame, u64::MAX) {
+        Ok(out) => assert!(
+            false,
+            "lying content size must fail, got {} bytes",
+            out.len()
+        ),
+        Err(error) => assert!(
+            error.to_string().contains("LZ4"),
+            "unexpected error: {error}"
+        ),
+    }
+}
+
+#[test]
+fn lz4_lying_content_size_smaller_errors() {
+    // La cabecera anuncia la mitad de lo que trae el frame:
+    // también error, no truncado silencioso a lo anunciado.
+    let data = pseudo_random_bytes(1024, 8);
+    let lie = data.len() as u64 / 2;
+    let frame = frame_with_lying_content_size(&data, lie);
+    assert_eq!(
+        parse_lz4_frame_header(&frame).expect("lying header still parses"),
+        Some(lie)
+    );
+    match decompress_lz4_frame(&frame, u64::MAX) {
+        Ok(out) => assert!(
+            false,
+            "lying content size must fail, got {} bytes",
+            out.len()
+        ),
+        Err(error) => assert!(
+            error.to_string().contains("LZ4"),
+            "unexpected error: {error}"
+        ),
+    }
+}
+
+#[test]
+fn lz4_content_size_over_max_bytes_errors() {
+    // El content size anunciado ya supera el límite: se
+    // rechaza antes de descomprimir nada.
+    let data = vec![0xAB; 4096];
+    let frame = encode_lz4_frame(&data, Some(data.len() as u64));
+    match decompress_lz4_frame(&frame, 1024) {
+        Ok(_) => assert!(false, "content size over max_bytes must fail"),
+        Err(error) => assert!(
+            error.to_string().contains("exceeds limit"),
+            "unexpected error: {error}"
+        ),
+    }
+}
+
+#[test]
+fn lz4_decoded_over_max_bytes_without_content_size_errors() {
+    // Sin content size en la cabecera, el límite se aplica
+    // mientras se descomprime (protección contra bombas).
+    let data = pseudo_random_bytes(4096, 99);
+    let frame = encode_lz4_frame(&data, None);
+    match decompress_lz4_frame(&frame, 1024) {
+        Ok(_) => assert!(false, "decoded data over max_bytes must fail"),
+        Err(error) => assert!(
+            error.to_string().contains("exceeds limit"),
+            "unexpected error: {error}"
+        ),
+    }
+}
+
+#[test]
+fn parse_lz4_frame_header_valid() {
+    let data = b"header check";
+    let with_size = encode_lz4_frame(data, Some(data.len() as u64));
+    assert_eq!(
+        parse_lz4_frame_header(&with_size).expect("valid header must parse"),
+        Some(data.len() as u64)
+    );
+    let info = lz4_frame_info(&with_size).expect("valid header must parse");
+    assert_eq!(info.header_len, 15);
+    assert_eq!(info.block_max_size, 64 * 1024);
+    let without_size = encode_lz4_frame(data, None);
+    assert_eq!(
+        parse_lz4_frame_header(&without_size).expect("valid header must parse"),
+        None
+    );
+    assert_eq!(
+        lz4_frame_info(&without_size)
+            .expect("valid header must parse")
+            .header_len,
+        7
+    );
+}
+
+#[test]
+fn parse_lz4_frame_header_truncated_errors() {
+    // Cortes en mitad de la cabecera (incluido en mitad del
+    // campo content size): todos error, ninguno None ni 0.
+    let frame = encode_lz4_frame(b"truncated header", Some(16));
+    for cut in [0usize, 3, 6, 10] {
+        match parse_lz4_frame_header(&frame[..cut]) {
+            Ok(value) => assert!(
+                false,
+                "header truncated to {cut} bytes must fail, got {value:?}"
+            ),
+            Err(_) => {}
+        }
+    }
+}
+
+#[test]
+fn parse_lz4_frame_header_bad_magic_errors() {
+    let mut frame = encode_lz4_frame(b"bad magic", Some(9));
+    frame[0] = 0x00;
+    match parse_lz4_frame_header(&frame) {
+        Ok(_) => assert!(false, "bad magic must fail"),
+        Err(_) => {}
+    }
+    // Magic de frame "skippable": tampoco es una imagen.
+    let mut skippable = encode_lz4_frame(b"skippable", Some(9));
+    skippable[0..4].copy_from_slice(&0x184D_2A50u32.to_le_bytes());
+    match parse_lz4_frame_header(&skippable) {
+        Ok(_) => assert!(false, "skippable magic must fail"),
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn parse_lz4_frame_header_bad_version_errors() {
+    let mut frame = encode_lz4_frame(b"bad version", Some(11));
+    frame[4] &= 0x3F; // versión 00 en vez de 01
+    match parse_lz4_frame_header(&frame) {
+        Ok(_) => assert!(false, "bad version must fail"),
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn parse_lz4_frame_header_reserved_bits_errors() {
+    let mut frame = encode_lz4_frame(b"reserved", Some(8));
+    frame[4] |= 0x02; // bit reservado de FLG
+    match parse_lz4_frame_header(&frame) {
+        Ok(_) => assert!(false, "reserved FLG bit must fail"),
+        Err(_) => {}
+    }
+    let mut frame = encode_lz4_frame(b"reserved", Some(8));
+    frame[5] = 0x00; // id de tamaño de bloque 0 (reservado)
+    match parse_lz4_frame_header(&frame) {
+        Ok(_) => assert!(false, "reserved block size id must fail"),
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn lz4_truncated_frame_errors() {
+    // Frame válido al que le faltan bytes de un bloque de
+    // datos: error, nunca un prefijo devuelto como si
+    // estuviera completo. (Ojo: recortar SOLO el EndMark no
+    // falla: el decoder de lz4_flex toma el EOF como fin de
+    // frame y el contenido ya está completo y verificado por
+    // el content size; por eso los cortes entran en el último
+    // bloque, no en la cola.)
+    let data = pseudo_random_bytes(200 * 1024, 1234);
+    let frame = encode_lz4_frame(&data, Some(data.len() as u64));
+    for cut in [frame.len() - 5, frame.len() / 2] {
+        match decompress_lz4_frame(&frame[..cut], u64::MAX) {
+            Ok(out) => assert!(
+                false,
+                "truncated frame must fail, got {} bytes",
+                out.len()
+            ),
+            Err(_) => {}
+        }
+    }
+}
+
+#[test]
+fn xxh32_matches_encoder_header_checksum() {
+    // El helper que recalcula el checksum de cabecera en los
+    // tests de content size mentiroso: si estuviera mal, esos
+    // tests rechazarían por checksum y no por el tamaño.
+    // Vectores conocidos de xxhash32 (seed 0).
+    assert_eq!(xxh32(&[]), 0x02CC_5D05);
+    assert_eq!(xxh32(b"a"), 0x550D_7456);
+    assert_eq!(xxh32(b"abc"), 0x32D1_53FF);
+    let frame = encode_lz4_frame(b"checksum", Some(8));
+    let info = lz4_frame_info(&frame).expect("encoder frame must parse");
+    assert_eq!(
+        frame[info.header_len - 1],
+        (xxh32(&frame[4..info.header_len - 1]) >> 8) as u8,
+        "xxh32 must reproduce the header checksum the encoder wrote"
+    );
+}
+
 // --- Transporte serie / begin_with_transport (sin hardware) ---
 
 /// Respuesta Odin de 8 bytes (id + valor, little-endian).
@@ -2110,4 +2528,314 @@ fn framing_serial_matches_request_box() {
     assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0x00);
     assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0x05);
     assert!(bytes[12..].iter().all(|byte| *byte == 0));
+}
+
+// --- Flasheo por streaming (TOP 10 ítem 8) ---
+// El camino nuevo (flash_from_reader / flash_lz4_from_reader /
+// flash_lz4_compressed_from_reader / flash_zeros) debe mandar
+// exactamente los mismos bytes por el cable que el camino viejo
+// con la imagen entera en RAM: misma secuencia de cajas y mismos
+// trozos. Cada test corre los dos caminos contra dos sesiones
+// falsas con las mismas respuestas enlatadas y compara el búfer
+// completo de lo escrito.
+
+/// Respuestas enlatadas para flashear `total_len` bytes por el
+/// camino crudo o LZ4 con descompresión en el host: set_total,
+/// y por slice (30 MiB) 0x66/0x00, 0x66/0x02, un ACK por trozo
+/// de 1 MiB (con el índice del trozo, como exige
+/// send_slice_chunks) y 0x66/0x03. Los valores de las cajas no
+/// importan (el fake las sirve en orden); solo el conteo, el
+/// orden y el índice del ACK.
+fn flash_replies_for_len(total_len: u64) -> Vec<Vec<u8>> {
+    let mut replies = vec![odin_response(ODIN_CMD_SESSION, 0)];
+    let mut remaining = total_len;
+    while remaining > 0 {
+        let slice = remaining.min(OdinSession::MAX_SLICE_SIZE as u64);
+        replies.push(odin_response(ODIN_CMD_TRANSMIT, 0));
+        replies.push(odin_response(ODIN_CMD_TRANSMIT, 0));
+        let chunks = slice.div_ceil(ODIN_PACKET_SIZE_V2 as u64);
+        for index in 0..chunks {
+            replies.push(odin_response(ODIN_STREAMING_CHUNK_ACK, index as u32));
+        }
+        replies.push(odin_response(ODIN_CMD_TRANSMIT, 0));
+        remaining -= slice;
+    }
+    replies
+}
+
+#[test]
+fn flash_from_reader_matches_flash_byte_for_byte() {
+    // 300 B, 1 slice, 1 trozo: el camino por streaming manda
+    // exactamente lo mismo que flash() con la imagen entera.
+    let data = vec![0xABu8; 300];
+    let (mut old_session, old_written) = fake_session_with_replies(flash_300b_replies());
+    old_session
+        .flash(&super_entry(), &data)
+        .expect("fake flash must succeed");
+    let (mut new_session, new_written) = fake_session_with_replies(flash_300b_replies());
+    new_session
+        .flash_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(data.as_slice()),
+            data.len() as u64,
+        )
+        .expect("fake streaming flash must succeed");
+    assert_eq!(written_bytes(&old_written), written_bytes(&new_written));
+    // Y el contenido del trozo es la imagen tal cual (300 B
+    // de 0xAB + relleno a 1 MiB con ceros): comprobación
+    // independiente del camino viejo.
+    let bytes = written_bytes(&new_written);
+    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    assert_eq!(&bytes[chunk_start..chunk_start + 300], data.as_slice());
+    assert!(bytes[chunk_start + 300..chunk_start + 1_048_576]
+        .iter()
+        .all(|byte| *byte == 0));
+}
+
+#[test]
+fn flash_from_reader_streams_31_mib_in_two_slices() {
+    // 31 MiB: dos slices (30 MiB + 1 MiB) y 31 trozos de 1 MiB.
+    // La comparación del búfer entero fija el corte entre
+    // slices y el flag de último slice del commit.
+    let mib = 1024 * 1024;
+    let data = vec![0xABu8; 31 * mib];
+    let total = data.len() as u64;
+    let (mut old_session, old_written) =
+        fake_session_with_replies(flash_replies_for_len(total));
+    old_session
+        .flash(&super_entry(), &data)
+        .expect("fake flash must succeed");
+    let (mut new_session, new_written) =
+        fake_session_with_replies(flash_replies_for_len(total));
+    new_session
+        .flash_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(data.as_slice()),
+            total,
+        )
+        .expect("fake streaming flash must succeed");
+    let old_bytes = written_bytes(&old_written);
+    let new_bytes = written_bytes(&new_written);
+    assert_eq!(old_bytes, new_bytes);
+    // "ODIN" + inicio (2 cajas) + set_total (1) + 2 slices
+    // (3 cajas cada uno) + 31 trozos de 1 MiB.
+    assert_eq!(old_bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 31 * mib);
+    // El segundo slice empieza tras el commit del primero:
+    // 0x66/0x00 en ese offset.
+    let second_slice = 4 + 6 * ODIN_REQUEST_SIZE + 30 * mib;
+    assert_eq!(
+        box_at(&old_bytes, second_slice),
+        (ODIN_CMD_TRANSMIT, 0x00)
+    );
+    // Contenido independiente: los 31 trozos llevan 0xAB.
+    let chunk1 = 4 + 5 * ODIN_REQUEST_SIZE;
+    assert!(old_bytes[chunk1..chunk1 + 30 * mib]
+        .iter()
+        .all(|byte| *byte == 0xAB));
+    let chunk2 = 4 + 8 * ODIN_REQUEST_SIZE + 30 * mib;
+    assert!(old_bytes[chunk2..chunk2 + mib]
+        .iter()
+        .all(|byte| *byte == 0xAB));
+}
+
+#[test]
+fn flash_from_reader_rejects_truncated_stream() {
+    // El lector trae 100 bytes pero anuncia 300: read_exact
+    // falla antes de confirmar ningún slice.
+    let data = vec![0xABu8; 100];
+    let (mut session, _written) =
+        fake_session_with_replies(vec![odin_response(ODIN_CMD_SESSION, 0)]);
+    let error = session
+        .flash_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(data.as_slice()),
+            300,
+        )
+        .expect_err("a truncated stream must fail");
+    assert!(
+        error.to_string().contains("short image data"),
+        "got: {error}"
+    );
+}
+
+#[test]
+fn flash_lz4_from_reader_matches_flash_lz4() {
+    // 200 KiB de patrón, 1 slice, 1 trozo: la descompresión
+    // por bloques manda exactamente lo mismo que descomprimir
+    // el frame entero y flashear el Vec resultante.
+    let mut data = Vec::with_capacity(200 * 1024);
+    while data.len() < 200 * 1024 {
+        data.extend_from_slice(b"0123456789abcdef");
+    }
+    let frame = encode_lz4_frame(&data, Some(data.len() as u64));
+    let (mut old_session, old_written) = fake_session_with_replies(flash_300b_replies());
+    old_session
+        .flash_lz4(&super_entry(), &frame, None)
+        .expect("fake flash_lz4 must succeed");
+    let (mut new_session, new_written) = fake_session_with_replies(flash_300b_replies());
+    new_session
+        .flash_lz4_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+            None,
+        )
+        .expect("fake streaming flash_lz4 must succeed");
+    assert_eq!(written_bytes(&old_written), written_bytes(&new_written));
+    // Contenido independiente: el trozo lleva los 200 KiB
+    // descomprimidos tal cual (no el frame LZ4).
+    let bytes = written_bytes(&new_written);
+    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    assert_eq!(&bytes[chunk_start..chunk_start + data.len()], data.as_slice());
+}
+
+#[test]
+fn flash_lz4_from_reader_streams_31_mib_in_two_slices() {
+    // 31 MiB de ceros (frame pequeño, bloques de 64 KiB):
+    // la descompresión por bloques corta en los mismos dos
+    // slices que el camino viejo (30 MiB + 1 MiB).
+    let mib = 1024 * 1024;
+    let data = vec![0u8; 31 * mib];
+    let frame = encode_lz4_frame(&data, Some(data.len() as u64));
+    let total = data.len() as u64;
+    let (mut old_session, old_written) =
+        fake_session_with_replies(flash_replies_for_len(total));
+    old_session
+        .flash_lz4(&super_entry(), &frame, None)
+        .expect("fake flash_lz4 must succeed");
+    let (mut new_session, new_written) =
+        fake_session_with_replies(flash_replies_for_len(total));
+    new_session
+        .flash_lz4_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+            None,
+        )
+        .expect("fake streaming flash_lz4 must succeed");
+    let old_bytes = written_bytes(&old_written);
+    let new_bytes = written_bytes(&new_written);
+    assert_eq!(old_bytes, new_bytes);
+    assert_eq!(old_bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 31 * mib);
+    // Contenido independiente: los 31 trozos llevan ceros
+    // (la imagen eran 31 MiB de ceros).
+    let chunk1 = 4 + 5 * ODIN_REQUEST_SIZE;
+    assert!(old_bytes[chunk1..chunk1 + 30 * mib]
+        .iter()
+        .all(|byte| *byte == 0));
+    let chunk2 = 4 + 8 * ODIN_REQUEST_SIZE + 30 * mib;
+    assert!(old_bytes[chunk2..chunk2 + mib]
+        .iter()
+        .all(|byte| *byte == 0));
+}
+
+#[test]
+fn flash_lz4_from_reader_dry_run_validates_without_usb() {
+    // En dry-run se decodifica por bloques para validar el
+    // frame, sin tráfico USB y sin acumular la imagen: con
+    // solo el handshake enlatado basta (sin respuestas para
+    // set_total ni trozos).
+    let data = b"ALEJA Tool: dry-run LZ4 sin acumular la imagen.";
+    let frame = encode_lz4_frame(data, Some(data.len() as u64));
+    let (mut session, _written) = fake_session_with_replies(vec![]);
+    session.set_dry_run(true);
+    session
+        .flash_lz4_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+            None,
+        )
+        .expect("dry-run streaming flash_lz4 must succeed");
+    let plan = session.dry_run_plan();
+    assert!(plan.contains("odin flash (lz4)"), "plan: {plan}");
+    assert!(plan.contains("bytes decompressed from"), "plan: {plan}");
+    // Un frame corrupto en dry-run sigue dando error: la
+    // validación es real, no solo una anotación.
+    let mut bad = frame.clone();
+    bad.truncate(bad.len() - 4);
+    let (mut session, _written) = fake_session_with_replies(vec![]);
+    session.set_dry_run(true);
+    assert!(session
+        .flash_lz4_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(bad.as_slice()),
+            bad.len() as u64,
+            None,
+        )
+        .is_err());
+}
+
+#[test]
+fn flash_lz4_compressed_from_reader_matches_passthrough() {
+    // Frame con bloques de 1 MiB (lo que LOKE acepta): 2,5 MiB
+    // en 3 bloques, un solo slice comprimido. El camino por
+    // streaming manda exactamente lo mismo que
+    // flash_lz4_compressed() con el frame entero.
+    let mib = 1024 * 1024;
+    let mut data = Vec::with_capacity(2 * mib + mib / 2);
+    while data.len() < 2 * mib + mib / 2 {
+        data.extend_from_slice(b"0123456789abcdef");
+    }
+    let frame = encode_lz4_frame_with_block_size(
+        &data,
+        Some(data.len() as u64),
+        lz4_flex::frame::BlockSize::Max1MB,
+    );
+    let (mut old_session, old_written) = fake_session_with_replies(flash_300b_replies());
+    assert!(
+        old_session.accepts_lz4_passthrough(&frame),
+        "the 1 MiB-block fixture must satisfy the passthrough envelope"
+    );
+    old_session
+        .flash_lz4_compressed(&super_entry(), &frame)
+        .expect("fake passthrough must succeed");
+    let (mut new_session, new_written) = fake_session_with_replies(flash_300b_replies());
+    new_session
+        .flash_lz4_compressed_from_reader(
+            &super_entry(),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+        )
+        .expect("fake streaming passthrough must succeed");
+    assert_eq!(written_bytes(&old_written), written_bytes(&new_written));
+    // Contenido independiente: el trozo lleva los bloques
+    // comprimidos tal cual (frame sin cabecera ni EndMark),
+    // no la imagen descomprimida.
+    let info = lz4_frame_info(&frame).expect("fixture frame must parse");
+    let slice_len = frame.len() - info.header_len - 4;
+    let bytes = written_bytes(&new_written);
+    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    assert_eq!(
+        &bytes[chunk_start..chunk_start + slice_len],
+        &frame[info.header_len..frame.len() - 4]
+    );
+}
+
+#[test]
+fn flash_zeros_writes_only_zeros() {
+    // 300 ceros por streaming: el trozo mandado es solo ceros
+    // (relleno a packet_size incluido), sin construir la imagen
+    // en RAM. El anuncio del slice es 300 redondeado a 128 KiB.
+    let (mut session, written) = fake_session_with_replies(flash_300b_replies());
+    session
+        .flash_zeros(&super_entry(), 300)
+        .expect("fake flash_zeros must succeed");
+    let bytes = written_bytes(&written);
+    // "ODIN" + inicio (2 cajas) + set_total (1) + slice
+    // (3 cajas) + 1 trozo de 1 MiB.
+    assert_eq!(bytes.len(), 4 + 6 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+    assert_eq!(written_int_data(&bytes, 2, 0), 300);
+    assert_eq!(written_box(&bytes, 4), (ODIN_CMD_TRANSMIT, 0x02));
+    assert_eq!(written_int_data(&bytes, 4, 0), 131_072);
+    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    assert!(bytes[chunk_start..chunk_start + 1_048_576]
+        .iter()
+        .all(|byte| *byte == 0));
+    // El commit lleva el tamaño REAL del slice (300), no el
+    // anunciado.
+    let commit = 4 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
+    assert_eq!(box_at(&bytes, commit), (ODIN_CMD_TRANSMIT, 0x03));
+    assert_eq!(int_data_at(&bytes, commit, 1), 300);
 }

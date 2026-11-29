@@ -274,6 +274,7 @@ fn seccfg_write_clicked(app: &mut GuiApp) {
     if app.dry_run {
         launch_seccfg_write_job(app, device, request);
     } else {
+        app.pin_confirm_device(device.as_ref());
         app.mtk_state.seccfg_write_pending = Some(request);
         app.mtk_state.confirm_seccfg_write = true;
     }
@@ -324,9 +325,10 @@ fn seccfg_restore_clicked(app: &mut GuiApp) {
     };
     // El trabajo de restauración vuelve a verificar con la
     // sesión (por si el hash es HW); aquí solo se comprueba
-    // que el fichero es un backup válido. El equipo se vuelve
-    // a elegir al confirmar, como en la escritura.
-    let _ = device;
+    // que el fichero es un backup válido. El equipo queda
+    // fijado al abrir la ventana (revisión profunda,
+    // ítem 4); al confirmar se comprueba que siga siendo ese.
+    app.pin_confirm_device(device.as_ref());
     app.mtk_state.seccfg_restore_pending = Some(MtkSeccfgRestoreRequest {
         da_path: request.da_path,
         preloader_path: request.preloader_path,
@@ -390,17 +392,22 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.mtk_state.seccfg_write_pending.clone() else {
         app.mtk_state.confirm_seccfg_write = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm seccfg write")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-seccfg-write")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm seccfg write");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This changes the lock state of the device for real.",
@@ -438,14 +445,27 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.mtk_state.confirm_seccfg_write = false;
     }
     if confirmed {
-        let device =
-            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
-        launch_seccfg_write_job(app, device, request);
+        // El equipo es el fijado al abrir la ventana (si lo
+        // había: sin equipo el job espera a que aparezca el
+        // puerto); si la selección cambió, se rechaza sin
+        // ejecutar nada.
+        match app.resolve_pinned_device_in_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) {
+            Ok(device) => launch_seccfg_write_job(app, device, request),
+            Err(message) => {
+                app.mtk_state.seccfg_error = message.clone();
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
@@ -471,17 +491,22 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.mtk_state.seccfg_restore_pending.clone() else {
         app.mtk_state.confirm_seccfg_restore = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm seccfg restore")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-seccfg-restore")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm seccfg restore");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This overwrites the seccfg of the device with the backup for real.",
@@ -519,14 +544,27 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.mtk_state.confirm_seccfg_restore = false;
     }
     if confirmed {
-        let device =
-            selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
-        launch_seccfg_restore_job(app, device, request);
+        // El equipo es el fijado al abrir la ventana (si lo
+        // había: sin equipo el job espera a que aparezca el
+        // puerto); si la selección cambió, se rechaza sin
+        // ejecutar nada.
+        match app.resolve_pinned_device_in_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) {
+            Ok(device) => launch_seccfg_restore_job(app, device, request),
+            Err(message) => {
+                app.mtk_state.seccfg_error = message.clone();
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 

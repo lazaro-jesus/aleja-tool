@@ -524,9 +524,12 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Spreadtrum: borra una zona de flash por dirección y tamaño,
 /// como menu.rs::spd_erase. Pide confirmación; con dry-run
-/// solo valida y anota el plan. No borra por nombre. Nunca
-/// borres el bootloader (splloader/uboot): deja el equipo sin
-/// arranque. Lee la zona de vuelta tras borrar para confirmar.
+/// solo valida y anota el plan. No borra por nombre. Antes de
+/// borrar valida el rango contra la tabla de particiones (rechaza
+/// el bootloader splloader/uboot y los rangos fuera de tabla) y
+/// guarda un backup de la zona (spd_erase_0x{address:08x}_{size}
+/// .bak); si el backup falla, no se borra nada. Tras borrar relee
+/// la zona y exige que esté a cero.
 pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Unisoc, "Spreadtrum: erase flash");
     ui.label(selected_device_line(app));
@@ -538,7 +541,7 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     } else {
         ui.colored_label(
             warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: erasing writes to the device for real. Confirmation is required. Never erase the bootloader (splloader/uboot).",
+            "Dry-run is OFF: erasing writes to the device for real. Confirmation is required. The range is checked against the partition table (never erase the bootloader: splloader/uboot) and a backup is saved first.",
         );
     }
     ui.label("Address (hex 0x... or decimal):");
@@ -584,6 +587,7 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         if app.dry_run {
             launch_erase_job(app, device, request);
         } else {
+            app.pin_confirm_device(Some(&device));
             app.spd_state.erase_pending = Some(request);
             app.spd_state.confirm_erase = true;
         }
@@ -601,23 +605,32 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.spd_state.erase_pending else {
         app.spd_state.confirm_erase = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm Spreadtrum erase")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-spd-erase")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm Spreadtrum erase");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
-                "This erases a flash area on the device for real. Never erase the bootloader (splloader/uboot).",
+                "This erases a flash area on the device for real. The range is checked against the partition table first (never erase the bootloader: splloader/uboot) and a backup is saved before erasing.",
             );
             ui.label(format!("Address: 0x{:08x}", request.address));
             ui.label(format!("Size: {} bytes", request.size));
+            ui.label(format!(
+                "Backup: {}",
+                SpdSession::erase_backup_path(request.address, request.size).display()
+            ));
             ui.horizontal(|ui| {
                 if ui.button("Erase for real").clicked() {
                     confirmed = true;
@@ -626,22 +639,35 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.spd_state.confirm_erase = false;
     }
     if confirmed {
-        match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::Spreadtrum) {
             Ok(device) => launch_erase_job(app, device, request),
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.spd_state.erase_error = message.clone();
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 
-/// Lanza el job de borrar (hilo de trabajo, nunca UI).
+/// Lanza el job de borrar (hilo de trabajo, nunca UI):
+/// valida contra la tabla, backup primero, luego el borrado,
+/// luego readback a cero.
 fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseRequest) {
     app.spd_state.erase_pending = None;
     let dry_run = app.dry_run;
+    let backup_path = SpdSession::erase_backup_path(request.address, request.size);
     app.spawn_job("Spreadtrum erase", JobOutput::SpdErase, move |tx| {
         let Some(mut session) = connect_spd(&tx, &device) else {
             return;
@@ -653,8 +679,8 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseReques
         if dry_run {
             send_line(&tx, "DRY-RUN enabled: nothing is written to the device.");
         }
-        match session.erase(request.address, request.size) {
-            Ok(()) => {
+        match session.erase_guarded(request.address, request.size, &backup_path) {
+            Ok(backup_bytes) => {
                 if dry_run {
                     send_line(&tx, "Dry-run OK (nothing written):");
                     send_line(&tx, &session.dry_run_plan());
@@ -662,7 +688,16 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseReques
                     send_line(
                         &tx,
                         &format!(
-                            "Erased 0x{:08x} (+{} bytes) OK. Read the area back to confirm.",
+                            "Backup of 0x{:08x} ({} bytes) saved to {}.",
+                            request.address,
+                            backup_bytes,
+                            backup_path.display()
+                        ),
+                    );
+                    send_line(
+                        &tx,
+                        &format!(
+                            "Erased 0x{:08x} (+{} bytes) OK, readback is all zeros (verified).",
                             request.address, request.size
                         ),
                     );
@@ -751,6 +786,7 @@ pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
         if app.dry_run {
             launch_write_job(app, device, request);
         } else {
+            app.pin_confirm_device(Some(&device));
             app.spd_state.write_pending = Some(request);
             app.spd_state.confirm_write = true;
         }
@@ -768,17 +804,22 @@ fn show_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let Some(request) = app.spd_state.write_pending.clone() else {
         app.spd_state.confirm_write = false;
+        app.clear_confirm_device();
         return;
     };
-    let mut window_open = true;
+    let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new("Confirm Spreadtrum write")
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .open(&mut window_open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-spd-write")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm Spreadtrum write");
+            ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
                 "This writes a file to flash on the device for real. A backup of the target area is saved first. Never write the bootloader (splloader/uboot).",
@@ -799,15 +840,25 @@ fn show_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        });
-    if confirmed || cancelled || !window_open {
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
         app.spd_state.confirm_write = false;
     }
     if confirmed {
-        match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::Spreadtrum) {
             Ok(device) => launch_write_job(app, device, request),
-            Err(message) => app.log_line(message),
+            Err(message) => {
+                app.spd_state.write_error = message.clone();
+                app.log_line(message);
+            }
         }
+    }
+    if closing {
+        app.clear_confirm_device();
     }
 }
 

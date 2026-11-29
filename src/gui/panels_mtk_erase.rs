@@ -1,5 +1,8 @@
 // Panel de borrado MTK de la GUI (egui): borra una
-// partición por nombre (frp, userdata, ...) por la DA legacy.
+// partición por nombre (frp, userdata, ...) por la sesión DA
+// activa: legacy o XFlash, según el protocolo del chip (la
+// selección es por el tipo de sesión, ver
+// procedures::erase_partition_any).
 //
 // Espejo de mtk/da/legacy.rs (erase_partition_any) y de
 // mtk/da/backup.rs (backup_partition_to_file): el job repite
@@ -7,10 +10,10 @@
 // (run_da_chain) y luego, en este orden: copia de seguridad
 // de la partición en disco (raw; userdata solo en sparse y
 // solo si se pide la opción, si no se borra sin copia),
-// borrado crudo por rango
-// (FORMAT_CMD 0xD4 — NO es el NandErase dedicado 0x64/0x07
-// de Odin, que solo existe para userdata en Samsung
-// Download) y comprobación puntual tras el borrado (se
+// borrado crudo por rango (legacy: FORMAT_CMD 0xD4; XFlash:
+// FORMAT 0x010003 del área de usuario — NO es el NandErase
+// dedicado 0x64/0x07 de Odin, que solo existe para userdata
+// en Samsung Download) y comprobación puntual tras el borrado (se
 // releen los primeros 4 KiB y se verifica que están a cero;
 // una relectura completa es inviable en particiones de
 // varios GB como userdata: solo spot-check). En dry-run no
@@ -34,20 +37,20 @@ use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::mtk::da::{
     default_backup_dir, erase_backup_plan, inspect_backup, restore_partition_backup,
-    DaSession, EraseBackupPlan,
+    EraseBackupPlan,
 };
 use crate::core::partition_names::is_userdata_name;
-use crate::mtk::procedures::{backup_partition_before_erase, partition_range,
-    spot_check_partition, BackupBeforeErase, BackupBeforeEraseError, MtkEraseMode,
-    SpotCheck};
+use crate::mtk::procedures::{backup_partition_before_erase, erase_partition_any,
+    partition_range, spot_check_partition, BackupBeforeErase, BackupBeforeEraseError,
+    MtkEraseMode, SpotCheck};
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
     selected_device_in_modes, selected_device_line, show_output,
 };
 use super::panels_mtk::{
-    resolve_mtk_brom_session, run_da_chain, DaChain, MtkEraseModesRequest, MtkEraseRequest,
-    MtkRestoreRequest,
+    resolve_mtk_brom_session, run_da_chain, DaChain, DaChainSession,
+    MtkEraseModesRequest, MtkEraseRequest, MtkRestoreRequest,
 };
 
 
@@ -223,6 +226,7 @@ fn mtk_restore_clicked(app: &mut GuiApp) {
         da_path,
         preloader_path: app.mtk_state.preloader_path.trim().to_string(),
         auth_path: app.mtk_state.auth_path.trim().to_string(),
+        sla_key_path: app.mtk_state.sla_key_path.trim().to_string(),
         backup_path,
         partition_name,
     };
@@ -343,11 +347,23 @@ fn mtk_restore_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
     else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
+    // La restauración solo existe en legacy (escribe por
+    // DaSession): con una sesión XFlash se aborta con un
+    // mensaje claro, sin escribir nada (y se termina la
+    // sesión, para no dejar el equipo en modo DA).
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        send_line(
+            tx,
+            "Restore is not supported on XFlash sessions (legacy DA only).",
+        );
+        finish_chain(tx, chain);
+        return;
+    };
+    legacy.set_dry_run(dry_run);
     if dry_run {
         send_line(
             tx,
@@ -360,7 +376,7 @@ fn mtk_restore_job(
         Some(request.partition_name.as_str())
     };
     match restore_partition_backup(
-        &mut chain.session,
+        legacy,
         std::path::Path::new(&request.backup_path),
         name,
         chain.gpt.as_ref(),
@@ -410,6 +426,7 @@ fn mtk_erase_clicked(app: &mut GuiApp) {
         da_path,
         preloader_path: app.mtk_state.preloader_path.trim().to_string(),
         auth_path: app.mtk_state.auth_path.trim().to_string(),
+        sla_key_path: app.mtk_state.sla_key_path.trim().to_string(),
         partition_name: name,
         backup_userdata_sparse: app.mtk_state.erase_backup_userdata_sparse,
     };
@@ -538,6 +555,7 @@ pub(crate) fn mtk_erase_modes_clicked(app: &mut GuiApp, mode: MtkEraseMode) {
         da_path,
         preloader_path: app.mtk_state.preloader_path.trim().to_string(),
         auth_path: app.mtk_state.auth_path.trim().to_string(),
+        sla_key_path: app.mtk_state.sla_key_path.trim().to_string(),
         mode,
         catalog_set: catalog_device
             .as_ref()
@@ -706,16 +724,17 @@ fn finish_chain(tx: &Sender<JobEvent>, mut chain: DaChain) {
 /// (no se copia nada).
 fn backup_partition_for_erase(
     tx: &Sender<JobEvent>,
-    session: &mut DaSession,
+    session: &mut DaChainSession,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
     name: &str,
     sparse_userdata: bool,
     dir: Option<&Path>,
     dry_run: bool,
+    hw_code: Option<u16>,
 ) -> Result<Option<String>, String> {
     match backup_partition_before_erase(
-        session, name, sparse_userdata, gpt, pmt, dir, dry_run,
+        session, name, sparse_userdata, gpt, pmt, dir, dry_run, hw_code,
     ) {
         Ok(BackupBeforeErase::Skipped) => {
             if dry_run {
@@ -750,24 +769,23 @@ fn backup_partition_for_erase(
 
 
 /// Fase 2 del borrado en dos fases: borra una partición por
-/// erase_partition_any y hace la comprobación puntual (se
-/// releen los primeros 4 KiB y se verifica que están a cero;
-/// una relectura completa es inviable en particiones de
-/// varios GB como userdata). En dry-run solo la planea (sin
+/// erase_partition_any (legacy o XFlash según la sesión
+/// activa) y hace la comprobación puntual (se releen los
+/// primeros 4 KiB y se verifica que están a cero; una
+/// relectura completa es inviable en particiones de varios
+/// GB como userdata). En dry-run solo la planea (sin
 /// spot-check). Err si el borrado falló; el spot-check
 /// fallido solo es un aviso en el log, no un error.
 fn erase_partition_with_spot_check(
     tx: &Sender<JobEvent>,
-    session: &mut DaSession,
+    session: &mut DaChainSession,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
     name: &str,
     address: u64,
     dry_run: bool,
 ) -> Result<(), String> {
-    session
-        .erase_partition_any(name, gpt, pmt)
-        .map_err(|error| error.to_string())?;
+    erase_partition_any(session, name, gpt, pmt).map_err(|error| error.to_string())?;
     if dry_run {
         return Ok(());
     }
@@ -805,7 +823,7 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
     else {
         return;
     };
@@ -853,6 +871,7 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
         request.backup_userdata_sparse,
         backup_dir.as_deref(),
         dry_run,
+        chain.hw_code,
     ) {
         Ok(Some(info)) => send_line(tx, &format!("Partition backup saved: {info}")),
         Ok(None) => {}
@@ -904,7 +923,7 @@ fn mtk_erase_modes_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
     else {
         return;
     };
@@ -985,6 +1004,7 @@ fn mtk_erase_modes_job(
             request.backup_userdata_sparse,
             backup_dir.as_deref(),
             dry_run,
+            chain.hw_code,
         ) {
             Ok(Some(info)) => send_line(tx, &format!("Partition backup saved: {info}")),
             Ok(None) => {}

@@ -82,6 +82,15 @@ pub struct MtkState {
     /// envía con SEND_AUTH antes de la DA cuando el BROM tiene
     /// DAA activo; sin él, la DA se rechaza con 0x7017.
     pub auth_path: String,
+    /// Ruta del fichero con la respuesta SLA de 256 bytes
+    /// (opcional): se envía con SET_REMOTE_SEC_POLICY tras
+    /// boot_to_da2 cuando la DA XFlash tiene el SLA activado;
+    /// sin él, el paso se salta. El fichero debe traer la
+    /// firma RSA-OAEP del reto de este arranque, calculada
+    /// con la clave OEM: sin una clave OEM válida esto NO
+    /// pasa el SLA/DAA de la DA (y no arregla el 0x7017 del
+    /// BROM, que necesita el .auth de arriba).
+    pub sla_key_path: String,
     /// Puerto serie a mano para el BROM por COM (p. ej. COM3);
     /// vacío = solo auto-detección.
     pub serial_port: String,
@@ -204,6 +213,7 @@ impl Default for MtkState {
             da_xml_path: default_da_xml_path(),
             preloader_path: String::new(),
             auth_path: String::new(),
+            sla_key_path: String::new(),
             serial_port: String::new(),
             catalog_device: None,
             procedures_output: Vec::new(),
@@ -313,6 +323,10 @@ pub struct MtkEraseRequest {
     /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
     /// la cadena DA lo envía si el BROM tiene DAA activo.
     pub auth_path: String,
+    /// Ruta del fichero con la respuesta SLA de 256 bytes
+    /// (vacío = sin SLA): la cadena DA lo envía si la DA
+    /// XFlash tiene el SLA activado.
+    pub sla_key_path: String,
     /// Nombre de la partición a borrar ("frp", "userdata", ...).
     pub partition_name: String,
     /// Backup sparse de userdata antes de borrar (solo
@@ -334,6 +348,10 @@ pub struct MtkEraseModesRequest {
     /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
     /// la cadena DA lo envía si el BROM tiene DAA activo.
     pub auth_path: String,
+    /// Ruta del fichero con la respuesta SLA de 256 bytes
+    /// (vacío = sin SLA): la cadena DA lo envía si la DA
+    /// XFlash tiene el SLA activado.
+    pub sla_key_path: String,
     /// Modo de borrado elegido.
     pub mode: MtkEraseMode,
     /// Conjunto "Wipe data" del modelo del catálogo (None =
@@ -361,6 +379,10 @@ pub struct MtkRestoreRequest {
     /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
     /// la cadena DA lo envía si el BROM tiene DAA activo.
     pub auth_path: String,
+    /// Ruta del fichero con la respuesta SLA de 256 bytes
+    /// (vacío = sin SLA): la cadena DA lo envía si la DA
+    /// XFlash tiene el SLA activado.
+    pub sla_key_path: String,
     /// Ruta de la copia .bin a restaurar.
     pub backup_path: String,
     /// Nombre de la partición destino (vacío = del sidecar).
@@ -386,6 +408,10 @@ pub struct MtkSeccfgRequest {
     /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
     /// la cadena DA lo envía si el BROM tiene DAA activo.
     pub auth_path: String,
+    /// Ruta del fichero con la respuesta SLA de 256 bytes
+    /// (vacío = sin SLA): la cadena DA lo envía si la DA
+    /// XFlash tiene el SLA activado.
+    pub sla_key_path: String,
     /// Dirección explícita del seccfg, si se dio.
     pub explicit_address: Option<u64>,
     /// Estado de bloqueo que se quiere escribir.
@@ -413,6 +439,10 @@ pub struct MtkSeccfgRestoreRequest {
     /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
     /// la cadena DA lo envía si el BROM tiene DAA activo.
     pub auth_path: String,
+    /// Ruta del fichero con la respuesta SLA de 256 bytes
+    /// (vacío = sin SLA): la cadena DA lo envía si la DA
+    /// XFlash tiene el SLA activado.
+    pub sla_key_path: String,
     /// Dirección explícita del seccfg, si se dio.
     pub explicit_address: Option<u64>,
     /// Ruta del fichero .bin del backup (para el log).
@@ -436,7 +466,7 @@ pub struct MtkSeccfgRestoreRequest {
 // vez para consola y GUI); este panel (y los de borrado y
 // seccfg, que importan DaChain desde aquí) la usan por
 // esta ruta.
-pub(crate) use crate::mtk::da_chain::DaChain;
+pub(crate) use crate::mtk::da_chain::{DaChain, DaChainSession};
 
 /// MTK: handshake BROM, chip info, target config, ME ID e
 /// información del equipo, como menu.rs::mtk_brom_info.
@@ -552,6 +582,14 @@ pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
         pickers::AUTH_FILTERS,
         None,
     );
+    ui.label("SLA key file (optional, 256-byte OEM signature for DA SLA — sent with SET_REMOTE_SEC_POLICY after DA2 boots, only if the DA has SLA enabled):");
+    pickers::open_file_field(
+        ui,
+        &mut app.mtk_state.sla_key_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
+    ui.label("The SLA file must be the OEM RSA signature of this boot's 16-byte challenge. Without a valid OEM key, DA SLA cannot pass; this does not fix BROM 0x7017 (that needs the .auth file above).");
     ui.label("DA extension for XFlash (da_x.bin, optional — checked on the host when the job runs; no job uses it yet):");
     pickers::da_x_file_field(ui, &mut app.mtk_state.da_x_path);
     ui.label("DA extension for XML (da_xml.bin, optional — checked on the host when the job runs; no job uses it yet):");
@@ -602,6 +640,7 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
             let da_x_path = app.mtk_state.da_x_path.trim().to_string();
             let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
             let auth_path = app.mtk_state.auth_path.trim().to_string();
+            let sla_key_path = app.mtk_state.sla_key_path.trim().to_string();
             app.spawn_job(
                 "MTK Read partitions",
                 JobOutput::MtkProcedures,
@@ -617,6 +656,7 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
                         &da_x_path,
                         &da_xml_path,
                         &auth_path,
+                        &sla_key_path,
                     ) else {
                         return;
                     };
@@ -879,6 +919,11 @@ fn validate_extension_paths(tx: &Sender<JobEvent>, da_x_path: &str, da_xml_path:
 /// del usuario y el BROM es la autoridad final sobre si el auth
 /// es válido). Los jobs legacy (erase/seccfg/restore) pasan su
 /// propio auth_path (campo auth_path de su request).
+/// `sla_key_path` es el fichero con la respuesta SLA de 256
+/// bytes (vacío = sin SLA): solo se usa en la rama XFlash,
+/// tras boot_to_da2, si la DA tiene el SLA activado (ver
+/// sla_challenge_step en da_chain.rs). Los jobs legacy pasan
+/// su propio sla_key_path (campo sla_key_path de su request).
 pub(crate) fn run_da_chain(
     tx: &Sender<JobEvent>,
     session: MtkBromSession,
@@ -887,6 +932,7 @@ pub(crate) fn run_da_chain(
     da_x_path: &str,
     da_xml_path: &str,
     auth_path: &str,
+    sla_key_path: &str,
 ) -> Option<DaChain> {
     // Validación de las extensiones en el host, sin USB y
     // antes de tocar el equipo (véase validate_extension_paths).
@@ -898,6 +944,7 @@ pub(crate) fn run_da_chain(
         da_path,
         preloader_path,
         auth_path,
+        sla_key_path,
         true,
         Some(&mut |kind, names| {
             send_event(tx, JobEvent::MtkPartitions { kind, names });
@@ -989,6 +1036,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         let da_x_path = app.mtk_state.da_x_path.trim().to_string();
         let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
         let auth_path = app.mtk_state.auth_path.trim().to_string();
+        let sla_key_path = app.mtk_state.sla_key_path.trim().to_string();
         app.spawn_job(MTK_DA_JOB_LABEL, JobOutput::MtkDa, move |tx| {
             let Some(session) = resolve_mtk_brom_session(&tx, selected) else {
                 return;
@@ -1001,6 +1049,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
                 &da_x_path,
                 &da_xml_path,
                 &auth_path,
+                &sla_key_path,
             ) else {
                 return;
             };

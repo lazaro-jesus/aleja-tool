@@ -451,12 +451,7 @@ pub fn backup_partition_to_file(
     let (offset, size) = resolve_partition_range(name, gpt, pmt)?;
     let hw_code = session.hw_code;
     if size <= BACKUP_WHOLE_READ_LIMIT {
-        let length = u32::try_from(size).map_err(|_| {
-            BackupError::InvalidPartition(format!(
-                "partition {name} size 0x{size:x} does not fit in a 32-bit legacy read length"
-            ))
-        })?;
-        let data = session.read_partition_any(name, gpt, pmt, length)?;
+        let data = session.read_partition_any(name, gpt, pmt, size)?;
         if data.len() as u64 != size {
             return Err(BackupError::InvalidBackup(format!(
                 "short read backing up {name}: got {} of {size} bytes",
@@ -466,13 +461,10 @@ pub fn backup_partition_to_file(
         return write_partition_backup_bytes(dir, name, offset, hw_code, &data);
     }
     // Partición grande: volcado por tramos, sin cargarla en
-    // RAM. La dirección legacy es u32: un offset o un tramo
-    // fuera de u32 es error, nunca se envuelve en silencio.
-    let address = u32::try_from(offset).map_err(|_| {
-        BackupError::InvalidPartition(format!(
-            "partition {name} offset 0x{offset:x} does not fit in a 32-bit legacy address"
-        ))
-    })?;
+    // RAM. La dirección legacy es u64 (el cable lleva BE u64):
+    // un tramo que desborde u64 es error, nunca se envuelve
+    // en silencio.
+    let address = offset;
     let storage = session.storage;
     let part = session.part;
     write_backup_file(dir, name, offset, size, hw_code, "raw", |file| {
@@ -481,17 +473,9 @@ pub fn backup_partition_to_file(
         let mut chunk_offset: u64 = 0;
         while remaining > 0 {
             let chunk = remaining.min(BACKUP_STREAM_CHUNK);
-            let chunk_address = (address as u64)
-                .checked_add(chunk_offset)
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| {
-                    BackupError::InvalidPartition(format!(
-                        "partition {name} chunk at 0x{chunk_offset:x} does not fit in a 32-bit legacy address"
-                    ))
-                })?;
-            let chunk_len = u32::try_from(chunk).map_err(|_| {
+            let chunk_address = address.checked_add(chunk_offset).ok_or_else(|| {
                 BackupError::InvalidPartition(format!(
-                    "partition {name} chunk size 0x{chunk:x} does not fit in a 32-bit legacy read length"
+                    "partition {name} chunk at 0x{chunk_offset:x} overflows the legacy address"
                 ))
             })?;
             // Hasher como writer: read_flash_to_writer vuelca
@@ -501,7 +485,7 @@ pub fn backup_partition_to_file(
                 hasher: &mut hasher,
             };
             let written =
-                session.read_flash_to_writer(chunk_address, chunk_len, storage, part, &mut hashing)?;
+                session.read_flash_to_writer(chunk_address, chunk, storage, part, &mut hashing)?;
             if written != chunk {
                 return Err(BackupError::InvalidBackup(format!(
                     "short read backing up {name}: got {written} of {chunk} bytes in chunk at 0x{chunk_offset:x}"
@@ -850,12 +834,7 @@ pub fn backup_partition_to_sparse_file(
     let (offset, size) = resolve_partition_range(name, gpt, pmt)?;
     let hw_code = session.hw_code;
     if size <= BACKUP_WHOLE_READ_LIMIT {
-        let length = u32::try_from(size).map_err(|_| {
-            BackupError::InvalidPartition(format!(
-                "partition {name} size 0x{size:x} does not fit in a 32-bit legacy read length"
-            ))
-        })?;
-        let data = session.read_partition_any(name, gpt, pmt, length)?;
+        let data = session.read_partition_any(name, gpt, pmt, size)?;
         if data.len() as u64 != size {
             return Err(BackupError::InvalidBackup(format!(
                 "short read backing up {name}: got {} of {size} bytes",
@@ -864,11 +843,7 @@ pub fn backup_partition_to_sparse_file(
         }
         return write_partition_backup_sparse_bytes(dir, name, offset, hw_code, &data);
     }
-    let address = u32::try_from(offset).map_err(|_| {
-        BackupError::InvalidPartition(format!(
-            "partition {name} offset 0x{offset:x} does not fit in a 32-bit legacy address"
-        ))
-    })?;
+    let address = offset;
     let storage = session.storage;
     let part = session.part;
     write_backup_file(dir, name, offset, size, hw_code, "sparse", |file| {
@@ -877,21 +852,13 @@ pub fn backup_partition_to_sparse_file(
         let mut chunk_offset: u64 = 0;
         while remaining > 0 {
             let chunk = remaining.min(BACKUP_STREAM_CHUNK);
-            let chunk_address = (address as u64)
-                .checked_add(chunk_offset)
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| {
-                    BackupError::InvalidPartition(format!(
-                        "partition {name} chunk at 0x{chunk_offset:x} does not fit in a 32-bit legacy address"
-                    ))
-                })?;
-            let chunk_len = u32::try_from(chunk).map_err(|_| {
+            let chunk_address = address.checked_add(chunk_offset).ok_or_else(|| {
                 BackupError::InvalidPartition(format!(
-                    "partition {name} chunk size 0x{chunk:x} does not fit in a 32-bit legacy read length"
+                    "partition {name} chunk at 0x{chunk_offset:x} overflows the legacy address"
                 ))
             })?;
             let written =
-                session.read_flash_to_writer(chunk_address, chunk_len, storage, part, &mut encoder)?;
+                session.read_flash_to_writer(chunk_address, chunk, storage, part, &mut encoder)?;
             if written != chunk {
                 return Err(BackupError::InvalidBackup(format!(
                     "short read backing up {name}: got {written} of {chunk} bytes in chunk at 0x{chunk_offset:x}"

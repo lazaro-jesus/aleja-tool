@@ -475,6 +475,7 @@ fn probe_da(session: MtkBromSession, hw_code: u16, da_path: &str) {
         da_path,
         "",
         "",
+        "",
         false,
         None,
     );

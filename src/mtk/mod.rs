@@ -526,6 +526,19 @@ impl MtkChannel {
         self.transport().label()
     }
 
+    /// Aplica el cambio de velocidad del DA pedido para el
+    /// canal serie (ver SerialChannel::apply_requested_da_baud):
+    /// Some(460800) si cambió, None si no se pidió o si el
+    /// transporte no es serie (USB no tiene velocidad serie).
+    /// Un intento fallido devuelve el error con el fallback ya
+    /// hecho (puerto a 115200).
+    pub(crate) fn apply_requested_da_baud(&mut self) -> Result<Option<u32>, ChannelError> {
+        match self {
+            MtkChannel::Nusb(_) | MtkChannel::Rusb(_) => Ok(None),
+            MtkChannel::Serial(channel) => channel.apply_requested_da_baud(),
+        }
+    }
+
     fn write(&mut self, data: &[u8]) -> Result<(), ChannelError> {
         match self {
             MtkChannel::Nusb(channel) => BulkChannel::write(channel, data),

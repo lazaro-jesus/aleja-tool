@@ -486,9 +486,6 @@ pub enum SeccfgV3Error {
     /// No hay tabla GPT ni dirección explícita para localizar el
     /// seccfg.
     NoAddress,
-    /// La dirección no cabe en un u32 (límite del protocolo
-    /// legacy de lectura/escritura).
-    AddressOutOfRange(u64),
     /// Fallo de la criptografía del host (clave AES inválida o
     /// longitud no múltiplo de 16).
     Crypto(String),
@@ -561,10 +558,6 @@ impl fmt::Display for SeccfgV3Error {
             Self::NoAddress => write!(
                 f,
                 "no GPT table and no explicit address to locate the seccfg partition"
-            ),
-            Self::AddressOutOfRange(address) => write!(
-                f,
-                "seccfg V3 address 0x{address:x} does not fit in a 32-bit legacy address"
             ),
             Self::Crypto(message) => write!(f, "seccfg V3 crypto error: {message}"),
             Self::ReadbackMismatch(message) => {
@@ -1136,11 +1129,7 @@ pub fn read_seccfg_v3(
     if location.read_len < SECCFG_V3_SIZE {
         return Err(SeccfgV3Error::TooShort(location.read_len));
     }
-    let address = u32::try_from(location.address)
-        .map_err(|_| SeccfgV3Error::AddressOutOfRange(location.address))?;
-    let length = u32::try_from(location.read_len)
-        .map_err(|_| SeccfgV3Error::AddressOutOfRange(location.address))?;
-    let bytes = session.read_flash(address, length)?;
+    let bytes = session.read_flash(location.address, location.read_len as u64)?;
     parse_seccfg_v3_with_session(session, &bytes)
 }
 
@@ -1314,10 +1303,8 @@ fn write_seccfg_v3_bytes(
                 .map_err(SeccfgV3Error::from);
         }
     }
-    let address = u32::try_from(location.address)
-        .map_err(|_| SeccfgV3Error::AddressOutOfRange(location.address))?;
     session
-        .write_flash(address, data)
+        .write_flash(location.address, data)
         .map_err(SeccfgV3Error::from)
 }
 

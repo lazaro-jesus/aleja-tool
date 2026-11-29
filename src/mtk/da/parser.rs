@@ -15,9 +15,14 @@ pub const DA_ENTRY_MAGIC: [u8; 2] = [0xDA, 0xDA];
 /// Magic u32 de la cabecera del fichero DA: los bytes
 /// `99 88 66 22` en 0x64, leídos como u32 little-endian
 /// (0x22668899). El valor 0x99886622 que había aquí era la
-/// misma secuencia leída al revés y rechazaba todos los DA
-/// reales (verificado 2026-11-23 contra los 4 DA de
-/// mtk-assets: todos traen 0x22668899).
+/// misma secuencia leída al revés (big-endian) y rechazaba
+/// todos los DA reales. Verificado 2026-11-29 contra 81
+/// contenedores DA reales (7 en mtk-da, 3 en
+/// umtmtk2-da-check y 71 en assets/mtk-da/da): todos traen
+/// `99 88 66 22` en 0x64, sin excepciones. (Los .bin que no
+/// son contenedores DA — brom_defuse, da_x/da_xml,
+/// extloader, hakujoudai, sla_xml — no llevan esta cabecera
+/// y no cuentan; ver el test real_da_v6_header_bytes_parse.)
 pub const DA_FILE_MAGIC: u32 = 0x22668899;
 /// Tamaño de una entrada DA en ficheros legacy.
 pub const DA_ENTRY_SIZE_LEGACY: usize = 0xD8;
@@ -632,6 +637,57 @@ mod tests {
         let mut data = synthetic_da_file(0x6765);
         data[0x64..0x68].copy_from_slice(&0x99886622u32.to_le_bytes());
         assert!(parse_da_file(&data).is_err());
+    }
+
+    /// Cabecera real (0x6C bytes) de MTK_DA_V6.bin, copiada
+    /// byte a byte el 2026-11-29 (solo lectura): prefijo
+    /// "MTK_DOWNLOAD_AGENT", file_id
+    /// "MTK_DA_v6_2021-11-03 19:04:09_viperbjk", versión 4,
+    /// magia `99 88 66 22` en 0x64, soc_count 7. Solo la
+    /// cabecera: el DA entero no se embebe.
+    const REAL_DA_V6_HEADER: [u8; 0x6c] = [
+        0x4d, 0x54, 0x4b, 0x5f, 0x44, 0x4f, 0x57, 0x4e, 0x4c, 0x4f, 0x41, 0x44, 0x5f, 0x41,
+        0x47, 0x45, 0x4e, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x4d, 0x54, 0x4b, 0x5f, 0x44, 0x41, 0x5f, 0x76, 0x36, 0x5f,
+        0x32, 0x30, 0x32, 0x31, 0x2d, 0x31, 0x31, 0x2d, 0x30, 0x33, 0x20, 0x31, 0x39, 0x3a,
+        0x30, 0x34, 0x3a, 0x30, 0x39, 0x5f, 0x76, 0x69, 0x70, 0x65, 0x72, 0x62, 0x6a, 0x6b,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x99, 0x88, 0x66, 0x22, 0x07, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn real_da_v6_header_bytes_parse() {
+        // Los bytes crudos en 0x64 son 99 88 66 22: como u32
+        // little-endian es DA_FILE_MAGIC (0x22668899), no
+        // 0x99886622 (esa es la misma secuencia leída en
+        // big-endian).
+        assert_eq!(&REAL_DA_V6_HEADER[0x64..0x68], &[0x99, 0x88, 0x66, 0x22]);
+        assert_eq!(
+            u32::from_le_bytes(REAL_DA_V6_HEADER[0x64..0x68].try_into().unwrap()),
+            DA_FILE_MAGIC
+        );
+        // La cabecera real con una entrada sintética V4
+        // parsea: el file_id, la versión y la magia salen
+        // de los bytes reales, no del sintético.
+        let mut data = synthetic_da_file(0x6785);
+        data[..0x6c].copy_from_slice(&REAL_DA_V6_HEADER);
+        // soc_count 7 -> 1: el sintético solo trae una entrada.
+        data[0x68..0x6c].copy_from_slice(&1u32.to_le_bytes());
+        let parsed = parse_da_file(&data).expect("la cabecera real V6 parsea");
+        assert_eq!(
+            parsed.header.file_id,
+            "MTK_DA_v6_2021-11-03 19:04:09_viperbjk"
+        );
+        assert_eq!(parsed.header.version, 4);
+        assert_eq!(parsed.header.da_magic, DA_FILE_MAGIC);
+        assert_eq!(parsed.header.soc_count, 1);
+        assert_eq!(parsed.entries.len(), 1);
+        // La misma cabecera con los bytes de la magia al
+        // revés (22 66 88 99) se rechaza.
+        let mut bad = data.clone();
+        bad[0x64..0x68].copy_from_slice(&[0x22, 0x66, 0x88, 0x99]);
+        assert!(parse_da_file(&bad).is_err());
     }
 
     #[test]

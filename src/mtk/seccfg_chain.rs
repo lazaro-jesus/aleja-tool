@@ -101,9 +101,7 @@ pub(crate) enum SeccfgMsg {
     /// (antes de reintentar por la dirección explícita).
     PartitionReadFailed { error: String },
     /// No se pudo leer por la dirección explícita.
-    ReadAtFailed { address: u32, error: String },
-    /// La dirección explícita no cabe en u32.
-    AddressTooBig { address: u64 },
+    ReadAtFailed { address: u64, error: String },
     /// Sin tabla GPT/PMT ni dirección explícita.
     NoTableNoAddress,
     /// Formato detectado (solo lo anuncia la GUI).
@@ -164,9 +162,6 @@ impl SeccfgMsg {
                 ReadAtFailed { address, error } => {
                     format!("Could not read seccfg at 0x{address:08x}: {error}")
                 }
-                AddressTooBig { address } => {
-                    format!("Seccfg address 0x{address:x} does not fit in u32.")
-                }
                 NoTableNoAddress => "No GPT/PMT table and no explicit seccfg address: cannot locate seccfg."
                     .to_string(),
                 FormatDetected { format } => format!("Seccfg format: {}", format.display()),
@@ -218,10 +213,6 @@ impl SeccfgMsg {
                 // mensaje, sin uso en la consola hoy.
                 ReadAtFailed { address, error } => {
                     format!("No se pudo leer el seccfg en 0x{address:08x}: {error}")
-                }
-                // Solo existía en la GUI: traducción al español de ese mensaje; en la consola es línea nueva.
-                AddressTooBig { address } => {
-                    format!("La dirección del seccfg 0x{address:x} no cabe en u32.")
                 }
                 // Excepción documentada: la consola vieja
                 // llamaba a read_partition_any sin más, así
@@ -426,19 +417,13 @@ fn read_at_explicit(
     session: &mut DaSession,
     address: u64,
 ) -> Option<Vec<u8>> {
-    match u32::try_from(address) {
-        Ok(address) => match session.read_flash(address, 16) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                out.say(SeccfgMsg::ReadAtFailed {
-                    address,
-                    error: error.to_string(),
-                });
-                None
-            }
-        },
-        Err(_) => {
-            out.say(SeccfgMsg::AddressTooBig { address });
+    match session.read_flash(address, 16) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            out.say(SeccfgMsg::ReadAtFailed {
+                address,
+                error: error.to_string(),
+            });
             None
         }
     }

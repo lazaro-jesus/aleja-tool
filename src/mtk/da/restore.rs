@@ -13,13 +13,13 @@
 // restore por XFlash/XML vendrá después, con sus propias
 // escrituras por nombre.
 //
-// Límites que hereda del resto de la DA legacy: el rango a
-// restaurar tiene que caber en direccionado u32 (offset +
-// tamaño <= 4 GiB) y el tamaño tiene que ser múltiplo de 512
-// y exactamente el de la partición destino; si no, se rechaza
-// con un error claro y no se escribe nada. El cable (los
-// comandos READ/WRITE de la DA) ya lleva la dirección en
-// u64, así que ensanchar el API a u64 es un cambio aparte.
+// Límites que hereda del resto de la DA legacy: el tamaño
+// tiene que ser múltiplo de 512 y exactamente el de la
+// partición destino; si no, se rechaza con un error claro y
+// no se escribe nada. El direccionado legacy es u64 (el cable
+// lleva la dirección en BE u64), así que ya no hay techo en
+// 4 GiB: una partición mayor (p. ej. userdata de 64 GB) se
+// restaura por tramos igual que las demás.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -605,20 +605,10 @@ pub fn restore_partition_backup(
             verified.size
         )));
     }
-    // Direccionado legacy u32 (como el backup): el rango
-    // entero tiene que caber; si no, error claro, nunca se
-    // envuelve en silencio.
-    let address = u32::try_from(offset).map_err(|_| {
-        BackupError::InvalidPartition(format!(
-            "partition {name} offset 0x{offset:x} does not fit in a 32-bit legacy address"
-        ))
-    })?;
-    if offset + verified.size > u32::MAX as u64 + 1 {
-        return Err(BackupError::InvalidPartition(format!(
-            "partition {name} (0x{offset:x} + 0x{:x}) does not fit in a 32-bit legacy address range",
-            verified.size
-        )));
-    }
+    // Direccionado legacy u64 (como el backup): el rango
+    // entero se direcciona sin techo en 4 GiB; un desborde
+    // u64 es error claro, nunca se envuelve en silencio.
+    let address = offset;
     if dry_run {
         // Solo validación (pasos 1-2): nada se escribe.
         return Ok(RestoreReport {
@@ -654,9 +644,9 @@ pub fn restore_partition_backup(
                 BackupError::Io(error)
             }
         })?;
-        let chunk_address = address.checked_add(written as u32).ok_or_else(|| {
+        let chunk_address = address.checked_add(written).ok_or_else(|| {
             BackupError::InvalidPartition(format!(
-                "partition {name} write offset 0x{written:x} does not fit in a 32-bit legacy address"
+                "partition {name} write offset 0x{written:x} overflows the legacy address"
             ))
         })?;
         session

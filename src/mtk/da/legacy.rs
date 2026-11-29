@@ -356,9 +356,17 @@ pub struct DaSession {
     /// Tamaño de paquete de los comandos de flash (1 MiB).
     pub packet_size: usize,
     /// Último checksum BE u16 que mandó la DA con un paquete de
-    /// lectura (read_flash). mtkclient solo lo REGISTRA (debug
-    /// "Checksum: %04X"), no lo verifica: aquí tampoco se
-    /// verifica, solo se guarda para depurar.
+    /// lectura (read_flash). Verificado contra mtkclient
+    /// (bkerler/mtkclient @ f591dcf, dalegacy_lib.py): `crc_word`
+    /// (línea 42, suma aditiva & 0xFFFF) existe pero NO se llama
+    /// en ningún sitio, y `readflash` solo registra el checksum
+    /// (debug "Checksum: %04X", líneas 1212 y 1231) sin
+    /// compararlo con nada. Aquí tampoco se verifica: solo se
+    /// guarda para depurar. Verificarlo sería inventar un
+    /// comportamiento que la referencia no tiene, y podría
+    /// rechazar lecturas válidas si la DA usa otra semilla u
+    /// otro algoritmo. La escritura sí manda el checksum
+    /// aditivo (véase write_flash_in).
     pub last_read_checksum: Option<u16>,
     /// hw_code del equipo (lo pone el que llama, p. ej. el
     /// ejemplo con el chip_info del BROM): read_flash_info lo
@@ -518,8 +526,8 @@ enum BoundsMode {
 /// escribir a ciegas.
 fn check_bounds_against_total(
     part: u8,
-    address: u32,
-    length: usize,
+    address: u64,
+    length: u64,
     total: Option<u64>,
     allow_unbounded: bool,
 ) -> Result<(), ChannelError> {
@@ -534,7 +542,7 @@ fn check_bounds_against_total(
             "write/erase address has no known flash size: call read_flash_info() first (or opt in explicitly with set_allow_unbounded(true))".to_string(),
         ));
     };
-    let end = (address as u64).checked_add(length as u64).ok_or_else(|| {
+    let end = address.checked_add(length).ok_or_else(|| {
         ChannelError::Protocol("write address + length overflows".to_string())
     })?;
     if end > total {
@@ -545,21 +553,23 @@ fn check_bounds_against_total(
     Ok(())
 }
 
-/// Resuelve el rango (dirección u32, tamaño u32) de una
+/// Resuelve el rango (dirección u64, tamaño u64) de una
 /// partición por nombre para borrarla: GPT primero y, si no
 /// hay GPT o el nombre no está en ella, PMT. Función pura
 /// (sin sesión) para poder probarla sin hardware; los métodos
 /// erase_partition* la usan con el total conocido de la
 /// sesión. Se rechaza: nombre no encontrado en ninguna tabla
-/// (el error dice en qué tablas se buscó), tamaño 0, offset
-/// o tamaño que no caben en u32, y rango que pasa del total
-/// conocido del flash.
+/// (el error dice en qué tablas se buscó), tamaño 0 y rango
+/// que pasa del total conocido del flash. Dirección y tamaño
+/// van en u64: el cable de FORMAT_CMD los lleva en BE u64, así
+/// que una partición mayor de 4 GiB (p. ej. userdata de 64 GB)
+/// se resuelve sin techo.
 fn resolve_erase_range(
     name: &str,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
     flash_total: Option<u64>,
-) -> Result<(u32, u32), ChannelError> {
+) -> Result<(u64, u64), ChannelError> {
     let (offset, size) = if let Some(table) = gpt {
         match resolve_partition(name, table) {
             Ok(found) => found,
@@ -592,16 +602,6 @@ fn resolve_erase_range(
             "partition {name} has size 0: nothing to erase"
         )));
     }
-    let address = u32::try_from(offset).map_err(|_| {
-        ChannelError::Protocol(format!(
-            "partition {name} offset 0x{offset:x} does not fit in a 32-bit legacy address"
-        ))
-    })?;
-    let size32 = u32::try_from(size).map_err(|_| {
-        ChannelError::Protocol(format!(
-            "partition {name} size 0x{size:x} does not fit in a 32-bit legacy erase length"
-        ))
-    })?;
     if let Some(total) = flash_total {
         let end = offset.checked_add(size).ok_or_else(|| {
             ChannelError::Protocol(format!(
@@ -614,7 +614,7 @@ fn resolve_erase_range(
             )));
         }
     }
-    Ok((address, size32))
+    Ok((offset, size))
 }
 
 /// Comprueba la cabecera del preloader antes de escribir la
@@ -999,6 +999,12 @@ impl DaSession {
     ///     `dramlength` BE u32.
     ///   - otra versión: error "Unknown emi version".
     ///
+    /// El rango 0x0F..=0x15 es el mismo de mtkclient
+    /// (dalegacy_lib.py, `emiver in [0xF, ..., 0x15]`): un
+    /// `emiver` 35 (0x23) también lo rechaza la referencia, así
+    /// que no se extiende la tabla sin una fuente que diga qué
+    /// flujo sigue esa versión. El MT6765 usa XFlash, no
+    /// legacy, así que queda fuera de alcance aquí.
     /// Sin `emi` (None) el flujo se para tras leer el
     /// `draminfo` y devuelve un error con el id DRAM (el mismo
     /// hex que registra mtkclient), para que el que llama
@@ -1221,7 +1227,11 @@ impl DaSession {
     /// packetsize BE u32 (0x1000), ACK, chunks de 4 KiB con ACK
     /// cada uno, pausa de 0,5 s, ACK del host y ACK final. El
     /// boot_to legacy de mtkclient es un stub vacío (pass): la
-    /// DA2 NO se carga con ningún cmd_boot_to.
+    /// DA2 NO se carga con ningún cmd_boot_to. La dirección de
+    /// carga se queda en u32 a propósito: es una dirección DRAM
+    /// (el cable la manda BE u32), no una dirección de flash;
+    /// el ensanchado a u64 solo cubre la API de flash
+    /// (read/write/erase y particiones).
     pub fn boot_to_da2(&mut self, da2: &[u8], address: u32) -> Result<(), ChannelError> {
         if da2.is_empty() {
             return Err(ChannelError::Protocol("empty DA2".to_string()));
@@ -1307,25 +1317,40 @@ impl DaSession {
     }
 
     /// Lee flash eMMC (READ_CMD 0xD6) en el storage y la
-    /// partición por defecto de la sesión.
-    pub fn read_flash(&mut self, address: u32, length: u32) -> Result<Vec<u8>, ChannelError> {
-        let mut out = Vec::with_capacity(length as usize);
+    /// partición por defecto de la sesión. Dirección y longitud
+    /// en u64: el cable ya las lleva en BE u64 (mtkclient
+    /// readflash: `pack(">Q", addr)` y `pack(">Q", length)`),
+    /// así que no hay techo de protocolo en 4 GiB. El resultado
+    /// entero vive en RAM: para particiones grandes, usar
+    /// read_flash_to_writer.
+    pub fn read_flash(&mut self, address: u64, length: u64) -> Result<Vec<u8>, ChannelError> {
+        let mut out = Vec::with_capacity(usize::try_from(length).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "legacy read length {length} does not fit in usize"
+            ))
+        })?);
         self.read_flash_to_writer(address, length, self.storage, self.part, &mut out)?;
         Ok(out)
     }
 
     /// Lee flash eMMC (READ_CMD 0xD6) con storage y partición
     /// explícitos. La dirección es un byte offset dentro de la
-    /// partición hardware (u32: no vale para flash mayor de
-    /// 4 GiB en una sola operación).
+    /// partición hardware, en u64: el cable lleva dirección y
+    /// longitud en BE u64, así que una sola operación puede
+    /// cubrir flash mayor de 4 GiB. El resultado entero vive en
+    /// RAM: para volcar sin cargarlo todo, read_flash_to_writer.
     pub fn read_flash_in(
         &mut self,
-        address: u32,
-        length: u32,
+        address: u64,
+        length: u64,
         storage: u8,
         part: u8,
     ) -> Result<Vec<u8>, ChannelError> {
-        let mut out = Vec::with_capacity(length as usize);
+        let mut out = Vec::with_capacity(usize::try_from(length).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "legacy read length {length} does not fit in usize"
+            ))
+        })?);
         self.read_flash_to_writer(address, length, storage, part, &mut out)?;
         Ok(out)
     }
@@ -1339,13 +1364,19 @@ impl DaSession {
     /// 1 MiB, cada uno con su checksum BE u16, y el host manda
     /// ACK por paquete. El checksum solo se REGISTRA (se guarda
     /// en last_read_checksum): mtkclient lo lee y lo anota en
-    /// debug, no lo verifica; el algoritmo aditivo (suma &
-    /// 0xFFFF, crc_word) es la candidata para la escritura, no
-    /// una certeza para la lectura.
+    /// debug, no lo verifica (`crc_word`, suma & 0xFFFF, existe
+    /// en dalegacy_lib.py:42 pero no se llama en ningún sitio;
+    /// verificado en bkerler/mtkclient @ f591dcf), así que aquí
+    /// tampoco se verifica: verificarlo sería inventar un
+    /// comportamiento que la referencia no tiene. Techo de
+    /// protocolo: ninguno en dirección/longitud (BE u64); el
+    /// packetsize sí es BE u32 (se comprueba) y el comando
+    /// NAND_READPAGE (0xDF) de mtkclient usa BE u32, pero esta
+    /// vía legacy solo implementa el READ_CMD eMMC (0xD6).
     pub fn read_flash_to_writer(
         &mut self,
-        address: u32,
-        length: u32,
+        address: u64,
+        length: u64,
         storage: u8,
         part: u8,
         writer: &mut dyn Write,
@@ -1362,9 +1393,18 @@ impl DaSession {
         let mut params = Vec::with_capacity(18);
         params.push(LEGACY_HOST_ID_WINDOWS);
         params.push(storage);
-        params.extend_from_slice(&(address as u64).to_be_bytes());
-        params.extend_from_slice(&(length as u64).to_be_bytes());
-        params.extend_from_slice(&(self.packet_size as u32).to_be_bytes());
+        params.extend_from_slice(&address.to_be_bytes());
+        params.extend_from_slice(&length.to_be_bytes());
+        // El packetsize es BE u32 en el cable: conversión
+        // comprobada, como en la escritura (antes era un `as`
+        // silencioso).
+        let packet_size = u32::try_from(self.packet_size).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "legacy packet size {} does not fit in u32",
+                self.packet_size
+            ))
+        })?;
+        params.extend_from_slice(&packet_size.to_be_bytes());
         self.channel.write(&params)?;
         // ACK tras la cabecera; si no llega, se manda NACK y se
         // intenta leer el status de 4 bytes (mtkclient readflash).
@@ -1378,7 +1418,11 @@ impl DaSession {
             }
             return Err(error);
         }
-        let mut remaining = length as usize;
+        let mut remaining = usize::try_from(length).map_err(|_| {
+            ChannelError::Protocol(format!(
+                "legacy read length {length} does not fit in usize"
+            ))
+        })?;
         let mut total: u64 = 0;
         while remaining > 0 {
             let chunk = remaining.min(self.packet_size);
@@ -1403,8 +1447,11 @@ impl DaSession {
     }
 
     /// Escribe flash eMMC (SDMMC_WRITE_DATA 0x62) en el storage
-    /// y la partición por defecto de la sesión.
-    pub fn write_flash(&mut self, address: u32, data: &[u8]) -> Result<(), ChannelError> {
+    /// y la partición por defecto de la sesión. Dirección en
+    /// u64: el cable la lleva en BE u64 (mtkclient
+    /// sdmmc_write_data: `pack(">Q", addr)` y `pack(">Q",
+    /// length)`), sin techo de protocolo en 4 GiB.
+    pub fn write_flash(&mut self, address: u64, data: &[u8]) -> Result<(), ChannelError> {
         self.write_flash_in(address, data, self.storage, self.part)
     }
 
@@ -1421,7 +1468,7 @@ impl DaSession {
     /// difiere, la escritura se da por fallida.
     pub fn write_flash_in(
         &mut self,
-        address: u32,
+        address: u64,
         data: &[u8],
         storage: u8,
         part: u8,
@@ -1436,7 +1483,7 @@ impl DaSession {
     /// las vías por dirección cruda usan Strict.
     fn write_flash_in_checked(
         &mut self,
-        address: u32,
+        address: u64,
         data: &[u8],
         storage: u8,
         part: u8,
@@ -1445,20 +1492,14 @@ impl DaSession {
         if data.is_empty() {
             return Err(ChannelError::Protocol("empty write".to_string()));
         }
-        if data.len() > u32::MAX as usize {
-            return Err(ChannelError::Protocol(format!(
-                "write too large: {} bytes",
-                data.len()
-            )));
-        }
         // Longitud rellenada a múltiplo de 512.
         let padded_len = data.len().div_ceil(512) * 512;
         // Límite de tamaño conocido (punto 7): se comprueba
         // antes de mandar nada al equipo.
         match bounds {
-            BoundsMode::Strict => self.check_write_bounds(part, address, padded_len)?,
+            BoundsMode::Strict => self.check_write_bounds(part, address, padded_len as u64)?,
             BoundsMode::PartitionResolved => {
-                self.check_partition_bounds(part, address, padded_len)?
+                self.check_partition_bounds(part, address, padded_len as u64)?
             }
         }
         // Dry-run (punto 9): la validación ya pasó (tamaño,
@@ -1477,7 +1518,7 @@ impl DaSession {
         let mut params = Vec::with_capacity(18);
         params.push(storage);
         params.push(part);
-        params.extend_from_slice(&(address as u64).to_be_bytes());
+        params.extend_from_slice(&address.to_be_bytes());
         params.extend_from_slice(&(padded_len as u64).to_be_bytes());
         // La cabecera anuncia el mismo tamaño de paquete que el
         // bucle manda por chunk (self.packet_size): antes
@@ -1507,7 +1548,9 @@ impl DaSession {
             }
             self.channel.write(&chunk)?;
             // Checksum BE u16: suma aditiva de los bytes del chunk
-            // (mtkclient crc_word: (sum + chs) & 0xFFFF, chs 0).
+            // (mtkclient sdmmc_write_data: `chksum = sum(data) &
+            // 0xFFFF`, en línea; `crc_word` es la misma suma con
+            // semilla, pero no se llama en ningún sitio).
             let checksum = chunk.iter().fold(0u32, |acc, &b| acc + b as u32) & 0xFFFF;
             self.channel.write(&(checksum as u16).to_be_bytes())?;
             // El equipo confirma el paquete con CONT.
@@ -1517,7 +1560,7 @@ impl DaSession {
         // Sin ACK final tras el bucle (mtkclient sdmmc_write_data).
         // Readback: leer de vuelta lo escrito y comparar, para no
         // dar por buena una escritura a medias.
-        let back = self.read_flash_in(address, data.len() as u32, storage, part)?;
+        let back = self.read_flash_in(address, data.len() as u64, storage, part)?;
         if back.as_slice() != data {
             return Err(ChannelError::Protocol(format!(
                 "legacy write verification failed: readback of {} bytes at 0x{address:08x} differs from written data",
@@ -1528,8 +1571,11 @@ impl DaSession {
     }
 
     /// Borra / formatea un rango de flash (FORMAT_CMD 0xD4).
-    /// Llama a erase_with_progress sin callback.
-    pub fn erase(&mut self, address: u32, size: u32) -> Result<(), ChannelError> {
+    /// Llama a erase_with_progress sin callback. Dirección y
+    /// tamaño en u64: el cable los lleva en BE u64 (mtkclient
+    /// formatflash: `pack(">Q", addr)` y `pack(">Q", length)`),
+    /// sin techo de protocolo en 4 GiB.
+    pub fn erase(&mut self, address: u64, size: u64) -> Result<(), ChannelError> {
         self.erase_with_progress(address, size, &mut |_| {})
     }
 
@@ -1543,8 +1589,8 @@ impl DaSession {
     /// mandar ACK; al 100: ACK, ACK. Sin ACK tras la cabecera.
     pub fn erase_with_progress(
         &mut self,
-        address: u32,
-        size: u32,
+        address: u64,
+        size: u64,
         progress: &mut dyn FnMut(u32),
     ) -> Result<(), ChannelError> {
         self.erase_with_progress_checked(address, size, progress, BoundsMode::Strict)
@@ -1555,8 +1601,8 @@ impl DaSession {
     /// nombre de partición usan PartitionResolved.
     fn erase_with_progress_checked(
         &mut self,
-        address: u32,
-        size: u32,
+        address: u64,
+        size: u64,
         progress: &mut dyn FnMut(u32),
         bounds: BoundsMode,
     ) -> Result<(), ChannelError> {
@@ -1564,10 +1610,10 @@ impl DaSession {
         // antes de mandar nada al equipo.
         match bounds {
             BoundsMode::Strict => {
-                self.check_write_bounds(self.part, address, size as usize)?
+                self.check_write_bounds(self.part, address, size)?
             }
             BoundsMode::PartitionResolved => {
-                self.check_partition_bounds(self.part, address, size as usize)?
+                self.check_partition_bounds(self.part, address, size)?
             }
         }
         // Dry-run (punto 9): la validación ya pasó; se anota
@@ -1577,7 +1623,7 @@ impl DaSession {
             self.dry_run.record(
                 "legacy erase",
                 format!("0x{address:08x} (part 0x{:02x})", self.part),
-                size as u64,
+                size,
             );
             return Ok(());
         }
@@ -1589,8 +1635,8 @@ impl DaSession {
         params.push(0x00);
         params.push(0x00);
         params.push(0x00);
-        params.extend_from_slice(&(address as u64).to_be_bytes());
-        params.extend_from_slice(&(size as u64).to_be_bytes());
+        params.extend_from_slice(&address.to_be_bytes());
+        params.extend_from_slice(&size.to_be_bytes());
         self.channel.write(&params)?;
         // Pump de progreso: ACK, ACK, PROGRESS_INIT (4 B),
         // porcentaje (1 B), ACK del host; al 100, ACK y ACK.
@@ -1638,6 +1684,20 @@ impl DaSession {
         self.channel.write(&[LEGACY_USB_SETUP_PORT_CMD])?;
         self.channel.write(&[LEGACY_USB_SPEED_HIGH])?;
         self.expect_ack()
+    }
+
+    /// Aplica el cambio de velocidad serie del DA pedido para
+    /// este canal (ver SerialChannel::apply_requested_da_baud):
+    /// Some(460800) si la DA contestó al sync a esa velocidad,
+    /// None si no se pidió o el transporte no es serie. Solo
+    /// tiene sentido tras start(): el D2 es un comando del DA,
+    /// no del BROM. Un intento fallido deja el puerto a 115200
+    /// y devuelve el error; quien llama lo informa y sigue a
+    /// 115200. Par serie de set_usb_high_speed(): el cambio de
+    /// velocidad por USB es otro comando (0x70) y va por otro
+    /// camino; este solo actúa en serie.
+    pub fn apply_requested_da_baud(&mut self) -> Result<Option<u32>, ChannelError> {
+        self.channel.apply_requested_da_baud()
     }
 
     /// Cierra la sesión del DA (FINISH 0xD9) con bootmode normal
@@ -1860,8 +1920,8 @@ impl DaSession {
     fn check_write_bounds(
         &self,
         part: u8,
-        address: u32,
-        length: usize,
+        address: u64,
+        length: u64,
     ) -> Result<(), ChannelError> {
         check_bounds_against_total(
             part,
@@ -1880,8 +1940,8 @@ impl DaSession {
     fn check_partition_bounds(
         &self,
         part: u8,
-        address: u32,
-        length: usize,
+        address: u64,
+        length: u64,
     ) -> Result<(), ChannelError> {
         match self.flash_total() {
             Some(total) => {
@@ -1892,7 +1952,7 @@ impl DaSession {
     }
 
     /// Resuelve una partición por nombre a dirección legacy
-    /// u32, exigiendo que `needed` bytes quepan en ella. Es
+    /// u64, exigiendo que `needed` bytes quepan en ella. Es
     /// el paso común de write_partition / read_partition y de
     /// sus variantes PMT y `_any`: la dirección nunca se
     /// calcula a mano en cada método. El tamaño se rechaza,
@@ -1902,17 +1962,13 @@ impl DaSession {
         offset: u64,
         size: u64,
         needed: u64,
-    ) -> Result<u32, ChannelError> {
+    ) -> Result<u64, ChannelError> {
         if needed > size {
             return Err(ChannelError::Protocol(format!(
                 "partition {name} is too small: {size} bytes, need {needed} bytes"
             )));
         }
-        u32::try_from(offset).map_err(|_| {
-            ChannelError::Protocol(format!(
-                "partition {name} offset 0x{offset:x} does not fit in a 32-bit legacy address"
-            ))
-        })
+        Ok(offset)
     }
 
     /// Escribe datos en una partición por nombre (punto 8):
@@ -1941,8 +1997,8 @@ impl DaSession {
     /// Como write_partition, pero resuelve el nombre en una
     /// tabla PMT (read_pmt) en vez de en una GPT: para equipos
     /// sin GPT (típico en NAND). Las comprobaciones son las
-    /// mismas (cabe en la partición, dirección u32, readback
-    /// de write_flash_in, cabecera del preloader); solo cambia
+    /// mismas (cabe en la partición, readback de
+    /// write_flash_in, cabecera del preloader); solo cambia
     /// la tabla.
     pub fn write_partition_pmt(
         &mut self,
@@ -1995,8 +2051,7 @@ impl DaSession {
     /// Lee `length` bytes desde el inicio de una partición
     /// por nombre, resuelta en la GPT. La longitud se exige
     /// que quepa en la partición (nunca se lee más de lo que
-    /// la partición mide) y la dirección tiene que caber en
-    /// u32 legacy. Se lee una longitud explícita, no la
+    /// la partición mide). Se lee una longitud explícita, no la
     /// partición entera: una partición de sistema puede medir
     /// gigabytes y cargarla entera en RAM no es lo que se
     /// quiere; para volcarla entera, llamar en bucle o usar
@@ -2005,28 +2060,27 @@ impl DaSession {
         &mut self,
         name: &str,
         table: &GptTable,
-        length: u32,
+        length: u64,
     ) -> Result<Vec<u8>, ChannelError> {
         let (offset, size) =
             resolve_partition(name, table).map_err(|e| ChannelError::Protocol(e.to_string()))?;
-        let address = Self::partition_address(name, offset, size, length as u64)?;
+        let address = Self::partition_address(name, offset, size, length)?;
         self.read_flash_in(address, length, self.storage, self.part)
     }
 
     /// Como read_partition, pero resuelve el nombre en una
     /// tabla PMT (read_pmt) en vez de en una GPT: para equipos
     /// sin GPT (típico en NAND). Las comprobaciones son las
-    /// mismas (la longitud cabe en la partición, dirección
-    /// u32).
+    /// mismas (la longitud cabe en la partición).
     pub fn read_partition_pmt(
         &mut self,
         name: &str,
         table: &PmtTable,
-        length: u32,
+        length: u64,
     ) -> Result<Vec<u8>, ChannelError> {
         let (offset, size) = resolve_pmt_partition(name, table)
             .map_err(|e| ChannelError::Protocol(e.to_string()))?;
-        let address = Self::partition_address(name, offset, size, length as u64)?;
+        let address = Self::partition_address(name, offset, size, length)?;
         self.read_flash_in(address, length, self.storage, self.part)
     }
 
@@ -2041,7 +2095,7 @@ impl DaSession {
         name: &str,
         gpt: Option<&GptTable>,
         pmt: Option<&PmtTable>,
-        length: u32,
+        length: u64,
     ) -> Result<Vec<u8>, ChannelError> {
         if let Some(table) = gpt {
             if table.find(name).is_some() {
@@ -2066,10 +2120,10 @@ impl DaSession {
     /// Lee una partición entera volcando los datos en el
     /// writer que se pase (para particiones grandes sin cargar
     /// todo en RAM): resuelve el nombre en la GPT y vuelca
-    /// por read_flash_to_writer. La partición entera tiene que
-    /// caber en un u32 legacy (límite del protocolo); para
-    /// particiones mayores, leer por tramos con
-    /// read_flash_to_writer y el offset resuelto.
+    /// por read_flash_to_writer. Sin techo de 4 GiB: el cable
+    /// lleva dirección y longitud en BE u64, así que una
+    /// partición mayor (p. ej. userdata de 64 GB) se vuelca
+    /// entera por tramos.
     pub fn read_partition_to_writer(
         &mut self,
         name: &str,
@@ -2079,20 +2133,15 @@ impl DaSession {
         let (offset, size) =
             resolve_partition(name, table).map_err(|e| ChannelError::Protocol(e.to_string()))?;
         let address = Self::partition_address(name, offset, size, size)?;
-        let length = u32::try_from(size).map_err(|_| {
-            ChannelError::Protocol(format!(
-                "partition {name} size 0x{size:x} does not fit in a 32-bit legacy read length"
-            ))
-        })?;
-        self.read_flash_to_writer(address, length, self.storage, self.part, writer)
+        self.read_flash_to_writer(address, size, self.storage, self.part, writer)
     }
 
     /// Borra / formatea una partición por nombre, resuelta en
     /// la GPT (FORMAT_CMD 0xD4, como erase): el rango es el de
     /// la partición entera, con las mismas comprobaciones que
-    /// resolve_erase_range (nombre, tamaño 0, u32, total
-    /// conocido). En dry-run valida y anota el plan, sin mandar
-    /// nada al equipo.
+    /// resolve_erase_range (nombre, tamaño 0, total conocido).
+    /// En dry-run valida y anota el plan, sin mandar nada al
+    /// equipo.
     pub fn erase_partition(
         &mut self,
         name: &str,
@@ -2286,18 +2335,20 @@ mod tests {
     }
 
     #[test]
-    fn erase_resolution_rejects_u32_overflow() {
-        // Offset fuera de u32.
+    fn erase_resolution_accepts_ranges_beyond_u32() {
+        // Offset fuera de u32: antes era error, ahora se
+        // resuelve (el cable de FORMAT_CMD lleva BE u64).
         let gpt = gpt_table(&[("frp", 0x1_0000_0000, 0x100000)]);
-        assert!(
-            resolve_erase_range("frp", Some(&gpt), None, None).is_err(),
-            "offset beyond u32 must error"
+        assert_eq!(
+            resolve_erase_range("frp", Some(&gpt), None, None).ok(),
+            Some((0x1_0000_0000, 0x100000))
         );
-        // Tamaño fuera de u32.
+        // Tamaño fuera de u32 (userdata de 64 GB): también
+        // se resuelve.
         let gpt = gpt_table(&[("userdata", 0x1000000, 0x1_0000_0000)]);
-        assert!(
-            resolve_erase_range("userdata", Some(&gpt), None, None).is_err(),
-            "size beyond u32 must error"
+        assert_eq!(
+            resolve_erase_range("userdata", Some(&gpt), None, None).ok(),
+            Some((0x1000000, 0x1_0000_0000))
         );
     }
 
@@ -2349,10 +2400,10 @@ mod tests {
             check_bounds_against_total(LEGACY_PART_USER, 0xF000, 0x1001, Some(0x10000), false)
                 .is_err()
         );
-        // Dirección al final del espacio u32 + longitud que
-        // pasa del total: error, aunque la suma quepa en u64.
+        // Dirección grande + longitud que pasa del total:
+        // error, aunque la suma quepa en u64.
         assert!(
-            check_bounds_against_total(LEGACY_PART_USER, u32::MAX, 2, Some(0xFFFF_FFFF), false)
+            check_bounds_against_total(LEGACY_PART_USER, u32::MAX as u64, 2, Some(0xFFFF_FFFF), false)
                 .is_err()
         );
         // Otras particiones hardware (boot1/rpmb) no se

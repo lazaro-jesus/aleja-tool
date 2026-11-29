@@ -35,16 +35,19 @@ use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
 };
 use crate::fastboot::FastbootCli;
+use crate::core::gpt::GptTable;
+use crate::core::pmt::PmtTable;
 use crate::mtk::da::{
-    default_backup_dir, inspect_backup, restore_partition_backup, SecCfgFormat, SeccfgLockState,
+    default_backup_dir, inspect_backup, restore_partition_backup, DaSession, SecCfgFormat,
+    SeccfgLockState,
 };
 use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
 use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
 use crate::core::port_wait::PortAppearance;
 use crate::mtk::devices::{embedded_devices, MtkDevice};
-use crate::mtk::procedures::{backup_partition_before_erase, partition_range,
-    spot_check_partition, BackupBeforeErase, BackupBeforeEraseError, MtkEraseMode,
-    SpotCheck};
+use crate::mtk::procedures::{backup_partition_before_erase, erase_partition_any,
+    partition_range, spot_check_partition, BackupBeforeErase, BackupBeforeEraseError,
+    MtkEraseMode, SpotCheck};
 use crate::mtk::seccfg_chain::{
     backup_current_seccfg, detect_seccfg, read_current_seccfg, write_seccfg_op, SeccfgDetect,
     SeccfgMsg, SeccfgOut, SeccfgReadContext,
@@ -2145,6 +2148,13 @@ fn mtk_da_chain() -> Option<DaChain> {
         return None;
     };
     let auth_path = auth_path.trim().to_string();
+    let Some(sla_key_path) = ask_or_cancel(
+        "Ruta de la clave SLA de 256 bytes (vacío = sin SLA, se salta)",
+        "",
+    ) else {
+        return None;
+    };
+    let sla_key_path = sla_key_path.trim().to_string();
     // La cadena en sí vive en mtk::da_chain (una sola vez
     // para consola, GUI y probe): se emite en español por
     // clog!, sin los centinelas MTK-GPT:/MTK-PMT: (los usa
@@ -2156,6 +2166,7 @@ fn mtk_da_chain() -> Option<DaChain> {
         &path,
         &preloader_path,
         &auth_path,
+        &sla_key_path,
         false,
     )?;
     // Dispositivo del catálogo: la cadena no lo conoce (la
@@ -2253,6 +2264,7 @@ fn console_backup_partition(
         chain.pmt.as_ref(),
         dir,
         dry_run,
+        chain.hw_code,
     ) {
         Ok(BackupBeforeErase::Skipped) => {
             if dry_run {
@@ -2409,10 +2421,12 @@ fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
     // Fase 2: borrado en orden, con spot-check por
     // partición. Si uno falla, se para el resto del plan.
     for name in &to_erase {
-        match chain
-            .session
-            .erase_partition_any(name, chain.gpt.as_ref(), chain.pmt.as_ref())
-        {
+        match erase_partition_any(
+            &mut chain.session,
+            name,
+            chain.gpt.as_ref(),
+            chain.pmt.as_ref(),
+        ) {
             Ok(()) => {
                 if dry_run {
                     clog!("Dry-run OK (nada borrado): {name} planeado.");
@@ -2522,10 +2536,12 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
             return;
         }
     }
-    match chain
-        .session
-        .erase_partition_any(name, chain.gpt.as_ref(), chain.pmt.as_ref())
-    {
+    match erase_partition_any(
+        &mut chain.session,
+        name,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+    ) {
         Ok(()) => {
             if dry_run {
                 clog!("Dry-run OK (nada borrado):");
@@ -2581,7 +2597,15 @@ fn mtk_restore_partition_backup(dry_run: bool) {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
+    // La restauración solo existe en legacy (escribe por
+    // DaSession): con una sesión XFlash se aborta con un
+    // mensaje claro, sin escribir nada.
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        clog!("La restauración de copias solo funciona con la DA legacy; la sesión activa es XFlash.");
+        let _ = chain.session.finish();
+        return;
+    };
+    legacy.set_dry_run(dry_run);
     if dry_run {
         clog!("DRY-RUN activado: la copia solo se verifica y se planea, no se escribe nada en el equipo.");
     }
@@ -2594,7 +2618,7 @@ fn mtk_restore_partition_backup(dry_run: bool) {
         return;
     }
     match restore_partition_backup(
-        &mut chain.session,
+        legacy,
         std::path::Path::new(&path),
         Some(partition_name.as_str()),
         chain.gpt.as_ref(),
@@ -2620,18 +2644,18 @@ fn mtk_restore_partition_backup(dry_run: bool) {
 /// lee y verifica el actual, lo guarda en `seccfg-backups`
 /// con sidecar JSON y deja la ruta en el log. Devuelve true
 /// si la copia quedó guardada; false (con el motivo en el
-/// log) si algo falló.
-fn console_backup_seccfg(chain: &mut DaChain, format: SecCfgFormat) -> bool {
+/// log) si algo falló. Solo existe en legacy: el llamador
+/// (mtk_write_seccfg) ya comprobó que la sesión es legacy y
+/// pasa su sesión directamente.
+fn console_backup_seccfg(
+    session: &mut DaSession,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    format: SecCfgFormat,
+) -> bool {
     let mut emit = |line: String| clog!("{line}");
     let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
-    match backup_current_seccfg(
-        &mut out,
-        &mut chain.session,
-        chain.gpt.as_ref(),
-        chain.pmt.as_ref(),
-        None,
-        format,
-    ) {
+    match backup_current_seccfg(&mut out, session, gpt, pmt, None, format) {
         Some(backup) => {
             out.say(SeccfgMsg::BackupSaved {
                 path: backup.path,
@@ -2649,11 +2673,18 @@ fn mtk_read_seccfg() {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
+    // El seccfg solo existe en legacy: con una sesión
+    // XFlash se aborta con un mensaje claro, sin tocar nada.
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        clog!("El seccfg solo funciona con la DA legacy; la sesión activa es XFlash.");
+        let _ = chain.session.finish();
+        return;
+    };
     let mut emit = |line: String| clog!("{line}");
     let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
     match detect_seccfg(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         None,
@@ -2662,7 +2693,7 @@ fn mtk_read_seccfg() {
         SeccfgDetect::Found(format) => {
             if let Some(current) = read_current_seccfg(
                 &mut out,
-                &mut chain.session,
+                legacy,
                 chain.gpt.as_ref(),
                 None,
                 format,
@@ -2679,7 +2710,7 @@ fn mtk_read_seccfg() {
             return;
         }
     }
-    out.finish_session(&mut chain.session);
+    out.finish_session(legacy);
 }
 
 /// MTK: escribir el seccfg (bloquear/desbloquear) con sus
@@ -2694,7 +2725,14 @@ fn mtk_write_seccfg(dry_run: bool) {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
+    // El seccfg solo existe en legacy: con una sesión
+    // XFlash se aborta con un mensaje claro, sin tocar nada.
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        clog!("El seccfg solo funciona con la DA legacy; la sesión activa es XFlash.");
+        let _ = chain.session.finish();
+        return;
+    };
+    legacy.set_dry_run(dry_run);
     let mut emit = |line: String| clog!("{line}");
     let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
     if dry_run {
@@ -2702,7 +2740,7 @@ fn mtk_write_seccfg(dry_run: bool) {
     }
     let format = match detect_seccfg(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         None,
@@ -2719,7 +2757,7 @@ fn mtk_write_seccfg(dry_run: bool) {
     // Estado actual, para mostrarlo junto al objetivo.
     let Some(current) = read_current_seccfg(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         None,
         format,
@@ -2754,7 +2792,9 @@ fn mtk_write_seccfg(dry_run: bool) {
         let _ = chain.session.finish();
         return;
     }
-    if !dry_run && !console_backup_seccfg(&mut chain, format) {
+    if !dry_run
+        && !console_backup_seccfg(legacy, chain.gpt.as_ref(), chain.pmt.as_ref(), format)
+    {
         // Sin copia: solo con anulación explícita (segunda
         // confirmación, por defecto NO).
         clog!("ATENCIÓN: la copia de seguridad falló; sin copia no hay vuelta atrás si algo sale mal.");
@@ -2767,7 +2807,7 @@ fn mtk_write_seccfg(dry_run: bool) {
     }
     write_seccfg_op(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         None,
         format,
@@ -2775,7 +2815,7 @@ fn mtk_write_seccfg(dry_run: bool) {
         critical,
         dry_run,
     );
-    out.finish_session(&mut chain.session);
+    out.finish_session(legacy);
 }
 
 /// Xiaomi: estado del bootloader con `fastboot oem

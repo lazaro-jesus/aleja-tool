@@ -36,8 +36,8 @@ use super::panels_devices::{
 };
 use crate::core::parse::parse_u64;
 use super::panels_mtk::{
-    resolve_mtk_brom_session, run_da_chain, MtkSeccfgRequest, MtkSeccfgRestoreRequest,
-    SeccfgBackupRecord, SeccfgCurrentInfo,
+    resolve_mtk_brom_session, run_da_chain, DaChain, MtkSeccfgRequest,
+    MtkSeccfgRestoreRequest, SeccfgBackupRecord, SeccfgCurrentInfo,
 };
 
 /// Prefijo de la línea de log de una copia de seccfg
@@ -275,6 +275,7 @@ fn seccfg_restore_clicked(app: &mut GuiApp) {
         da_path: request.da_path,
         preloader_path: request.preloader_path,
         auth_path: request.auth_path,
+        sla_key_path: request.sla_key_path,
         explicit_address: request.explicit_address,
         backup_path,
         backup_bytes: loaded.bytes,
@@ -316,6 +317,7 @@ fn seccfg_request(app: &mut GuiApp) -> Result<(Option<UsbDevice>, MtkSeccfgReque
             da_path,
             preloader_path,
             auth_path: app.mtk_state.auth_path.trim().to_string(),
+            sla_key_path: app.mtk_state.sla_key_path.trim().to_string(),
             explicit_address,
             desired: app.mtk_state.seccfg_desired,
             critical: app.mtk_state.seccfg_critical,
@@ -549,6 +551,17 @@ fn emit_seccfg_backup_saved(tx: &Sender<JobEvent>, out: &mut SeccfgOut, backup: 
     });
 }
 
+/// Termina la sesión DA2 (hilo de trabajo): lo que hacen
+/// las guardas legacy-only al abortar con una sesión XFlash,
+/// para no dejar el equipo en modo DA (antes la cadena
+/// apagaba la DA XFlash por dentro al devolver None).
+fn finish_chain(tx: &Sender<JobEvent>, mut chain: DaChain) {
+    match chain.session.finish() {
+        Ok(()) => send_line(tx, "DA finished"),
+        Err(error) => send_line(tx, &format!("DA finish failed: {error}")),
+    }
+}
+
 /// Trabajo del job de lectura de seccfg (hilo de trabajo,
 /// nunca UI): cadena DA, detección de formato y lectura con
 /// verificación. Solo lectura: no escribe nada en el equipo.
@@ -556,15 +569,24 @@ fn seccfg_read_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: 
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
     else {
+        return;
+    };
+    // El seccfg solo existe en legacy: con una sesión
+    // XFlash se aborta con un mensaje claro, sin tocar nada
+    // (y se termina la sesión, para no dejar el equipo en
+    // modo DA).
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        finish_chain(tx, chain);
         return;
     };
     let mut emit = |line: String| send_line(tx, &line);
     let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
     if let SeccfgDetect::Found(format) = detect_seccfg(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         request.explicit_address,
@@ -572,7 +594,7 @@ fn seccfg_read_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: 
     ) {
         if let Some(current) = read_current_seccfg(
             &mut out,
-            &mut chain.session,
+            legacy,
             chain.gpt.as_ref(),
             request.explicit_address,
             format,
@@ -596,7 +618,7 @@ fn seccfg_read_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: 
             }
         }
     }
-    out.finish_session(&mut chain.session);
+    out.finish_session(legacy);
 }
 
 /// Trabajo del job de copia de seccfg (hilo de trabajo, nunca
@@ -607,15 +629,24 @@ fn seccfg_backup_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
     else {
+        return;
+    };
+    // El seccfg solo existe en legacy: con una sesión
+    // XFlash se aborta con un mensaje claro, sin tocar nada
+    // (y se termina la sesión, para no dejar el equipo en
+    // modo DA).
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        finish_chain(tx, chain);
         return;
     };
     let mut emit = |line: String| send_line(tx, &line);
     let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
     match detect_seccfg(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         request.explicit_address,
@@ -624,7 +655,7 @@ fn seccfg_backup_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request
         SeccfgDetect::Found(format) => {
             if let Some(backup) = backup_current_seccfg(
                 &mut out,
-                &mut chain.session,
+                legacy,
                 chain.gpt.as_ref(),
                 chain.pmt.as_ref(),
                 request.explicit_address,
@@ -635,7 +666,7 @@ fn seccfg_backup_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request
         }
         _ => out.say(SeccfgMsg::BackupAbortedFormatNotDetected),
     }
-    out.finish_session(&mut chain.session);
+    out.finish_session(legacy);
 }
 
 /// Trabajo del job de restauración de seccfg (hilo de trabajo,
@@ -653,11 +684,20 @@ fn seccfg_restore_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
     else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
+    // El seccfg solo existe en legacy: con una sesión
+    // XFlash se aborta con un mensaje claro, sin tocar nada
+    // (y se termina la sesión, para no dejar el equipo en
+    // modo DA).
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        finish_chain(tx, chain);
+        return;
+    };
+    legacy.set_dry_run(dry_run);
     let mut emit = |line: String| send_line(tx, &line);
     let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
     if dry_run {
@@ -665,14 +705,14 @@ fn seccfg_restore_job(
     }
     restore_seccfg_op(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         request.explicit_address,
         request.format,
         &request.backup_bytes,
         dry_run,
     );
-    out.finish_session(&mut chain.session);
+    out.finish_session(legacy);
 }
 
 /// Trabajo del job de escritura de seccfg (hilo de trabajo,
@@ -692,13 +732,22 @@ fn seccfg_write_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path)
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
     else {
+        return;
+    };
+    // El seccfg solo existe en legacy: con una sesión
+    // XFlash se aborta con un mensaje claro, sin tocar nada
+    // (y se termina la sesión, para no dejar el equipo en
+    // modo DA).
+    let Some(legacy) = chain.session.as_legacy_mut() else {
+        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        finish_chain(tx, chain);
         return;
     };
     // La guarda de dry-run de la sesión es lo que hace que
     // write_seccfg solo valide y anote el plan.
-    chain.session.set_dry_run(dry_run);
+    legacy.set_dry_run(dry_run);
     let mut emit = |line: String| send_line(tx, &line);
     let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
     if dry_run {
@@ -706,7 +755,7 @@ fn seccfg_write_job(
     }
     let format = match detect_seccfg(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         request.explicit_address,
@@ -714,7 +763,7 @@ fn seccfg_write_job(
     ) {
         SeccfgDetect::Found(format) => format,
         _ => {
-            out.finish_session(&mut chain.session);
+            out.finish_session(legacy);
             return;
         }
     };
@@ -728,7 +777,7 @@ fn seccfg_write_job(
     } else if !request.skip_backup {
         match backup_current_seccfg(
             &mut out,
-            &mut chain.session,
+            legacy,
             chain.gpt.as_ref(),
             chain.pmt.as_ref(),
             request.explicit_address,
@@ -737,7 +786,7 @@ fn seccfg_write_job(
             Some(backup) => emit_seccfg_backup_saved(tx, &mut out, backup),
             None => {
                 out.say(SeccfgMsg::WriteAbortedBackupFailed);
-                out.finish_session(&mut chain.session);
+                out.finish_session(legacy);
                 return;
             }
         }
@@ -746,7 +795,7 @@ fn seccfg_write_job(
     }
     write_seccfg_op(
         &mut out,
-        &mut chain.session,
+        legacy,
         chain.gpt.as_ref(),
         request.explicit_address,
         format,
@@ -754,7 +803,7 @@ fn seccfg_write_job(
         request.critical,
         dry_run,
     );
-    out.finish_session(&mut chain.session);
+    out.finish_session(legacy);
 }
 
 #[cfg(test)]

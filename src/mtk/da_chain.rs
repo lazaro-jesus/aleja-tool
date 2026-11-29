@@ -53,6 +53,7 @@ use super::da::{
     xf_user_area_params, DaBootMode, DaMode, DaSession, FlashKind, LegacyFlashType,
     XFlashSession, XmlSession,
 };
+use super::da::xflash::{sla_challenge_from_dev_fw_info, validate_sla_signature};
 use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession, MtkDevice, TargetConfig};
 use crate::core::bulk_channel::ChannelError;
 
@@ -91,6 +92,10 @@ pub(crate) enum ChainMsg {
     SendAuthFailed(String),
     AuthAccepted,
     ReadAuthFailed { path: String, error: String },
+    SlaDisabled,
+    SlaAccepted,
+    SlaFailed(String),
+    ReadSlaKeyFailed { path: String, error: String },
     SendDaFailed(String),
     JumpDaFailed(String),
     DaUploaded(u32),
@@ -98,6 +103,11 @@ pub(crate) enum ChainMsg {
     EmiNoBlob,
     EmiReadFailed { path: String, error: String },
     DaStartFailed(String),
+    // Cambio de velocidad serie del DA a 460800 (opt-in):
+    // cambiado con éxito, o fallido con fallback a 115200
+    // (la cadena sigue en cualquier caso).
+    DaBaudChanged { baud: u32 },
+    DaBaudFallback(String),
     NoDa2Bytes,
     DramConfigured {
         ret: u32,
@@ -116,14 +126,12 @@ pub(crate) enum ChainMsg {
     // Fin de la cadena: mismo texto en los dos idiomas; el
     // stepper de la GUI marca el fin con estas líneas exactas.
     DaFinished,
-    XFlashDaFinished,
     XFlashPacketLengthFailed(String),
     XFlashSetupFailed(String),
     XFlashDa2BootFailed(String),
     XFlashStorageInfoFailed(String),
     XFlashNandNoPmt,
     XFlashShutdownFailed(String),
-    XFlashFinishedNote,
     XmlReady,
     XmlRuntimeSet,
     XmlRuntimeFailed(String),
@@ -180,6 +188,12 @@ impl ChainMsg {
                 ReadAuthFailed { path, error } => {
                     format!("Could not read auth file {path}: {error}")
                 }
+                SlaDisabled => "DA SLA is disabled.".to_string(),
+                SlaAccepted => "SLA signature accepted (SET_REMOTE_SEC_POLICY OK)".to_string(),
+                SlaFailed(error) => format!("SLA challenge failed: {error}"),
+                ReadSlaKeyFailed { path, error } => {
+                    format!("Could not read SLA key file {path}: {error}")
+                }
                 SendDaFailed(error) => format!("send_da failed: {error}"),
                 JumpDaFailed(error) => format!("jump_da failed: {error}"),
                 DaUploaded(address) => format!("DA uploaded, jumping to 0x{address:08x}"),
@@ -191,6 +205,10 @@ impl ChainMsg {
                     format!("Could not read preloader {path}: {error}")
                 }
                 DaStartFailed(error) => format!("DA start failed: {error}"),
+                DaBaudChanged { baud } => format!("DA baud rate changed to {baud}"),
+                DaBaudFallback(error) => {
+                    format!("DA baud change failed, continuing at 115200: {error}")
+                }
                 NoDa2Bytes => "DA entry has no DA2 bytes".to_string(),
                 DramConfigured {
                     ret,
@@ -209,7 +227,6 @@ impl ChainMsg {
                 ReadFlashInfoFailed(error) => format!("read_flash_info failed: {error}"),
                 DaFinishFailed(error) => format!("DA finish failed: {error}"),
                 DaFinished => "DA finished".to_string(),
-                XFlashDaFinished => "XFlash DA finished".to_string(),
                 XFlashPacketLengthFailed(error) => {
                     format!("XFlash packet length failed: {error}")
                 }
@@ -222,7 +239,6 @@ impl ChainMsg {
                     "NAND: PMT read on XFlash is not implemented yet.".to_string()
                 }
                 XFlashShutdownFailed(error) => format!("XFlash shutdown failed: {error}"),
-                XFlashFinishedNote => "XFlash: DA running and flash read OK. Partition ops on XFlash need the session unification (next step).".to_string(),
                 XmlReady => "XML DA ready".to_string(),
                 XmlRuntimeSet => "runtime parameter set".to_string(),
                 XmlRuntimeFailed(error) => {
@@ -278,6 +294,12 @@ impl ChainMsg {
                 ReadAuthFailed { path, error } => {
                     format!("No se pudo leer el auth {path}: {error}")
                 }
+                SlaDisabled => "SLA de la DA desactivado.".to_string(),
+                SlaAccepted => "firma SLA aceptada (SET_REMOTE_SEC_POLICY OK)".to_string(),
+                SlaFailed(error) => format!("challenge SLA falló: {error}"),
+                ReadSlaKeyFailed { path, error } => {
+                    format!("No se pudo leer la clave SLA {path}: {error}")
+                }
                 SendDaFailed(error) => format!("send_da falló: {error}"),
                 JumpDaFailed(error) => format!("jump_da falló: {error}"),
                 DaUploaded(address) => format!("DA subida, saltando a 0x{address:08x}"),
@@ -292,6 +314,12 @@ impl ChainMsg {
                     format!("No se pudo leer el preloader {path}: {error}")
                 }
                 DaStartFailed(error) => format!("DA start falló: {error}"),
+                DaBaudChanged { baud } => {
+                    format!("Velocidad serie de la DA cambiada a {baud}")
+                }
+                DaBaudFallback(error) => {
+                    format!("El cambio de velocidad de la DA falló, se sigue a 115200: {error}")
+                }
                 NoDa2Bytes => "La entrada DA no tiene bytes DA2".to_string(),
                 DramConfigured {
                     ret,
@@ -312,7 +340,6 @@ impl ChainMsg {
                 // Igual que en inglés: el stepper de la GUI marca
                 // el fin de la cadena con estas líneas exactas.
                 DaFinished => "DA finished".to_string(),
-                XFlashDaFinished => "XFlash DA finished".to_string(),
                 XFlashPacketLengthFailed(error) => {
                     format!("XFlash packet length falló: {error}")
                 }
@@ -325,7 +352,6 @@ impl ChainMsg {
                     "NAND: la lectura PMT en XFlash aún no está implementada.".to_string()
                 }
                 XFlashShutdownFailed(error) => format!("XFlash shutdown falló: {error}"),
-                XFlashFinishedNote => "XFlash: DA corriendo y flash leída OK. Las operaciones por partición en XFlash necesitan la unificación de sesiones (siguiente paso).".to_string(),
                 // Excepción documentada: la consola vieja emitía
                 // estas dos líneas en inglés (con 4 espacios) y
                 // la GUI sin sangría; se mantienen tal cual para
@@ -413,12 +439,68 @@ impl ChainOut<'_> {
     }
 }
 
+/// La sesión DA2 en marcha: legacy o XFlash, según el
+/// protocolo que hable el chip (damode). El borrado (y el
+/// resto de operaciones por partición) se elige por esta
+/// variante, nunca por un flag manual: una sesión XFlash
+/// borra por XFlashSession::format y una legacy por
+/// DaSession::erase_partition_any (ver
+/// procedures::erase_partition_any).
+pub(crate) enum DaChainSession {
+    Legacy(DaSession),
+    XFlash(XFlashSession),
+}
+
+impl DaChainSession {
+    /// Activa o desactiva el dry-run en la sesión activa
+    /// (las dos lo soportan: validar y anotar el plan sin
+    /// mandar nada al equipo).
+    pub(crate) fn set_dry_run(&mut self, enabled: bool) {
+        match self {
+            DaChainSession::Legacy(session) => session.set_dry_run(enabled),
+            DaChainSession::XFlash(session) => session.set_dry_run(enabled),
+        }
+    }
+
+    /// El plan de dry-run de la sesión activa, en texto.
+    pub(crate) fn dry_run_plan(&self) -> String {
+        match self {
+            DaChainSession::Legacy(session) => session.dry_run_plan(),
+            DaChainSession::XFlash(session) => session.dry_run_plan(),
+        }
+    }
+
+    /// Termina la sesión DA2 en marcha: legacy con finish(),
+    /// XFlash con shutdown() (apaga la DA al terminar la
+    /// sesión; en la cadena, los fallos apagan la DA con
+    /// shutdown_xflash antes de soltarla).
+    pub(crate) fn finish(&mut self) -> Result<(), ChannelError> {
+        match self {
+            DaChainSession::Legacy(session) => session.finish(),
+            DaChainSession::XFlash(session) => {
+                session.shutdown(false, false, DaBootMode::Normal)
+            }
+        }
+    }
+
+    /// La sesión legacy, si la activa lo es: las operaciones
+    /// que solo existen en legacy (seccfg, restauración de
+    /// copias) la piden aquí y abortan con un mensaje claro
+    /// si la sesión es XFlash.
+    pub(crate) fn as_legacy_mut(&mut self) -> Option<&mut DaSession> {
+        match self {
+            DaChainSession::Legacy(session) => Some(session),
+            DaChainSession::XFlash(_) => None,
+        }
+    }
+}
+
 /// El resultado de la cadena DA: la sesión DA2 en marcha con
 /// su GPT/PMT, lista para operar. La sesión sigue viva (sin
 /// finish): quien la recibe hace su operación y luego llama a
 /// finish().
 pub(crate) struct DaChain {
-    pub(crate) session: DaSession,
+    pub(crate) session: DaChainSession,
     pub(crate) gpt: Option<GptTable>,
     pub(crate) pmt: Option<PmtTable>,
     /// Dispositivo del catálogo elegido para la cadena (None
@@ -428,6 +510,9 @@ pub(crate) struct DaChain {
     /// modelo); la GUI no tiene catálogo y el probe tampoco,
     /// así que lo dejan en None.
     pub(crate) device: Option<MtkDevice>,
+    /// hw_code del equipo (para el sidecar de los backups:
+    /// la sesión legacy lo lleva dentro, la XFlash no).
+    pub(crate) hw_code: Option<u16>,
 }
 
 /// Sesión mínima que necesita el paso SEND_AUTH: leer el
@@ -446,6 +531,134 @@ impl AuthSession for MtkBromSession {
 
     fn send_auth(&mut self, data: &[u8]) -> Result<(), ChannelError> {
         self.send_auth(data)
+    }
+}
+
+/// Sesión mínima que necesita el paso SLA challenge: leer
+/// si el SLA de la DA está activado y el reto de firmware,
+/// y enviar la respuesta SLA. La implementa
+/// `XFlashSession`; en tests la lleva un falso que
+/// registra las llamadas sin hardware.
+trait SlaSession {
+    fn sla_status(&mut self) -> Result<bool, ChannelError>;
+    fn dev_fw_info(&mut self) -> Result<Vec<u8>, ChannelError>;
+    fn sla_challenge(&mut self, signature: &[u8]) -> Result<(), ChannelError>;
+}
+
+impl SlaSession for XFlashSession {
+    fn sla_status(&mut self) -> Result<bool, ChannelError> {
+        self.get_sla_status()
+    }
+
+    fn dev_fw_info(&mut self) -> Result<Vec<u8>, ChannelError> {
+        self.get_dev_fw_info()
+    }
+
+    fn sla_challenge(&mut self, signature: &[u8]) -> Result<(), ChannelError> {
+        self.sla_challenge(signature)
+    }
+}
+
+/// Lee el fichero con la respuesta SLA de 256 bytes (lo
+/// lee entero en RAM: son 256 bytes; la longitud exacta se
+/// valida después, en validate_sla_signature).
+fn read_sla_key_file(path: &str) -> Result<Vec<u8>, ChannelError> {
+    std::fs::read(path).map_err(|error| {
+        ChannelError::Protocol(format!("cannot read SLA key file {path}: {error}"))
+    })
+}
+
+/// Paso SLA challenge de la DA XFlash (mtkclient
+/// xflash_lib.py handle_sla + set_remote_sec_policy, SOLO
+/// la parte legítima challenge-response con la clave que
+/// aporta el usuario): tras boot_to_da2, si se dio un
+/// fichero con la respuesta SLA y la DA tiene el SLA
+/// activado, se envía con SET_REMOTE_SEC_POLICY
+/// (DeviceCtrl 0x02000B) y solo se sigue si la DA la
+/// acepta (status 0). Sin fichero, el paso se salta en
+/// silencio y el flujo sigue como antes, igual que
+/// SEND_AUTH. Con SLA desactivado tampoco se lee el
+/// fichero ni se envía nada.
+///
+/// La respuesta tiene que ser EXACTAMENTE 256 bytes: en
+/// mtkclient es el cifrado RSA-OAEP/SHA-256 del reto de 16
+/// bytes de GET_DEV_FW_INFO con la clave RSA OEM de 2048
+/// bits (Library/Auth/sla.py generate_da_sla_signature).
+/// ALEJA no firma: no tiene ni guarda ninguna clave
+/// privada RSA; el fichero lo aporta el usuario ya firmado
+/// (p. ej. por el servidor OEM para el reto de este
+/// arranque). Sin una clave OEM válida esto NO pasa el
+/// SLA/DAA de la DA. El dummy de 256 ceros que prueba
+/// mtkclient como último recurso está PROHIBIDO aquí y se
+/// rechaza antes de enviar nada.
+///
+/// Esto por sí solo NO arregla el 0x7017 del A125U1: eso
+/// es DAA a nivel BROM y necesita un .auth válido vía
+/// SEND_AUTH antes de subir la DA1.
+///
+/// Devuelve true si la cadena sigue, false si debe
+/// abortarse: no se pudo leer el estado SLA ni el reto, el
+/// fichero no se pudo leer o no trae 256 bytes válidos, o
+/// la DA rechazó la firma. A diferencia de SEND_AUTH, aquí
+/// NO hay fail-open: si el usuario pidió SLA explícito con
+/// un fichero y no se puede comprobar, seguir sería dejar
+/// la DA sin autenticar y que las operaciones de después
+/// fallaran sin explicar por qué.
+fn sla_challenge_step(
+    out: &mut ChainOut,
+    xf: &mut dyn SlaSession,
+    sla_key_path: &str,
+) -> bool {
+    if sla_key_path.is_empty() {
+        return true;
+    }
+    let enabled = match xf.sla_status() {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            out.say(ChainMsg::SlaFailed(error.to_string()));
+            return false;
+        }
+    };
+    if !enabled {
+        out.say(ChainMsg::SlaDisabled);
+        return true;
+    }
+    // El reto de este arranque: la firma del fichero tiene
+    // que ser la de ESTE reto; sin él no hay nada que
+    // verificar y se aborta.
+    if let Err(error) = xf
+        .dev_fw_info()
+        .and_then(|info| sla_challenge_from_dev_fw_info(&info).map(|_| ()))
+    {
+        out.say(ChainMsg::SlaFailed(error.to_string()));
+        return false;
+    }
+    match read_sla_key_file(sla_key_path) {
+        Ok(signature) => {
+            if let Err(error) = validate_sla_signature(&signature) {
+                out.say(ChainMsg::SlaFailed(error.to_string()));
+                return false;
+            }
+            match xf.sla_challenge(&signature) {
+                Ok(()) => {
+                    out.say(ChainMsg::SlaAccepted);
+                    true
+                }
+                Err(error) => {
+                    out.say(ChainMsg::SlaFailed(format!(
+                        "{error} (the SLA file must be the OEM signature of this boot's 16-byte challenge; without a valid OEM key this cannot pass DA SLA)"
+                    )));
+                    false
+                }
+            }
+        }
+        Err(error) => {
+            out.say(ChainMsg::ReadSlaKeyFailed {
+                path: sla_key_path.to_string(),
+                error: error.to_string(),
+            });
+            false
+        }
     }
 }
 
@@ -505,6 +718,21 @@ fn send_auth_step(
     }
 }
 
+/// Apaga la DA XFlash antes de soltar la sesión en un
+/// fallo de la cadena (si no, el equipo queda en modo DA):
+/// el mismo gesto en los seis fallos de la rama XFlash
+/// (packet length, setup DA1, sin DA2, boot DA2, SLA y
+/// storage info). Un fallo del propio apagado se emite
+/// con XFlashShutdownFailed, como la rama legacy emite
+/// DaFinishFailed cuando su finish() falla: antes se
+/// tragaba en silencio con `let _ =` y la variante no
+/// tenía ningún emisor.
+fn shutdown_xflash(out: &mut ChainOut, xf: &mut XFlashSession) {
+    if let Err(error) = xf.shutdown(false, false, DaBootMode::Normal) {
+        out.say(ChainMsg::XFlashShutdownFailed(error.to_string()));
+    }
+}
+
 /// Cadena BROM -> DA1 -> setup -> DA2 (hilo de trabajo en la
 /// GUI, llamada directa en la consola): espejo de la antigua
 /// main.rs::probe_da, con una diferencia: el setup va por
@@ -523,6 +751,10 @@ fn send_auth_step(
 /// es válido). El paso vive en send_auth_step, que usa la misma
 /// cadena para la consola, la GUI y los jobs legacy
 /// (erase/seccfg/restore), que pasan su propio auth_path.
+/// `sla_key_path` es el fichero con la respuesta SLA de 256
+/// bytes (vacío = sin SLA): solo se usa en la rama XFlash,
+/// tras boot_to_da2, si la DA tiene el SLA activado (ver
+/// sla_challenge_step); en Legacy y XML no se usa.
 pub(crate) fn run_da_chain<'a>(
     emit: &'a mut dyn FnMut(String),
     lang: ChainLang,
@@ -530,6 +762,7 @@ pub(crate) fn run_da_chain<'a>(
     da_path: &str,
     preloader_path: &str,
     auth_path: &str,
+    sla_key_path: &str,
     table_sentinels: bool,
 ) -> Option<DaChain> {
     run_da_chain_with_table_sink(
@@ -539,6 +772,7 @@ pub(crate) fn run_da_chain<'a>(
         da_path,
         preloader_path,
         auth_path,
+        sla_key_path,
         table_sentinels,
         None,
     )
@@ -556,6 +790,7 @@ pub(crate) fn run_da_chain_with_table_sink<'a>(
     da_path: &str,
     preloader_path: &str,
     auth_path: &str,
+    sla_key_path: &str,
     table_sentinels: bool,
     on_tables: Option<&'a mut dyn FnMut(MtkTableKind, Vec<String>)>,
 ) -> Option<DaChain> {
@@ -567,6 +802,7 @@ pub(crate) fn run_da_chain_with_table_sink<'a>(
         da_path,
         preloader_path,
         auth_path,
+        sla_key_path,
         table_sentinels,
         on_tables,
     )
@@ -591,6 +827,7 @@ pub(crate) fn run_da_chain_preconnected<'a>(
     da_path: &str,
     preloader_path: &str,
     auth_path: &str,
+    sla_key_path: &str,
     table_sentinels: bool,
     on_tables: Option<&'a mut dyn FnMut(MtkTableKind, Vec<String>)>,
 ) -> Option<DaChain> {
@@ -602,6 +839,7 @@ pub(crate) fn run_da_chain_preconnected<'a>(
         da_path,
         preloader_path,
         auth_path,
+        sla_key_path,
         table_sentinels,
         on_tables,
     )
@@ -627,6 +865,7 @@ fn run_da_chain_inner<'a>(
     da_path: &str,
     preloader_path: &str,
     auth_path: &str,
+    sla_key_path: &str,
     table_sentinels: bool,
     on_tables: Option<&'a mut dyn FnMut(MtkTableKind, Vec<String>)>,
 ) -> Option<DaChain> {
@@ -799,6 +1038,20 @@ fn run_da_chain_inner<'a>(
             if let Some(da1_info) = &da_session.da1_info {
                 out.line(format!("    {}", da1_info.display()));
             }
+            // Cambio de velocidad serie del DA a 460800, opt-in
+            // y con fallback (ver SerialChannel::change_baud):
+            // solo se intenta si se pidió antes de la cadena
+            // (por defecto no se pide y todo sigue a 115200);
+            // si falla, el puerto ya volvió a 115200 y la
+            // cadena sigue: el setup lo dirá si la DA no
+            // contesta. Solo Legacy: el D2 es un comando del
+            // DA legacy (SPEED_CMD en dalegacy_param.py); las
+            // DA XFlash/XML no lo hablan.
+            match da_session.apply_requested_da_baud() {
+                Ok(Some(baud)) => out.say(ChainMsg::DaBaudChanged { baud }),
+                Ok(None) => {}
+                Err(error) => out.say(ChainMsg::DaBaudFallback(error.to_string())),
+            }
             da_session.hw_code = Some(hw_code);
             // El tipo de flash sale de la fase DA1 (ya validada
             // en start()); si no llegó, Unknown usa los valores
@@ -856,7 +1109,14 @@ fn run_da_chain_inner<'a>(
                         out.line(format!("    {}", flash_info.display()));
                         if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
                             if let Some(total) = flash_info.total_size_bytes {
-                                gpt = read_gpt_table(&mut out, &mut da_session, total, table_sentinels);
+                                gpt = read_gpt_table(
+                                    &mut out,
+                                    total,
+                                    table_sentinels,
+                                    &mut |bytes_needed| {
+                                        da_session.read_flash(0, u64::from(bytes_needed))
+                                    },
+                                );
                             }
                         }
                         // PMT: en NAND no hay GPT; la tabla PMT
@@ -877,13 +1137,14 @@ fn run_da_chain_inner<'a>(
             // si no, se termina aquí, como hace probe_da.
             if da2_running && da_session.flash_info.is_some() {
                 return Some(DaChain {
-                    session: da_session,
+                    session: DaChainSession::Legacy(da_session),
                     gpt,
                     pmt,
                     // La consola lo pone tras la llamada (su
                     // dispositivo del catálogo); la GUI y el
                     // probe no lo tienen.
                     device: None,
+                    hw_code: Some(hw_code),
                 });
             }
             match da_session.finish() {
@@ -894,11 +1155,16 @@ fn run_da_chain_inner<'a>(
         }
         DaMode::XFlash => {
             // La DA1 XFlash ya escucha tras el jump: sync +
-            // setup + DA2 + flash info + GPT. No devuelve
-            // DaChain (la sesión XFlash aún no se unifica con
-            // la legacy para borrar/escribir particiones): el
-            // llamador deja constancia de que la DA funciona y
-            // de lo que se leyó.
+            // setup + DA2 + flash info + GPT. Devuelve la
+            // sesión XFlash en marcha (sin apagarla: quien la
+            // recibe hace su operación y luego la termina con
+            // finish(), que apaga la DA): el borrado va por
+            // XFlashSession::format, no por la legacy (ver
+            // procedures::erase_partition_any). En NAND no hay
+            // GPT y la lectura PMT aún no está implementada:
+            // la cadena vuelve con las tablas vacías y el
+            // borrado aborta sin borrar nada (la partición no
+            // se puede resolver).
             let mut xf = XFlashSession::start(channel);
             xf.set_dacode(entry.hw_code as u32);
             match xf.get_packet_length() {
@@ -907,9 +1173,7 @@ fn run_da_chain_inner<'a>(
                 )),
                 Err(error) => {
                     out.say(ChainMsg::XFlashPacketLengthFailed(error.to_string()));
-                    // Apagar la DA antes de soltar la sesión:
-                    // si no, el equipo queda en modo DA.
-                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                    shutdown_xflash(&mut out, &mut xf);
                     return None;
                 }
             }
@@ -917,52 +1181,88 @@ fn run_da_chain_inner<'a>(
                 Ok(()) => out.line("XFlash DA1 setup OK".to_string()),
                 Err(error) => {
                     out.say(ChainMsg::XFlashSetupFailed(error.to_string()));
-                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                    shutdown_xflash(&mut out, &mut xf);
                     return None;
                 }
             }
             let (Some(da2), Some(da2_region)) = (da2, da2_region) else {
                 out.say(ChainMsg::NoDa2Bytes);
-                let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                shutdown_xflash(&mut out, &mut xf);
                 return None;
             };
             match xf.boot_to_da2(da2, da2_region.load_address) {
                 Ok(()) => out.say(ChainMsg::Da2Running),
                 Err(error) => {
                     out.say(ChainMsg::XFlashDa2BootFailed(error.to_string()));
-                    let _ = xf.shutdown(false, false, DaBootMode::Normal);
+                    shutdown_xflash(&mut out, &mut xf);
                     return None;
                 }
             }
+            // SLA challenge de la DA (mtkclient upload_da:
+            // tras boot_to_da2 se pregunta el SLA y, si está
+            // activado, se responde con la firma del usuario):
+            // ver sla_challenge_step. Si la DA rechaza la
+            // firma se apaga la DA antes de soltar la sesión,
+            // como en los demás fallos de esta rama.
+            if !sla_challenge_step(&mut out, &mut xf, sla_key_path) {
+                shutdown_xflash(&mut out, &mut xf);
+                return None;
+            }
+            // La sesión solo se devuelve si la flash info
+            // quedó leída (sin ella no hay límites de
+            // escritura ni parámetros del área de usuario y
+            // el borrado no puede operar seguro): si no, se
+            // apaga la DA aquí, como hace la rama legacy
+            // cuando no hay flash info.
             match xf.get_storage_info() {
                 Ok(flash_info) => {
                     out.line(format!("    {}", flash_info.display()));
+                    let mut gpt = None;
                     if matches!(flash_info.kind, FlashKind::Emmc | FlashKind::Ufs) {
                         if let Some(total) = flash_info.total_size_bytes {
-                            let _ = read_gpt_table_xflash(
-                                &mut out,
-                                &mut xf,
-                                total,
-                                flash_info.kind,
-                                table_sentinels,
-                            );
+                            // Sin parámetros del área de usuario
+                            // no hay lectura: el tipo desconocido
+                            // no se inventa (GptUnknownKind).
+                            if let Ok((storage, parttype)) =
+                                xf_user_area_params(flash_info.kind)
+                            {
+                                gpt = read_gpt_table(
+                                    &mut out,
+                                    total,
+                                    table_sentinels,
+                                    &mut |bytes_needed| {
+                                        xf.read_data(
+                                            storage,
+                                            parttype,
+                                            0,
+                                            bytes_needed as u64,
+                                        )
+                                    },
+                                );
+                            } else {
+                                out.say(ChainMsg::GptUnknownKind);
+                            }
                         }
                     }
                     if matches!(flash_info.kind, FlashKind::Nand) {
                         out.say(ChainMsg::XFlashNandNoPmt);
                     }
+                    return Some(DaChain {
+                        session: DaChainSession::XFlash(xf),
+                        gpt,
+                        pmt: None,
+                        // La consola lo pone tras la llamada
+                        // (su dispositivo del catálogo); la GUI
+                        // y el probe no lo tienen.
+                        device: None,
+                        hw_code: Some(hw_code),
+                    });
                 }
                 Err(error) => {
                     out.say(ChainMsg::XFlashStorageInfoFailed(error.to_string()));
                 }
             }
-            match xf.shutdown(false, false, DaBootMode::Normal) {
-                Ok(()) => out.say(ChainMsg::XFlashDaFinished),
-                Err(error) => {
-                    out.say(ChainMsg::XFlashShutdownFailed(error.to_string()));
-                }
-            }
-            out.say(ChainMsg::XFlashFinishedNote);
+            shutdown_xflash(&mut out, &mut xf);
             None
         }
         DaMode::Xml => {
@@ -987,78 +1287,27 @@ fn run_da_chain_inner<'a>(
     }
 }
 
-/// Lee la GPT del equipo por la DA: primeros 34 sectores,
-/// con sector de 512 bytes primero y 4096 si no hay GPT.
-/// Solo se llama con el tamaño del flash ya conocido. Con
-/// `table_sentinels` emite además la línea "MTK-GPT: ..."
+/// Lee la GPT del equipo: primeros 34 sectores, con sector
+/// de 512 bytes primero y 4096 si no hay GPT. Solo se llama
+/// con el tamaño del flash ya conocido. El lector lo pone el
+/// llamador, según la sesión: la legacy lee con
+/// DaSession::read_flash y la XFlash con
+/// XFlashSession::read_data del área de usuario (la pareja
+/// storage/parttype la resuelve el llamador antes, con
+/// xf_user_area_params). Un solo cuerpo para las dos: antes
+/// había dos espejos (read_gpt_table y read_gpt_table_xflash)
+/// con el mismo bucle de eventos y el mismo centinela.
+/// Con `table_sentinels` emite además la línea "MTK-GPT: ..."
 /// con los nombres, para el desplegable del panel de borrado.
 fn read_gpt_table(
     out: &mut ChainOut,
-    da: &mut DaSession,
     total_size_bytes: u64,
     table_sentinels: bool,
+    read: &mut dyn FnMut(u32) -> Result<Vec<u8>, ChannelError>,
 ) -> Option<GptTable> {
     let table = read_gpt_table_with_reader(
         total_size_bytes,
-        &mut |bytes_needed| da.read_flash(0, bytes_needed),
-        &mut |event| match event {
-            GptReadEvent::Found {
-                partition_count,
-                sector_size,
-            } => out.say(ChainMsg::GptFound {
-                partition_count,
-                sector_size,
-            }),
-            GptReadEvent::Partition(display) => {
-                out.say(ChainMsg::GptPartition(display))
-            }
-            GptReadEvent::ParseFailed { sector_size, error } => {
-                out.say(ChainMsg::GptParseFailed {
-                    sector_size,
-                    error: error.to_string(),
-                })
-            }
-            GptReadEvent::ReadFailed { sector_size, error } => {
-                out.say(ChainMsg::GptReadFailed {
-                    sector_size,
-                    error: error.to_string(),
-                })
-            }
-        },
-    );
-    if table_sentinels {
-        if let Some(table) = &table {
-            // Nombres para el desplegable del panel de
-            // borrado (línea de texto + evento estructurado).
-            let names: Vec<String> = table
-                .partitions
-                .iter()
-                .map(|partition| partition.name.clone())
-                .collect();
-            out.table_names(MtkTableKind::Gpt, names);
-        }
-    }
-    table
-}
-
-/// Lee la GPT por la DA XFlash (espejo de read_gpt_table):
-/// primeros 34 sectores por lectura cruda del área de
-/// usuario, con sector de 512 primero y 4096 si no hay GPT.
-/// Solo se llama con el tamaño del flash ya conocido.
-fn read_gpt_table_xflash(
-    out: &mut ChainOut,
-    xf: &mut XFlashSession,
-    total_size_bytes: u64,
-    kind: FlashKind,
-    table_sentinels: bool,
-) -> Option<GptTable> {
-    let Ok((storage, parttype)) = xf_user_area_params(kind) else {
-        out.say(ChainMsg::GptUnknownKind);
-        return None;
-    };
-    let table = read_gpt_table_with_reader(
-        total_size_bytes,
-        &mut |bytes_needed| xf.read_data(storage, parttype, 0, bytes_needed as u64),
+        read,
         &mut |event| match event {
             GptReadEvent::Found {
                 partition_count,
@@ -1274,6 +1523,24 @@ mod tests {
             ChainMsg::AuthAccepted.render(ChainLang::Spanish),
             "auth aceptado (SEND_AUTH OK)"
         );
+        // Las líneas del cambio de velocidad del DA (opt-in):
+        // éxito a 460800, o fallback a 115200 con el motivo.
+        assert_eq!(
+            ChainMsg::DaBaudChanged { baud: 460800 }.render(ChainLang::English),
+            "DA baud rate changed to 460800"
+        );
+        assert_eq!(
+            ChainMsg::DaBaudChanged { baud: 460800 }.render(ChainLang::Spanish),
+            "Velocidad serie de la DA cambiada a 460800"
+        );
+        assert_eq!(
+            ChainMsg::DaBaudFallback("no sync".to_string()).render(ChainLang::English),
+            "DA baud change failed, continuing at 115200: no sync"
+        );
+        assert_eq!(
+            ChainMsg::DaBaudFallback("no sync".to_string()).render(ChainLang::Spanish),
+            "El cambio de velocidad de la DA falló, se sigue a 115200: no sync"
+        );
         assert_eq!(
             ChainMsg::ReadAuthFailed {
                 path: "a.auth".to_string(),
@@ -1295,7 +1562,11 @@ mod tests {
     /// Las marcas que lee el stepper de la GUI (`mtk_da_markers`
     /// en gui/stepper.rs) no cambian: en inglés son estas líneas
     /// exactas, y las de fin y selección son iguales en los dos
-    /// idiomas (la consola y la GUI las emitían igual).
+    /// idiomas (la consola y la GUI las emitían igual). La ruta
+    /// XFlash no tiene línea propia de fin: la cadena devuelve
+    /// la sesión viva y el llamador la termina con finish(),
+    /// que emite "DA finished" como la legacy (la rama de
+    /// "XFlash DA finished" del stepper se quitó en el ítem 7b).
     #[test]
     fn chain_stepper_markers_stay_english() {
         assert_eq!(
@@ -1305,10 +1576,6 @@ mod tests {
         assert_eq!(
             ChainMsg::DaFinished.render(ChainLang::English),
             "DA finished"
-        );
-        assert_eq!(
-            ChainMsg::XFlashDaFinished.render(ChainLang::English),
-            "XFlash DA finished"
         );
         assert_eq!(
             ChainMsg::DaSelected {
@@ -1328,10 +1595,6 @@ mod tests {
         assert_eq!(
             ChainMsg::DaFinished.render(ChainLang::Spanish),
             "DA finished"
-        );
-        assert_eq!(
-            ChainMsg::XFlashDaFinished.render(ChainLang::Spanish),
-            "XFlash DA finished"
         );
         assert_eq!(
             ChainMsg::DaSelected {
@@ -1451,6 +1714,54 @@ mod tests {
             .render(ChainLang::Spanish),
             "    PMT (2 particiones):"
         );
+    }
+
+    /// El lector GPT unificado (7b): el mismo cuerpo sirve a
+    /// la legacy (read_flash) y a la XFlash (read_data del
+    /// área de usuario); solo cambia el lector que se pasa.
+    /// Sin hardware: un lector que falla devuelve None y
+    /// emite el fallo de lectura, sin centinela "MTK-GPT:".
+    #[test]
+    fn unified_gpt_reader_reports_read_failure_without_sentinel() {
+        let mut lines: Vec<String> = Vec::new();
+        let table = {
+            let mut out = ChainOut {
+                emit: &mut |line| lines.push(line),
+                lang: ChainLang::English,
+                on_tables: None,
+            };
+            read_gpt_table(
+                &mut out,
+                30_000_000_000,
+                true,
+                &mut |_| {
+                    Err(ChannelError::Protocol("boom".to_string()))
+                },
+            )
+        };
+        assert!(table.is_none());
+        assert_eq!(lines, vec!["GPT read failed (sector 512): boom"]);
+        // El mismo lector, por la vía XFlash (read_data), da
+        // el mismo resultado: el cuerpo es uno solo.
+        let mut lines: Vec<String> = Vec::new();
+        let table = {
+            let mut out = ChainOut {
+                emit: &mut |line| lines.push(line),
+                lang: ChainLang::English,
+                on_tables: None,
+            };
+            read_gpt_table(
+                &mut out,
+                30_000_000_000,
+                true,
+                &mut |bytes_needed| {
+                    assert_eq!(bytes_needed, 34 * 512);
+                    Err(ChannelError::Protocol("boom".to_string()))
+                },
+            )
+        };
+        assert!(table.is_none());
+        assert_eq!(lines, vec!["GPT read failed (sector 512): boom"]);
     }
 
     /// Falso de AuthSession: el target_config y el send_auth se
@@ -1607,5 +1918,300 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("Could not read auth file no-existe.auth: "));
         assert!(session.sent.is_empty());
+    }
+
+    /// Las líneas del paso SLA challenge, en los dos idiomas.
+    #[test]
+    fn sla_messages_render_both_languages() {
+        assert_eq!(
+            ChainMsg::SlaDisabled.render(ChainLang::English),
+            "DA SLA is disabled."
+        );
+        assert_eq!(
+            ChainMsg::SlaDisabled.render(ChainLang::Spanish),
+            "SLA de la DA desactivado."
+        );
+        assert_eq!(
+            ChainMsg::SlaAccepted.render(ChainLang::English),
+            "SLA signature accepted (SET_REMOTE_SEC_POLICY OK)"
+        );
+        assert_eq!(
+            ChainMsg::SlaAccepted.render(ChainLang::Spanish),
+            "firma SLA aceptada (SET_REMOTE_SEC_POLICY OK)"
+        );
+        assert_eq!(
+            ChainMsg::SlaFailed("boom".to_string()).render(ChainLang::English),
+            "SLA challenge failed: boom"
+        );
+        assert_eq!(
+            ChainMsg::SlaFailed("boom".to_string()).render(ChainLang::Spanish),
+            "challenge SLA falló: boom"
+        );
+        assert_eq!(
+            ChainMsg::ReadSlaKeyFailed {
+                path: "a.sla".to_string(),
+                error: "boom".to_string(),
+            }
+            .render(ChainLang::English),
+            "Could not read SLA key file a.sla: boom"
+        );
+        assert_eq!(
+            ChainMsg::ReadSlaKeyFailed {
+                path: "a.sla".to_string(),
+                error: "boom".to_string(),
+            }
+            .render(ChainLang::Spanish),
+            "No se pudo leer la clave SLA a.sla: boom"
+        );
+    }
+
+    /// Falso de SlaSession: el estado SLA, el reto de
+    /// firmware y la respuesta al challenge se programan, y
+    /// las llamadas quedan registradas. Sin hardware: el
+    /// paso SLA challenge se prueba entero con él.
+    struct FakeSlaSession {
+        /// true = SLA activado en la DA.
+        sla_enabled: bool,
+        /// Si se pone, sla_status() falla con este mensaje.
+        status_error: Option<String>,
+        /// Bytes que devuelve dev_fw_info() (el reto va en
+        /// [4..20], como en mtkclient handle_sla).
+        fw_info: Vec<u8>,
+        /// Si se pone, dev_fw_info() falla con este mensaje.
+        fw_info_error: Option<String>,
+        /// Si se pone, sla_challenge() falla con este mensaje.
+        challenge_error: Option<String>,
+        status_calls: usize,
+        fw_info_calls: usize,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl FakeSlaSession {
+        fn enabled() -> Self {
+            let mut fw_info = vec![0xAA, 0xBB, 0xCC, 0xDD];
+            fw_info.extend_from_slice(&[0x10; 16]);
+            fw_info.extend_from_slice(&[0xEE; 4]);
+            Self {
+                sla_enabled: true,
+                status_error: None,
+                fw_info,
+                fw_info_error: None,
+                challenge_error: None,
+                status_calls: 0,
+                fw_info_calls: 0,
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl SlaSession for FakeSlaSession {
+        fn sla_status(&mut self) -> Result<bool, ChannelError> {
+            self.status_calls += 1;
+            match &self.status_error {
+                Some(error) => Err(ChannelError::Protocol(error.clone())),
+                None => Ok(self.sla_enabled),
+            }
+        }
+
+        fn dev_fw_info(&mut self) -> Result<Vec<u8>, ChannelError> {
+            self.fw_info_calls += 1;
+            match &self.fw_info_error {
+                Some(error) => Err(ChannelError::Protocol(error.clone())),
+                None => Ok(self.fw_info.clone()),
+            }
+        }
+
+        fn sla_challenge(&mut self, signature: &[u8]) -> Result<(), ChannelError> {
+            // Como el método real: la forma se valida antes
+            // de enviar (aquí solo se registra lo que llega).
+            validate_sla_signature(signature)?;
+            self.sent.push(signature.to_vec());
+            match &self.challenge_error {
+                Some(error) => Err(ChannelError::Protocol(error.clone())),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Corre sla_challenge_step con el falso y recoge las
+    /// líneas emitidas (en inglés): devuelve (sigue, líneas).
+    fn run_sla_step(
+        session: &mut FakeSlaSession,
+        sla_key_path: &str,
+    ) -> (bool, Vec<String>) {
+        let mut lines: Vec<String> = Vec::new();
+        let continues = {
+            let mut out = ChainOut {
+                emit: &mut |line| lines.push(line),
+                lang: ChainLang::English,
+                on_tables: None,
+            };
+            sla_challenge_step(&mut out, session, sla_key_path)
+        };
+        (continues, lines)
+    }
+
+    /// Fichero temporal con la clave SLA (lo lee
+    /// read_sla_key_file): el nombre lleva el nombre del
+    /// test, para no chocar con otros tests en paralelo. Se
+    /// borra al final del test.
+    fn write_temp_sla_key(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aleja-test-sla-{name}-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).expect("escribir clave SLA temporal");
+        path
+    }
+
+    #[test]
+    fn sla_challenge_step_skips_empty_key_silently() {
+        let mut session = FakeSlaSession::enabled();
+        let (continues, lines) = run_sla_step(&mut session, "");
+        assert!(continues);
+        assert!(lines.is_empty());
+        assert_eq!(session.status_calls, 0);
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn sla_challenge_step_sends_signature_when_sla_enabled() {
+        let path = write_temp_sla_key("enabled", &[0x01; 256]);
+        let mut session = FakeSlaSession::enabled();
+        let (continues, lines) = run_sla_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(continues);
+        assert_eq!(
+            lines,
+            vec!["SLA signature accepted (SET_REMOTE_SEC_POLICY OK)"]
+        );
+        assert_eq!(session.status_calls, 1);
+        assert_eq!(session.fw_info_calls, 1);
+        assert_eq!(session.sent, vec![vec![0x01; 256]]);
+    }
+
+    #[test]
+    fn sla_challenge_step_skips_when_sla_disabled() {
+        // Con SLA desactivado no se lee el fichero ni se
+        // envía nada: la ruta ni siquiera tiene que existir.
+        let mut session = FakeSlaSession {
+            sla_enabled: false,
+            ..FakeSlaSession::enabled()
+        };
+        let (continues, lines) = run_sla_step(&mut session, "no-existe.sla");
+        assert!(continues);
+        assert_eq!(lines, vec!["DA SLA is disabled."]);
+        assert_eq!(session.status_calls, 1);
+        assert_eq!(session.fw_info_calls, 0);
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn sla_challenge_step_aborts_when_status_read_fails() {
+        // Sin fail-open: si se pidió SLA y no se puede saber
+        // si está activado, se aborta en vez de seguir con la
+        // DA sin autenticar.
+        let path = write_temp_sla_key("status-fails", &[0x01; 256]);
+        let mut session = FakeSlaSession {
+            status_error: Some("boom".to_string()),
+            ..FakeSlaSession::enabled()
+        };
+        let (continues, lines) = run_sla_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(!continues);
+        assert_eq!(lines, vec!["SLA challenge failed: boom"]);
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn sla_challenge_step_aborts_when_fw_info_has_no_challenge() {
+        let path = write_temp_sla_key("short-fw-info", &[0x01; 256]);
+        let mut session = FakeSlaSession {
+            fw_info: vec![0u8; 10],
+            ..FakeSlaSession::enabled()
+        };
+        let (continues, lines) = run_sla_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(!continues);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with(
+                "SLA challenge failed: GET_DEV_FW_INFO reply too short for the SLA challenge: "
+            ),
+            "error must name the short reply: {}",
+            lines[0]
+        );
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn sla_challenge_step_aborts_when_key_file_unreadable() {
+        let mut session = FakeSlaSession::enabled();
+        let (continues, lines) = run_sla_step(&mut session, "no-existe.sla");
+        assert!(!continues);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("Could not read SLA key file no-existe.sla: "),
+            "error must name the file: {}",
+            lines[0]
+        );
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn sla_challenge_step_aborts_when_key_has_wrong_length() {
+        let path = write_temp_sla_key("wrong-length", &[0x01; 100]);
+        let mut session = FakeSlaSession::enabled();
+        let (continues, lines) = run_sla_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(!continues);
+        assert_eq!(
+            lines,
+            vec!["SLA challenge failed: SLA signature must be exactly 256 bytes, got 100"]
+        );
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn sla_challenge_step_aborts_when_key_is_all_zero_dummy() {
+        let path = write_temp_sla_key("all-zero", &[0u8; 256]);
+        let mut session = FakeSlaSession::enabled();
+        let (continues, lines) = run_sla_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(!continues);
+        assert_eq!(
+            lines,
+            vec!["SLA challenge failed: SLA signature is all zeros: dummy auth is not allowed"]
+        );
+        assert!(session.sent.is_empty());
+    }
+
+    #[test]
+    fn sla_challenge_step_aborts_when_da_rejects_signature() {
+        let path = write_temp_sla_key("rejected", &[0x01; 256]);
+        let mut session = FakeSlaSession {
+            challenge_error: Some(
+                "XFlash params rejected: 0xc0020004 (error (security, code 0x0004))"
+                    .to_string(),
+            ),
+            ..FakeSlaSession::enabled()
+        };
+        let (continues, lines) = run_sla_step(&mut session, path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(!continues);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with(
+                "SLA challenge failed: XFlash params rejected: 0xc0020004"
+            ),
+            "error must carry the DA status: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("OEM signature"),
+            "error must say the file has to be the OEM signature: {}",
+            lines[0]
+        );
+        assert_eq!(session.sent.len(), 1);
     }
 }

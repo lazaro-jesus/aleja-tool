@@ -35,15 +35,22 @@
 // en sparse si se pide la opción, si no se borra sin copia).
 // Si la copia de alguna partición falla, no se borra nada.
 
+use std::io::Read;
 use std::path::Path;
 
+use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
 use crate::core::pmt::PmtTable;
 
 use super::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, erase_backup_plan,
-    DaSession, EraseBackupPlan,
+    write_partition_backup_bytes, write_partition_backup_sparse_bytes,
+    write_partition_backup_sparse_stream, write_partition_backup_stream,
+    xf_user_area_params, EraseBackupPlan, FlashKind, XFlashSession,
+    BACKUP_WHOLE_READ_LIMIT,
 };
+use super::da::backup::resolve_partition_range;
+use super::da_chain::DaChainSession;
 use super::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
 use crate::core::partition_names::{
     is_userdata_name, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
@@ -445,7 +452,82 @@ pub fn partition_range(
 /// comprobar que la partición quedó a cero (spot-check: una
 /// relectura completa de userdata, de varios GB, no es
 /// viable).
-pub const SPOT_CHECK_LEN: u32 = 4096;
+pub const SPOT_CHECK_LEN: u64 = 4096;
+
+/// Plan de borrado por XFlash de una partición: (dirección,
+/// tamaño, storage, parttype) del área de usuario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XFlashErasePlan {
+    /// Byte offset de la partición en el área de usuario.
+    pub address: u64,
+    /// Tamaño en bytes de la partición.
+    pub size: u64,
+    /// Storage XFlash (1 = eMMC, 0x30 = UFS, ...).
+    pub storage: u32,
+    /// Parttype del área de usuario (8 = eMMC, 3 = UFS).
+    pub parttype: u32,
+}
+
+/// Resuelve el plan de borrado por XFlash de una partición
+/// (función pura, sin sesión: se prueba sin hardware): la
+/// dirección y el tamaño salen de la tabla del equipo (GPT
+/// primero, PMT si no está en ella) y la pareja
+/// (storage, parttype) del tipo de flash. Un tamaño 0 no es
+/// un borrado y un tipo desconocido no tiene parámetros: en
+/// ambos casos error antes de mandar nada al equipo.
+pub fn resolve_xflash_erase(
+    name: &str,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    kind: FlashKind,
+) -> Result<XFlashErasePlan, ChannelError> {
+    let Some((address, size)) = partition_range(gpt, pmt, name) else {
+        return Err(ChannelError::Protocol(format!(
+            "partition {name} not found in the GPT table or the PMT table"
+        )));
+    };
+    if size == 0 {
+        return Err(ChannelError::Protocol(format!(
+            "partition {name} has size 0: nothing to erase"
+        )));
+    }
+    let (storage, parttype) = xf_user_area_params(kind)?;
+    Ok(XFlashErasePlan {
+        address,
+        size,
+        storage,
+        parttype,
+    })
+}
+
+/// Borra una partición por nombre con la sesión activa. La
+/// selección es por el tipo de sesión, no por un flag:
+/// legacy borra por DaSession::erase_partition_any
+/// (FORMAT_CMD 0xD4) y XFlash por XFlashSession::format del
+/// área de usuario (FORMAT 0x010003) con el rango resuelto
+/// de la tabla. El llamador ya hizo la copia de seguridad
+/// (backup_partition_before_erase) y la confirmación; el
+/// formato valida el rango contra el tamaño total conocido
+/// antes de mandar nada al equipo.
+pub fn erase_partition_any(
+    session: &mut DaChainSession,
+    name: &str,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+) -> Result<(), ChannelError> {
+    match session {
+        DaChainSession::Legacy(session) => session.erase_partition_any(name, gpt, pmt),
+        DaChainSession::XFlash(session) => {
+            let kind = session
+                .storage_info
+                .as_ref()
+                .map(|info| info.kind)
+                .unwrap_or(FlashKind::Unknown);
+            let plan = resolve_xflash_erase(name, gpt, pmt, kind)?;
+            session.format_user_area(plan.address, plan.size, plan.storage, plan.parttype)
+        }
+    }
+}
 
 /// Resultado de la comprobación puntual tras un borrado: el
 /// llamador anota el resultado en su idioma.
@@ -456,7 +538,10 @@ pub enum SpotCheck {
     NotZero,
     /// La relectura falló.
     ReadFailed(String),
-    /// La dirección no cabe en u32.
+    /// La dirección no cabe en u32. Se conserva por
+    /// compatibilidad con los matches de la consola y el panel:
+    /// ya no se construye, la lectura legacy es u64 y no hay
+    /// techo en 4 GiB.
     AddressTooBig,
 }
 
@@ -465,19 +550,42 @@ pub enum SpotCheck {
 /// llamador antes (en dry-run no se llama). La usan la
 /// consola (antes menu.rs::console_spot_check) y el panel de
 /// borrado (antes gui::panels_mtk_erase::erase_partition_with_spot_check).
-pub fn spot_check_partition(session: &mut DaSession, address: u64) -> SpotCheck {
-    match u32::try_from(address) {
-        Ok(address32) => match session.read_flash(address32, SPOT_CHECK_LEN) {
-            Ok(bytes) => {
-                if bytes.iter().all(|byte| *byte == 0) {
-                    SpotCheck::Ok
-                } else {
-                    SpotCheck::NotZero
-                }
+/// La sesión decide cómo se lee: legacy por read_flash y
+/// XFlash por read_data del área de usuario (ambas en u64).
+/// Un solo veredicto para las dos: la lectura difiere (y la
+/// XFlash necesita su storage info y sus parámetros), pero
+/// el "todo a cero / no cero / fallo de lectura" es el mismo.
+pub fn spot_check_partition(session: &mut DaChainSession, address: u64) -> SpotCheck {
+    let read: Result<Vec<u8>, ChannelError> = match session {
+        DaChainSession::Legacy(session) => session.read_flash(address, SPOT_CHECK_LEN),
+        DaChainSession::XFlash(session) => {
+            // Los parámetros del área de usuario salen de la
+            // flash info leída en la cadena; sin ella no hay
+            // spot-check (el borrado ya habría fallado antes
+            // por lo mismo).
+            let Some(info) = session.storage_info.as_ref() else {
+                return SpotCheck::ReadFailed(
+                    "XFlash spot-check: no storage info (call get_storage_info() first)"
+                        .to_string(),
+                );
+            };
+            let Ok((storage, parttype)) = xf_user_area_params(info.kind) else {
+                return SpotCheck::ReadFailed(
+                    "XFlash spot-check: unknown flash kind, no user-area params".to_string(),
+                );
+            };
+            session.read_data(storage, parttype, address, SPOT_CHECK_LEN)
+        }
+    };
+    match read {
+        Ok(bytes) => {
+            if bytes.iter().all(|byte| *byte == 0) {
+                SpotCheck::Ok
+            } else {
+                SpotCheck::NotZero
             }
-            Err(error) => SpotCheck::ReadFailed(error.to_string()),
-        },
-        Err(_) => SpotCheck::AddressTooBig,
+        }
+        Err(error) => SpotCheck::ReadFailed(error.to_string()),
     }
 }
 
@@ -511,39 +619,194 @@ pub enum BackupBeforeEraseError {
 /// cancela el borrado. La usan la consola (antes
 /// menu.rs::console_backup_partition) y el panel de borrado
 /// (antes gui::panels_mtk_erase::backup_partition_for_erase).
+/// La sesión decide cómo se lee: legacy por
+/// backup_partition_to_file / _sparse_file y XFlash por
+/// backup_partition_xflash (misma regla de plan, mismo
+/// formato .bin + sidecar). `hw_code` va al sidecar de la
+/// copia XFlash (la sesión XFlash no lo lleva dentro, lo
+/// pone la cadena en DaChain::hw_code); en legacy se ignora
+/// (la sesión ya lo lleva).
 pub fn backup_partition_before_erase(
-    session: &mut DaSession,
+    session: &mut DaChainSession,
     name: &str,
     sparse_userdata: bool,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
     dir: Option<&Path>,
     dry_run: bool,
+    hw_code: Option<u16>,
 ) -> Result<BackupBeforeErase, BackupBeforeEraseError> {
-    match erase_backup_plan(name, sparse_userdata) {
-        EraseBackupPlan::Skip => Ok(BackupBeforeErase::Skipped),
-        EraseBackupPlan::Raw => {
-            if dry_run {
-                return Ok(BackupBeforeErase::RawPlanned);
-            }
-            let Some(dir) = dir else {
-                return Err(BackupBeforeEraseError::NoDir);
-            };
-            backup_partition_to_file(session, name, gpt, pmt, dir)
+    let plan = erase_backup_plan(name, sparse_userdata);
+    if matches!(plan, EraseBackupPlan::Skip) {
+        return Ok(BackupBeforeErase::Skipped);
+    }
+    if dry_run {
+        return Ok(match plan {
+            EraseBackupPlan::Raw => BackupBeforeErase::RawPlanned,
+            EraseBackupPlan::Sparse => BackupBeforeErase::SparsePlanned,
+            EraseBackupPlan::Skip => BackupBeforeErase::Skipped,
+        });
+    }
+    let Some(dir) = dir else {
+        return Err(BackupBeforeEraseError::NoDir);
+    };
+    match session {
+        DaChainSession::Legacy(session) => match plan {
+            EraseBackupPlan::Raw => backup_partition_to_file(session, name, gpt, pmt, dir)
                 .map(|info| BackupBeforeErase::Saved(info.display()))
-                .map_err(|error| BackupBeforeEraseError::Failed(error.to_string()))
+                .map_err(|error| BackupBeforeEraseError::Failed(error.to_string())),
+            EraseBackupPlan::Sparse => {
+                backup_partition_to_sparse_file(session, name, gpt, pmt, dir)
+                    .map(|info| BackupBeforeErase::Saved(info.display()))
+                    .map_err(|error| BackupBeforeEraseError::Failed(error.to_string()))
+            }
+            EraseBackupPlan::Skip => Ok(BackupBeforeErase::Skipped),
+        },
+        DaChainSession::XFlash(session) => {
+            backup_partition_xflash(session, name, plan, gpt, pmt, dir, hw_code)
+        }
+    }
+}
+
+/// Copia de seguridad de una partición por XFlash (fase 1
+/// del borrado): lee por el área de usuario (read_data) y
+/// vuelca con los mismos escritores que el backup legacy
+/// (mismo formato .bin + sidecar JSON, mismo SHA-256), así
+/// que la restauración no distingue de qué sesión vino la
+/// copia. Particiones pequeñas se leen enteras; las grandes
+/// se vuelcan por tramos con un lector por streaming, sin
+/// cargarlas en RAM. Sin storage info no hay copia: el
+/// borrado se cancela antes de borrar nada.
+/// La bifurcación pequeño/grande es espejo de
+/// backup_partition_to_file / _sparse_file (backup.rs): no
+/// se colapsa en "siempre por streaming" porque la vía
+/// entera verifica la lectura corta (data.len() != size)
+/// antes de escribir nada, guarda que el lector por
+/// streaming no da; una unificación completa pasa por un
+/// lector genérico compartido en backup.rs, fuera de este
+/// ítem.
+fn backup_partition_xflash(
+    session: &mut XFlashSession,
+    name: &str,
+    plan: EraseBackupPlan,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    dir: &Path,
+    hw_code: Option<u16>,
+) -> Result<BackupBeforeErase, BackupBeforeEraseError> {
+    let failed = |error: String| BackupBeforeEraseError::Failed(error);
+    let (offset, size) =
+        resolve_partition_range(name, gpt, pmt).map_err(|error| failed(error.to_string()))?;
+    let Some(info) = session.storage_info.as_ref() else {
+        return Err(failed(
+            "XFlash backup: no storage info (call get_storage_info() first)".to_string(),
+        ));
+    };
+    let (storage, parttype) =
+        xf_user_area_params(info.kind).map_err(|error| failed(error.to_string()))?;
+    // Particiones pequeñas: lectura entera (el límite es el
+    // mismo que en legacy, 16 MiB).
+    if size <= BACKUP_WHOLE_READ_LIMIT {
+        let data = session
+            .read_data(storage, parttype, offset, size)
+            .map_err(|error| failed(error.to_string()))?;
+        if data.len() as u64 != size {
+            return Err(failed(format!(
+                "short read backing up {name}: got {} of {size} bytes",
+                data.len()
+            )));
+        }
+        let written = match plan {
+            EraseBackupPlan::Raw => {
+                write_partition_backup_bytes(dir, name, offset, hw_code, &data)
+            }
+            EraseBackupPlan::Sparse => {
+                write_partition_backup_sparse_bytes(dir, name, offset, hw_code, &data)
+            }
+            EraseBackupPlan::Skip => return Ok(BackupBeforeErase::Skipped),
+        };
+        return written
+            .map(|info| BackupBeforeErase::Saved(info.display()))
+            .map_err(|error| failed(error.to_string()));
+    }
+    // Particiones grandes: volcado por tramos, sin cargarla
+    // en RAM (el lector lee por tramos de 16 MiB).
+    let mut reader = XFlashPartitionReader::new(session, storage, parttype, offset, size);
+    let written = match plan {
+        EraseBackupPlan::Raw => {
+            write_partition_backup_stream(dir, name, offset, hw_code, &mut reader, size)
         }
         EraseBackupPlan::Sparse => {
-            if dry_run {
-                return Ok(BackupBeforeErase::SparsePlanned);
-            }
-            let Some(dir) = dir else {
-                return Err(BackupBeforeEraseError::NoDir);
-            };
-            backup_partition_to_sparse_file(session, name, gpt, pmt, dir)
-                .map(|info| BackupBeforeErase::Saved(info.display()))
-                .map_err(|error| BackupBeforeEraseError::Failed(error.to_string()))
+            write_partition_backup_sparse_stream(dir, name, offset, hw_code, &mut reader, size)
         }
+        EraseBackupPlan::Skip => return Ok(BackupBeforeErase::Skipped),
+    };
+    written
+        .map(|info| BackupBeforeErase::Saved(info.display()))
+        .map_err(|error| failed(error.to_string()))
+}
+
+/// Lector por streaming de una partición por XFlash: lee por
+/// tramos (16 MiB) con read_data y sirve los bytes como
+/// `Read`, para los escritores de backup por streaming (sin
+/// cargar la partición entera en RAM).
+struct XFlashPartitionReader<'a> {
+    session: &'a mut XFlashSession,
+    storage: u32,
+    parttype: u32,
+    next_address: u64,
+    remaining: u64,
+    buffer: Vec<u8>,
+    position: usize,
+}
+
+impl<'a> XFlashPartitionReader<'a> {
+    fn new(
+        session: &'a mut XFlashSession,
+        storage: u32,
+        parttype: u32,
+        address: u64,
+        size: u64,
+    ) -> Self {
+        Self {
+            session,
+            storage,
+            parttype,
+            next_address: address,
+            remaining: size,
+            buffer: Vec::new(),
+            position: 0,
+        }
+    }
+}
+
+impl Read for XFlashPartitionReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.position >= self.buffer.len() {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let want = self.remaining.min(BACKUP_WHOLE_READ_LIMIT);
+            let chunk = self
+                .session
+                .read_data(self.storage, self.parttype, self.next_address, want)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if chunk.is_empty() {
+                return Err(std::io::Error::other(format!(
+                    "XFlash backup read: empty chunk at 0x{:x}",
+                    self.next_address
+                )));
+            }
+            self.next_address += chunk.len() as u64;
+            self.remaining -= chunk.len() as u64;
+            self.buffer = chunk;
+            self.position = 0;
+        }
+        let available = self.buffer.len() - self.position;
+        let take = available.min(buf.len());
+        buf[..take].copy_from_slice(&self.buffer[self.position..self.position + take]);
+        self.position += take;
+        Ok(take)
     }
 }
 
@@ -694,6 +957,115 @@ mod tests {
         assert!(files.preloader_path.is_empty());
         assert!(!files.da_x_path.is_empty());
         assert!(!files.da_xml_path.is_empty());
+    }
+
+    /// Tabla GPT sintética con (nombre, offset, tamaño):
+    /// la de arriba solo da nombres con offset 0 y tamaño
+    /// fijo; el plan de borrado XFlash necesita el rango.
+    fn gpt_table_with_ranges(parts: &[(&str, u64, u64)]) -> GptTable {
+        GptTable {
+            sector_size: 512,
+            partitions: parts
+                .iter()
+                .map(|(name, offset, size)| GptPartition {
+                    name: name.to_string(),
+                    type_guid: [0u8; 16],
+                    unique_guid: [0u8; 16],
+                    first_lba: offset / 512,
+                    last_lba: (offset + size) / 512 - 1,
+                    size_bytes: *size,
+                    offset_bytes: *offset,
+                })
+                .collect(),
+            disk_guid: [0u8; 16],
+            first_usable_lba: 0,
+            last_usable_lba: 0,
+            header_lba: 0,
+            alternate_lba: 0,
+            backup: false,
+        }
+    }
+
+    #[test]
+    fn resolve_xflash_erase_resolves_gpt_range_and_emmc_params() {
+        // eMMC: storage 1, parttype 8 (mismos valores que
+        // xf_user_area_params, ya probados en xflash.rs).
+        let gpt = gpt_table_with_ranges(&[("frp", 0x100000, 0x100000)]);
+        let plan = resolve_xflash_erase("frp", Some(&gpt), None, FlashKind::Emmc)
+            .expect("frp debe resolverse en la GPT");
+        assert_eq!(
+            plan,
+            XFlashErasePlan {
+                address: 0x100000,
+                size: 0x100000,
+                storage: 1,
+                parttype: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_xflash_erase_uses_ufs_params() {
+        // UFS: storage 0x30, parttype 3.
+        let gpt = gpt_table_with_ranges(&[("userdata", 0x1000000, 0x10000000)]);
+        let plan =
+            resolve_xflash_erase("userdata", Some(&gpt), None, FlashKind::Ufs)
+                .expect("userdata debe resolverse en la GPT");
+        assert_eq!(plan.storage, 0x30);
+        assert_eq!(plan.parttype, 3);
+        assert_eq!(plan.address, 0x1000000);
+        assert_eq!(plan.size, 0x10000000);
+    }
+
+    #[test]
+    fn resolve_xflash_erase_falls_back_to_pmt() {
+        // Sin GPT: la PMT resuelve (con su ortografía,
+        // USRDATA es el alias de userdata en la PMT).
+        let pmt = pmt_table(&["USRDATA", "FRP"]);
+        let plan = resolve_xflash_erase("frp", None, Some(&pmt), FlashKind::Emmc)
+            .expect("frp debe resolverse en la PMT");
+        assert_eq!(plan.address, 0);
+        assert_eq!(plan.size, 1024);
+    }
+
+    #[test]
+    fn resolve_xflash_erase_missing_partition_errors() {
+        // Sin la partición en ninguna tabla no hay plan: el
+        // borrado aborta antes de mandar nada al equipo.
+        let gpt = gpt_table_with_ranges(&[("system", 0x200000, 0x100000)]);
+        let error = resolve_xflash_erase("frp", Some(&gpt), None, FlashKind::Emmc)
+            .expect_err("frp no está en la tabla");
+        assert!(
+            format!("{error:?}").contains("frp"),
+            "el error debe nombrar la partición: {error:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_xflash_erase_rejects_zero_size() {
+        // Un tamaño 0 no es un borrado: error antes de
+        // mandar nada al equipo (el format XFlash también
+        // lo rechaza, pero aquí no se llega a llamarlo).
+        let gpt = gpt_table_with_ranges(&[("frp", 0x100000, 0)]);
+        let error = resolve_xflash_erase("frp", Some(&gpt), None, FlashKind::Emmc)
+            .expect_err("tamaño 0 debe rechazarse");
+        assert!(
+            format!("{error:?}").contains("size 0"),
+            "el error debe decir tamaño 0: {error:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_xflash_erase_rejects_unknown_kind() {
+        // Sin tipo de flash conocido no hay parámetros del
+        // área de usuario: no se inventa ninguno.
+        let gpt = gpt_table_with_ranges(&[("frp", 0x100000, 0x100000)]);
+        let error = resolve_xflash_erase("frp", Some(&gpt), None, FlashKind::Unknown)
+            .expect_err("tipo desconocido debe rechazarse");
+        assert!(
+            format!("{error:?}").contains("unknown flash kind"),
+            "el error debe decir tipo desconocido: {error:?}"
+        );
     }
 
     #[test]

@@ -89,9 +89,7 @@
 //   con single_write_ack como vía de escape manual.
 //
 // Lo que NO está verificado (huecos honestos, con TODO en el
-// código): la magia del fichero DA (aquí 0x99886622; hacc usa
-// 0x22668899, byte a byte invertida: solo un fichero DA real lo
-// resuelve); la fase de info tras el sync YA está completa
+// código): la fase de info tras el sync YA está completa
 // (punto 13 de la §13.6: start() lee y valida nand_info,
 // contador + IDs NAND, emmc_info y 4 IDs eMMC, manda el ACK
 // 0x5A y lee los 3 bytes; Da1FlashInfo guarda el tipo de
@@ -99,10 +97,18 @@
 // y el DAA de la DA (las claves las tiene el OEM y no se pueden
 // falsificar: ni el dummy de 256 ceros ni la firma están
 // implementados).
-// El checksum BE u16 por paquete de READ_CMD legacy ya NO se
-// verifica: mtkclient solo lo registra (debug "Checksum: %04X");
-// el algoritmo aditivo (suma & 0xFFFF, crc_word de mtkclient) es
-// la candidata para la escritura, no una certeza para la lectura.
+// La magia del fichero DA ya NO está en esta lista: verificada
+// (ítem 5, 81 contenedores DA reales), 0x22668899, bytes
+// 99 88 66 22 en 0x64; parser.rs (DA_FILE_MAGIC) ya la usa.
+// El checksum BE u16 por paquete de READ_CMD legacy NO se
+// verifica, a propósito: verificado contra mtkclient
+// (bkerler/mtkclient @ f591dcf, dalegacy_lib.py) que `crc_word`
+// (línea 42, suma & 0xFFFF) no se llama en ningún sitio y que
+// `readflash` solo registra el checksum (debug "Checksum:
+// %04X", líneas 1212 y 1231) sin compararlo con nada. La
+// escritura sí manda el checksum aditivo (sdmmc_write_data:
+// `chksum = sum(data) & 0xFFFF`, en línea) y ALEJA ya lo
+// implementa en write_flash_in.
 //
 // Verificado en esta revisión (mtkclient + Penumbra + hacc, véase
 // "Fuentes"): los IDs de los comandos XFlash, el setup de la
@@ -206,7 +212,8 @@ pub use self::chips::{
     chip_for_brom_hw_code, dacode_for_brom_hw_code, damode_for_brom_hw_code, ChipDa, DaMode,
 };
 pub use self::emi::{
-    dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, EmiBlob,
+    dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, DramType,
+    EmiBlob, EmiEntry, EmiError, EmiSettings, EMI_EMMC_ID_LEN, EMI_ENTRY_SIZE, EMI_FW_ID_LEN,
 };
 pub use self::exploit::{get_carbonara_payload, CarbonaraPayload};
 pub use self::flash_info::{FlashInfo, FlashKind};

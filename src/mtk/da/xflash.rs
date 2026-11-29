@@ -85,6 +85,22 @@ pub const XF_SETUP_HW_INIT_PARAMS: u32 = 0x010101;
 pub const XF_SET_CHECKSUM_LEVEL: u32 = 0x020003;
 pub const XF_SET_REMOTE_SEC_POLICY: u32 = 0x02000B;
 
+/// Longitud de la respuesta SLA que se envía con
+/// SET_REMOTE_SEC_POLICY: 256 bytes. En mtkclient
+/// (Library/Auth/sla.py generate_da_sla_signature) es el
+/// cifrado RSA-OAEP/SHA-256 del reto de 16 bytes con una
+/// clave RSA de 2048 bits (256 bytes de módulo): la firma
+/// la calcula quien tiene la clave privada OEM; ALEJA no
+/// firma nada y no guarda ninguna clave privada. El
+/// fichero que aporta el usuario debe traer ya esos 256
+/// bytes; un fichero de otra longitud se rechaza.
+pub const SLA_SIGNATURE_LEN: usize = 256;
+/// El reto de 16 bytes vive en la respuesta de
+/// GET_DEV_FW_INFO a partir del byte 4 (mtkclient
+/// xflash_lib.py handle_sla: data = res[4:4 + 0x10]).
+pub const SLA_CHALLENGE_OFFSET: usize = 4;
+pub const SLA_CHALLENGE_LEN: usize = 16;
+
 /// Comandos "get" (segundo juego, tras DeviceCtrl).
 pub const XF_GET_RANDOM_ID: u32 = 0x040008;
 pub const XF_GET_PARTITION_TBL_CATA: u32 = 0x040009;
@@ -200,14 +216,18 @@ pub fn pack_read_write_params(storage: u32, parttype: u32, address: u64, size: u
 // Storage / parttype (mtkclient Library/DA/storage.py).
 // ---------------------------------------------------------------------
 //
-// NOTA: esta tabla es una referencia de protocolo verificada
-// contra mtkclient, sin llamador en vivo todavía: la GUI y la
-// consola borran por la DA legacy, no por XFlash. Se marca
-// #[allow(dead_code)] a conciencia (no es código muerto para
-// borrar, es la tabla que usará el borrado XFlash cuando lo
-// haya) y se prueba con tests; sin el allow, cada constante
-// sumaría un aviso de código muerto en este binario. Se accede
-// por crate::mtk::da::xflash:: (no se re-exporta en mod.rs).
+// NOTA: las constantes de storage/parttype son la tabla de
+// referencia del protocolo (verificada contra mtkclient);
+// los valores que se mandan en vivo salen de
+// xf_storage_for_flash_kind / xf_user_parttype /
+// xf_user_area_params, que ya tienen llamadores (borrado,
+// spot-check, backup y lectura GPT por XFlash en
+// procedures.rs y da_chain.rs). Las entradas de la tabla
+// que ningún camino usa todavía (BOOT1/BOOT2/RPMB/GP1..GP4)
+// se marcan #[allow(dead_code)] a conciencia: no es código
+// muerto para borrar, es la tabla que usará el borrado por
+// nombre cuando lo haya. Se accede por
+// crate::mtk::da::xflash:: (no se re-exporta en mod.rs).
 
 /// Storage eMMC (mtkclient `DaStorage.MTK_DA_STORAGE_EMMC`).
 #[allow(dead_code)]
@@ -269,7 +289,6 @@ pub const XF_UFS_PARTTYPE_RPMB: u32 = 4;
 /// `partitiontype_and_size`: EMMC/SDMMC se normalizan a 1).
 /// Error si el tipo es desconocido: sin tipo no se sabe qué
 /// storage mandar y no se inventa ninguno.
-#[allow(dead_code)]
 pub fn xf_storage_for_flash_kind(kind: FlashKind) -> Result<u32, ChannelError> {
     match kind {
         FlashKind::Emmc | FlashKind::Sdc => Ok(XF_STORAGE_EMMC),
@@ -286,7 +305,6 @@ pub fn xf_storage_for_flash_kind(kind: FlashKind) -> Result<u32, ChannelError> {
 /// (mtkclient `partitiontype_and_size` con parttype "user":
 /// eMMC 8, UFS 3; NAND y NOR usan también el 8 de eMMC).
 /// Error si el tipo es desconocido.
-#[allow(dead_code)]
 pub fn xf_user_parttype(kind: FlashKind) -> Result<u32, ChannelError> {
     match kind {
         FlashKind::Emmc | FlashKind::Sdc | FlashKind::Nand | FlashKind::Nor => {
@@ -303,7 +321,6 @@ pub fn xf_user_parttype(kind: FlashKind) -> Result<u32, ChannelError> {
 /// flash: la pareja que hay que mandar a format()/write_data
 /// para borrar/escribir frp o userdata. Atajo de
 /// xf_storage_for_flash_kind + xf_user_parttype.
-#[allow(dead_code)]
 pub fn xf_user_area_params(kind: FlashKind) -> Result<(u32, u32), ChannelError> {
     Ok((
         xf_storage_for_flash_kind(kind)?,
@@ -317,13 +334,10 @@ pub fn xf_user_area_params(kind: FlashKind) -> Result<(u32, u32), ChannelError> 
 /// se RECHAZA si pasa del total, nunca se trunca en silencio.
 /// Con total None (tamaño desconocido) y sin opt-in, también
 /// se rechaza: escribir/borrar por dirección cruda sin saber
-/// dónde acaba el flash es operar a ciegas. Su único llamador
-/// en vivo es XFlashSession::check_write_bounds; la sesión
-/// XFlash todavía no se construye en la GUI ni en la consola
-/// (solo existe la cadena legacy), así que se marca
-/// #[allow(dead_code)] hasta que haya un llamador en vivo:
+/// dónde acaba el flash es operar a ciegas. Su llamador en vivo
+/// es XFlashSession::check_write_bounds (borrado y escritura
+/// por XFlash, ya despachados por sesión en procedures.rs);
 /// se prueba con tests y no es código para borrar.
-#[allow(dead_code)]
 fn xf_check_write_bounds(
     address: u64,
     length: u64,
@@ -347,6 +361,47 @@ fn xf_check_write_bounds(
         )));
     }
     Ok(())
+}
+
+/// Valida la respuesta SLA aportada por el usuario: tiene
+/// que ser exactamente SLA_SIGNATURE_LEN bytes y no puede
+/// ser todo ceros. El dummy de 256 ceros que prueba
+/// mtkclient como último recurso (xflash_lib.py handle_sla,
+/// "trying dummy auth") está PROHIBIDO aquí: no es una
+/// autenticación legítima y nunca debe enviarse.
+pub fn validate_sla_signature(signature: &[u8]) -> Result<(), ChannelError> {
+    if signature.len() != SLA_SIGNATURE_LEN {
+        return Err(ChannelError::Protocol(format!(
+            "SLA signature must be exactly {SLA_SIGNATURE_LEN} bytes, got {}",
+            signature.len()
+        )));
+    }
+    if signature.iter().all(|&byte| byte == 0) {
+        return Err(ChannelError::Protocol(
+            "SLA signature is all zeros: dummy auth is not allowed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Saca el reto SLA de 16 bytes de la respuesta de
+/// GET_DEV_FW_INFO (mtkclient handle_sla: res[4:4+0x10]).
+/// La firma del fichero tiene que ser la de ESTE reto (el
+/// de este arranque de la DA2): una firma calculada para
+/// otro arranque la rechaza la DA.
+pub fn sla_challenge_from_dev_fw_info(
+    info: &[u8],
+) -> Result<[u8; SLA_CHALLENGE_LEN], ChannelError> {
+    let end = SLA_CHALLENGE_OFFSET + SLA_CHALLENGE_LEN;
+    let challenge = info.get(SLA_CHALLENGE_OFFSET..end).ok_or_else(|| {
+        ChannelError::Protocol(format!(
+            "GET_DEV_FW_INFO reply too short for the SLA challenge: {} bytes (need {end})",
+            info.len()
+        ))
+    })?;
+    Ok(challenge
+        .try_into()
+        .expect("slice of SLA_CHALLENGE_LEN bytes"))
 }
 
 /// Descripción legible de un status XFlash (severidad, dominio,
@@ -874,6 +929,48 @@ impl XFlashSession {
             self.read_packet_length = read as usize;
         }
         Ok((write, read))
+    }
+
+    /// ¿Está activado el SLA de la DA? (mtkclient
+    /// xflash_lib.py get_sla_status: DeviceCtrl +
+    /// SLA_ENABLED_STATUS 0x040016, u32 LE; distinto de
+    /// cero = activado). Solo se pregunta tras boot_to_da2.
+    pub fn get_sla_status(&mut self) -> Result<bool, ChannelError> {
+        let data = self.device_control(XF_SLA_ENABLED_STATUS)?;
+        if data.len() < 4 {
+            return Err(ChannelError::Protocol(format!(
+                "SLA_ENABLED_STATUS reply too short: {} bytes (need 4)",
+                data.len()
+            )));
+        }
+        Ok(u32::from_le_bytes([data[0], data[1], data[2], data[3]]) != 0)
+    }
+
+    /// Lee la información de firmware del equipo (mtkclient
+    /// get_dev_fw_info: DeviceCtrl + GET_DEV_FW_INFO
+    /// 0x040013): su contenido lleva el reto SLA de 16
+    /// bytes en [4..20] (véase
+    /// sla_challenge_from_dev_fw_info).
+    pub fn get_dev_fw_info(&mut self) -> Result<Vec<u8>, ChannelError> {
+        self.device_control(XF_GET_DEV_FW_INFO)
+    }
+
+    /// Envía la respuesta SLA de 256 bytes a la DA
+    /// (mtkclient xflash_lib.py set_remote_sec_policy:
+    /// send_devctrl(SET_REMOTE_SEC_POLICY 0x02000B, data),
+    /// es decir DeviceCtrl + SET_REMOTE_SEC_POLICY +
+    /// parámetros; la DA la acepta solo si el status es 0).
+    /// La firma tiene que ser la del reto de este arranque
+    /// (véase sla_challenge_from_dev_fw_info) calculada con
+    /// la clave RSA OEM: sin una clave OEM válida esto NO
+    /// pasa el SLA/DAA de la DA. Un rechazo aborta (el
+    /// error trae el status de la DA); nunca se sigue como
+    /// si hubiera pasado. Esto por sí solo NO arregla el
+    /// 0x7017 del A125U1: eso es DAA a nivel BROM y necesita
+    /// un .auth válido vía SEND_AUTH antes de subir la DA1.
+    pub fn sla_challenge(&mut self, signature: &[u8]) -> Result<(), ChannelError> {
+        validate_sla_signature(signature)?;
+        self.device_control_action(XF_SET_REMOTE_SEC_POLICY, Some(signature))
     }
 
     // -----------------------------------------------------------------
@@ -1907,5 +2004,61 @@ mod tests {
         assert!(xf_check_write_bounds(0xF000, 0x1000, Some(0x10000), false).is_ok());
         assert!(xf_check_write_bounds(0xF000, 0x1001, Some(0x10000), false).is_err());
         assert!(xf_check_write_bounds(u64::MAX, 2, Some(u64::MAX), false).is_err());
+    }
+
+    #[test]
+    fn sla_signature_must_be_exactly_256_bytes() {
+        // La respuesta SLA es el cifrado RSA-OAEP del reto
+        // con una clave de 2048 bits: 256 bytes exactos.
+        assert!(validate_sla_signature(&[0x01; SLA_SIGNATURE_LEN]).is_ok());
+        assert!(validate_sla_signature(&[0x01; 255]).is_err());
+        assert!(validate_sla_signature(&[0x01; 257]).is_err());
+        assert!(validate_sla_signature(&[]).is_err());
+        let error = validate_sla_signature(&[0x01; 100])
+            .expect_err("100 bytes must fail");
+        assert!(
+            error.to_string().contains("256"),
+            "error must say the expected length: {error}"
+        );
+    }
+
+    #[test]
+    fn sla_signature_rejects_the_all_zero_dummy() {
+        // El dummy de 256 ceros de mtkclient está prohibido:
+        // nunca debe enviarse como autenticación.
+        let error = validate_sla_signature(&[0u8; SLA_SIGNATURE_LEN])
+            .expect_err("all-zero dummy must fail");
+        assert!(
+            error.to_string().contains("all zeros"),
+            "error must name the dummy: {error}"
+        );
+        // Un solo byte distinto ya no es el dummy (la DA
+        // decidirá si la firma vale; aquí solo se valida
+        // la forma).
+        let mut signature = [0u8; SLA_SIGNATURE_LEN];
+        signature[0] = 1;
+        assert!(validate_sla_signature(&signature).is_ok());
+    }
+
+    #[test]
+    fn sla_challenge_is_bytes_4_to_20_of_dev_fw_info() {
+        // mtkclient handle_sla: data = res[4:4 + 0x10].
+        let mut info = vec![0xAA, 0xBB, 0xCC, 0xDD];
+        info.extend_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]);
+        info.extend_from_slice(&[0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F]);
+        info.push(0xEE);
+        let challenge =
+            sla_challenge_from_dev_fw_info(&info).expect("20+ bytes carry the challenge");
+        assert_eq!(
+            challenge,
+            [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C,
+                0x1D, 0x1E, 0x1F
+            ]
+        );
+        // Con menos de 20 bytes no hay reto: error claro,
+        // nunca un reto inventado o recortado.
+        assert!(sla_challenge_from_dev_fw_info(&info[..19]).is_err());
+        assert!(sla_challenge_from_dev_fw_info(&[]).is_err());
     }
 }

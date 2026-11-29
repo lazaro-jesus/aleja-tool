@@ -133,8 +133,11 @@ pub(crate) fn zero_overwrite_stage(
 /// solo recorrido: (chip info, DA, DA2, terminado). La línea
 /// de chip info empieza por "hw code 0x", la de la DA por
 /// "DA: " o "DA auto: ", "DA2 running" marca el arranque de
-/// la DA2, y el fin es "DA finished" o "XFlash DA finished"
-/// (la ruta XFlash termina con su propia línea).
+/// la DA2, y el fin es "DA finished": la cadena devuelve la
+/// sesión viva (legacy o XFlash) y el llamador la termina
+/// con finish(), que emite esa línea en los dos casos (la
+/// vieja línea propia "XFlash DA finished" ya no se emite:
+/// se quitó en el ítem 7b).
 pub(crate) fn mtk_da_markers(output: &[String]) -> (bool, bool, bool, bool) {
     let mut saw_chip_info = false;
     let mut saw_da = false;
@@ -147,7 +150,7 @@ pub(crate) fn mtk_da_markers(output: &[String]) -> (bool, bool, bool, bool) {
             saw_da = true;
         } else if line == "DA2 running" {
             saw_da2 = true;
-        } else if line == "DA finished" || line == "XFlash DA finished" {
+        } else if line == "DA finished" {
             saw_finished = true;
         }
     }
@@ -196,7 +199,7 @@ mod tests {
     use super::{mtk_da_markers, mtk_da_stage, tar_flash_stage, zero_overwrite_stage};
 
     #[test]
-    fn mtk_da_markers_recognizes_xflash_finish() {
+    fn mtk_da_markers_recognizes_finish() {
         // Cadena completa por la ruta normal.
         let lines = [
             "hw code 0x0766 hw_code sub 0x8a00".to_string(),
@@ -205,10 +208,12 @@ mod tests {
             "DA finished".to_string(),
         ];
         assert_eq!(mtk_da_markers(&lines), (true, true, true, true));
-        // Fin por la ruta XFlash, sin GPT: la marca es
-        // "XFlash DA finished" y también cuenta como fin.
+        // La vieja línea "XFlash DA finished" ya no se emite
+        // (la cadena devuelve la sesión viva y el llamador la
+        // termina con finish(), que emite "DA finished" en los
+        // dos casos): si apareciera, no cuenta como fin.
         let lines = ["XFlash DA finished".to_string()];
-        assert_eq!(mtk_da_markers(&lines), (false, false, false, true));
+        assert_eq!(mtk_da_markers(&lines), (false, false, false, false));
         // Sin marcas: nada visto.
         let lines: [String; 0] = [];
         assert_eq!(mtk_da_markers(&lines), (false, false, false, false));

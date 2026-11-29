@@ -48,11 +48,17 @@
 //   write_all ya escribe hasta completar o fallar, y un error de
 //   E/S se devuelve tal cual.
 // - El cambio de velocidad del DA (SerialClass.change_baud:
-//   0xD2 0x02 0x01 y luego 460800) NO está implementado: es un
-//   paso del protocolo del DA, no del BROM, y necesita el DA ya
-//   corriendo. Por serie el DA se sube a 115200: unos 11,5 KB/s,
+//   0xD2 0x02 0x01 y luego 460800) SÍ está implementado
+//   (SerialChannel::change_baud): es un paso del protocolo del
+//   DA, no del BROM, y solo se intenta tras el arranque de la
+//   DA1 (la cadena DA lo llama tras DaSession::start). Es
+//   opt-in explícito (BromSerialSession::set_da_high_baud):
+//   por defecto todo sigue a 115200, y si el cambio falla el
+//   puerto vuelve a 115200 con un mensaje claro y la cadena
+//   sigue. Por serie el DA se sube a 115200: unos 11,5 KB/s,
 //   o sea ~18 s por cada 200 KB de DA (más 5 ms por trozo de
-//   512 bytes, ~10 s por MB). Lento, pero es lo que hay a 115200.
+//   512 bytes, ~10 s por MB). Lento, pero es lo que hay a 115200
+//   si no se pide el cambio.
 //
 // Límites:
 // - Sin SLA/DAA: cero código de eso, como siempre. Si el target
@@ -92,8 +98,9 @@ use crate::core::usb_monitor::{is_phone_serial_port, DeviceMode};
 
 use super::{
     BromMode, BromProto, BromTransport, ChipInfo, HandshakeConfig, MtkChannel, MtkInfoSession,
-    TargetConfig, MTK_BROM_PIDS, MTK_PRELOADER_PIDS, MTK_VENDOR_ID,
+    TargetConfig, RSP_ACK, MTK_BROM_PIDS, MTK_PRELOADER_PIDS, MTK_VENDOR_ID,
 };
+use super::da::DA_SYNC_CHAR;
 
 /// Baud del puerto serie BROM/Preloader, como mtkclient
 /// (SerialClass.connect: baudrate=115200).
@@ -125,6 +132,81 @@ pub const SERIAL_WRITE_CHUNK: usize = 512;
 /// trozos; a 115200 un trozo de 512 bytes ya tarda ~44 ms en
 /// salir, así que el coste es pequeño.
 pub const SERIAL_WRITE_SETTLE_DELAY: Duration = Duration::from_millis(5);
+
+/// Velocidad serie a la que pasa el DA tras el cambio
+/// (SerialClass.change_baud en mtkclient: baudrate = 460800).
+pub const DA_BAUD_RATE: u32 = 460_800;
+/// Comando SPEED del DA para el cambio de velocidad serie
+/// (mtkclient, seriallib.py `change_baud`: escribe
+/// `b'\xD2' + b'\x02' + b'\x01'`). El 0xD2 es el SPEED_CMD
+/// del DA legacy (dalegacy_param.py); el 0x02 es el selector
+/// de velocidad UART_BAUD_460800 (dalegacy_param.py,
+/// PortValues: 0x01 = 921600, 0x02 = 460800, 0x03 = 230400,
+/// 0x04 = 115200); el tercer byte es 0x01, como en
+/// change_baud y en set_speed_iot (D2 01 01 para 921600).
+pub const DA_CHANGE_BAUD_COMMAND: [u8; 3] = [0xD2, 0x02, 0x01];
+/// Timeout para leer la respuesta de 1 byte al comando SPEED.
+/// mtkclient la lee sin comprobarla y sin timeout útil (su
+/// pyserial abre con timeout=500); aquí 500 ms acotan la
+/// espera: la verificación real del cambio es el eco 0xC0
+/// del bucle de sync, no esta respuesta (su valor no está
+/// documentado y no se exige).
+pub const DA_CHANGE_BAUD_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Pausa tras cambiar la velocidad del host, como mtkclient
+/// (change_baud: time.sleep(0.2) tras baudrate = 460800).
+pub const DA_CHANGE_BAUD_SETTLE_DELAY: Duration = Duration::from_millis(200);
+/// Intentos del bucle de sync 0xC0 tras el cambio, como
+/// mtkclient (change_baud: range(10)).
+pub const DA_CHANGE_BAUD_SYNC_ATTEMPTS: usize = 10;
+/// Timeout por lectura del bucle de sync: a 460800 un byte
+/// tarda ~22 us; 100 ms deja margen de sobra al DA para
+/// contestar y acota el bucle a ~1 s si no contesta.
+pub const DA_CHANGE_BAUD_SYNC_READ_TIMEOUT: Duration = Duration::from_millis(100);
+/// Pausa entre intentos del bucle de sync, como mtkclient
+/// (change_baud: time.sleep(0.02)).
+pub const DA_CHANGE_BAUD_SYNC_RETRY_DELAY: Duration = Duration::from_millis(20);
+/// Intentos del re-sync a 115200 tras un cambio fallido: el
+/// host ya volvió a 115200 y se comprueba si la DA sigue ahí.
+pub const DA_CHANGE_BAUD_RESYNC_ATTEMPTS: usize = 3;
+/// Pausa tras volver a 115200 antes de reintentar el sync.
+pub const DA_CHANGE_BAUD_REVERT_SETTLE_DELAY: Duration = Duration::from_millis(50);
+
+/// True si alguno de los bytes que devolvió la DA al bucle de
+/// sync es el carácter de sync (0xC0): la DA contesta a la
+/// nueva velocidad. Como el break de set_speed() en mtkclient
+/// (dalegacy_lib.py): basta un eco 0xC0 para dar el cambio por
+/// bueno. change_baud() no comprueba los ecos; aquí la
+/// comprobación es la que decide si se sigue a 460800 o se
+/// vuelve a 115200.
+pub(crate) fn da_sync_echo_found(replies: &[u8]) -> bool {
+    replies.iter().any(|byte| *byte == DA_SYNC_CHAR)
+}
+
+/// Error tras un cambio de velocidad fallido, con el estado
+/// del fallback: `cause` dice qué falló, y el resto dice
+/// dónde quedó el puerto (siempre se intenta volver a 115200).
+/// `reverted` dice si el puerto del host volvió a 115200;
+/// `resynced`, si la DA volvió a contestar al sync 0xC0 a
+/// 115200. Si no re-sincronizó, la DA puede seguir a 460800
+/// (el cambio le llegó pero el eco no) y el setup lo dirá con
+/// su propio error: la cadena sigue a 115200 en cualquier caso.
+pub(crate) fn da_baud_failed_error(
+    cause: &str,
+    reverted: bool,
+    resynced: bool,
+) -> ChannelError {
+    let revert = if reverted {
+        "host reverted to 115200"
+    } else {
+        "the host port could not be set back to 115200"
+    };
+    let da = if resynced {
+        "the DA answered the sync again at 115200"
+    } else {
+        "the DA did not answer the sync again at 115200 (it may still be at 460800)"
+    };
+    ChannelError::Protocol(format!("DA baud change failed: {cause}; {revert}, {da}"))
+}
 
 /// Un puerto serie candidato a puerto BROM/Preloader de MediaTek.
 #[derive(Debug, Clone)]
@@ -287,6 +369,10 @@ pub struct SerialChannel {
     port_name: String,
     /// Timeout de lectura vigente en el puerto.
     timeout: Duration,
+    /// Cambio de velocidad del DA pedido por el llamador
+    /// (opt-in, ver `set_da_high_baud`): por defecto false,
+    /// todo sigue a 115200.
+    da_high_baud_requested: bool,
 }
 
 impl SerialChannel {
@@ -311,6 +397,7 @@ impl SerialChannel {
             port,
             port_name: name.to_string(),
             timeout: SERIAL_PORT_TIMEOUT,
+            da_high_baud_requested: false,
         })
     }
 
@@ -345,6 +432,189 @@ impl SerialChannel {
             )));
         }
         Ok(out)
+    }
+
+    /// Pide el cambio de velocidad del DA a 460800 tras su
+    /// arranque (opt-in explícito, por defecto apagado: sin
+    /// esta llamada todo sigue a 115200). Lo lee
+    /// `apply_requested_da_baud`, que la cadena DA llama tras
+    /// DaSession::start(). Nadie lo llama aún: la casilla de
+    /// la GUI / el flag de consola que lo active es trabajo
+    /// pendiente; el mecanismo ya está y por defecto no cambia
+    /// nada.
+    pub(crate) fn set_da_high_baud(&mut self, enabled: bool) {
+        self.da_high_baud_requested = enabled;
+    }
+
+    /// Si se pidió el cambio de velocidad del DA (ver
+    /// `set_da_high_baud`), lo intenta una sola vez y devuelve
+    /// Some(460800) si la DA contestó al sync a esa velocidad.
+    /// Sin pedirlo devuelve Ok(None) sin mandar nada: por
+    /// defecto no cambia nada. Si el intento falla, el puerto
+    /// ya volvió a 115200 (ver `change_baud`) y se devuelve el
+    /// error: quien llama lo informa y sigue a 115200.
+    pub(crate) fn apply_requested_da_baud(&mut self) -> Result<Option<u32>, ChannelError> {
+        if !self.da_high_baud_requested {
+            return Ok(None);
+        }
+        // Un solo intento por canal: un segundo intento
+        // mandaría el D2 a una DA que ya está en pleno setup.
+        self.da_high_baud_requested = false;
+        self.change_baud()?;
+        Ok(Some(DA_BAUD_RATE))
+    }
+
+    /// Cambia la velocidad serie del DA a 460800, como
+    /// SerialClass.change_baud() de mtkclient (main f591dcf,
+    /// mtkclient/Library/Connection/seriallib.py:77-90):
+    /// escribe 0xD2 0x02 0x01, lee 1 byte, escribe 0x5A, pone
+    /// el puerto a 460800, espera 200 ms y re-sincroniza con
+    /// el bucle 0xC0 (10 intentos), cerrando con 0x5A.
+    ///
+    /// Diferencias frente a mtkclient (defensivas, sin
+    /// hardware que las verifique):
+    /// - El bucle de sync se verifica: basta un eco 0xC0 para
+    ///   dar el cambio por bueno (como el break de set_speed()
+    ///   en dalegacy_lib.py); change_baud() no comprueba los
+    ///   ecos, y aquí la comprobación es la que decide si se
+    ///   sigue a 460800 o se vuelve a 115200.
+    /// - Si la DA no contesta al sync a 460800, el puerto
+    ///   vuelve a 115200 y se reintenta el sync ahí
+    ///   (revert_to_default_baud): el host nunca queda a una
+    ///   velocidad que la DA no contestó, y el error dice si
+    ///   el re-sync funcionó.
+    /// - La lectura tras el D2 se consume con timeout acotado
+    ///   (500 ms) y sin exigir un valor: mtkclient la ignora
+    ///   y su valor no está documentado; la verificación real
+    ///   es el eco 0xC0. Que agote el timeout no aborta el
+    ///   cambio: el bucle de sync lo dirá.
+    /// - El bucle de sync sale al primer eco 0xC0 (como
+    ///   set_speed()), en vez de mandar los 10 0xC0 siempre.
+    /// - Tras cada cambio de velocidad del host se limpia el
+    ///   buffer de entrada (best-effort): los bytes que la DA
+    ///   mandó a la velocidad vieja y aún no se leyeron no
+    ///   deben leerse como si fueran de la nueva.
+    ///
+    /// Solo tiene sentido con la DA1 ya arrancada (tras
+    /// DaSession::start): el D2 es un comando del DA, no del
+    /// BROM. Antes del arranque corrompería la fase de info
+    /// que la DA manda sin que se le pida (sync 0xC0 + info).
+    /// Sin verificar en hardware: mtkclient no llama a
+    /// change_baud en ningún sitio (código muerto en main),
+    /// así que el punto de llamada (tras el arranque de la
+    /// DA1) es el que pide el diseño, no uno copiado de un
+    /// uso real de mtkclient.
+    pub(crate) fn change_baud(&mut self) -> Result<(), ChannelError> {
+        // 1. Comando SPEED a 115200 (la DA aún va a 115200).
+        self.write(&DA_CHANGE_BAUD_COMMAND).map_err(|error| {
+            ChannelError::Protocol(format!(
+                "DA baud change: could not send the speed command: {error}"
+            ))
+        })?;
+        // 2. Respuesta de 1 byte al D2: se consume para no
+        // dejar el flujo desalineado; su valor no se exige
+        // (ver la doc del método).
+        let _ = self.read_exact_timeout(1, DA_CHANGE_BAUD_REPLY_TIMEOUT);
+        // 3. ACK 0x5A: confirma el cambio a la DA. Si no sale,
+        // no se toca la velocidad del host: la DA no recibió
+        // la confirmación y (si sigue el protocolo de
+        // mtkclient) no cambió la suya.
+        self.write(&[RSP_ACK]).map_err(|error| {
+            ChannelError::Protocol(format!(
+                "DA baud change: could not send the ACK: {error}"
+            ))
+        })?;
+        // 4. Velocidad del host a 460800. Si falla, la DA
+        // puede haber cambiado ya la suya: se reintenta el
+        // sync a 115200 para saber dónde está y se informa.
+        if let Err(error) = self.port.set_baud_rate(DA_BAUD_RATE) {
+            let (reverted, resynced) = self.revert_to_default_baud();
+            return Err(da_baud_failed_error(
+                &format!("could not set the host port to 460800 ({error})"),
+                reverted,
+                resynced,
+            ));
+        }
+        // Limpieza best-effort tras el cambio (ver la doc).
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        // 5. Pausa de mtkclient antes del re-sync.
+        std::thread::sleep(DA_CHANGE_BAUD_SETTLE_DELAY);
+        // 6. Bucle de sync a 460800: la DA ecoa 0xC0.
+        let mut replies: Vec<u8> = Vec::new();
+        for _ in 0..DA_CHANGE_BAUD_SYNC_ATTEMPTS {
+            if self.write(&[DA_SYNC_CHAR]).is_err() {
+                break;
+            }
+            match self.read_exact_timeout(1, DA_CHANGE_BAUD_SYNC_READ_TIMEOUT) {
+                Ok(reply) => {
+                    replies.push(reply[0]);
+                    if da_sync_echo_found(&replies) {
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(DA_CHANGE_BAUD_SYNC_RETRY_DELAY);
+        }
+        if !da_sync_echo_found(&replies) {
+            let (reverted, resynced) = self.revert_to_default_baud();
+            return Err(da_baud_failed_error(
+                "the DA did not answer the sync at 460800",
+                reverted,
+                resynced,
+            ));
+        }
+        // 7. Cierre del sync, como mtkclient: ACK 0x5A y
+        // lectura best-effort de su respuesta (el sync ya
+        // verificó la velocidad; que esta lectura falle no
+        // invalida el cambio, pero que la escritura falle sí
+        // es un error del canal y se vuelve a 115200).
+        if let Err(error) = self.write(&[RSP_ACK]) {
+            let (reverted, resynced) = self.revert_to_default_baud();
+            return Err(da_baud_failed_error(
+                &format!(
+                    "sync at 460800 worked but the closing ACK could not be sent ({error})"
+                ),
+                reverted,
+                resynced,
+            ));
+        }
+        let _ = self.read_exact_timeout(1, DA_CHANGE_BAUD_SYNC_READ_TIMEOUT);
+        Ok(())
+    }
+
+    /// Vuelve el puerto a 115200 y reintenta el sync 0xC0 a
+    /// esa velocidad: la DA contesta con eco 0xC0 si sigue
+    /// ahí. Devuelve (reverted, resynced). Best-effort: nunca
+    /// devuelve Err, el llamador decide con los dos booleanos.
+    /// Si el re-sync funciona, se cierra el sync con ACK 0x5A
+    /// (como al final de change_baud) para dejar a la DA en el
+    /// mismo estado "sincronizada, esperando el siguiente
+    /// comando" que tras un cambio con éxito; si no funciona,
+    /// no se manda el ACK de un sync que no hubo.
+    fn revert_to_default_baud(&mut self) -> (bool, bool) {
+        let reverted = self.port.set_baud_rate(SERIAL_BAUD_RATE).is_ok();
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        std::thread::sleep(DA_CHANGE_BAUD_REVERT_SETTLE_DELAY);
+        let mut resynced = false;
+        for _ in 0..DA_CHANGE_BAUD_RESYNC_ATTEMPTS {
+            if self.write(&[DA_SYNC_CHAR]).is_err() {
+                break;
+            }
+            match self.read_exact_timeout(1, DA_CHANGE_BAUD_SYNC_READ_TIMEOUT) {
+                Ok(reply) if reply[0] == DA_SYNC_CHAR => {
+                    resynced = true;
+                    break;
+                }
+                _ => {}
+            }
+            std::thread::sleep(DA_CHANGE_BAUD_SYNC_RETRY_DELAY);
+        }
+        if resynced {
+            let _ = self.write(&[RSP_ACK]);
+            let _ = self.read_exact_timeout(1, DA_CHANGE_BAUD_SYNC_READ_TIMEOUT);
+        }
+        (reverted, resynced)
     }
 }
 
@@ -535,6 +805,22 @@ impl BromSerialSession {
         self.command_echo = echo;
     }
 
+    /// Pide el cambio de velocidad del DA a 460800 tras su
+    /// arranque (opt-in explícito; por defecto todo sigue a
+    /// 115200). La cadena DA lo aplica tras DaSession::start()
+    /// y, si falla, vuelve a 115200 con un mensaje y sigue.
+    /// Decisión (ver SerialChannel::change_baud): automático
+    /// no, porque mtkclient no llama a change_baud en ningún
+    /// sitio — no hay un punto de llamada probado que copiar
+    /// — y el flujo a 115200 es el verificado en hardware
+    /// (MT6765); el cambio solo se intenta cuando se pide
+    /// aquí de forma explícita. Nadie lo pide aún: la casilla
+    /// de la GUI / el flag de consola que lo active es trabajo
+    /// pendiente.
+    pub fn set_da_high_baud(&mut self, enabled: bool) {
+        self.channel.set_da_high_baud(enabled);
+    }
+
     pub fn display(&self) -> String {
         format!(
             "MediaTek {} on {} (serial, {} baud 8N1)",
@@ -655,7 +941,11 @@ impl BromSerialSession {
     /// USB (dirección/tamaño/sig_len con eco, status, datos en
     /// trozos de 512 bytes, checksum XOR y verificación de la
     /// respuesta del equipo), pero a 115200 baudios: lento
-    /// (~11,5 KB/s). Si el equipo tiene SLA/DAA, la subida se
+    /// (~11,5 KB/s). La subida de la DA1 va siempre a 115200:
+    /// el cambio opt-in a 460800 (set_da_high_baud) se aplica
+    /// tras el arranque de la DA1 y acelera lo que viene
+    /// después (setup, DA2, lectura/escritura de flash), no
+    /// esta subida. Si el equipo tiene SLA/DAA, la subida se
     /// rechaza con el status 0x1D0D; quien llama puede leer antes
     /// el target_config() para avisar sin subir nada.
     pub fn send_da(&mut self, address: u32, da: &[u8], sig_len: u32) -> Result<(), ChannelError> {
@@ -807,5 +1097,54 @@ mod tests {
             port_type: serialport::SerialPortType::Unknown,
         };
         assert_eq!(score_mtk_port(&info), 0);
+    }
+
+    #[test]
+    fn da_change_baud_command_is_d2_02_01_at_460800() {
+        // La secuencia exacta de mtkclient (seriallib.py
+        // change_baud, main f591dcf): D2 02 01 y luego 460800.
+        // El 0x02 es el selector UART_BAUD_460800 de
+        // dalegacy_param.py (PortValues).
+        assert_eq!(DA_CHANGE_BAUD_COMMAND, [0xD2, 0x02, 0x01]);
+        assert_eq!(DA_BAUD_RATE, 460_800);
+        assert_eq!(SERIAL_BAUD_RATE, 115_200);
+        assert_ne!(DA_BAUD_RATE, SERIAL_BAUD_RATE);
+    }
+
+    #[test]
+    fn da_sync_echo_found_needs_one_c0_reply() {
+        // Un solo eco 0xC0 basta, como el break de set_speed()
+        // en mtkclient: la DA contesta a la nueva velocidad.
+        assert!(da_sync_echo_found(&[0x5A, DA_SYNC_CHAR]));
+        assert!(da_sync_echo_found(&[DA_SYNC_CHAR]));
+        // Sin ningún 0xC0 no hay sync: ni basura ni silencio
+        // valen, y el cambio debe caer al fallback a 115200.
+        assert!(!da_sync_echo_found(&[0x5A, 0x00, 0xFF]));
+        assert!(!da_sync_echo_found(&[]));
+    }
+
+    #[test]
+    fn da_baud_failed_error_reports_revert_and_resync() {
+        // Revertido y re-sincronizado: el puerto quedó a 115200
+        // y la DA contestó ahí; la cadena puede seguir.
+        let error = da_baud_failed_error("the DA did not answer the sync at 460800", true, true);
+        let text = error.to_string();
+        assert!(text.contains("460800"), "{text}");
+        assert!(text.contains("115200"), "{text}");
+        assert!(text.contains("answered the sync again"), "{text}");
+        // Revertido pero sin re-sync: la DA puede seguir a
+        // 460800; el mensaje tiene que decirlo.
+        let error =
+            da_baud_failed_error("the DA did not answer the sync at 460800", true, false);
+        let text = error.to_string();
+        assert!(text.contains("may still be at 460800"), "{text}");
+        // Ni siquiera se pudo volver a 115200: el estado del
+        // puerto del host es desconocido y hay que decirlo.
+        let error = da_baud_failed_error("could not set the host port", false, false);
+        let text = error.to_string();
+        assert!(
+            text.contains("could not be set back to 115200"),
+            "{text}"
+        );
     }
 }

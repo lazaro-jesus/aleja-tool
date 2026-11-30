@@ -59,8 +59,8 @@ pub use self::pit::{
     validate_partition_zero_selection, zeroable_partitions, PitData, PitEntry,
 };
 pub use self::pit_alias::{
-    build_aliased_pit, pit_matches_backup, run_pit_alias_76, verify_pit_against_backup,
-    PitAliasOutcome, PitAliasTarget,
+    build_aliased_pit, pit_matches_backup, run_pit_alias_targets, send_original_pit,
+    verify_pit_against_backup, PitAliasOutcome, PitAliasTarget,
 };
 // La apertura (OdinOpener) y el descubrimiento de equipos en
 // Download Mode viven en sus propios módulos; la sesión se

@@ -23,7 +23,11 @@ use crate::samsung::firmware_tar::{
     run_tar_flash, verify_tar_md5_with_progress, FlashableEntry, TarFlashInput, TarFlashLang,
     TarFlashUi,
 };
-use crate::samsung::odin::{parse_pit, run_pit_alias_76, verify_pit_against_backup};
+use crate::samsung::at_manual::{format_manual_outcome, normalize_command, AtManualEntry};
+use crate::samsung::odin::{
+    parse_pit, run_pit_alias_targets, send_original_pit, verify_pit_against_backup,
+    PitAliasTarget,
+};
 use crate::samsung::{
     autofill_slots, collect_enabled_slots, default_scatter_dir, disable_system_updates,
     inspect_firmware_file, restore_system_updates, scatter_file_name, scatter_from_tars,
@@ -69,6 +73,20 @@ pub struct SamsungState {
     /// True mientras la ventana de confirmación del flujo
     /// PIT alias FRP (7.6) está abierta.
     pub confirm_pit_alias: bool,
+    /// Qué variante del flujo PIT alias FRP (7.6) confirmó
+    /// el técnico en la ventana: flujo completo, un solo
+    /// objetivo, o envío del PIT original. La ventana y el
+    /// job la leen para el aviso y para qué correr.
+    pub confirm_pit_alias_kind: PitAliasJobKind,
+    /// Texto del formulario manual de comandos AT (panel
+    /// MTP): se conserva tras enviar, para editarlo y
+    /// reenviarlo.
+    pub at_manual_input: String,
+    /// Historial de la sesión del formulario manual de
+    /// comandos AT (panel MTP): comando enviado + respuesta
+    /// cruda, en orden. Lo alimenta el job con el evento
+    /// JobEvent::AtManualReply.
+    pub at_manual_history: Vec<AtManualEntry>,
     /// Ruta del respaldo del PIT guardado por el último
     /// flujo PIT alias FRP (7.6) en vivo: la verificación
     /// posterior compara el PIT del teléfono con este
@@ -228,6 +246,9 @@ impl Default for SamsungState {
             erase_output: Default::default(),
             pit_alias_output: Default::default(),
             confirm_pit_alias: Default::default(),
+            confirm_pit_alias_kind: Default::default(),
+            at_manual_input: Default::default(),
+            at_manual_history: Default::default(),
             pit_alias_backup: Default::default(),
             partitions_output: Default::default(),
             disable_updates_output: Default::default(),
@@ -360,6 +381,71 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             },
         );
     }
+    // Comandos AT manuales: el técnico escribe el comando
+    // y ve la respuesta cruda del módem. Mismo transporte
+    // que la lectura de info por módem (FrpAtSession): el
+    // puerto es el elegido en la barra superior (o el único
+    // módem Samsung si no hay elección). Sin confirmación
+    // por comando: es la herramienta manual del técnico. El
+    // envío bloquea hasta la respuesta o el timeout del
+    // puerto (12 s); el Stop no interrumpe un envío en
+    // curso, solo evita que empiece otro. El texto se
+    // conserva tras enviar, para editarlo y reenviarlo.
+    ui.separator();
+    ui.heading("Manual AT commands");
+    ui.label("Send any AT command over the modem serial port and see the raw reply. The command is sent as written (the AT prefix is added only if missing). A reply of OK only means the modem answered; it proves nothing else.");
+    let input_blank = app.samsung_state.at_manual_input.trim().is_empty();
+    let mut send_clicked = false;
+    ui.horizontal(|ui| {
+        ui.text_edit_singleline(&mut app.samsung_state.at_manual_input);
+        send_clicked = ui
+            .add_enabled(!busy && !input_blank, egui::Button::new("Send"))
+            .clicked();
+    });
+    if send_clicked {
+        match selected_device(app) {
+            Some(_) => {
+                if let Some(command) = normalize_command(&app.samsung_state.at_manual_input) {
+                    let port = app.selected_samsung_port();
+                    app.spawn_job("AT manual command", JobOutput::Mtp, move |tx| {
+                        at_manual_command_job(&tx, command, port);
+                    });
+                } else {
+                    app.log_line("Write an AT command first.".to_string());
+                }
+            }
+            None => app.log_line(
+                "No device selected: pick one in the device list first.".to_string(),
+            ),
+        }
+    }
+    // Historial de la sesión: comando enviado + respuesta
+    // cruda, en orden, con scroll.
+    if !app.samsung_state.at_manual_history.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label("History (this session):");
+            if ui.button("Clear history").clicked() {
+                app.samsung_state.at_manual_history.clear();
+            }
+        });
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for entry in &app.samsung_state.at_manual_history {
+                    ui.label(format!("> {}", entry.command));
+                    let reply = entry.reply.trim_end();
+                    if reply.is_empty() {
+                        ui.label(egui::RichText::new("(no reply bytes)").monospace());
+                    } else {
+                        for line in reply.lines() {
+                            ui.label(egui::RichText::new(line).monospace());
+                        }
+                    }
+                }
+            });
+    }
+
     // FRP por AT (antes panel propio "FRP", movido aquí):
     // el equipo debe exponer su puerto módem/AT.
     ui.separator();
@@ -417,6 +503,34 @@ fn suddlemod_reboot_job(tx: &Sender<JobEvent>, port: Option<String>) {
             send_block(
                 tx,
                 &crate::samsung::suddlemod::format_suddlemod_outcome(&result),
+            );
+        }
+        Err(error) => send_line(tx, &format!("Could not send the command: {error}")),
+    }
+}
+
+/// Trabajo del job de comando AT manual (hilo de trabajo,
+/// nunca UI): abre el puerto módem elegido en la barra
+/// superior (o el único Samsung) y manda el comando. La
+/// respuesta cruda va al registro y al historial del panel
+/// con el evento JobEvent::AtManualReply. El envío bloquea
+/// hasta la respuesta o el timeout del puerto (12 s): el
+/// Stop no lo interrumpe, solo evita que empiece otro.
+fn at_manual_command_job(tx: &Sender<JobEvent>, command: String, port: Option<String>) {
+    send_line(tx, &format!("AT manual: {command}"));
+    if let Some(name) = &port {
+        send_line(tx, &format!("modem port chosen in the top bar: {name}"));
+    }
+    match crate::samsung::at_manual::send_manual_at(port.as_deref(), &command) {
+        Ok((port_name, result)) => {
+            send_line(tx, &format!("modem port: {port_name}"));
+            send_block(tx, &format_manual_outcome(&result));
+            send_event(
+                tx,
+                JobEvent::AtManualReply {
+                    command: result.command.clone(),
+                    reply: result.reply.clone(),
+                },
             );
         }
         Err(error) => send_line(tx, &format!("Could not send the command: {error}")),
@@ -745,6 +859,114 @@ fn odin_erase_userdata_job(
     }
 }
 
+/// Variante del flujo PIT alias FRP (7.6) que el técnico
+/// eligió en el panel: flujo completo (los dos objetivos),
+/// un solo objetivo, o el diagnóstico de envío del PIT
+/// original. La ventana de confirmación y el job la leen
+/// para el aviso y para qué correr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PitAliasJobKind {
+    /// Los dos objetivos, en orden: persistent, luego frp.
+    #[default]
+    Full,
+    /// Solo el alias a `persistent` (3 SetPit, 2 erase).
+    PersistentOnly,
+    /// Solo el alias a `frp` (3 SetPit, 2 erase).
+    FrpOnly,
+    /// Diagnóstico: envía el PIT original sin modificar (1
+    /// SetPit, sin borrados ni reinicio).
+    OriginalPit,
+}
+
+impl PitAliasJobKind {
+    /// Objetivos del alias que corre esta variante, en
+    /// orden. Vacío para el diagnóstico: no hay alias.
+    fn targets(&self) -> &'static [PitAliasTarget] {
+        match self {
+            PitAliasJobKind::Full => &[PitAliasTarget::Persistent, PitAliasTarget::Frp],
+            PitAliasJobKind::PersistentOnly => &[PitAliasTarget::Persistent],
+            PitAliasJobKind::FrpOnly => &[PitAliasTarget::Frp],
+            PitAliasJobKind::OriginalPit => &[],
+        }
+    }
+
+    /// Nombre del trabajo para el registro.
+    fn job_label(&self) -> &'static str {
+        match self {
+            PitAliasJobKind::Full => "Odin PIT alias FRP (7.6)",
+            PitAliasJobKind::PersistentOnly => "Odin PIT alias to persistent only (7.6)",
+            PitAliasJobKind::FrpOnly => "Odin PIT alias to frp only (7.6)",
+            PitAliasJobKind::OriginalPit => "Odin send original PIT (7.6 diagnostic)",
+        }
+    }
+
+    /// Título de la ventana de confirmación.
+    fn confirm_title(&self) -> &'static str {
+        match self {
+            PitAliasJobKind::Full => "Confirm PIT alias FRP (7.6)",
+            PitAliasJobKind::PersistentOnly => "Confirm PIT alias to persistent only (7.6)",
+            PitAliasJobKind::FrpOnly => "Confirm PIT alias to frp only (7.6)",
+            PitAliasJobKind::OriginalPit => "Confirm send original PIT (7.6 diagnostic)",
+        }
+    }
+
+    /// Aviso de la ventana de confirmación.
+    fn confirm_warning(&self) -> &'static str {
+        match self {
+            PitAliasJobKind::Full => "This erases the frp and persistent partitions. There is no undo and no backup of those partitions is possible over Odin; only the PIT is backed up first.",
+            PitAliasJobKind::PersistentOnly => "This erases the persistent partition. There is no undo and no backup of that partition is possible over Odin; only the PIT is backed up first.",
+            PitAliasJobKind::FrpOnly => "This erases the frp partition. There is no undo and no backup of that partition is possible over Odin; only the PIT is backed up first.",
+            PitAliasJobKind::OriginalPit => "This sends the phone's own PIT back unchanged (1 SetPit). No partition is erased and the phone does not reboot; it only tests whether the phone answers the PIT send at all.",
+        }
+    }
+
+    /// Línea de "después del flujo" de la ventana.
+    fn confirm_aftermath(&self) -> &'static str {
+        match self {
+            PitAliasJobKind::OriginalPit => {
+                "The phone stays in Download Mode: no erase, no reboot."
+            }
+            _ => "After the flow, the phone restarts to the system: reset it by hand and confirm FRP is gone.",
+        }
+    }
+
+    /// Línea de verificación de la ventana (solo en vivo):
+    /// el diagnóstico no reinicia, así que el teléfono ya
+    /// está en Download; los alias sí reinician y hay que
+    /// volver a Download a mano.
+    fn confirm_verify_line(&self) -> &'static str {
+        match self {
+            PitAliasJobKind::OriginalPit => "After the run, verify the PIT is still intact with \"Verify PIT against backup\" (the phone is still in Download Mode).",
+            _ => "After the flow, verify the PIT is still intact with \"Verify PIT against backup\" (phone back in Download Mode first).",
+        }
+    }
+
+    /// Etiqueta del botón de confirmar de la ventana.
+    fn confirm_button(&self, dry_run: bool) -> &'static str {
+        if dry_run {
+            return "Plan flow (dry-run)";
+        }
+        match self {
+            PitAliasJobKind::Full => "Erase frp and persistent for real",
+            PitAliasJobKind::PersistentOnly => "Erase persistent for real",
+            PitAliasJobKind::FrpOnly => "Erase frp for real",
+            PitAliasJobKind::OriginalPit => "Send the original PIT",
+        }
+    }
+
+    /// Pasos siguientes tras un flujo de alias en vivo: el
+    /// de un solo objetivo no puede prometer lo del flujo
+    /// completo (solo persistent no quita el FRP).
+    fn next_steps_line(&self) -> &'static str {
+        match self {
+            PitAliasJobKind::Full => "Next steps by hand: factory reset the phone from Settings and confirm FRP is gone. Then put the phone back in Download Mode and use \"Verify PIT against backup\" below to check the PIT is still intact.",
+            PitAliasJobKind::PersistentOnly => "Next steps by hand: the persistent partition was erased; FRP is untouched by this run (use the frp-only run or the full flow for it). Then put the phone back in Download Mode and use \"Verify PIT against backup\" below to check the PIT is still intact.",
+            PitAliasJobKind::FrpOnly => "Next steps by hand: factory reset the phone from Settings and confirm FRP is gone. Then put the phone back in Download Mode and use \"Verify PIT against backup\" below to check the PIT is still intact.",
+            PitAliasJobKind::OriginalPit => "Diagnostic done: the phone answered the PIT send. If the alias flow fails on this phone, the alias (or its validation) is what the phone rejects, not the send itself.",
+        }
+    }
+}
+
 /// Download/Odin: borrado FRP por PIT alias (7.6, método
 /// MTK 2026), como menu.rs::odin_pit_alias_76. DESTRUCTIVO
 /// e irreversible: el alias hace que el teléfono crea borrar
@@ -785,9 +1007,43 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 app.pin_confirm_device(Some(&device));
+                app.samsung_state.confirm_pit_alias_kind = PitAliasJobKind::Full;
                 app.samsung_state.confirm_pit_alias = true;
             }
             Err(message) => app.log_line(message),
+        }
+    }
+    // Variantes de un solo objetivo y diagnóstico: cada una
+    // con su propio trabajo, por la misma ventana de
+    // confirmación (Modal + equipo fijado) que el flujo
+    // completo.
+    ui.separator();
+    ui.heading("Single target and diagnostic runs");
+    ui.label("One target at a time (same flow, one alias only), or send the phone's own PIT back unchanged to test whether the PIT send itself works on this phone (no erase, no reboot).");
+    let busy = app.is_busy();
+    for (label, kind) in [
+        (
+            "Run alias to persistent only",
+            PitAliasJobKind::PersistentOnly,
+        ),
+        ("Run alias to frp only", PitAliasJobKind::FrpOnly),
+        (
+            "Send original PIT (diagnostic)",
+            PitAliasJobKind::OriginalPit,
+        ),
+    ] {
+        if ui
+            .add_enabled(!busy, egui::Button::new(label))
+            .clicked()
+        {
+            match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+                Ok(device) => {
+                    app.pin_confirm_device(Some(&device));
+                    app.samsung_state.confirm_pit_alias_kind = kind;
+                    app.samsung_state.confirm_pit_alias = true;
+                }
+                Err(message) => app.log_line(message),
+            }
         }
     }
     show_pit_alias_confirm_window(app, ui);
@@ -843,6 +1099,7 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         return;
     }
     let dry_run = app.dry_run;
+    let kind = app.samsung_state.confirm_pit_alias_kind;
     let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
@@ -854,24 +1111,20 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let response = egui::Modal::new(egui::Id::unique("confirm-pit-alias-76")).show(
         ui.ctx(),
         |ui| {
-            ui.heading("Confirm PIT alias FRP (7.6)");
+            ui.heading(kind.confirm_title());
             ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
-                "This erases the frp and persistent partitions. There is no undo and no backup of those partitions is possible over Odin; only the PIT is backed up first.",
+                kind.confirm_warning(),
             );
-            ui.label("After the flow, the phone restarts to the system: reset it by hand and confirm FRP is gone.");
+            ui.label(kind.confirm_aftermath());
             if dry_run {
                 ui.label("DRY-RUN is on: confirming only plans the flow, nothing is erased or written.");
             } else {
-                ui.label("After the flow, verify the PIT is still intact with \"Verify PIT against backup\" (phone back in Download Mode first).");
+                ui.label(kind.confirm_verify_line());
             }
             ui.horizontal(|ui| {
-                let label = if dry_run {
-                    "Plan flow (dry-run)"
-                } else {
-                    "Erase frp and persistent for real"
-                };
+                let label = kind.confirm_button(dry_run);
                 if ui.button(label).clicked() {
                     confirmed = true;
                 }
@@ -891,8 +1144,9 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         match app.resolve_pinned_device_in_mode(DeviceMode::DownloadMode) {
             Ok(device) => {
                 let port = app.selected_samsung_port();
-                app.spawn_job("Odin PIT alias FRP (7.6)", JobOutput::OdinPitAlias, move |tx| {
-                    odin_pit_alias_job(&tx, device, dry_run, port);
+                let job_label = kind.job_label();
+                app.spawn_job(job_label, JobOutput::OdinPitAlias, move |tx| {
+                    odin_pit_alias_job(&tx, device, dry_run, port, kind);
                 });
             }
             Err(message) => {
@@ -909,10 +1163,12 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Trabajo del job PIT alias FRP (7.6) (hilo de trabajo,
 /// nunca UI). Espejo de menu.rs::odin_pit_alias_76: abre la
 /// sesión Odin y corre el flujo (leer y respaldar el PIT,
-/// alias a `persistent` y a `frp` con SetPit/NandErase
-/// intercalados, reinicio al sistema). El flujo NO cierra
-/// la sesión en dry-run ni al fallar; en vivo con éxito ya
-/// la cerró con finish(true), así que aquí solo se cierra
+/// alias a `persistent` y/o a `frp` con SetPit/NandErase
+/// intercalados, reinicio al sistema) o, en la variante de
+/// diagnóstico, manda el PIT original sin modificar (sin
+/// borrados ni reinicio). El flujo NO cierra la sesión en
+/// dry-run ni al fallar; en vivo con éxito el flujo de alias
+/// ya la cerró con finish(true), así que aquí solo se cierra
 /// si sigue abierta. La ruta del respaldo llega al estado
 /// del panel con el evento JobEvent::PitAliasBackup (solo
 /// en vivo: en dry-run no se respalda nada).
@@ -921,10 +1177,11 @@ fn odin_pit_alias_job(
     device: UsbDevice,
     dry_run: bool,
     port: Option<String>,
+    kind: PitAliasJobKind,
 ) {
     send_line(
         tx,
-        &format!("Odin: PIT alias FRP (7.6) on {}", device.display()),
+        &format!("Odin: {} on {}", kind.job_label(), device.display()),
     );
     let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
         Ok(session) => session,
@@ -945,41 +1202,63 @@ fn odin_pit_alias_job(
     if dry_run {
         send_line(tx, "DRY-RUN enabled: nothing is erased or written.");
     }
-    // En vivo con éxito el flujo ya cerró la sesión con
-    // finish(true); en dry-run o si el flujo falla la sesión
+    // En vivo con éxito el flujo de alias ya cerró la sesión
+    // con finish(true); el diagnóstico nunca la cierra (no
+    // hay reinicio); en dry-run o si el flujo falla la sesión
     // sigue abierta y se cierra aquí.
     let mut session_closed = false;
-    match run_pit_alias_76(&mut session, &mut |line| send_line(tx, line)) {
-        Ok(outcome) => {
-            if dry_run {
-                send_line(tx, "Dry-run OK (nothing erased or written):");
-                send_block(tx, &session.dry_run_plan());
-            } else {
-                session_closed = true;
-                match &outcome.backup_path {
-                    Some(path) => {
-                        send_event(tx, JobEvent::PitAliasBackup(path.clone()));
-                    }
-                    None => send_line(
-                        tx,
-                        "No PIT backup path was returned by the flow.",
-                    ),
-                }
-                if outcome.reboot_sent {
-                    send_line(tx, "Reboot sent: the phone restarts to the system.");
+    if kind == PitAliasJobKind::OriginalPit {
+        match send_original_pit(&mut session, &mut |line| send_line(tx, line)) {
+            Ok(outcome) => {
+                if dry_run {
+                    send_line(tx, "Dry-run OK (nothing erased or written):");
+                    send_block(tx, &session.dry_run_plan());
                 } else {
-                    send_line(
-                        tx,
-                        "The reboot command could not be sent; reboot the phone by hand.",
-                    );
+                    match &outcome.backup_path {
+                        Some(path) => {
+                            send_event(tx, JobEvent::PitAliasBackup(path.clone()));
+                        }
+                        None => send_line(
+                            tx,
+                            "No PIT backup path was returned by the flow.",
+                        ),
+                    }
+                    send_line(tx, kind.next_steps_line());
                 }
-                send_line(
-                    tx,
-                    "Next steps by hand: factory reset the phone from Settings and confirm FRP is gone. Then put the phone back in Download Mode and use \"Verify PIT against backup\" below to check the PIT is still intact.",
-                );
             }
+            Err(error) => send_line(tx, &format!("Send original PIT failed: {error}")),
         }
-        Err(error) => send_line(tx, &format!("PIT alias FRP failed: {error}")),
+    } else {
+        match run_pit_alias_targets(&mut session, &mut |line| send_line(tx, line), kind.targets())
+        {
+            Ok(outcome) => {
+                if dry_run {
+                    send_line(tx, "Dry-run OK (nothing erased or written):");
+                    send_block(tx, &session.dry_run_plan());
+                } else {
+                    session_closed = true;
+                    match &outcome.backup_path {
+                        Some(path) => {
+                            send_event(tx, JobEvent::PitAliasBackup(path.clone()));
+                        }
+                        None => send_line(
+                            tx,
+                            "No PIT backup path was returned by the flow.",
+                        ),
+                    }
+                    if outcome.reboot_sent {
+                        send_line(tx, "Reboot sent: the phone restarts to the system.");
+                    } else {
+                        send_line(
+                            tx,
+                            "The reboot command could not be sent; reboot the phone by hand.",
+                        );
+                    }
+                    send_line(tx, kind.next_steps_line());
+                }
+            }
+            Err(error) => send_line(tx, &format!("PIT alias FRP failed: {error}")),
+        }
     }
     if !session_closed {
         let _ = session.end_session();

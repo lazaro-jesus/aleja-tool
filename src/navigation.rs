@@ -118,6 +118,10 @@ impl Section {
                 "Download/Odin: exportar scatter desde el PIT del CSC",
                 "Download/Odin: PIT alias FRP (7.6, método MTK 2026)",
                 "Download/Odin: verificar PIT contra respaldo (7.6)",
+                "Download/Odin: enviar PIT original (diagnóstico 7.6)",
+                "Download/Odin: PIT alias solo a persistent (7.6)",
+                "Download/Odin: PIT alias solo a frp (7.6)",
+                "AT: enviar comando manual por módem",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
             Section::Spreadtrum => &[
@@ -160,14 +164,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_38() {
+    fn console_action_count_is_42() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 7 ADB/Fastboot + 14 Samsung + 1 EDL +
-        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 38.
-        assert_eq!(total, 38);
+        // 3 general + 7 ADB/Fastboot + 18 Samsung + 1 EDL +
+        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 42.
+        assert_eq!(total, 42);
     }
 
     #[test]
@@ -200,7 +204,7 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 14);
+        assert_eq!(items.len(), 18);
         // Sin listar por MTP ni leer por WPD en consola: esas
         // acciones se eliminaron por completo (GUI y consola).
         assert!(!items.iter().any(|item| item.contains("MTP")));
@@ -235,6 +239,16 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("verificar PIT contra respaldo")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("enviar PIT original")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("solo a persistent")));
+        assert!(items.iter().any(|item| item.contains("solo a frp")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("enviar comando manual por módem")));
         assert!(!items.iter().any(|item| item.contains("experimental")));
     }
 

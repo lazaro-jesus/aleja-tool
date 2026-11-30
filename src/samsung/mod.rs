@@ -20,6 +20,7 @@
 // Samsung, sin WinUSB) y solo cae al bulk USB —que sí pide
 // WinUSB— si no hay un único COM Samsung.
 
+pub mod at_manual;
 pub mod disable_updates;
 pub mod firmware_tar;
 pub mod frp;

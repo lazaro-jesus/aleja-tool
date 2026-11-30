@@ -203,6 +203,15 @@ pub enum JobEvent {
     /// alias FRP (7.6) en vivo: el panel la guarda en su
     /// estado para la verificación posterior.
     PitAliasBackup(PathBuf),
+    /// Un intercambio del formulario manual de comandos AT
+    /// (panel MTP): el comando tal como se envió y la
+    /// respuesta cruda del módem. El job ya registra las
+    /// líneas en el log, así que este evento no deja línea:
+    /// solo alimenta el historial del panel.
+    AtManualReply {
+        command: String,
+        reply: String,
+    },
 }
 
 impl JobEvent {
@@ -227,6 +236,7 @@ impl JobEvent {
             )),
             JobEvent::MtkPartitions { .. } => None,
             JobEvent::DeviceApps(_) => None,
+            JobEvent::AtManualReply { .. } => None,
             JobEvent::PitAliasBackup(path) => {
                 Some(format!("PIT alias backup: {}", path.display()))
             }
@@ -1347,6 +1357,14 @@ impl GuiApp {
             }
             JobEvent::PitAliasBackup(path) if target == JobOutput::OdinPitAlias => {
                 self.samsung_state.pit_alias_backup = Some(path.clone());
+            }
+            JobEvent::AtManualReply { command, reply } if target == JobOutput::Mtp => {
+                self.samsung_state.at_manual_history.push(
+                    crate::samsung::at_manual::AtManualEntry {
+                        command: command.clone(),
+                        reply: reply.clone(),
+                    },
+                );
             }
             _ => {}
         }
@@ -2495,6 +2513,26 @@ mod tests {
         assert_eq!(
             app.samsung_state.pit_alias_backup,
             Some(std::path::PathBuf::from("pit-backup.bin"))
+        );
+
+        // Comando AT manual (panel MTP): el intercambio queda
+        // en el historial del panel, para verlo en la sesión.
+        app.apply_job_event(
+            super::JobOutput::Mtp,
+            &JobEvent::AtManualReply {
+                command: "AT+CGMM".to_string(),
+                reply: "AT+CGMM\r\nSM-A156U\r\n\r\nOK\r\n".to_string(),
+            },
+        );
+        assert_eq!(app.samsung_state.at_manual_history.len(), 1);
+        assert_eq!(
+            app.samsung_state.at_manual_history[0].command,
+            "AT+CGMM"
+        );
+        assert!(
+            app.samsung_state.at_manual_history[0]
+                .reply
+                .contains("SM-A156U")
         );
     }
 

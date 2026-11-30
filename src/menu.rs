@@ -74,7 +74,10 @@ use crate::samsung::{
     OdinOpener, OdinSession, PitData, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     wait_for_download_device, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
-use crate::samsung::odin::{parse_pit, run_pit_alias_76, verify_pit_against_backup};
+use crate::samsung::odin::{
+    parse_pit, run_pit_alias_targets, send_original_pit, verify_pit_against_backup,
+    PitAliasTarget,
+};
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
     anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb, enter_edl_via_fastboot,
@@ -229,6 +232,12 @@ fn run_section_action(
         (Section::Samsung, 11) => odin_export_scatter(),
         (Section::Samsung, 12) => odin_pit_alias_76(dry_run),
         (Section::Samsung, 13) => odin_pit_alias_verify(),
+        (Section::Samsung, 14) => odin_send_original_pit(dry_run),
+        (Section::Samsung, 15) => {
+            odin_pit_alias_run(dry_run, &[PitAliasTarget::Persistent])
+        }
+        (Section::Samsung, 16) => odin_pit_alias_run(dry_run, &[PitAliasTarget::Frp]),
+        (Section::Samsung, 17) => samsung_at_manual(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -1641,9 +1650,10 @@ fn odin_erase_userdata(dry_run: bool) {
 /// de verdad; en dry-run solo valida y anota el plan, sin
 /// enviar nada. Tras un flujo real el equipo se reinicia
 /// solo al sistema: hay que restablecerlo a mano y
-/// confirmar que el FRP desapareció, y luego verificar que
-/// el PIT sigue intacto con la entrada siguiente.
-fn odin_pit_alias_76(dry_run: bool) {
+/// confirmar que el FRP desapareció (si el objetivo frp
+/// está entre los objetivos), y luego verificar que el PIT
+/// sigue intacto con la entrada siguiente.
+fn odin_pit_alias_run(dry_run: bool, targets: &[PitAliasTarget]) {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -1663,8 +1673,10 @@ fn odin_pit_alias_76(dry_run: bool) {
     if dry_run {
         clog!("DRY-RUN activado: no se borra ni se escribe nada en el equipo.");
     }
-    clog!("ATENCIÓN: esto borra frp y persistent del equipo (sin respaldo posible de esas particiones por Odin; el PIT sí se respalda antes). Tras el flujo, el equipo se reinicia solo al sistema: hay que restablecerlo a mano y confirmar que el FRP desapareció.");
-    if !crate::ask_yes_no("¿Borrar frp y persistent con el alias PIT (7.6)?") {
+    let names: Vec<&str> = targets.iter().map(|target| target.name()).collect();
+    let joined = names.join(" y ");
+    clog!("ATENCIÓN: esto borra {joined} del equipo (sin respaldo posible de esas particiones por Odin; el PIT sí se respalda antes). Tras el flujo, el equipo se reinicia solo al sistema: hay que restablecerlo a mano y confirmar que el FRP desapareció.");
+    if !crate::ask_yes_no(&format!("¿Borrar {joined} con el alias PIT (7.6)?")) {
         clog!("Cancelado.");
         let _ = session.end_session();
         return;
@@ -1673,7 +1685,7 @@ fn odin_pit_alias_76(dry_run: bool) {
     // de reiniciar); en dry-run o si el flujo falla la sesión
     // sigue abierta y se cierra aquí.
     let mut session_closed = false;
-    match run_pit_alias_76(&mut session, &mut |line| clog!("{line}")) {
+    match run_pit_alias_targets(&mut session, &mut |line| clog!("{line}"), targets) {
         Ok(outcome) => {
             if dry_run {
                 clog!("Dry-run OK (nada borrado ni escrito):");
@@ -1689,13 +1701,99 @@ fn odin_pit_alias_76(dry_run: bool) {
                 } else {
                     clog!("No se pudo mandar el reinicio; reinicia el teléfono a mano.");
                 }
-                clog!("Después: restablece el teléfono a mano y confirma que el FRP desapareció. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
+                if targets.contains(&PitAliasTarget::Frp) {
+                    clog!("Después: restablece el teléfono a mano y confirma que el FRP desapareció. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
+                } else {
+                    clog!("Después: la partición persistent quedó borrada; el FRP no lo toca esta variante. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
+                }
             }
         }
         Err(error) => clog!("PIT alias FRP falló: {error}"),
     }
     if !session_closed {
         let _ = session.end_session();
+    }
+}
+
+/// Flujo 7.6 completo: los dos objetivos, en orden
+/// persistent y luego frp.
+fn odin_pit_alias_76(dry_run: bool) {
+    odin_pit_alias_run(dry_run, &[PitAliasTarget::Persistent, PitAliasTarget::Frp]);
+}
+
+/// 7g. Download/Odin: diagnóstico de envío del PIT
+/// original (prueba A/B del fallo 7.6 del 2026-11-30: el
+/// primer SetPit no recibió el ACK de datos): lee el PIT,
+/// lo respalda y manda el PIT ORIGINAL sin modificar. Sin
+/// borrados y sin reinicio: si el teléfono tampoco contesta
+/// este envío, el problema es el envío del PIT en este
+/// teléfono, no el alias; si lo contesta, es el alias (o su
+/// validación) lo que el teléfono rechaza.
+fn odin_send_original_pit(dry_run: bool) {
+    let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
+        return;
+    };
+    let mut session = match OdinOpener::new().by_id(device.id).open() {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir Download/Odin: {error}");
+            return;
+        }
+    };
+    clog!(
+        "Odin protocol v{} ({})",
+        session.protocol_version,
+        session.transport_description()
+    );
+    session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se borra ni se escribe nada en el equipo.");
+    }
+    clog!("Diagnóstico: esto manda el PIT original del teléfono sin modificar (1 SetPit). No se borra nada y el teléfono no se reinicia.");
+    if !crate::ask_yes_no("¿Enviar el PIT original sin modificar?") {
+        clog!("Cancelado.");
+        let _ = session.end_session();
+        return;
+    }
+    match send_original_pit(&mut session, &mut |line| clog!("{line}")) {
+        Ok(outcome) => {
+            if dry_run {
+                clog!("Dry-run OK (nada borrado ni escrito):");
+                clog!("{}", session.dry_run_plan());
+            } else {
+                match &outcome.backup_path {
+                    Some(path) => clog!("Respaldo del PIT guardado: {}", path.display()),
+                    None => clog!("El flujo no devolvió ruta de respaldo del PIT."),
+                }
+                clog!("Diagnóstico: el teléfono contestó el envío del PIT. Si el alias falla en este teléfono, es el alias (o su validación) lo que rechaza, no el envío.");
+            }
+        }
+        Err(error) => clog!("Enviar el PIT original falló: {error}"),
+    }
+    let _ = session.end_session();
+}
+
+/// AT: mandar un comando manual por el puerto módem
+/// Samsung y ver la respuesta cruda. Sin confirmación por
+/// comando: es la herramienta manual del técnico. El
+/// comando se manda tal como se escribe (el prefijo AT se
+/// añade solo si falta). Espejo del formulario del panel
+/// MTP de la GUI.
+fn samsung_at_manual() {
+    let raw = ask("Comando AT (el prefijo AT se añade si falta)");
+    if raw.trim().is_empty() {
+        clog!("Cancelado: sin comando.");
+        return;
+    }
+    match crate::samsung::at_manual::send_manual_at(None, &raw) {
+        Ok((port_name, result)) => {
+            clog!("Puerto módem: {port_name}");
+            clog!(
+                "{}",
+                crate::samsung::at_manual::format_manual_outcome(&result)
+            );
+        }
+        Err(error) => clog!("No se pudo mandar el comando: {error}"),
     }
 }
 

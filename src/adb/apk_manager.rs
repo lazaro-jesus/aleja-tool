@@ -743,6 +743,20 @@ pub fn install_entry(
     }
 }
 
+/// Resuelve la elección del menú de instalación de la
+/// consola: 0 = toda la lista, n >= 1 = solo la entrada
+/// n-1. None si la elección no corresponde a ninguna
+/// entrada (fuera de rango). Es la misma resolución que el
+/// botón "Instalar" por fila de la GUI, que instala una
+/// sola entrada con `install_list` de un elemento.
+pub fn resolve_install_choice(entries: &[ApkEntry], choice: usize) -> Option<Vec<ApkEntry>> {
+    if choice == 0 {
+        Some(entries.to_vec())
+    } else {
+        entries.get(choice - 1).map(|entry| vec![entry.clone()])
+    }
+}
+
 /// Instala una lista completa, entrada por entrada, sin
 /// parar en el primer fallo. Devuelve (instaladas, fallidas).
 pub fn install_list(
@@ -1333,5 +1347,73 @@ mod tests {
             lines.push(line.to_string());
         });
         assert!(result.is_err());
+    }
+
+    fn sample_entries() -> Vec<ApkEntry> {
+        vec![
+            ApkEntry {
+                path: "C:\\apks\\a.apk".to_string(),
+                kind: ApkKind::Apk,
+            },
+            ApkEntry {
+                path: "C:\\apks\\b.xapk".to_string(),
+                kind: ApkKind::Xapk,
+            },
+            ApkEntry {
+                path: "C:\\apks\\c.apk".to_string(),
+                kind: ApkKind::Apk,
+            },
+        ]
+    }
+
+    #[test]
+    fn resolve_install_choice_all_and_single() {
+        let entries = sample_entries();
+        // 0 = toda la lista (lo que usa "Instalar todas").
+        assert_eq!(resolve_install_choice(&entries, 0), Some(entries.clone()));
+        // n >= 1 = solo la entrada n-1: el modo individual
+        // de la consola y el botón "Instalar" por fila de
+        // la GUI resuelven la entrada correcta.
+        assert_eq!(
+            resolve_install_choice(&entries, 1),
+            Some(vec![entries[0].clone()])
+        );
+        assert_eq!(
+            resolve_install_choice(&entries, 2),
+            Some(vec![entries[1].clone()])
+        );
+        assert_eq!(
+            resolve_install_choice(&entries, 3),
+            Some(vec![entries[2].clone()])
+        );
+        // Fuera de rango: ninguna entrada.
+        assert_eq!(resolve_install_choice(&entries, 4), None);
+        assert_eq!(resolve_install_choice(&entries, 99), None);
+        // Lista vacía: 0 resuelve a una lista vacía, 1 no
+        // resuelve a nada.
+        let empty: Vec<ApkEntry> = Vec::new();
+        assert_eq!(resolve_install_choice(&empty, 0), Some(vec![]));
+        assert_eq!(resolve_install_choice(&empty, 1), None);
+    }
+
+    #[test]
+    fn install_list_single_entry_installs_only_that_one() {
+        // El camino que recorren el botón "Instalar" por
+        // fila de la GUI y el modo individual de la consola:
+        // install_list con un solo elemento, en dry-run.
+        let dir = test_dir();
+        let apk = dir.join("solo.apk");
+        std::fs::write(&apk, b"fake apk").unwrap();
+        let entry = ApkEntry {
+            path: apk.to_string_lossy().into_owned(),
+            kind: ApkKind::Apk,
+        };
+        let mut lines: Vec<String> = Vec::new();
+        let (ok, failed) = install_list(None, "emulator-5554", &[entry], true, &mut |line| {
+            lines.push(line.to_string());
+        });
+        assert_eq!((ok, failed), (1, 0));
+        assert!(lines.iter().any(|line| line.contains("solo.apk")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,6 +23,7 @@ use dialoguer::{Input, Select};
 
 use crate::adb::apk_manager::{self, ApkEntry};
 use crate::adb::cli::{self, AdbRebootMode};
+use crate::adb::device_apps::{self, DeviceApp};
 use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::clog;
 use crate::core::bulk_channel::ChannelError;
@@ -209,6 +210,9 @@ fn run_section_action(
         (Section::AdbFastboot, 1) => adb_read_info(),
         (Section::AdbFastboot, 2) => apk_install(dry_run),
         (Section::AdbFastboot, 3) => apk_manage_lists(),
+        (Section::AdbFastboot, 4) => device_apps_list(),
+        (Section::AdbFastboot, 5) => device_app_backup(dry_run),
+        (Section::AdbFastboot, 6) => device_app_uninstall(dry_run),
         (Section::Samsung, 0) => odin_backup_pit(),
         (Section::Samsung, 1) => odin_flash_lz4(dry_run),
         (Section::Samsung, 2) => odin_erase_userdata(dry_run),
@@ -581,10 +585,15 @@ fn apk_install(dry_run: bool) {
         Ok(Some(index)) => index,
         _ => return,
     };
-    let entries: Vec<ApkEntry> = if choice == 0 {
-        list.entries.clone()
-    } else {
-        vec![list.entries[choice - 1].clone()]
+    // 0 = toda la lista, n >= 1 = solo la entrada n-1
+    // (misma resolución que el botón "Instalar" por fila
+    // de la GUI: una sola entrada con install_list).
+    let entries: Vec<ApkEntry> = match apk_manager::resolve_install_choice(&list.entries, choice)
+    {
+        Some(entries) => entries,
+        // Inalcanzable: la elección sale del menú
+        // construido con estas mismas entradas.
+        None => return,
     };
     // En dry-run no hace falta adb.exe.
     let adb_path = if dry_run {
@@ -787,6 +796,184 @@ fn pick_apk_entry(store: &apk_manager::ApkManagerStore) -> Option<(String, usize
     {
         Ok(Some(index)) => Some((list_name, index)),
         _ => None,
+    }
+}
+
+/// Apps: lista las apps instaladas en el equipo en modo ADB
+/// (`pm list packages -f`): paquete, tipo (sistema o
+/// terceros) y ruta del APK base. Solo lectura.
+fn device_apps_list() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
+        return;
+    };
+    let mut opened = match open_adb_shell_console(&device) {
+        Ok(opened) => opened,
+        Err(error) => {
+            clog!("No se pudo conectar por ADB: {error}");
+            return;
+        }
+    };
+    let mut log = |line: &str| clog!("{line}");
+    match device_apps::list_apps(&mut opened.shell, &mut log) {
+        Ok(apps) => {
+            for app in &apps {
+                clog!(
+                    "{} [{}] {}",
+                    app.package,
+                    app.kind_label(),
+                    app.apk_path()
+                );
+            }
+        }
+        Err(error) => clog!("No se pudo listar las apps: {error}"),
+    }
+}
+
+/// Elige una app instalada del equipo en modo ADB (None si
+/// no hay equipo, no se pudo listar o se cancela). El
+/// listado se muestra como "paquete [tipo]".
+fn pick_device_app() -> Option<(OpenedAdbShell, DeviceApp)> {
+    let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
+        return None;
+    };
+    let mut opened = match open_adb_shell_console(&device) {
+        Ok(opened) => opened,
+        Err(error) => {
+            clog!("No se pudo conectar por ADB: {error}");
+            return None;
+        }
+    };
+    let mut log = |line: &str| clog!("{line}");
+    let apps = match device_apps::list_apps(&mut opened.shell, &mut log) {
+        Ok(apps) => apps,
+        Err(error) => {
+            clog!("No se pudo listar las apps: {error}");
+            return None;
+        }
+    };
+    if apps.is_empty() {
+        clog!("El equipo no trae ninguna app listada.");
+        return None;
+    }
+    let items: Vec<String> = apps
+        .iter()
+        .map(|app| format!("{} [{}]", app.package, app.kind_label()))
+        .collect();
+    match Select::new()
+        .with_prompt("App")
+        .items(&items)
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(index)) => apps.get(index).cloned().map(|app| (opened, app)),
+        _ => None,
+    }
+}
+
+/// Apps: backup de los APK de una app (base + splits, con
+/// `adb pull`): nunca baja los datos de usuario. La carpeta
+/// es la que se pida (por defecto, app-backups/<serie/
+/// <paquete>/ junto al .exe). Con dry-run solo se muestra
+/// el plan, sin copiar nada.
+fn device_app_backup(dry_run: bool) {
+    let Some((mut opened, app)) = pick_device_app() else {
+        return;
+    };
+    let serial = opened.serial.clone();
+    let default_dir = device_apps::default_backup_dir(&serial, &app.package);
+    let dest = match ask_or_cancel(
+        "Carpeta de backup",
+        &default_dir.to_string_lossy(),
+    ) {
+        Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        Some(_) => default_dir,
+        // Esc: volver sin bajar nada.
+        None => return,
+    };
+    // En dry-run no hace falta adb.exe; sin dry-run, si no
+    // hay adb no se baja nada (el pull lo necesita).
+    let adb_path = if dry_run {
+        None
+    } else {
+        match cli::find_adb() {
+            Some(location) => Some(location.adb),
+            None => {
+                clog!("No hay adb.exe (ni incluido ni instalado).");
+                return;
+            }
+        }
+    };
+    match device_apps::backup_app(
+        adb_path.as_deref(),
+        &mut opened.shell,
+        &serial,
+        &app,
+        &dest,
+        dry_run,
+        &mut |line| clog!("{line}"),
+    ) {
+        Ok(count) => {
+            if !dry_run {
+                clog!("Backup de {} terminado: {count} APK en {}.", app.package, dest.display());
+            }
+        }
+        Err(error) => clog!("Backup falló: {error}"),
+    }
+}
+
+/// Apps: desinstala UNA app, con confirmación explícita
+/// (pregunta sí/no, y en dry-run solo se muestra el
+/// comando). Terceros: `adb uninstall [-k]`; sistema:
+/// `pm uninstall [-k] --user 0` (solo para el usuario 0,
+/// la app sigue en el firmware). No hay "desinstalar todas".
+fn device_app_uninstall(dry_run: bool) {
+    let Some((mut opened, app)) = pick_device_app() else {
+        return;
+    };
+    let serial = opened.serial.clone();
+    clog!(
+        "App: {} [{}] ({})",
+        app.package,
+        app.kind_label(),
+        app.uninstall_method_label()
+    );
+    if dry_run {
+        clog!("DRY-RUN activado: solo se mostrará el comando, sin desinstalar.");
+    }
+    let keep_data = crate::ask_yes_no("¿Conservar los datos de la app (-k)?");
+    if !crate::ask_yes_no(&format!("¿Desinstalar {}?", app.package)) {
+        clog!("Cancelado.");
+        return;
+    }
+    // En dry-run no hace falta adb.exe; sin dry-run, si no
+    // hay adb no se desinstala nada (el uninstall de
+    // terceros lo necesita).
+    let adb_path = if dry_run {
+        None
+    } else {
+        match cli::find_adb() {
+            Some(location) => Some(location.adb),
+            None => {
+                clog!("No hay adb.exe (ni incluido ni instalado).");
+                return;
+            }
+        }
+    };
+    match device_apps::uninstall_app(
+        adb_path.as_deref(),
+        &mut opened.shell,
+        &serial,
+        &app,
+        keep_data,
+        dry_run,
+        &mut |line| clog!("{line}"),
+    ) {
+        Ok(()) => {
+            if !dry_run {
+                clog!("{} desinstalada.", app.package);
+            }
+        }
+        Err(error) => clog!("Desinstalación falló: {error}"),
     }
 }
 

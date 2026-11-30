@@ -63,6 +63,7 @@ pub mod app;
 pub mod logos;
 pub mod panels_adb;
 pub mod panels_apk_manager;
+pub mod panels_device_apps;
 pub mod panels_devices;
 pub mod panels_edl;
 pub mod panels_edl_firehose;

@@ -68,6 +68,9 @@ pub struct SamsungState {
     /// Salida propia de la última acción de quitar o restaurar
     /// las actualizaciones del sistema Samsung por ADB.
     pub disable_updates_output: Vec<String>,
+    /// Salida propia del último bypass FRP por ADB del panel
+    /// Samsung/ADB (botón "FRP (ADB)").
+    pub adb_output: Vec<String>,
     /// Particiones del PIT leído por el job de limpieza con
     /// ceros (en orden del PIT; las rellena el job con
     /// eventos JobEvent::PitPartition).
@@ -210,6 +213,7 @@ impl Default for SamsungState {
             erase_output: Default::default(),
             partitions_output: Default::default(),
             disable_updates_output: Default::default(),
+            adb_output: Default::default(),
             pit_partitions: Default::default(),
             pit_selected: Default::default(),
             confirm_zero_partitions: Default::default(),
@@ -339,15 +343,10 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     // FRP por AT (antes panel propio "FRP", movido aquí):
-    // el equipo debe exponer su puerto módem/AT. Escaneo en
-    // vivo de la interfaz ADB (cada 2 s, con repintado
-    // programado): estando en este panel, el panel de
-    // dispositivos no corre y app.devices estaría obsoleta.
+    // el equipo debe exponer su puerto módem/AT.
     ui.separator();
     ui.heading("FRP");
     ui.label("The device must already expose its modem/AT port (modem mode). Tested by the original authors on Android 13.");
-    refresh_adb_scan(app);
-    ui.ctx().request_repaint_after(Duration::from_secs(2));
     // Aviso VISIBLE mientras el job espera al ADB (no solo
     // una línea del registro): lo pone y lo quita el job con
     // las fases FrpAtPhase::WaitingForAdb / FrpAtPhase::AdbFound.
@@ -360,9 +359,9 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.frp_state.bypass_done {
         ui.colored_label(
             ok_text_color(ui.visuals().dark_mode),
-            "Manual FRP bypass commands delivered over ADB; check the output for reboot status.",
+            "FRP bypass commands delivered over ADB; check the output for reboot status.",
         );
-        ui.label("Manual next step on the device: Backup and reset > Factory data reset.");
+        ui.label("Next step on the device: Backup and reset > Factory data reset.");
         if ui.button("Start again").clicked() {
             reset_frp_at(app);
         }
@@ -377,7 +376,6 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.frp_state.test_mode_popup = true;
     }
     show_test_mode_popup(app, ui);
-    show_adb_bypass_section(app, ui);
     show_output(ui, &app.samsung_state.mtp_output, app.is_busy());
 }
 
@@ -2844,6 +2842,31 @@ fn run_zero_overwrite_with_session(
     if !session_closed {
         let _ = session.end_session();
     }
+}
+
+/// Samsung: ADB — bypass FRP por ADB y desactivar /
+/// restaurar las actualizaciones del sistema.
+///
+/// La sección de bypass vivía dentro del panel MTP
+/// (show_mtp → show_adb_bypass_section); ahora tiene su
+/// propio panel junto con disable updates, que sigue siendo
+/// la misma sub-sección (show_samsung_disable_updates, sin
+/// duplicar su código). El escaneo en vivo de la interfaz
+/// ADB (cada 2 s, con repintado programado) se mueve con la
+/// sección: es la que usa `adb_devices` — estando en este
+/// panel, el panel de dispositivos no corre y app.devices
+/// estaría obsoleta sin él. La salida del bypass va a su
+/// propio destino (JobOutput::SamsungAdb), no a la del MTP:
+/// el flujo FRP por AT sigue en el panel MTP con la suya.
+pub fn show_samsung_adb(app: &mut GuiApp, ui: &mut egui::Ui) {
+        app.brand_header(ui, Brand::Samsung, "Samsung: ADB");
+    ui.label(selected_device_line(app));
+    ui.label("FRP bypass over ADB and system-update control, both over ADB.");
+    refresh_adb_scan(app);
+    ui.ctx().request_repaint_after(Duration::from_secs(2));
+    show_adb_bypass_section(app, ui);
+    show_output(ui, &app.samsung_state.adb_output, app.is_busy());
+    show_samsung_disable_updates(app, ui);
 }
 
 /// Samsung: quitar las actualizaciones del sistema por ADB.

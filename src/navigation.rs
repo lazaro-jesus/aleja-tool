@@ -20,7 +20,9 @@
 // de la reorganización):
 //   General:        dispositivos, información, vigilar
 //                   (la GUI añade Tested Devices)
-//   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info
+//   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info;
+//                   APK instalar/gestionar; apps del equipo
+//                   (listar, backup, desinstalar)
 //   Samsung:        MTP, respaldo Odin PIT, Odin LZ4, Odin erase userdata,
 //                   Odin leer PIT y limpiar particiones con ceros, FRP, FRP 14/15
 //   Qualcomm EDL:   handshake Sahara
@@ -96,6 +98,9 @@ impl Section {
                 "ADB: leer información",
                 "APK: instalar APK/XAPK",
                 "APK: gestionar listados (crear, agregar, borrar)",
+                "Apps: listar apps del equipo (ADB)",
+                "Apps: hacer backup de los APK de una app",
+                "Apps: desinstalar una app",
             ],
             Section::Samsung => &[
                 "Download/Odin: respaldar archivo PIT",
@@ -152,14 +157,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_35() {
+    fn console_action_count_is_38() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 4 ADB/Fastboot + 14 Samsung + 1 EDL +
-        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 35.
-        assert_eq!(total, 35);
+        // 3 general + 7 ADB/Fastboot + 14 Samsung + 1 EDL +
+        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 38.
+        assert_eq!(total, 38);
     }
 
     #[test]
@@ -245,11 +250,14 @@ mod tests {
     #[test]
     fn adb_fastboot_section_combines_both_protocols() {
         let items = Section::AdbFastboot.console_items();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 7);
         assert!(items.iter().any(|item| item.contains("reboot")));
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("APK: instalar")));
         assert!(items.iter().any(|item| item.contains("APK: gestionar")));
+        assert!(items.iter().any(|item| item.contains("Apps: listar")));
+        assert!(items.iter().any(|item| item.contains("Apps: hacer backup")));
+        assert!(items.iter().any(|item| item.contains("Apps: desinstalar")));
         assert!(!items.iter().any(|item| item.contains("shell")));
         assert!(!items.iter().any(|item| item.contains("/sdcard")));
     }

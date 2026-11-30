@@ -77,7 +77,7 @@ pub struct FrpState {
     /// "Enable ADB (MTP) (Test Mode)" la abre; Continuar
     /// lanza el job y la cierra, Cancelar solo la cierra).
     pub test_mode_popup: bool,
-    /// El bypass manual por ADB se entregó (fase
+    /// El bypass por ADB se entregó (fase
     /// FrpAtPhase::BypassOk): el panel muestra la confirmación
     /// y el paso manual siguiente (factory reset).
     pub bypass_done: bool,
@@ -216,7 +216,7 @@ fn selected_adb_device(app: &GuiApp) -> Result<UsbDevice, String> {
 /// se reabre el puerto y se vuelve a sondear UNA vez por
 /// ronda, sin abortar el flujo. Al terminar — éxito o fallo —
 /// la sesión se SUELTA y el puerto se cierra; el bypass va por
-/// ADB, no por el módem. Después corre el bypass manual por
+/// ADB, no por el módem. Después corre el bypass por
 /// settings. Cada paso muestra su informe en el panel y el
 /// log. No escribe flash: solo comandos AT y de settings.
 ///
@@ -307,7 +307,7 @@ pub(crate) fn refresh_adb_scan(app: &mut GuiApp) {
     app.frp_state.adb_last_scan = Some(Instant::now());
 }
 
-/// Sección del bypass manual por ADB, independiente del flujo
+/// Sección del bypass por ADB, independiente del flujo
 /// AT: un botón explícito que corre el bypass sobre el equipo
 /// ADB detectado en vivo. La detección es por interfaz
 /// (frp/mod.rs), no por `mode`: un Samsung compuesto se
@@ -317,7 +317,7 @@ pub(crate) fn refresh_adb_scan(app: &mut GuiApp) {
 /// panel indica que el teléfono aún no expuso ADB.
 pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
-    ui.heading("Manual FRP bypass over ADB");
+    ui.heading("FRP bypass over ADB");
     ui.label("Runs the settings bypass on a device that already exposes ADB using the bundled or installed adb.exe.");
     let adb_devices = app.frp_state.adb_devices.clone();
     if adb_devices.is_empty() {
@@ -351,7 +351,7 @@ pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
     {
         if let Some(device) = adb_devices.into_iter().next() {
-            app.spawn_job("FRP (ADB)", JobOutput::Mtp, move |tx| {
+            app.spawn_job("FRP (ADB)", JobOutput::SamsungAdb, move |tx| {
                 frp_at_adb_bypass_job(&tx, device);
             });
         }
@@ -379,7 +379,7 @@ pub(crate) enum FrpAtPhase {
     },
     /// La secuencia enable-ADB se mandó: se quita el aviso.
     AdbEnabled,
-    /// El bypass manual por ADB se entregó: el panel muestra
+    /// El bypass por ADB se entregó: el panel muestra
     /// la confirmación y el paso manual siguiente.
     BypassOk,
     /// El flujo terminó sin bypass (sin ADB, parado por el
@@ -803,7 +803,7 @@ fn reopen_probe_enable(
 
 /// Trabajo del job del botón "FRP (ADB)" (hilo de trabajo,
 /// trabajo, nunca UI): conecta por ADB al equipo detectado en
-/// vivo y corre el bypass manual por settings. Sin sesión AT:
+/// vivo y corre el bypass por settings. Sin sesión AT:
 /// el ADB ya está activo y el módem no pinta nada aquí. Si la
 /// conexión se niega, open_adb_shell_for registra el error y la
 /// pista sobre adb.exe o la autorización USB.

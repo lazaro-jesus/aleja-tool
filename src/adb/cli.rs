@@ -520,6 +520,60 @@ pub fn install_multiple(adb: &Path, serial: &str, apks: &[&Path]) -> Result<(), 
     check_install_output(&program_output(&output))
 }
 
+/// `adb -s <serial> uninstall [-k] <package>`.
+/// Serie vacía o paquete vacío → error. Timeout de 120 s.
+/// La salida es "Success" o "Failure [...]" (el mismo
+/// formato que `adb install`: un Failure manda sobre un
+/// Success, y sin ninguno de los dos es error con la salida
+/// recortada).
+pub fn uninstall(
+    adb: &Path,
+    serial: &str,
+    package: &str,
+    keep_data: bool,
+) -> Result<(), ChannelError> {
+    if serial.is_empty() {
+        return Err(ChannelError::NotFound(
+            "uninstall sin serie: selecciona el equipo antes de desinstalar".to_string(),
+        ));
+    }
+    if !crate::adb::device_apps::is_valid_package_name(package) {
+        return Err(ChannelError::Protocol(format!(
+            "nombre de paquete no válido: {package}"
+        )));
+    }
+    let mut args: Vec<&str> = vec!["-s", serial, "uninstall"];
+    if keep_data {
+        args.push("-k");
+    }
+    args.push(package);
+    let output = run(adb, &args, Duration::from_secs(120))?;
+    check_uninstall_output(&program_output(&output))
+}
+
+/// Comprueba la salida de un uninstall: cualquier línea
+/// "Failure [...]" manda sobre "Success" (igual que en
+/// install). Sin Failure: Success → Ok; si no, Err con la
+/// salida recortada.
+fn check_uninstall_output(text: &str) -> Result<(), ChannelError> {
+    if let Some(reason) = install_failure_reason(text) {
+        return Err(ChannelError::Protocol(reason));
+    }
+    if install_output_is_success(text) {
+        return Ok(());
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Err(ChannelError::Protocol(
+            "adb uninstall no devolvió Success ni motivo".to_string(),
+        ))
+    } else {
+        Err(ChannelError::Protocol(format!(
+            "adb uninstall no devolvió Success: {trimmed}"
+        )))
+    }
+}
+
 /// Parseo defensivo de `fastboot devices`: líneas
 /// `<serial>\tfastboot`. Se ignora lo que no cumpla eso.
 pub fn parse_fastboot_devices(text: &str) -> Vec<String> {
@@ -1041,6 +1095,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("INSTALL_FAILED_INVALID_APK"));
+    }
+
+    #[test]
+    fn check_uninstall_output_success_failure_and_empty() {
+        assert!(check_uninstall_output("Success\n").is_ok());
+        let error = check_uninstall_output("Failure [DELETE_FAILED_INTERNAL_ERROR]\n")
+            .unwrap_err();
+        assert!(error.to_string().contains("DELETE_FAILED_INTERNAL_ERROR"));
+        let error = check_uninstall_output("algo raro\n").unwrap_err();
+        assert!(error.to_string().contains("no devolvió Success"));
+        let error = check_uninstall_output("").unwrap_err();
+        assert!(error.to_string().contains("no devolvió Success ni motivo"));
+    }
+
+    #[test]
+    fn check_uninstall_output_failure_wins_over_success() {
+        let error =
+            check_uninstall_output("Failure [DELETE_FAILED_INTERNAL_ERROR]\nSuccess\n")
+                .unwrap_err();
+        assert!(error.to_string().contains("DELETE_FAILED_INTERNAL_ERROR"));
+        let error =
+            check_uninstall_output("Success\nFailure [DELETE_FAILED_INTERNAL_ERROR]\n")
+                .unwrap_err();
+        assert!(error.to_string().contains("DELETE_FAILED_INTERNAL_ERROR"));
+    }
+
+    #[test]
+    fn uninstall_rejects_invalid_package_name_without_running_adb() {
+        // La validación corre antes de lanzar adb: con un
+        // adb inexistente y un paquete inválido, el error es
+        // el de validación, no el de lanzamiento.
+        let error = uninstall(
+            Path::new("/no/existe/adb"),
+            "emulator-1234",
+            "com.example;rm -rf",
+            false,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("nombre de paquete no válido"));
+        // Un paquete vacío se rechaza por la misma vía.
+        let error = uninstall(Path::new("/no/existe/adb"), "emulator-1234", "", false)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("nombre de paquete no válido"));
     }
 
     #[test]

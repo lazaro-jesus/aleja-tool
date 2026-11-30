@@ -221,6 +221,11 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
     // Petición de instalación, si el usuario pulsa un botón
     // de instalar: se lanza fuera del préstamo del estado.
     let mut install_request: Option<(String, Vec<ApkEntry>)> = None;
+    // Entrada cuya instalación individual pidió el usuario
+    // con el botón "Instalar" de su fila: se convierte en
+    // install_request (una sola entrada) en la sección de
+    // instalación, con el mismo job, log y dry-run.
+    let mut install_single: Option<ApkEntry> = None;
 
     {
         let state = &mut app.apk_manager_state;
@@ -419,6 +424,21 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         if ui.small_button("Bajar").clicked() {
                             action = Some(EntryAction::MoveDown(index));
                         }
+                        // Instalar solo esta entrada (mismo
+                        // job, log y dry-run que "Instalar
+                        // todas" / "Instalar seleccionadas"):
+                        // deshabilitado sin equipo ADB o con
+                        // un trabajo en curso.
+                        let can_install_one = !busy && device.is_ok();
+                        if ui
+                            .add_enabled(
+                                can_install_one,
+                                egui::Button::new("Instalar").small(),
+                            )
+                            .clicked()
+                        {
+                            install_single = Some(entry.clone());
+                        }
                     });
                 }
             }
@@ -536,6 +556,12 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
         match &device {
             Ok(device) => {
                 let serial = device.serial_number.clone().unwrap_or_default();
+                // Instalación individual pedida desde una
+                // fila: solo esa entrada, mismo job que
+                // "Instalar todas" / "Instalar seleccionadas".
+                if let Some(entry) = install_single {
+                    install_request = Some((serial.clone(), vec![entry]));
+                }
                 ui.horizontal(|ui| {
                     let list_entries: Vec<ApkEntry> = state
                         .selected_list

@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::adb::device_apps::DeviceApp;
 use crate::core::usb_monitor::{DeviceIdentity, DeviceMode, SelectionMemory, UsbDevice};
 use crate::gui::logos::{BRAND_BUTTON_SIZE, Brand};
 use crate::gui::panels_frp::FrpAtPhase;
@@ -57,6 +58,7 @@ use crate::mtk::da_chain::MtkTableKind;
 use crate::samsung::PitEntry;
 use crate::gui::panels_adb::AdbState;
 use crate::gui::panels_apk_manager::ApkManagerState;
+use crate::gui::panels_device_apps::DeviceAppsState;
 use crate::gui::panels_devices::DevicesState;
 use crate::gui::panels_edl::EdlState;
 use crate::gui::panels_frp::FrpState;
@@ -66,9 +68,9 @@ use crate::gui::panels_spd::SpdState;
 use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
 use crate::gui::{
-    panels_adb, panels_apk_manager, panels_devices, panels_edl, panels_edl_firehose, panels_frp,
-    panels_mtk, panels_mtk_erase, panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd,
-    panels_tested_devices, panels_xiaomi,
+    panels_adb, panels_apk_manager, panels_device_apps, panels_devices, panels_edl,
+    panels_edl_firehose, panels_frp, panels_mtk, panels_mtk_erase, panels_mtk_seccfg,
+    panels_portada, panels_samsung, panels_spd, panels_tested_devices, panels_xiaomi,
 };
 use crate::navigation::Section;
 
@@ -101,6 +103,7 @@ pub enum Panel {
     AdbReboot,
     FastbootReboot,
     ApkManager,
+    DeviceApps,
     Mtp,
     OdinPit,
     OdinLz4,
@@ -126,6 +129,7 @@ pub enum Panel {
     MtkErase,
     Frp14,
     SamsungDisableUpdates,
+    SamsungAdb,
     Watch,
     XiaomiDeviceInfo,
     XiaomiAnti,
@@ -158,6 +162,10 @@ pub enum Panel {
 /// - `SeccfgBackup` / `SeccfgCurrent`: copia guardada y
 ///   estado actual del seccfg (antes, las líneas
 ///   "SECCFG-BACKUP:" / "SECCFG-CURRENT:").
+/// - `DeviceApps`: apps listadas por el job de listado
+///   (antes, nada: el panel no tenía de dónde sacarlas).
+///   Como `MtkPartitions`, no deja línea: el job ya registra
+///   el conteo por el sumidero de log.
 #[derive(Clone, Debug)]
 pub enum JobEvent {
     /// Una línea de log.
@@ -186,6 +194,9 @@ pub enum JobEvent {
     SeccfgBackup(SeccfgBackupRecord),
     /// Estado actual del seccfg leído del equipo.
     SeccfgCurrent(SeccfgCurrentInfo),
+    /// Apps instaladas listadas por el job (panel de apps
+    /// del equipo por ADB): sustituye al listado del panel.
+    DeviceApps(Vec<DeviceApp>),
 }
 
 impl JobEvent {
@@ -209,6 +220,7 @@ impl JobEvent {
                 entry.block_count
             )),
             JobEvent::MtkPartitions { .. } => None,
+            JobEvent::DeviceApps(_) => None,
             JobEvent::FrpAtPhase(phase) => Some(phase.log_line()),
             JobEvent::SeccfgBackup(record) => Some(format!(
                 "{SECCFG_BACKUP_SENTINEL} {} | sha256={} | {} | lock={} | at=0x{:x}",
@@ -242,6 +254,7 @@ pub enum JobOutput {
     AdbReboot,
     FastbootReboot,
     ApkManager,
+    DeviceApps,
     Mtp,
     OdinPit,
     OdinRebootDownload,
@@ -271,6 +284,7 @@ pub enum JobOutput {
     MtkRestore,
     Frp14,
     SamsungDisableUpdates,
+    SamsungAdb,
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
@@ -280,11 +294,12 @@ pub enum JobOutput {
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 36] = [
+    pub const ALL: [JobOutput; 38] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
         JobOutput::ApkManager,
+        JobOutput::DeviceApps,
         JobOutput::Mtp,
         JobOutput::OdinPit,
         JobOutput::OdinRebootDownload,
@@ -314,6 +329,7 @@ impl JobOutput {
         JobOutput::MtkRestore,
         JobOutput::Frp14,
         JobOutput::SamsungDisableUpdates,
+        JobOutput::SamsungAdb,
         JobOutput::XiaomiDeviceInfo,
         JobOutput::XiaomiAnti,
         JobOutput::XiaomiEdl,
@@ -453,7 +469,8 @@ impl Panel {
             Panel::Portada | Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
             Panel::AdbReboot
             | Panel::FastbootReboot
-            | Panel::ApkManager => Section::AdbFastboot,
+            | Panel::ApkManager
+            | Panel::DeviceApps => Section::AdbFastboot,
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -461,7 +478,8 @@ impl Panel {
             | Panel::OdinErase
             | Panel::OdinZeroPartitions
             | Panel::Frp14
-            | Panel::SamsungDisableUpdates => Section::Samsung,
+            | Panel::SamsungDisableUpdates
+            | Panel::SamsungAdb => Section::Samsung,
             Panel::EdlSahara
             | Panel::EdlGpt
             | Panel::EdlRead
@@ -526,6 +544,7 @@ impl Panel {
             Panel::AdbReboot => "ADB: reboot e info",
             Panel::FastbootReboot => "Fastboot: reboot e info",
             Panel::ApkManager => "APK: instalar APK/XAPK",
+            Panel::DeviceApps => "Apps del equipo: backup y desinstalación",
             Panel::Mtp => "MTP: almacenamientos",
             Panel::OdinPit => "Download/Odin: PIT",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
@@ -551,6 +570,7 @@ impl Panel {
             Panel::MtkErase => "MTK: partition manager",
             Panel::Frp14 => "FRP Samsung 14/15",
             Panel::SamsungDisableUpdates => "Samsung: desactivar actualizaciones",
+            Panel::SamsungAdb => "Samsung: ADB",
             Panel::Watch => "Vigilar conexiones",
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
@@ -572,6 +592,7 @@ impl Panel {
             Panel::AdbReboot => "ADB reboot",
             Panel::FastbootReboot => "Fastboot reboot",
             Panel::ApkManager => "APK",
+            Panel::DeviceApps => "Apps",
             Panel::Mtp => "MTP",
             Panel::OdinPit => "PIT",
             Panel::OdinLz4 => ".lz4",
@@ -597,6 +618,7 @@ impl Panel {
             Panel::MtkErase => "Particiones",
             Panel::Frp14 => "FRP 14/15",
             Panel::SamsungDisableUpdates => "Sin actualizaciones",
+            Panel::SamsungAdb => "ADB",
             Panel::Watch => "Vigilar",
             Panel::XiaomiDeviceInfo => "Bootloader",
             Panel::XiaomiAnti => "Anti-rollback",
@@ -693,6 +715,7 @@ impl NavDestination {
                 Panel::AdbReboot,
                 Panel::FastbootReboot,
                 Panel::ApkManager,
+                Panel::DeviceApps,
             ],
             NavDestination::Samsung => &[
                 Panel::Mtp,
@@ -703,6 +726,7 @@ impl NavDestination {
                 Panel::OdinZeroPartitions,
                 Panel::Frp14,
                 Panel::SamsungDisableUpdates,
+                Panel::SamsungAdb,
             ],
             NavDestination::QualcommEdl => &[
                 Panel::EdlSahara,
@@ -815,6 +839,8 @@ pub struct GuiApp {
     pub adb_state: AdbState,
     /// Estado del panel APK manager.
     pub apk_manager_state: ApkManagerState,
+    /// Estado del panel de apps del equipo por ADB.
+    pub device_apps_state: DeviceAppsState,
     /// Estado de los paneles MTP y Download/Odin.
     pub samsung_state: SamsungState,
     /// Estado de los paneles EDL (Qualcomm).
@@ -894,6 +920,7 @@ impl GuiApp {
             devices_state: DevicesState::default(),
             adb_state: AdbState::default(),
             apk_manager_state: ApkManagerState::default(),
+            device_apps_state: DeviceAppsState::default(),
             samsung_state: SamsungState::default(),
             edl_state: EdlState::default(),
             spd_state: SpdState::default(),
@@ -1102,6 +1129,7 @@ impl GuiApp {
             JobOutput::AdbReboot => &mut self.adb_state.reboot_output,
             JobOutput::FastbootReboot => &mut self.adb_state.fastboot_reboot_output,
             JobOutput::ApkManager => &mut self.apk_manager_state.output,
+            JobOutput::DeviceApps => &mut self.device_apps_state.output,
             JobOutput::Mtp => &mut self.samsung_state.mtp_output,
             JobOutput::OdinPit => &mut self.samsung_state.pit_output,
             JobOutput::OdinRebootDownload => &mut self.samsung_state.reboot_download_output,
@@ -1110,6 +1138,7 @@ impl GuiApp {
             JobOutput::OdinErase => &mut self.samsung_state.erase_output,
             JobOutput::OdinZeroPartitions => &mut self.samsung_state.partitions_output,
             JobOutput::SamsungDisableUpdates => &mut self.samsung_state.disable_updates_output,
+            JobOutput::SamsungAdb => &mut self.samsung_state.adb_output,
             JobOutput::EdlSahara => &mut self.edl_state.hello_output,
             JobOutput::EdlGpt => &mut self.edl_state.gpt_output,
             JobOutput::EdlRead => &mut self.edl_state.read_output,
@@ -1149,6 +1178,7 @@ impl GuiApp {
             JobOutput::AdbReboot => &self.adb_state.reboot_output,
             JobOutput::FastbootReboot => &self.adb_state.fastboot_reboot_output,
             JobOutput::ApkManager => &self.apk_manager_state.output,
+            JobOutput::DeviceApps => &self.device_apps_state.output,
             JobOutput::Mtp => &self.samsung_state.mtp_output,
             JobOutput::OdinPit => &self.samsung_state.pit_output,
             JobOutput::OdinRebootDownload => &self.samsung_state.reboot_download_output,
@@ -1157,6 +1187,7 @@ impl GuiApp {
             JobOutput::OdinErase => &self.samsung_state.erase_output,
             JobOutput::OdinZeroPartitions => &self.samsung_state.partitions_output,
             JobOutput::SamsungDisableUpdates => &self.samsung_state.disable_updates_output,
+            JobOutput::SamsungAdb => &self.samsung_state.adb_output,
             JobOutput::EdlSahara => &self.edl_state.hello_output,
             JobOutput::EdlGpt => &self.edl_state.gpt_output,
             JobOutput::EdlRead => &self.edl_state.read_output,
@@ -1294,6 +1325,9 @@ impl GuiApp {
             {
                 self.mtk_state.seccfg_current = Some(info.clone());
             }
+            JobEvent::DeviceApps(apps) if target == JobOutput::DeviceApps => {
+                self.device_apps_state.apps = apps.clone();
+            }
             _ => {}
         }
     }
@@ -1340,6 +1374,7 @@ impl GuiApp {
             Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
             Panel::FastbootReboot => panels_adb::show_fastboot_reboot(self, ui),
             Panel::ApkManager => panels_apk_manager::show_apk_manager(self, ui),
+            Panel::DeviceApps => panels_device_apps::show_device_apps(self, ui),
             Panel::Mtp => panels_samsung::show_mtp(self, ui),
             Panel::OdinPit => panels_samsung::show_odin_pit(self, ui),
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
@@ -1369,6 +1404,7 @@ impl GuiApp {
             Panel::SamsungDisableUpdates => {
                 panels_samsung::show_samsung_disable_updates(self, ui)
             }
+            Panel::SamsungAdb => panels_samsung::show_samsung_adb(self, ui),
             Panel::Watch => panels_frp::show_watch(self, ui),
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
             Panel::XiaomiAnti => panels_xiaomi::show_xiaomi_anti(self, ui),
@@ -1569,7 +1605,7 @@ impl GuiApp {
     }
 
     /// Barra lateral con los destinos de navegación (tanda 5,
-    /// lote 2): 9 entradas en vez de 36 paneles. El destino
+    /// lote 2): 9 entradas en vez de 38 paneles. El destino
     /// activo es el del panel actual; al elegir otro destino
     /// se abre su panel de entrada, y los demás paneles del
     /// destino se cambian con la tira de pestañas del panel
@@ -1872,11 +1908,11 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 5, ADB/Fastboot 3, Samsung 8, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 3 = 36.
+        // General 5, ADB/Fastboot 4, Samsung 9, Qualcomm 5,
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
         assert_eq!(panels_in(Section::General).len(), 5);
-        assert_eq!(panels_in(Section::AdbFastboot).len(), 3);
-        assert_eq!(panels_in(Section::Samsung).len(), 8);
+        assert_eq!(panels_in(Section::AdbFastboot).len(), 4);
+        assert_eq!(panels_in(Section::Samsung).len(), 9);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
@@ -1890,7 +1926,8 @@ mod tests {
             vec![
                 Panel::AdbReboot,
                 Panel::FastbootReboot,
-                Panel::ApkManager
+                Panel::ApkManager,
+                Panel::DeviceApps,
             ]
         );
     }
@@ -1940,9 +1977,10 @@ mod tests {
         assert!(samsung.contains(&Panel::OdinZeroPartitions));
         assert!(samsung.contains(&Panel::Frp14));
         assert!(samsung.contains(&Panel::SamsungDisableUpdates));
+        assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 9 destinos cubren los 36 paneles, cada uno en un
+    /// Los 9 destinos cubren los 38 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
@@ -1962,7 +2000,7 @@ mod tests {
             assert!(destination.panels().contains(&destination.entry_panel()));
             assert_eq!(destination.entry_panel().destination(), destination);
         }
-        assert_eq!(total, 36);
+        assert_eq!(total, 38);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -1987,16 +2025,16 @@ mod tests {
     }
 
     /// Reparto de paneles por destino: Portada 1, Equipos 3,
-    /// Probados 1, ADB/Fastboot 3, Samsung 8, Qualcomm 5,
-    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 36.
+    /// Probados 1, ADB/Fastboot 4, Samsung 9, Qualcomm 5,
+    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
         assert_eq!(count(super::NavDestination::Portada), 1);
         assert_eq!(count(super::NavDestination::Equipos), 3);
         assert_eq!(count(super::NavDestination::TestedDevices), 1);
-        assert_eq!(count(super::NavDestination::AdbFastboot), 3);
-        assert_eq!(count(super::NavDestination::Samsung), 8);
+        assert_eq!(count(super::NavDestination::AdbFastboot), 4);
+        assert_eq!(count(super::NavDestination::Samsung), 9);
         assert_eq!(count(super::NavDestination::QualcommEdl), 5);
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);
@@ -2178,7 +2216,7 @@ mod tests {
         let unique: HashSet<super::JobOutput> =
             super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 37);
+        assert_eq!(super::JobOutput::ALL.len(), 38);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)
@@ -2409,6 +2447,22 @@ mod tests {
             app.mtk_state.seccfg_current.as_ref().map(|info| info.lock.as_str()),
             Some("unlock")
         );
+
+        // Apps del equipo: el listado sustituye al anterior.
+        use crate::adb::device_apps::DeviceApp;
+        app.apply_job_event(
+            super::JobOutput::DeviceApps,
+            &JobEvent::DeviceApps(vec![DeviceApp {
+                package: "com.example.app".to_string(),
+                apk_paths: vec!["/data/app/com.example.app-1/base.apk".to_string()],
+                system: false,
+            }]),
+        );
+        assert_eq!(app.device_apps_state.apps.len(), 1);
+        assert_eq!(
+            app.device_apps_state.apps[0].package,
+            "com.example.app"
+        );
     }
 
     /// Un evento fuera de su panel no toca el estado: la
@@ -2502,6 +2556,9 @@ mod tests {
         };
         assert_eq!(*kind, crate::mtk::da_chain::MtkTableKind::Gpt);
         assert_eq!(names, &["boot".to_string()]);
+        // El listado de apps tampoco deja línea (el job
+        // registra el conteo por el sumidero de log).
+        assert_eq!(JobEvent::DeviceApps(vec![]).log_line(), None);
     }
 
     fn pit_entry_for_test(name: &str) -> crate::samsung::PitEntry {

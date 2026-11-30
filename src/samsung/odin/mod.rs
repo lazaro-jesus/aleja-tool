@@ -34,6 +34,7 @@ mod discovery;
 mod lz4;
 mod opener;
 mod pit;
+mod pit_alias;
 
 #[cfg(test)]
 mod tests;
@@ -54,8 +55,12 @@ pub use self::lz4::{decompress_lz4_frame, lz4_frame_content_size};
 #[allow(unused_imports)]
 pub use self::lz4::{is_lz4_frame, LZ4_FRAME_MAGIC};
 pub use self::pit::{
-    is_userdata_partition, parse_partition_selection, parse_pit, save_pit_backup,
+    is_userdata_partition, parse_partition_selection, parse_pit, save_pit_backup, serialize_pit,
     validate_partition_zero_selection, zeroable_partitions, PitData, PitEntry,
+};
+pub use self::pit_alias::{
+    build_aliased_pit, pit_matches_backup, run_pit_alias_76, verify_pit_against_backup,
+    PitAliasOutcome, PitAliasTarget,
 };
 // La apertura (OdinOpener) y el descubrimiento de equipos en
 // Download Mode viven en sus propios módulos; la sesión se

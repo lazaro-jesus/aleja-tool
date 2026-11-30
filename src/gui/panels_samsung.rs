@@ -23,6 +23,7 @@ use crate::samsung::firmware_tar::{
     run_tar_flash, verify_tar_md5_with_progress, FlashableEntry, TarFlashInput, TarFlashLang,
     TarFlashUi,
 };
+use crate::samsung::odin::{parse_pit, run_pit_alias_76, verify_pit_against_backup};
 use crate::samsung::{
     autofill_slots, collect_enabled_slots, default_scatter_dir, disable_system_updates,
     inspect_firmware_file, restore_system_updates, scatter_file_name, scatter_from_tars,
@@ -62,6 +63,20 @@ pub struct SamsungState {
     pub lz4_output: Vec<String>,
     /// Salida propia del último borrado de userdata.
     pub erase_output: Vec<String>,
+    /// Salida propia del último flujo PIT alias FRP (7.6)
+    /// y de su verificación posterior.
+    pub pit_alias_output: Vec<String>,
+    /// True mientras la ventana de confirmación del flujo
+    /// PIT alias FRP (7.6) está abierta.
+    pub confirm_pit_alias: bool,
+    /// Ruta del respaldo del PIT guardado por el último
+    /// flujo PIT alias FRP (7.6) en vivo: la verificación
+    /// posterior compara el PIT del teléfono con este
+    /// fichero. La rellena el job con el evento
+    /// JobEvent::PitAliasBackup. Vacía hasta que un flujo
+    /// en vivo guarde un respaldo (en dry-run no se
+    /// respalda nada y no se guarda ruta).
+    pub pit_alias_backup: Option<PathBuf>,
     /// Salida propia del último flujo de limpieza con ceros
     /// por partición.
     pub partitions_output: Vec<String>,
@@ -211,6 +226,9 @@ impl Default for SamsungState {
             reboot_download_output: Default::default(),
             lz4_output: Default::default(),
             erase_output: Default::default(),
+            pit_alias_output: Default::default(),
+            confirm_pit_alias: Default::default(),
+            pit_alias_backup: Default::default(),
             partitions_output: Default::default(),
             disable_updates_output: Default::default(),
             adb_output: Default::default(),
@@ -725,6 +743,323 @@ fn odin_erase_userdata_job(
     if !session_closed {
         let _ = session.end_session();
     }
+}
+
+/// Download/Odin: borrado FRP por PIT alias (7.6, método
+/// MTK 2026), como menu.rs::odin_pit_alias_76. DESTRUCTIVO
+/// e irreversible: el alias hace que el teléfono crea borrar
+/// `userdata` y borre `persistent` y `frp` en su lugar; de
+/// esas dos particiones NO hay respaldo posible por Odin
+/// (Odin no lee contenido), solo del PIT, que se respalda
+/// antes del flujo. Sin dry-run, pide confirmación en una
+/// ventana antes de borrar de verdad. Con dry-run solo
+/// valida y anota el plan (también pasa por la ventana, para
+/// que el aviso se vea siempre). Tras un flujo real, el
+/// equipo se reinicia solo al sistema: hay que
+/// restablecerlo a mano y confirmar que el FRP desapareció,
+/// y luego verificar que el PIT sigue intacto con el botón
+/// de abajo (el teléfono tiene que volver a Download a mano).
+pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
+        app.brand_header(ui, Brand::Samsung, "Download / Odin: PIT alias FRP (7.6)");
+    ui.label(selected_device_line(app));
+    ui.colored_label(
+        error_text_color(ui.visuals().dark_mode),
+        "WARNING: this erases the frp and persistent partitions (FRP bypass, MTK 2026 method). There is no undo and no backup of those partitions is possible over Odin; only the PIT is backed up first. After the flow the phone restarts to the system on its own: reset it by hand and confirm FRP is gone.",
+    );
+    if app.dry_run {
+        ui.colored_label(
+            ok_text_color(ui.visuals().dark_mode),
+            "DRY-RUN enabled: the flow is only validated and planned, nothing is erased or written.",
+        );
+    } else {
+        ui.colored_label(
+            warning_text_color(ui.visuals().dark_mode),
+            "Dry-run is OFF: this erases frp and persistent for real. Confirmation is required.",
+        );
+    }
+    let busy = app.is_busy();
+    if ui
+        .add_enabled(!busy, egui::Button::new("Run PIT alias FRP (7.6)"))
+        .clicked()
+    {
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => {
+                app.pin_confirm_device(Some(&device));
+                app.samsung_state.confirm_pit_alias = true;
+            }
+            Err(message) => app.log_line(message),
+        }
+    }
+    show_pit_alias_confirm_window(app, ui);
+    show_output(ui, &app.samsung_state.pit_alias_output, app.is_busy());
+
+    // Verificación posterior del PIT: compara el PIT actual
+    // del teléfono con el respaldo guardado por el flujo.
+    // Paso aparte, con el teléfono de vuelta en Download a
+    // mano: el flujo no lo hace solo.
+    ui.separator();
+    ui.heading("Verify PIT against backup");
+    match &app.samsung_state.pit_alias_backup {
+        Some(path) => {
+            ui.label(format!("Backup to compare against: {}", path.display()));
+            ui.label("Put the phone back in Download Mode first, then verify: the phone PIT is dumped again and compared byte for byte with the backup.");
+        }
+        None => {
+            ui.label("No PIT backup from a PIT alias flow yet: run the flow live first (dry-run saves no backup).");
+        }
+    }
+    let busy = app.is_busy();
+    let backup = app.samsung_state.pit_alias_backup.clone();
+    if ui
+        .add_enabled(!busy && backup.is_some(), egui::Button::new("Verify PIT against backup"))
+        .clicked()
+    {
+        let Some(backup_path) = backup else {
+            return;
+        };
+        match selected_device_in_mode(app, DeviceMode::DownloadMode) {
+            Ok(device) => {
+                let port = app.selected_samsung_port();
+                app.spawn_job(
+                    "Odin verify PIT against backup",
+                    JobOutput::OdinPitAlias,
+                    move |tx| {
+                        odin_pit_alias_verify_job(&tx, device, backup_path, port);
+                    },
+                );
+            }
+            Err(message) => app.log_line(message),
+        }
+    }
+}
+
+/// Ventana de confirmación del flujo PIT alias FRP (7.6).
+/// La decisión se recoge en variables locales y el job se
+/// lanza fuera de la ventana, para no prestar `app` dentro
+/// de su propio cierre. Mismo patrón que
+/// show_erase_confirm_window.
+fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.samsung_state.confirm_pit_alias {
+        return;
+    }
+    let dry_run = app.dry_run;
+    let device_line = app.confirm_device_label();
+    let mut confirmed = false;
+    let mut cancelled = false;
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-pit-alias-76")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm PIT alias FRP (7.6)");
+            ui.label(device_line.as_str());
+            ui.colored_label(
+                error_text_color(ui.visuals().dark_mode),
+                "This erases the frp and persistent partitions. There is no undo and no backup of those partitions is possible over Odin; only the PIT is backed up first.",
+            );
+            ui.label("After the flow, the phone restarts to the system: reset it by hand and confirm FRP is gone.");
+            if dry_run {
+                ui.label("DRY-RUN is on: confirming only plans the flow, nothing is erased or written.");
+            } else {
+                ui.label("After the flow, verify the PIT is still intact with \"Verify PIT against backup\" (phone back in Download Mode first).");
+            }
+            ui.horizontal(|ui| {
+                let label = if dry_run {
+                    "Plan flow (dry-run)"
+                } else {
+                    "Erase frp and persistent for real"
+                };
+                if ui.button(label).clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.samsung_state.confirm_pit_alias = false;
+    }
+    if confirmed {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::DownloadMode) {
+            Ok(device) => {
+                let port = app.selected_samsung_port();
+                app.spawn_job("Odin PIT alias FRP (7.6)", JobOutput::OdinPitAlias, move |tx| {
+                    odin_pit_alias_job(&tx, device, dry_run, port);
+                });
+            }
+            Err(message) => {
+                app.samsung_state.pit_alias_output.push(message.clone());
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
+    }
+}
+
+/// Trabajo del job PIT alias FRP (7.6) (hilo de trabajo,
+/// nunca UI). Espejo de menu.rs::odin_pit_alias_76: abre la
+/// sesión Odin y corre el flujo (leer y respaldar el PIT,
+/// alias a `persistent` y a `frp` con SetPit/NandErase
+/// intercalados, reinicio al sistema). El flujo NO cierra
+/// la sesión en dry-run ni al fallar; en vivo con éxito ya
+/// la cerró con finish(true), así que aquí solo se cierra
+/// si sigue abierta. La ruta del respaldo llega al estado
+/// del panel con el evento JobEvent::PitAliasBackup (solo
+/// en vivo: en dry-run no se respalda nada).
+fn odin_pit_alias_job(
+    tx: &Sender<JobEvent>,
+    device: UsbDevice,
+    dry_run: bool,
+    port: Option<String>,
+) {
+    send_line(
+        tx,
+        &format!("Odin: PIT alias FRP (7.6) on {}", device.display()),
+    );
+    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("Could not open Download/Odin: {error}"));
+            return;
+        }
+    };
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
+    session.set_dry_run(dry_run);
+    if dry_run {
+        send_line(tx, "DRY-RUN enabled: nothing is erased or written.");
+    }
+    // En vivo con éxito el flujo ya cerró la sesión con
+    // finish(true); en dry-run o si el flujo falla la sesión
+    // sigue abierta y se cierra aquí.
+    let mut session_closed = false;
+    match run_pit_alias_76(&mut session, &mut |line| send_line(tx, line)) {
+        Ok(outcome) => {
+            if dry_run {
+                send_line(tx, "Dry-run OK (nothing erased or written):");
+                send_block(tx, &session.dry_run_plan());
+            } else {
+                session_closed = true;
+                match &outcome.backup_path {
+                    Some(path) => {
+                        send_event(tx, JobEvent::PitAliasBackup(path.clone()));
+                    }
+                    None => send_line(
+                        tx,
+                        "No PIT backup path was returned by the flow.",
+                    ),
+                }
+                if outcome.reboot_sent {
+                    send_line(tx, "Reboot sent: the phone restarts to the system.");
+                } else {
+                    send_line(
+                        tx,
+                        "The reboot command could not be sent; reboot the phone by hand.",
+                    );
+                }
+                send_line(
+                    tx,
+                    "Next steps by hand: factory reset the phone from Settings and confirm FRP is gone. Then put the phone back in Download Mode and use \"Verify PIT against backup\" below to check the PIT is still intact.",
+                );
+            }
+        }
+        Err(error) => send_line(tx, &format!("PIT alias FRP failed: {error}")),
+    }
+    if !session_closed {
+        let _ = session.end_session();
+    }
+}
+
+/// Trabajo del job de verificación del PIT contra el
+/// respaldo del flujo 7.6 (hilo de trabajo, nunca UI):
+/// lee el fichero de respaldo, abre una sesión Odin nueva
+/// en Download y compara el PIT actual del teléfono con el
+/// respaldo byte a byte. Informa intacto o cambiado; si
+/// cambió, dice claro que hay que restaurar el PIT desde
+/// el respaldo, sin hacerlo automáticamente.
+fn odin_pit_alias_verify_job(
+    tx: &Sender<JobEvent>,
+    device: UsbDevice,
+    backup_path: PathBuf,
+    port: Option<String>,
+) {
+    send_line(
+        tx,
+        &format!(
+            "Odin: verifying PIT of {} against backup {}",
+            device.display(),
+            backup_path.display()
+        ),
+    );
+    let bytes = match std::fs::read(&backup_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            send_line(
+                tx,
+                &format!(
+                    "Could not read the PIT backup {}: {error}",
+                    backup_path.display()
+                ),
+            );
+            return;
+        }
+    };
+    let backup = match parse_pit(&bytes) {
+        Ok(pit) => pit,
+        Err(error) => {
+            send_line(
+                tx,
+                &format!(
+                    "Could not parse the PIT backup {}: {error}",
+                    backup_path.display()
+                ),
+            );
+            return;
+        }
+    };
+    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+        Ok(session) => session,
+        Err(error) => {
+            send_line(tx, &format!("Could not open Download/Odin: {error}"));
+            return;
+        }
+    };
+    send_line(
+        tx,
+        &format!(
+            "Odin protocol v{} ({})",
+            session.protocol_version,
+            session.transport_description()
+        ),
+    );
+    match verify_pit_against_backup(&mut session, &backup) {
+        Ok(true) => send_line(
+            tx,
+            "PIT intact: the PIT on the phone matches the backup byte for byte.",
+        ),
+        Ok(false) => send_line(
+            tx,
+            "PIT CHANGED: the PIT on the phone no longer matches the backup. Restore the PIT from the backup before using the phone; this tool does not restore it automatically.",
+        ),
+        Err(error) => send_line(tx, &format!("Could not verify the PIT: {error}")),
+    }
+    let _ = session.end_session();
 }
 
 /// Download/Odin: flashea una partición desde un fichero .lz4,

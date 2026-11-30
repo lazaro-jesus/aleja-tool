@@ -24,7 +24,8 @@
 //                   APK instalar/gestionar; apps del equipo
 //                   (listar, backup, desinstalar)
 //   Samsung:        MTP, respaldo Odin PIT, Odin LZ4, Odin erase userdata,
-//                   Odin leer PIT y limpiar particiones con ceros, FRP, FRP 14/15
+//                   Odin leer PIT y limpiar particiones con ceros, FRP, FRP 14/15,
+//                   Odin PIT alias FRP (7.6) y verificación del PIT
 //   Qualcomm EDL:   handshake Sahara
 //   Spreadtrum:     versión, particiones, borrar, escribir
 //   MTK:            procedimientos (Read Info, Read
@@ -115,6 +116,8 @@ impl Section {
                 "Samsung: desactivar actualizaciones del sistema",
                 "Samsung: restaurar actualizaciones del sistema",
                 "Download/Odin: exportar scatter desde el PIT del CSC",
+                "Download/Odin: PIT alias FRP (7.6, método MTK 2026)",
+                "Download/Odin: verificar PIT contra respaldo (7.6)",
             ],
             Section::QualcommEdl => &["EDL: handshake Sahara"],
             Section::Spreadtrum => &[
@@ -197,7 +200,7 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 14);
         // Sin listar por MTP ni leer por WPD en consola: esas
         // acciones se eliminaron por completo (GUI y consola).
         assert!(!items.iter().any(|item| item.contains("MTP")));
@@ -226,6 +229,12 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("restaurar actualizaciones")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("PIT alias FRP (7.6")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("verificar PIT contra respaldo")));
         assert!(!items.iter().any(|item| item.contains("experimental")));
     }
 

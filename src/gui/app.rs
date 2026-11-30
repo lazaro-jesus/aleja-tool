@@ -40,6 +40,7 @@
 // en logic() y el layout en ui().
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -109,6 +110,7 @@ pub enum Panel {
     OdinLz4,
     OdinTar,
     OdinErase,
+    OdinPitAlias,
     OdinZeroPartitions,
     EdlSahara,
     EdlGpt,
@@ -197,6 +199,10 @@ pub enum JobEvent {
     /// Apps instaladas listadas por el job (panel de apps
     /// del equipo por ADB): sustituye al listado del panel.
     DeviceApps(Vec<DeviceApp>),
+    /// Ruta del respaldo del PIT guardado por el flujo PIT
+    /// alias FRP (7.6) en vivo: el panel la guarda en su
+    /// estado para la verificación posterior.
+    PitAliasBackup(PathBuf),
 }
 
 impl JobEvent {
@@ -221,6 +227,9 @@ impl JobEvent {
             )),
             JobEvent::MtkPartitions { .. } => None,
             JobEvent::DeviceApps(_) => None,
+            JobEvent::PitAliasBackup(path) => {
+                Some(format!("PIT alias backup: {}", path.display()))
+            }
             JobEvent::FrpAtPhase(phase) => Some(phase.log_line()),
             JobEvent::SeccfgBackup(record) => Some(format!(
                 "{SECCFG_BACKUP_SENTINEL} {} | sha256={} | {} | lock={} | at=0x{:x}",
@@ -261,6 +270,7 @@ pub enum JobOutput {
     OdinLz4,
     OdinTar,
     OdinErase,
+    OdinPitAlias,
     OdinZeroPartitions,
     EdlSahara,
     EdlGpt,
@@ -294,7 +304,7 @@ pub enum JobOutput {
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 38] = [
+    pub const ALL: [JobOutput; 39] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -306,6 +316,7 @@ impl JobOutput {
         JobOutput::OdinLz4,
         JobOutput::OdinTar,
         JobOutput::OdinErase,
+        JobOutput::OdinPitAlias,
         JobOutput::OdinZeroPartitions,
         JobOutput::EdlSahara,
         JobOutput::EdlGpt,
@@ -476,6 +487,7 @@ impl Panel {
             | Panel::OdinLz4
             | Panel::OdinTar
             | Panel::OdinErase
+            | Panel::OdinPitAlias
             | Panel::OdinZeroPartitions
             | Panel::Frp14
             | Panel::SamsungDisableUpdates
@@ -550,6 +562,7 @@ impl Panel {
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
             Panel::OdinTar => "Download/Odin: flashear firmware .tar",
             Panel::OdinErase => "Download/Odin: borrar datos de usuario",
+            Panel::OdinPitAlias => "Download/Odin: PIT alias FRP (7.6)",
             Panel::OdinZeroPartitions => "Download/Odin: limpiar particiones con ceros",
             Panel::EdlSahara => "EDL: handshake Sahara",
             Panel::EdlGpt => "EDL: leer GPT",
@@ -598,6 +611,7 @@ impl Panel {
             Panel::OdinLz4 => ".lz4",
             Panel::OdinTar => "Firmware .tar",
             Panel::OdinErase => "Borrar datos",
+            Panel::OdinPitAlias => "PIT alias FRP",
             Panel::OdinZeroPartitions => "Limpiar con ceros",
             Panel::EdlSahara => "Sahara",
             Panel::EdlGpt => "GPT",
@@ -723,6 +737,7 @@ impl NavDestination {
                 Panel::OdinLz4,
                 Panel::OdinTar,
                 Panel::OdinErase,
+                Panel::OdinPitAlias,
                 Panel::OdinZeroPartitions,
                 Panel::Frp14,
                 Panel::SamsungDisableUpdates,
@@ -1136,6 +1151,7 @@ impl GuiApp {
             JobOutput::OdinLz4 => &mut self.samsung_state.lz4_output,
             JobOutput::OdinTar => &mut self.samsung_state.tar_output,
             JobOutput::OdinErase => &mut self.samsung_state.erase_output,
+            JobOutput::OdinPitAlias => &mut self.samsung_state.pit_alias_output,
             JobOutput::OdinZeroPartitions => &mut self.samsung_state.partitions_output,
             JobOutput::SamsungDisableUpdates => &mut self.samsung_state.disable_updates_output,
             JobOutput::SamsungAdb => &mut self.samsung_state.adb_output,
@@ -1185,6 +1201,7 @@ impl GuiApp {
             JobOutput::OdinLz4 => &self.samsung_state.lz4_output,
             JobOutput::OdinTar => &self.samsung_state.tar_output,
             JobOutput::OdinErase => &self.samsung_state.erase_output,
+            JobOutput::OdinPitAlias => &self.samsung_state.pit_alias_output,
             JobOutput::OdinZeroPartitions => &self.samsung_state.partitions_output,
             JobOutput::SamsungDisableUpdates => &self.samsung_state.disable_updates_output,
             JobOutput::SamsungAdb => &self.samsung_state.adb_output,
@@ -1328,6 +1345,9 @@ impl GuiApp {
             JobEvent::DeviceApps(apps) if target == JobOutput::DeviceApps => {
                 self.device_apps_state.apps = apps.clone();
             }
+            JobEvent::PitAliasBackup(path) if target == JobOutput::OdinPitAlias => {
+                self.samsung_state.pit_alias_backup = Some(path.clone());
+            }
             _ => {}
         }
     }
@@ -1380,6 +1400,7 @@ impl GuiApp {
             Panel::OdinLz4 => panels_samsung::show_odin_lz4(self, ui),
             Panel::OdinTar => panels_samsung::show_odin_tar(self, ui),
             Panel::OdinErase => panels_samsung::show_odin_erase_userdata(self, ui),
+            Panel::OdinPitAlias => panels_samsung::show_odin_pit_alias(self, ui),
             Panel::OdinZeroPartitions => {
                 panels_samsung::show_odin_zero_partitions(self, ui)
             }
@@ -1605,7 +1626,7 @@ impl GuiApp {
     }
 
     /// Barra lateral con los destinos de navegación (tanda 5,
-    /// lote 2): 9 entradas en vez de 38 paneles. El destino
+    /// lote 2): 9 entradas en vez de 39 paneles. El destino
     /// activo es el del panel actual; al elegir otro destino
     /// se abre su panel de entrada, y los demás paneles del
     /// destino se cambian con la tira de pestañas del panel
@@ -1908,11 +1929,11 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 5, ADB/Fastboot 4, Samsung 9, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
+        // General 5, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 39.
         assert_eq!(panels_in(Section::General).len(), 5);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 4);
-        assert_eq!(panels_in(Section::Samsung).len(), 9);
+        assert_eq!(panels_in(Section::Samsung).len(), 10);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
@@ -1974,13 +1995,14 @@ mod tests {
         assert!(samsung.contains(&Panel::OdinLz4));
         assert!(samsung.contains(&Panel::OdinTar));
         assert!(samsung.contains(&Panel::OdinErase));
+        assert!(samsung.contains(&Panel::OdinPitAlias));
         assert!(samsung.contains(&Panel::OdinZeroPartitions));
         assert!(samsung.contains(&Panel::Frp14));
         assert!(samsung.contains(&Panel::SamsungDisableUpdates));
         assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 9 destinos cubren los 38 paneles, cada uno en un
+    /// Los 9 destinos cubren los 39 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
@@ -2000,7 +2022,7 @@ mod tests {
             assert!(destination.panels().contains(&destination.entry_panel()));
             assert_eq!(destination.entry_panel().destination(), destination);
         }
-        assert_eq!(total, 38);
+        assert_eq!(total, 39);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2025,8 +2047,8 @@ mod tests {
     }
 
     /// Reparto de paneles por destino: Portada 1, Equipos 3,
-    /// Probados 1, ADB/Fastboot 4, Samsung 9, Qualcomm 5,
-    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
+    /// Probados 1, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
+    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 39.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
@@ -2034,7 +2056,7 @@ mod tests {
         assert_eq!(count(super::NavDestination::Equipos), 3);
         assert_eq!(count(super::NavDestination::TestedDevices), 1);
         assert_eq!(count(super::NavDestination::AdbFastboot), 4);
-        assert_eq!(count(super::NavDestination::Samsung), 9);
+        assert_eq!(count(super::NavDestination::Samsung), 10);
         assert_eq!(count(super::NavDestination::QualcommEdl), 5);
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);
@@ -2216,7 +2238,7 @@ mod tests {
         let unique: HashSet<super::JobOutput> =
             super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 38);
+        assert_eq!(super::JobOutput::ALL.len(), 39);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)
@@ -2462,6 +2484,17 @@ mod tests {
         assert_eq!(
             app.device_apps_state.apps[0].package,
             "com.example.app"
+        );
+
+        // PIT alias FRP (7.6): la ruta del respaldo queda en
+        // el estado del panel, para la verificación posterior.
+        app.apply_job_event(
+            super::JobOutput::OdinPitAlias,
+            &JobEvent::PitAliasBackup(std::path::PathBuf::from("pit-backup.bin")),
+        );
+        assert_eq!(
+            app.samsung_state.pit_alias_backup,
+            Some(std::path::PathBuf::from("pit-backup.bin"))
         );
     }
 

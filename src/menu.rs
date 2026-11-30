@@ -74,6 +74,7 @@ use crate::samsung::{
     OdinOpener, OdinSession, PitData, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
     wait_for_download_device, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
+use crate::samsung::odin::{parse_pit, run_pit_alias_76, verify_pit_against_backup};
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
     anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb, enter_edl_via_fastboot,
@@ -226,6 +227,8 @@ fn run_section_action(
         (Section::Samsung, 9) => samsung_disable_updates(),
         (Section::Samsung, 10) => samsung_restore_updates(),
         (Section::Samsung, 11) => odin_export_scatter(),
+        (Section::Samsung, 12) => odin_pit_alias_76(dry_run),
+        (Section::Samsung, 13) => odin_pit_alias_verify(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
@@ -1623,6 +1626,127 @@ fn odin_erase_userdata(dry_run: bool) {
     if !session_closed {
         let _ = session.end_session();
     }
+}
+
+/// 7e. Download/Odin: borrado FRP por PIT alias (7.6,
+/// método MTK 2026). El PIT modificado reescribe la entrada
+/// `userdata` para que apunte a los bloques de `persistent`
+/// y luego a los de `frp`: el teléfono cree borrar
+/// `userdata` y borra esas dos particiones (SetPit y
+/// NandErase 0x64/0x07 intercalados, en una sola sesión).
+/// DESTRUCTIVO e irreversible: de `frp` y `persistent` NO
+/// hay respaldo posible por Odin (Odin no lee contenido),
+/// solo del PIT, que el flujo respalda antes. Pide
+/// confirmación explícita (por defecto NO) antes de borrar
+/// de verdad; en dry-run solo valida y anota el plan, sin
+/// enviar nada. Tras un flujo real el equipo se reinicia
+/// solo al sistema: hay que restablecerlo a mano y
+/// confirmar que el FRP desapareció, y luego verificar que
+/// el PIT sigue intacto con la entrada siguiente.
+fn odin_pit_alias_76(dry_run: bool) {
+    let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
+        return;
+    };
+    let mut session = match OdinOpener::new().by_id(device.id).open() {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir Download/Odin: {error}");
+            return;
+        }
+    };
+    clog!(
+        "Odin protocol v{} ({})",
+        session.protocol_version,
+        session.transport_description()
+    );
+    session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se borra ni se escribe nada en el equipo.");
+    }
+    clog!("ATENCIÓN: esto borra frp y persistent del equipo (sin respaldo posible de esas particiones por Odin; el PIT sí se respalda antes). Tras el flujo, el equipo se reinicia solo al sistema: hay que restablecerlo a mano y confirmar que el FRP desapareció.");
+    if !crate::ask_yes_no("¿Borrar frp y persistent con el alias PIT (7.6)?") {
+        clog!("Cancelado.");
+        let _ = session.end_session();
+        return;
+    }
+    // El flujo ya cierra la sesión tras un flujo real (antes
+    // de reiniciar); en dry-run o si el flujo falla la sesión
+    // sigue abierta y se cierra aquí.
+    let mut session_closed = false;
+    match run_pit_alias_76(&mut session, &mut |line| clog!("{line}")) {
+        Ok(outcome) => {
+            if dry_run {
+                clog!("Dry-run OK (nada borrado ni escrito):");
+                clog!("{}", session.dry_run_plan());
+            } else {
+                session_closed = true;
+                match &outcome.backup_path {
+                    Some(path) => clog!("Respaldo del PIT guardado: {}", path.display()),
+                    None => clog!("El flujo no devolvió ruta de respaldo del PIT."),
+                }
+                if outcome.reboot_sent {
+                    clog!("Reinicio enviado: el teléfono arranca al sistema.");
+                } else {
+                    clog!("No se pudo mandar el reinicio; reinicia el teléfono a mano.");
+                }
+                clog!("Después: restablece el teléfono a mano y confirma que el FRP desapareció. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
+            }
+        }
+        Err(error) => clog!("PIT alias FRP falló: {error}"),
+    }
+    if !session_closed {
+        let _ = session.end_session();
+    }
+}
+
+/// 7f. Download/Odin: verificar el PIT contra el respaldo
+/// guardado por el flujo 7.6. Paso aparte, con el teléfono
+/// de vuelta en Download a mano: se lee el PIT actual del
+/// equipo y se compara byte a byte con el respaldo. Informa
+/// intacto o cambiado; si cambió, dice claro que hay que
+/// restaurar el PIT desde el respaldo, sin hacerlo
+/// automáticamente.
+fn odin_pit_alias_verify() {
+    let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
+        return;
+    };
+    let path = ask("Ruta del respaldo del PIT (fichero .pit)");
+    if path.is_empty() {
+        clog!("Cancelado: sin ruta de respaldo.");
+        return;
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            clog!("No se pudo leer el respaldo {path}: {error}");
+            return;
+        }
+    };
+    let backup = match parse_pit(&bytes) {
+        Ok(pit) => pit,
+        Err(error) => {
+            clog!("No se pudo interpretar el respaldo {path}: {error}");
+            return;
+        }
+    };
+    let mut session = match OdinOpener::new().by_id(device.id).open() {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir Download/Odin: {error}");
+            return;
+        }
+    };
+    clog!(
+        "Odin protocol v{} ({})",
+        session.protocol_version,
+        session.transport_description()
+    );
+    match verify_pit_against_backup(&mut session, &backup) {
+        Ok(true) => clog!("PIT intacto: el PIT del teléfono coincide byte a byte con el respaldo."),
+        Ok(false) => clog!("PIT CAMBIADO: el PIT del teléfono ya no coincide con el respaldo. Restaura el PIT desde el respaldo antes de usar el teléfono; esta herramienta no lo restaura sola."),
+        Err(error) => clog!("No se pudo verificar el PIT: {error}"),
+    }
+    let _ = session.end_session();
 }
 
 /// 7d. Download/Odin: leer el PIT y limpiar particiones con ceros.

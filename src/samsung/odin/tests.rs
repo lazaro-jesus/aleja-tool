@@ -6,7 +6,7 @@ use super::*;
 use super::fake_transport::FakeOdinTransport;
 use super::opener::OdinOpener;
 use super::super::transport::SerialTransport;
-use super::pit::{save_pit_backup_to, PIT_ENTRY_SIZE, PIT_HEADER_SIZE, PIT_MAGIC};
+use super::pit::{save_pit_backup_to, serialize_pit, PIT_ENTRY_SIZE, PIT_HEADER_SIZE, PIT_MAGIC};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -251,6 +251,123 @@ fn parse_pit_uses_ufs_block_size_for_capacity() {
         partition_capacity(&parsed.entries[0]).unwrap(),
         Some(67_108_864)
     );
+}
+
+/// PIT sintético de 3 entradas (persistent, frp, userdata) con
+/// direcciones INVENTADAS: nada de aquí viene de ningún equipo
+/// real. La cabecera y los campos obsoletos llevan valores
+/// centinela para comprobar que la serialización los preserva.
+fn synthetic_pit_bytes() -> Vec<u8> {
+    let mut pit = vec![0; PIT_HEADER_SIZE + 3 * PIT_ENTRY_SIZE];
+    pit[0..4].copy_from_slice(&PIT_MAGIC.to_le_bytes());
+    pit[4..8].copy_from_slice(&3u32.to_le_bytes());
+    pit[8..16].copy_from_slice(b"comtar2\0");
+    pit[16..24].copy_from_slice(b"cpublid\0");
+    pit[24..26].copy_from_slice(&7u16.to_le_bytes());
+    // (nombre, id, bloque inicial, nº de bloques, flash filename)
+    let entries = [
+        ("persistent", 1u32, 2000u32, 128u32, "persistent.bin"),
+        ("frp", 2u32, 3000u32, 256u32, "frp.bin"),
+        ("userdata", 3u32, 1000u32, 500u32, "userdata.bin"),
+    ];
+    for (i, (name, id, start, count, flash)) in entries.iter().enumerate() {
+        let base = PIT_HEADER_SIZE + i * PIT_ENTRY_SIZE;
+        let e = &mut pit[base..base + PIT_ENTRY_SIZE];
+        e[0..4].copy_from_slice(&0u32.to_le_bytes());
+        e[4..8].copy_from_slice(&PIT_DEVICE_TYPE_MMC.to_le_bytes());
+        e[8..12].copy_from_slice(&id.to_le_bytes());
+        e[12..16].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+        e[16..20].copy_from_slice(&0x0000_0002u32.to_le_bytes());
+        e[20..24].copy_from_slice(&start.to_le_bytes());
+        e[24..28].copy_from_slice(&count.to_le_bytes());
+        // Campos obsoletos no parseados: deben sobrevivir intactos.
+        e[28..32].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        e[32..36].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        e[36..36 + name.len()].copy_from_slice(name.as_bytes());
+        e[68..68 + flash.len()].copy_from_slice(flash.as_bytes());
+        e[100..104].copy_from_slice(b"fota");
+    }
+    pit
+}
+
+#[test]
+fn serialize_pit_round_trip_is_byte_identical() {
+    let bytes = synthetic_pit_bytes();
+    let pit = parse_pit(&bytes).unwrap();
+
+    assert_eq!(serialize_pit(&pit).unwrap(), bytes);
+}
+
+#[test]
+fn serialize_pit_changes_only_the_modified_block_fields() {
+    // Alias de userdata a los bloques de persistent: solo
+    // block_size y block_count de esa entrada cambian.
+    let bytes = synthetic_pit_bytes();
+    let mut pit = parse_pit(&bytes).unwrap();
+    let userdata = pit
+        .entries
+        .iter_mut()
+        .find(|entry| entry.name == "userdata")
+        .unwrap();
+    userdata.block_size = 2000;
+    userdata.block_count = 128;
+
+    let out = serialize_pit(&pit).unwrap();
+    assert_eq!(out.len(), bytes.len());
+    let base = PIT_HEADER_SIZE + 2 * PIT_ENTRY_SIZE;
+    assert_eq!(
+        &out[base + 20..base + 24],
+        &2000u32.to_le_bytes(),
+        "block_size must hold the new start block"
+    );
+    assert_eq!(
+        &out[base + 24..base + 28],
+        &128u32.to_le_bytes(),
+        "block_count must hold the new block count"
+    );
+    let diffs: Vec<usize> = bytes
+        .iter()
+        .zip(out.iter())
+        .enumerate()
+        .filter_map(|(i, (a, b))| if a != b { Some(i) } else { None })
+        .collect();
+    assert!(
+        !diffs.is_empty(),
+        "the modified fields must actually change bytes"
+    );
+    assert!(
+        diffs.iter().all(|i| (base + 20..base + 28).contains(i)),
+        "only the 8 block bytes of userdata may change, got {diffs:?}"
+    );
+}
+
+#[test]
+fn serialize_pit_rejects_truncated_raw() {
+    let bytes = synthetic_pit_bytes();
+    let mut pit = parse_pit(&bytes).unwrap();
+    // raw con hueco solo para 1 entrada, pero 3 parseadas.
+    pit.raw.truncate(PIT_HEADER_SIZE + PIT_ENTRY_SIZE);
+    assert!(serialize_pit(&pit).is_err());
+    // raw vacío también es error, no pánico.
+    pit.raw.clear();
+    assert!(serialize_pit(&pit).is_err());
+}
+
+#[test]
+fn serialize_pit_rejects_header_count_mismatch() {
+    let bytes = synthetic_pit_bytes();
+    let mut pit = parse_pit(&bytes).unwrap();
+    pit.raw[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert!(serialize_pit(&pit).is_err());
+}
+
+#[test]
+fn serialize_pit_rejects_empty_entries() {
+    let empty = PitData {
+        raw: vec![0; PIT_HEADER_SIZE],
+        entries: vec![],
+    };
+    assert!(serialize_pit(&empty).is_err());
 }
 
 #[test]

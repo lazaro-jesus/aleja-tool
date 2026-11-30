@@ -366,3 +366,78 @@ pub fn parse_pit(bytes: &[u8]) -> Result<PitData, ChannelError> {
         entries,
     })
 }
+
+/// Serializa un PIT parseado de vuelta a bytes.
+///
+/// Parte de un clon de `pit.raw` truncado a `28 + 132 * nº de
+/// entradas` y reescribe SOLO los campos modelados por `PitEntry`
+/// en cada slot de 132 bytes (binary_type @0, device_type @4,
+/// partition_id @8, attributes @12, update_attributes @16,
+/// block_size @20, block_count @24, name @36..68, flash_filename
+/// @68..100, fota_filename @100..132; los nombres en ASCII con
+/// relleno NUL). Todo lo demás se preserva byte a byte: la
+/// cabecera, file offset @0x1C y file size @0x20 (obsoletos, no
+/// parseados) y cualquier byte no modelado de cada entrada.
+///
+/// Así el round-trip parse → serialize es byte-idéntico por
+/// construcción (parse_pit ya trunca `raw` a la longitud
+/// necesaria, así que los bytes sobrantes del búfer original
+/// tampoco llegan aquí).
+///
+/// Rechaza: PIT sin entradas, `raw` más corto que
+/// `28 + 132 * nº de entradas`, y contador de la cabecera
+/// distinto de `pit.entries.len()`.
+pub fn serialize_pit(pit: &PitData) -> Result<Vec<u8>, ChannelError> {
+    let count = pit.entries.len();
+    if count == 0 {
+        return Err(ChannelError::Protocol(
+            "PIT has no entries: nothing to serialize".to_string(),
+        ));
+    }
+    let needed = PIT_HEADER_SIZE + PIT_ENTRY_SIZE * count;
+    if pit.raw.len() < needed {
+        return Err(ChannelError::Protocol(format!(
+            "PIT raw bytes truncated: need {needed} bytes for {count} entries, got {}",
+            pit.raw.len()
+        )));
+    }
+    let header_count = le_u32(&pit.raw[4..8], "PIT entry count")?;
+    if header_count as usize != count {
+        return Err(ChannelError::Protocol(format!(
+            "PIT header entry count {header_count} does not match parsed entries {count}"
+        )));
+    }
+    let mut out = pit.raw[..needed].to_vec();
+    for (i, entry) in pit.entries.iter().enumerate() {
+        let base = PIT_HEADER_SIZE + i * PIT_ENTRY_SIZE;
+        let e = &mut out[base..base + PIT_ENTRY_SIZE];
+        put_u32_le(&mut e[0..4], entry.binary_type);
+        put_u32_le(&mut e[4..8], entry.device_type);
+        put_u32_le(&mut e[8..12], entry.partition_id);
+        put_u32_le(&mut e[12..16], entry.attributes);
+        put_u32_le(&mut e[16..20], entry.update_attributes);
+        put_u32_le(&mut e[20..24], entry.block_size);
+        put_u32_le(&mut e[24..28], entry.block_count);
+        put_pit_ascii(&mut e[36..68], &entry.name);
+        put_pit_ascii(&mut e[68..100], &entry.flash_filename);
+        put_pit_ascii(&mut e[100..132], &entry.fota_filename);
+    }
+    Ok(out)
+}
+
+/// Escribe un u32 little-endian en un campo de 4 bytes exactos.
+fn put_u32_le(field: &mut [u8], value: u32) {
+    field.copy_from_slice(&value.to_le_bytes());
+}
+
+/// Escribe una cadena ASCII en un campo de longitud fija,
+/// rellenando con NUL hasta el final del campo. Si la cadena
+/// es más larga que el campo, se trunca (parse_pit solo acepta
+/// nombres de 32 bytes como mucho, así que no ocurre con
+/// entradas parseadas).
+fn put_pit_ascii(field: &mut [u8], value: &str) {
+    field.fill(0);
+    let bytes = value.as_bytes();
+    let n = bytes.len().min(field.len());
+    field[..n].copy_from_slice(&bytes[..n]);
+}

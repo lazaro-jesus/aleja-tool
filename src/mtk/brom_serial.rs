@@ -94,6 +94,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::core::bulk_channel::{io_err, serial_err, ChannelError, DEFAULT_TIMEOUT};
+use crate::core::cancel::cancel_requested;
 use crate::core::usb_monitor::{is_phone_serial_port, DeviceMode};
 
 use super::{
@@ -124,6 +125,16 @@ pub const SERIAL_HANDSHAKE_MAX_BYTES_PER_ATTEMPT: usize = 64;
 /// Pausa entre intentos del handshake, como mtkclient
 /// (serial_handshake: time.sleep(0.1)).
 pub const SERIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Plazo máximo total del handshake serie, desde el primer byte
+/// hasta el último intento (lote 2026-11-30, Redmi 12C). Un
+/// equipo en silencio agota los 100 intentos en ~20 s (4 bytes x
+/// 20 ms de lectura por intento + 0,1 s entre intentos); 30 s
+/// deja margen y corta los casos patológicos: un equipo que
+/// conteste basura sin parar puede alargar cada intento hasta
+/// ~2,6 s (64 bytes x 40 ms), o sea ~260 s sin este plazo.
+/// El plazo se mira entre intentos y entre bytes, así que el
+/// handshake serie termina siempre en ~30 s como mucho.
+pub const SERIAL_HANDSHAKE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Trozo de escritura serie, como mtkclient (pktsize = 512 y
 /// get_write_packetsize = 0x200).
 pub const SERIAL_WRITE_CHUNK: usize = 512;
@@ -357,11 +368,18 @@ pub fn find_mediatek_serial_ports() -> Result<Vec<BromSerialCandidate>, ChannelE
 ///   "short read", como en BulkChannel.
 /// - write_zlp no hace nada: en serie no hay paquetes que
 ///   delimitar (mtkclient escribe un búfer vacío y sigue).
-/// - El timeout de escritura no se puede aplicar por operación
-///   con serialport: la escritura de pocos bytes a 115200 tarda
-///   décimas de milisegundo, y el timeout que protege cada paso
-///   es el de lectura. Se documenta aquí en vez de fingir que
-///   se aplica.
+/// - El timeout de escritura SÍ se aplica por operación: antes
+///   de escribir se fija con set_timeout, que en Windows pone
+///   el mismo valor en WriteTotalTimeoutConstant (verificado en
+///   serialport 4.10.1, windows/com.rs: set_timeout), así que
+///   cada WriteFile queda acotado por el timeout pedido. El
+///   flush() posterior se quitó en el lote 2026-11-30:
+///   FlushFileBuffers no tiene timeout ninguno (espera a que se
+///   transmita todo) y era la llamada sin acotar del cuelgue del
+///   Redmi 12C; write_all ya entrega los bytes al driver y la
+///   lectura siguiente (con su propio timeout, >= 20 ms) deja
+///   margen de sobra para transmitir a 115200. El timeout
+///   anterior se restaura tras escribir, como en la lectura.
 // Canal serie del BROM: el nombre del puerto se conserva como parte del estado del canal.
 #[allow(dead_code)]
 pub struct SerialChannel {
@@ -406,6 +424,19 @@ impl SerialChannel {
 #[allow(dead_code)]
     pub fn port_name(&self) -> &str {
         &self.port_name
+    }
+
+    /// Escribe los datos en trozos de 512 bytes con 5 ms de
+    /// pausa tras cada trozo, como mtkclient (SerialClass.write).
+    /// Sin flush(): FlushFileBuffers no tiene timeout y era la
+    /// llamada sin acotar del cuelgue del Redmi 12C (ver la doc
+    /// del struct); write_all ya entrega los bytes al driver.
+    fn write_chunks(&mut self, data: &[u8]) -> Result<(), ChannelError> {
+        for chunk in data.chunks(SERIAL_WRITE_CHUNK) {
+            self.port.write_all(chunk).map_err(io_err)?;
+            std::thread::sleep(SERIAL_WRITE_SETTLE_DELAY);
+        }
+        Ok(())
     }
 
     /// Lee hasta completar `needed` bytes con el timeout ya
@@ -623,16 +654,36 @@ impl BromTransport for SerialChannel {
         self.write_timeout(data, DEFAULT_TIMEOUT)
     }
 
-    fn write_timeout(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
-        // Trozos de 512 bytes con flush y 5 ms de pausa, como
-        // mtkclient (SerialClass.write). El timeout no se aplica
-        // a la escritura en sí (ver la doc del struct).
-        for chunk in data.chunks(SERIAL_WRITE_CHUNK) {
-            self.port.write_all(chunk).map_err(io_err)?;
-            self.port.flush().map_err(io_err)?;
-            std::thread::sleep(SERIAL_WRITE_SETTLE_DELAY);
+    fn write_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<(), ChannelError> {
+        // El timeout SÍ se aplica a la escritura: set_timeout
+        // fija WriteTotalTimeoutConstant en el puerto (ver la
+        // doc del struct), así que cada WriteFile queda acotado
+        // por `timeout`. Antes no se llamaba a set_timeout aquí
+        // y la escritura usaba el timeout vigente del puerto
+        // (5 s al abrir): 100 intentos x 4 bytes x 5 s son ~33
+        // minutos sin que el Stop pudiera pararlo (el bucle del
+        // handshake tampoco miraba el flag). Si set_timeout
+        // falla, se devuelve el error en vez de escribir con un
+        // timeout viejo: sin timeout fijado no se escribe.
+        // El timeout anterior se restaura tras escribir, como en
+        // read_exact_timeout: el handshake pide 20 ms por byte y
+        // los comandos que vienen detrás esperan el de 5 s.
+        let previous = self.timeout;
+        self.port.set_timeout(timeout).map_err(|error| {
+            ChannelError::Usb(format!(
+                "could not set the serial write timeout to {timeout:?} on {}: {error}",
+                self.port_name
+            ))
+        })?;
+        self.timeout = timeout;
+        let outcome = self.write_chunks(data);
+        match self.port.set_timeout(previous) {
+            Ok(()) => self.timeout = previous,
+            // El puerto quedó con `timeout` y self.timeout ya lo
+            // dice: la siguiente operación lo fijará de nuevo.
+            Err(_) => {}
         }
-        Ok(())
+        outcome
     }
 
     fn write_zlp(&mut self) -> Result<(), ChannelError> {
@@ -652,13 +703,26 @@ impl BromTransport for SerialChannel {
             return Ok(Vec::new());
         }
         let previous = self.timeout;
-        let _ = self.port.set_timeout(timeout);
+        // Antes el fallo de set_timeout se tragaba con `let _ =`:
+        // si fallaba, la lectura quedaba con el timeout anterior
+        // (5 s) en vez del pedido (20 ms en el handshake) y cada
+        // intento tardaba 100 veces más sin que nada lo dijera.
+        // Ahora falla claro: sin timeout fijado no se lee.
+        self.port.set_timeout(timeout).map_err(|error| {
+            ChannelError::Usb(format!(
+                "could not set the serial read timeout to {timeout:?} on {}: {error}",
+                self.port_name
+            ))
+        })?;
         self.timeout = timeout;
         let outcome = self.read_loop(needed);
         // Se restaura el timeout anterior best-effort: si falla,
-        // el puerto está tocado y la siguiente operación lo dirá.
-        let _ = self.port.set_timeout(previous);
-        self.timeout = previous;
+        // el puerto quedó con `timeout` y self.timeout ya lo dice
+        // (la siguiente operación fijará el suyo); antes se
+        // restauraba el campo a ciegas y mentía sobre el puerto.
+        if self.port.set_timeout(previous).is_ok() {
+            self.timeout = previous;
+        }
         outcome
     }
 
@@ -853,12 +917,18 @@ impl BromSerialSession {
 
     /// El handshake, con el número de intentos que se pida.
     pub fn handshake_with_attempts(&mut self, attempts: u32) -> Result<(), ChannelError> {
+        // La etiqueta se calcula antes de prestar el canal al
+        // protocolo: display() y proto() no pueden pedir el
+        // préstamo a la vez.
+        let port_label = self.display();
         self.proto().handshake_with_attempts(HandshakeConfig {
             attempts,
             byte_timeout: SERIAL_HANDSHAKE_BYTE_TIMEOUT,
             restart_on_mismatch: true,
             retry_delay: SERIAL_RETRY_DELAY,
             max_bytes_per_attempt: SERIAL_HANDSHAKE_MAX_BYTES_PER_ATTEMPT,
+            overall_timeout: SERIAL_HANDSHAKE_TOTAL_TIMEOUT,
+            port_label,
         })?;
         // Drenaje tras el sync, como Penumbra (ba90a8c "core:
         // Drain port during pl handshake on echo"): si el equipo
@@ -867,7 +937,13 @@ impl BromSerialSession {
         // comando. Best-effort y con tope: si el buffer está
         // limpio, la primera lectura agota el timeout (20 ms) y
         // se sale. Solo serie: el handshake USB no se toca.
+        // Sale antes si el usuario pulsó Stop durante el
+        // handshake: el sync ya está hecho, pero el trabajo se
+        // para igual y el puerto se cierra al soltar la sesión.
         for _ in 0..16 {
+            if cancel_requested() {
+                return Err(ChannelError::Cancelled);
+            }
             match self
                 .channel
                 .read_exact_timeout(1, Duration::from_millis(20))

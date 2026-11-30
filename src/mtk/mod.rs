@@ -85,6 +85,7 @@ pub mod brom_serial;
 pub mod da;
 pub mod da_chain;
 pub mod devices;
+pub mod handshake;
 pub mod patch_misc;
 pub mod procedures;
 pub mod rusb_channel;
@@ -116,13 +117,19 @@ pub use transport_detect::{
 };
 use transport_detect::gather_driver_facts;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nusb::{DeviceInfo, MaybeFuture};
 
 use crate::core::bulk_channel::{BulkChannel, ChannelError, DEFAULT_TIMEOUT};
+use crate::core::cancel::{cancel_requested, sleep_or_cancel};
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
+
+use handshake::{
+    check_handshake_deadline, check_handshake_not_cancelled, handshake_no_answer_error,
+    HANDSHAKE_TOTAL_TIMEOUT,
+};
 
 /// VID de MediaTek.
 pub const MTK_VENDOR_ID: u16 = 0x0e8d;
@@ -746,6 +753,18 @@ pub(crate) struct HandshakeConfig {
     /// sin parar reiniciaría el intento para siempre: mtkclient
     /// no lo tiene; aquí es una guarda de seguridad.
     pub(crate) max_bytes_per_attempt: usize,
+    /// Plazo máximo total del handshake, desde el primer byte
+    /// hasta el último intento (USB: HANDSHAKE_TOTAL_TIMEOUT;
+    /// serie: SERIAL_HANDSHAKE_TOTAL_TIMEOUT). Los intentos
+    /// solos no bastan: una I/O lenta puede alargar cada intento
+    /// mucho más de lo natural (Redmi 12C, 2026-11-30), así que
+    /// el plazo corta el handshake aunque queden intentos.
+    pub(crate) overall_timeout: Duration,
+    /// Etiqueta del puerto/transporte para los errores (p. ej.
+    /// "COM283 (serial, 115200 baud 8N1)" o el display() de la
+    /// sesión USB): el log debe decir en qué puerto no contestó
+    /// el teléfono, no solo que el handshake falló.
+    pub(crate) port_label: String,
 }
 
 /// El protocolo BROM/Preloader, una sola vez, sobre cualquier
@@ -795,31 +814,75 @@ impl<'a> BromProto<'a> {
     /// Cada intento manda los 4 bytes DE UNO EN UNO y espera el eco
     /// invertido de cada uno. Si un intento falla, se drenan los
     /// bytes que queden en el canal antes de reintentar.
+    ///
+    /// Stop y plazo (lote 2026-11-30, Redmi 12C): el flag de
+    /// cancelación se mira entre intentos, entre bytes (ver
+    /// handshake_once) y durante la pausa entre intentos, y el
+    /// plazo total se mira en los mismos puntos. Sin esto, un
+    /// teléfono que no contesta dejaba el job colgado dentro del
+    /// handshake y el Stop no lo paraba (40 pulsaciones sin
+    /// efecto): cada operación de I/O lleva su propio timeout
+    /// (byte_timeout), así que entre dos chequeos solo cabe una
+    /// operación acotada. Al cancelar se devuelve Cancelled y
+    /// quien llama suelta la sesión, lo que cierra el puerto.
     pub(crate) fn handshake_with_attempts(
         &mut self,
         config: HandshakeConfig,
     ) -> Result<(), ChannelError> {
+        let started = Instant::now();
         for _ in 0..config.attempts {
-            match self.handshake_once(&config) {
+            check_handshake_not_cancelled()?;
+            check_handshake_deadline(started, config.overall_timeout, &config.port_label)?;
+            match self.handshake_once(&config, started) {
                 Ok(()) => return Ok(()),
                 Err(_) => {
+                    // Si el usuario pulsó Stop mientras una
+                    // operación bloqueante por fin volvía, la
+                    // cancelación manda sobre el error de I/O:
+                    // el log debe decir que se paró, no que el
+                    // equipo falló.
+                    if cancel_requested() {
+                        return Err(ChannelError::Cancelled);
+                    }
                     self.drain_stale();
-                    if !config.retry_delay.is_zero() {
-                        std::thread::sleep(config.retry_delay);
+                    if cancel_requested() {
+                        return Err(ChannelError::Cancelled);
+                    }
+                    check_handshake_deadline(
+                        started,
+                        config.overall_timeout,
+                        &config.port_label,
+                    )?;
+                    // Pausa en trozos cortos (como wait_for en
+                    // core/port_wait.rs): el Stop no espera a que
+                    // acabe la pausa entera.
+                    if !config.retry_delay.is_zero() && sleep_or_cancel(config.retry_delay)
+                    {
+                        return Err(ChannelError::Cancelled);
                     }
                 }
             }
         }
-        Err(ChannelError::Auth(format!(
-            "BROM handshake failed after {} attempts: no inverted echo (wrong mode? device already in DA mode?)",
-            config.attempts
-        )))
+        Err(handshake_no_answer_error(
+            &config.port_label,
+            config.attempts,
+        ))
     }
 
-    fn handshake_once(&mut self, config: &HandshakeConfig) -> Result<(), ChannelError> {
+    fn handshake_once(
+        &mut self,
+        config: &HandshakeConfig,
+        started: Instant,
+    ) -> Result<(), ChannelError> {
         let mut index = 0usize;
         let mut bytes_sent = 0usize;
         while index < HANDSHAKE_BYTES.len() {
+            // Stop y plazo entre bytes: un intento puede mandar
+            // hasta 64 bytes (serie, con reinicio al fallar un
+            // eco), así que mirar solo entre intentos dejaría el
+            // Stop esperando todo un intento.
+            check_handshake_not_cancelled()?;
+            check_handshake_deadline(started, config.overall_timeout, &config.port_label)?;
             let byte = HANDSHAKE_BYTES[index];
             // Un solo byte por transferencia: si se mandan los 4
             // juntos, el BROM trata el 0x0A como un comando nuevo.
@@ -852,8 +915,13 @@ impl<'a> BromProto<'a> {
 
     /// Lee y descarta los bytes que queden en el canal, con
     /// timeout corto, para dejarlo limpio tras un intento fallido.
+    /// Sale antes si el usuario pulsó Stop: no tiene sentido
+    /// drenar un canal que se va a soltar.
     fn drain_stale(&mut self) {
         for _ in 0..16 {
+            if cancel_requested() {
+                return;
+            }
             match self
                 .transport
                 .read_exact_timeout(1, Duration::from_millis(20))
@@ -1367,12 +1435,18 @@ impl BromSession {
     /// invertido de cada uno (500 ms por byte). Si un intento falla,
     /// se drenan los bytes que queden en el canal antes de reintentar.
     pub fn handshake_with_attempts(&mut self, attempts: u32) -> Result<(), ChannelError> {
+        // La etiqueta se calcula antes de prestar el canal al
+        // protocolo: display() y proto() no pueden pedir el
+        // préstamo a la vez.
+        let port_label = self.display();
         self.proto().handshake_with_attempts(HandshakeConfig {
             attempts,
             byte_timeout: HANDSHAKE_BYTE_TIMEOUT,
             restart_on_mismatch: false,
             retry_delay: Duration::from_millis(0),
             max_bytes_per_attempt: usize::MAX,
+            overall_timeout: HANDSHAKE_TOTAL_TIMEOUT,
+            port_label,
         })
     }
 
@@ -2166,5 +2240,173 @@ mod tests {
         assert_eq!(details.uid, "cervino");
         assert_eq!(details.ver, "CHIP_VER_E1");
         assert!(chip_details(0x6789).is_none());
+    }
+
+    /// Transporte falso que nunca contesta: acepta las escrituras
+    /// (como un puerto cuyo driver las traga) pero cada lectura
+    /// falla como si agotase su timeout (short read). Es el Redmi
+    /// 12C del log 2026-11-30: el puerto COM283 existe, el
+    /// handshake escribe, y el teléfono no devuelve ningún eco
+    /// (posible modo META, que saca un VCOM igual y no habla
+    /// BROM). Sin hardware: el falso reproduce el silencio.
+    struct FakeSilentBrom;
+
+    impl BromTransport for FakeSilentBrom {
+        fn write(&mut self, _data: &[u8]) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        fn write_timeout(
+            &mut self,
+            data: &[u8],
+            _timeout: Duration,
+        ) -> Result<(), ChannelError> {
+            self.write(data)
+        }
+
+        fn write_zlp(&mut self) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        fn read_exact(&mut self, needed: usize) -> Result<Vec<u8>, ChannelError> {
+            Err(ChannelError::Protocol(format!(
+                "short read: got 0 of {needed} bytes"
+            )))
+        }
+
+        fn read_exact_timeout(
+            &mut self,
+            needed: usize,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, ChannelError> {
+            self.read_exact(needed)
+        }
+
+        fn max_packet_size(&self) -> usize {
+            512
+        }
+    }
+
+    /// Config de handshake serie contra el falso silencioso, con
+    /// los intentos y el plazo que pida el test. La etiqueta del
+    /// puerto es la del log real (COM283) para que los tests
+    /// comprueben que el error la lleva.
+    fn silent_handshake_config(attempts: u32, overall_timeout: Duration) -> HandshakeConfig {
+        HandshakeConfig {
+            attempts,
+            byte_timeout: Duration::from_millis(20),
+            restart_on_mismatch: true,
+            retry_delay: Duration::from_millis(10),
+            max_bytes_per_attempt: 64,
+            overall_timeout,
+            port_label: "COM283 (serial, 115200 baud 8N1)".to_string(),
+        }
+    }
+
+    /// El flag de cancelación es global y los tests corren en
+    /// paralelo en un mismo proceso: los tests de este bloque
+    /// que lo tocan se serializan con este mutex para que el
+    /// Stop de uno no contamine el otro (el resto de tests no
+    /// mira el flag durante un handshake).
+    static HANDSHAKE_CANCEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_handshake_cancel_tests() -> std::sync::MutexGuard<'static, ()> {
+        HANDSHAKE_CANCEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn silent_handshake_fails_with_timeout_error_in_bounded_time() {
+        // Plazo total corto (200 ms) con 1000 intentos: sin el
+        // plazo, el falso silencioso tardaría minutos en agotar
+        // los intentos. El test MIDE el tiempo: tiene que fallar
+        // con el error de plazo, con el puerto en el mensaje, en
+        // mucho menos de 2 s.
+        use crate::core::cancel::clear_cancel;
+        let _guard = lock_handshake_cancel_tests();
+        clear_cancel();
+        let mut fake = FakeSilentBrom;
+        let mut proto = BromProto::new(&mut fake, true);
+        let started = Instant::now();
+        let error = proto
+            .handshake_with_attempts(silent_handshake_config(1000, Duration::from_millis(200)))
+            .expect_err("silent phone must fail");
+        let elapsed = started.elapsed();
+        let text = error.to_string();
+        assert!(text.contains("timed out"), "error inesperado: {text}");
+        assert!(text.contains("COM283"), "el error debe decir el puerto: {text}");
+        assert!(text.contains("did not answer"), "error inesperado: {text}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "el plazo no acotó el handshake: tardó {elapsed:?}"
+        );
+        clear_cancel();
+    }
+
+    #[test]
+    fn silent_handshake_aborts_promptly_when_stop_is_requested() {
+        // El Stop llega a mitad del handshake, desde otro hilo,
+        // como el botón Stop de la GUI (log 2026-11-30: 40
+        // pulsaciones sin efecto). Con 1000 intentos y plazo
+        // largo, sin el chequeo tardaría minutos; con Stop tiene
+        // que salir con Cancelled en mucho menos de 5 s. El test
+        // MIDE el tiempo.
+        use crate::core::cancel::{clear_cancel, request_cancel};
+        let _guard = lock_handshake_cancel_tests();
+        clear_cancel();
+        let canceller = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(150));
+            request_cancel();
+        });
+        let mut fake = FakeSilentBrom;
+        let mut proto = BromProto::new(&mut fake, true);
+        let started = Instant::now();
+        let error = proto
+            .handshake_with_attempts(silent_handshake_config(1000, Duration::from_secs(60)))
+            .expect_err("Stop must abort the handshake");
+        let elapsed = started.elapsed();
+        let _ = canceller.join();
+        clear_cancel();
+        assert!(
+            matches!(error, ChannelError::Cancelled),
+            "error inesperado: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "el Stop no paró el handshake pronto: tardó {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn silent_handshake_reports_no_answer_within_bounded_time() {
+        // Pocos intentos (3) y plazo largo: el handshake agota
+        // los intentos y el error debe decir el puerto, que el
+        // teléfono no contestó y qué revisar — en tiempo acotado
+        // (el test MIDE el tiempo: sin el tope de intentos ni
+        // el plazo, un teléfono en silencio colgaba el job).
+        use crate::core::cancel::clear_cancel;
+        let _guard = lock_handshake_cancel_tests();
+        clear_cancel();
+        let mut fake = FakeSilentBrom;
+        let mut proto = BromProto::new(&mut fake, true);
+        let started = Instant::now();
+        let error = proto
+            .handshake_with_attempts(silent_handshake_config(3, Duration::from_secs(60)))
+            .expect_err("silent phone must fail");
+        let elapsed = started.elapsed();
+        let text = error.to_string();
+        assert!(text.contains("3 attempts"), "error inesperado: {text}");
+        assert!(text.contains("COM283"), "el error debe decir el puerto: {text}");
+        assert!(text.contains("did not answer"), "error inesperado: {text}");
+        assert!(
+            text.contains("BROM/Preloader mode"),
+            "el error debe decir qué revisar: {text}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "el handshake sin respuesta tardó {elapsed:?}"
+        );
+        clear_cancel();
     }
 }

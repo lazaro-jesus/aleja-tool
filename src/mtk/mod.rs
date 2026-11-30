@@ -80,10 +80,12 @@
 //   la sesión serie entrega su canal como MtkChannel::Serial, así
 //   que la DA corre por serie igual que por USB (a 115200, lenta).
 
+pub mod bcb;
 pub mod brom_serial;
 pub mod da;
 pub mod da_chain;
 pub mod devices;
+pub mod patch_misc;
 pub mod procedures;
 pub mod rusb_channel;
 pub mod seccfg_chain;
@@ -91,7 +93,16 @@ pub mod transport_detect;
 
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
+pub use bcb::{build_bcb_wipe_data, BCB_LEN};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
 pub use brom_serial::{BromSerialCandidate, BromSerialSession, SerialChannel};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use patch_misc::{
+    patch_misc_wipe_data, plan_patch_misc, PatchMiscError, PatchMiscOptions, PatchMiscOutcome,
+    PatchMiscPlan,
+};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use devices::{embedded_devices, find_by_hw_code, find_by_model_code, MtkDevice};

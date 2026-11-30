@@ -43,6 +43,7 @@ use crate::core::partition_names::is_userdata_name;
 use crate::mtk::procedures::{backup_partition_before_erase, erase_partition_any,
     partition_range, spot_check_partition, BackupBeforeErase, BackupBeforeEraseError,
     MtkEraseMode, SpotCheck};
+use crate::mtk::{patch_misc_wipe_data, PatchMiscError, PatchMiscOptions};
 
 use super::panels_adb::{send_block, send_line};
 use super::panels_devices::{
@@ -50,7 +51,7 @@ use super::panels_devices::{
 };
 use super::panels_mtk::{
     resolve_mtk_brom_session, run_da_chain, DaChain, DaChainSession,
-    MtkEraseModesRequest, MtkEraseRequest, MtkRestoreRequest,
+    MtkEraseModesRequest, MtkEraseRequest, MtkPatchMiscRequest, MtkRestoreRequest,
 };
 
 
@@ -59,7 +60,13 @@ use super::panels_mtk::{
 /// con copia de seguridad antes y comprobación puntual
 /// después. Sin dry-run pide confirmación en una ventana
 /// antes de borrar de verdad. La restauración desde copia
-/// vive en la sección de abajo, en el mismo panel.
+/// vive en la sección de abajo, en el mismo panel. El botón
+/// "Patch Misc (recovery wipe)" es otra acción del mismo
+/// panel: escribe el BCB boot-recovery --wipe_data en misc
+/// (con su copia antes, readback y reinicio en Normal) para
+/// que el recovery del propio teléfono formatee la userdata;
+/// comparte el patrón de job/salida del borrado (JobOutput::
+/// MtkErase, mismo buffer de salida del panel).
 pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::MediaTek, "MTK: Partition manager — erase partition");
     ui.label(selected_device_line(app));
@@ -139,9 +146,17 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         {
             mtk_erase_modes_clicked(app, MtkEraseMode::FrpAndUserdata);
         }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Patch Misc (recovery wipe)"))
+            .clicked()
+        {
+            mtk_patch_misc_clicked(app);
+        }
     });
+    ui.label("Patch Misc writes the boot-recovery BCB (--wipe_data) into misc and reboots: the phone's own recovery then formats userdata. A backup of misc is taken first; the wipe itself is not confirmed by this tool.");
     show_mtk_erase_confirm_window(app, ui);
     show_mtk_erase_modes_confirm_window(app, ui);
+    show_mtk_patch_misc_confirm_window(app, ui);
     show_output(ui, &app.mtk_state.erase_output, app.is_busy());
     show_mtk_restore_section(app, ui);
 }
@@ -530,6 +545,225 @@ fn launch_mtk_erase_job(app: &mut GuiApp, device: Option<UsbDevice>, request: Mt
     app.spawn_job("MTK erase partition", JobOutput::MtkErase, move |tx| {
         mtk_erase_job(&tx, device, request, dry_run);
     });
+}
+
+/// Valida en el hilo de UI la petición de Patch Misc
+/// (equipo en BROM/Preloader, fichero DA) y lanza el job
+/// (directo en dry-run, con confirmación si escribe de
+/// verdad). La partición es siempre `misc`: el job la
+/// resuelve en la GPT/PMT del equipo. Espejo de
+/// mtk_erase_clicked, mismo embudo.
+fn mtk_patch_misc_clicked(app: &mut GuiApp) {
+    app.mtk_state.erase_error.clear();
+    // Sin equipo seleccionado no se falla: el job espera a que
+    // aparezca el puerto MTK (ver resolve_mtk_brom_session).
+    let device = selected_device_in_modes(app, &[DeviceMode::Preloader, DeviceMode::Brom]).ok();
+    let da_path = app.mtk_state.da_path.trim().to_string();
+    if da_path.is_empty() {
+        app.mtk_state.erase_error = "DA file path is empty.".to_string();
+        return;
+    }
+    let request = MtkPatchMiscRequest {
+        da_path,
+        preloader_path: app.mtk_state.preloader_path.trim().to_string(),
+        auth_path: app.mtk_state.auth_path.trim().to_string(),
+        sla_key_path: app.mtk_state.sla_key_path.trim().to_string(),
+    };
+    if app.dry_run {
+        launch_mtk_patch_misc_job(app, device, request);
+    } else {
+        app.pin_confirm_device(device.as_ref());
+        app.mtk_state.patch_misc_pending = Some(request);
+        app.mtk_state.confirm_mtk_patch_misc = true;
+    }
+}
+
+/// Ventana de confirmación de Patch Misc. La decisión se
+/// recoge en variables locales y el job se lanza fuera de la
+/// ventana, para no prestar `app` dentro de su propio cierre.
+/// Avisa de que el formateo lo hace el recovery del propio
+/// teléfono (la herramienta no lo confirma) y de que si el
+/// readback no coincide el teléfono NO se reinicia.
+fn show_mtk_patch_misc_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.mtk_state.confirm_mtk_patch_misc {
+        return;
+    }
+    let Some(request) = app.mtk_state.patch_misc_pending.clone() else {
+        app.mtk_state.confirm_mtk_patch_misc = false;
+        app.clear_confirm_device();
+        return;
+    };
+    let device_line = app.confirm_device_label();
+    let mut confirmed = false;
+    let mut cancelled = false;
+    // Modal (revisión profunda, ítem 4): mientras la
+    // confirmación está abierta el fondo no recibe entrada,
+    // así que no se puede cambiar de equipo ni de panel
+    // detrás de la ventana. Esc o clic en el fondo la
+    // cierran sin ejecutar nada.
+    let response = egui::Modal::new(egui::Id::unique("confirm-mtk-patch-misc")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm MTK Patch Misc");
+            ui.label(device_line.as_str());
+            ui.colored_label(
+                error_text_color(ui.visuals().dark_mode),
+                "This writes the BCB (boot-recovery --wipe_data) into misc for real and reboots the phone.",
+            );
+            ui.label("Partition: misc (resolved from the GPT/PMT in the job; it must be at least 1088 bytes).");
+            ui.label("Backup: the full misc partition is saved first.");
+            ui.colored_label(
+                error_text_color(ui.visuals().dark_mode),
+                "Factory reset: the phone should enter recovery and wipe userdata — ALL user data on the device is lost.",
+            );
+            ui.label("The wipe itself is NOT confirmed by this tool: after the reboot the phone leaves DA mode and the format happens in recovery, unseen. Check that the phone enters recovery and formats userdata. If the readback does not match what was written, the phone is NOT rebooted: restore the misc backup first.");
+            ui.horizontal(|ui| {
+                if ui.button("Patch Misc for real").clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.mtk_state.confirm_mtk_patch_misc = false;
+    }
+    if confirmed {
+        // El equipo es el fijado al abrir la ventana (si lo
+        // había: sin equipo el job espera a que aparezca el
+        // puerto); si la selección cambió, se rechaza sin
+        // ejecutar nada.
+        match app.resolve_pinned_device_in_modes(&[DeviceMode::Preloader, DeviceMode::Brom]) {
+            Ok(device) => launch_mtk_patch_misc_job(app, device, request),
+            Err(message) => {
+                app.mtk_state.erase_error = message.clone();
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
+    }
+}
+
+/// Lanza el job de Patch Misc MTK (hilo de trabajo, nunca
+/// UI). Misma salida que el borrado (JobOutput::MtkErase):
+/// el panel muestra un solo "Output:" y solo corre un job
+/// a la vez, así que no hace falta otra variante ni otro
+/// buffer.
+fn launch_mtk_patch_misc_job(
+    app: &mut GuiApp,
+    device: Option<UsbDevice>,
+    request: MtkPatchMiscRequest,
+) {
+    app.mtk_state.patch_misc_pending = None;
+    let dry_run = app.dry_run;
+    app.spawn_job("MTK patch misc", JobOutput::MtkErase, move |tx| {
+        mtk_patch_misc_job(&tx, device, request, dry_run);
+    });
+}
+
+/// Trabajo del job de Patch Misc MTK (hilo de trabajo, nunca
+/// UI): cadena DA y flujo patch_misc_wipe_data (backup de
+/// `misc` → escribir el BCB de 1088 B en el offset 0 →
+/// readback → reinicio en modo Normal). En dry-run no se
+/// copia, no se escribe, no se relee ni se reinicia nada:
+/// solo se valida y se anota el plan.
+///
+/// El flujo ya reinicia el teléfono por dentro cuando tiene
+/// éxito en vivo (session.finish() dentro de
+/// patch_misc_wipe_data), así que en ese caso NO se llama a
+/// finish_chain: un segundo FINISH mandaría el comando a una
+/// sesión ya cerrada y ensuciaría la salida con un error
+/// falso. En dry-run sí se termina la cadena como los demás
+/// jobs (el finish en dry-run no escribe nada: solo cierra
+/// la sesión DA). Y en error se termina solo si el flujo
+/// abortó antes de verificar nada (Aborted: nada escrito
+/// que restaurar, como el borrado al fallar); con
+/// ReadbackMismatch o RebootFailed NO se reinicia: el
+/// primero lo prohíbe el propio error (restaurar el backup
+/// de `misc` y NO reiniciar) y el segundo ya intentó
+/// reiniciar y pide reiniciar a mano.
+fn mtk_patch_misc_job(
+    tx: &Sender<JobEvent>,
+    selected: Option<UsbDevice>,
+    request: MtkPatchMiscRequest,
+    dry_run: bool,
+) {
+    let Some(session) = resolve_mtk_brom_session(tx, selected) else {
+        return;
+    };
+    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
+    else {
+        return;
+    };
+    if dry_run {
+        send_line(
+            tx,
+            "DRY-RUN enabled: nothing is written, read back or rebooted; no backup is taken.",
+        );
+    }
+    let backup_dir = if dry_run {
+        None
+    } else {
+        match default_backup_dir("partition-backups") {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                send_line(tx, &format!("Patch Misc aborted: cannot locate backup dir: {error}"));
+                finish_chain(tx, chain);
+                return;
+            }
+        }
+    };
+    let options = PatchMiscOptions {
+        backup_dir,
+        dry_run,
+        hw_code: chain.hw_code,
+    };
+    match patch_misc_wipe_data(
+        &mut chain.session,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        &options,
+    ) {
+        Ok(outcome) => {
+            for line in &outcome.log {
+                send_line(tx, line);
+            }
+            if dry_run {
+                send_line(tx, "Dry-run plan:");
+                send_block(tx, &chain.session.dry_run_plan());
+                finish_chain(tx, chain);
+            }
+            // En vivo no hay finish_chain: el flujo ya
+            // reinició el teléfono (ver el comentario de
+            // arriba); la sesión se suelta sin más.
+        }
+        Err(error) => {
+            send_line(tx, &format!("Patch Misc failed: {error}"));
+            match error {
+                PatchMiscError::Aborted(_) => {
+                    // Nada verificado escrito: se cierra la
+                    // sesión como los demás jobs al fallar.
+                    finish_chain(tx, chain);
+                }
+                PatchMiscError::ReadbackMismatch(_) | PatchMiscError::RebootFailed(_) => {
+                    // NO reiniciar (ver el comentario de
+                    // arriba): la sesión se deja sin terminar
+                    // y el teléfono sigue en modo DA hasta que
+                    // se restaure el backup de misc o se
+                    // reinicie a mano, según diga el error.
+                    send_line(
+                        tx,
+                        "DA session left open: the phone is still in DA mode. Follow the instruction above before rebooting it.",
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Valida en el hilo de UI la petición de borrado por modos

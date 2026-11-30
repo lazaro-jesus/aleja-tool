@@ -529,6 +529,32 @@ pub fn erase_partition_any(
     }
 }
 
+/// Escribe datos en una partición por nombre con la sesión
+/// activa. El despacho es el mismo que erase_partition_any:
+/// legacy por DaSession::write_partition_any (GPT→PMT, con
+/// chequeo de límites y readback en write_flash_in_checked;
+/// el guard de cabecera de preloader solo aplica si el
+/// nombre es `preloader`) y XFlash por
+/// XFlashSession::write_partition (escribe exactamente
+/// data.len(), sin relleno a 512, con dry-run). No hay tercer
+/// tipo de sesión que cubrir: DaChainSession solo tiene
+/// Legacy/XFlash; XmlSession (xml.rs) no es una variante de
+/// la cadena — la rama DaMode::Xml de da_chain.rs solo hace
+/// probe y no devuelve sesión, así que su write_partition no
+/// se despacha aquí.
+pub fn write_partition_any(
+    session: &mut DaChainSession,
+    name: &str,
+    gpt: Option<&GptTable>,
+    pmt: Option<&PmtTable>,
+    data: &[u8],
+) -> Result<(), ChannelError> {
+    match session {
+        DaChainSession::Legacy(session) => session.write_partition_any(name, gpt, pmt, data),
+        DaChainSession::XFlash(session) => session.write_partition(name, data),
+    }
+}
+
 /// Resultado de la comprobación puntual tras un borrado: el
 /// llamador anota el resultado en su idioma.
 pub enum SpotCheck {

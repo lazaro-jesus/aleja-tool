@@ -239,6 +239,23 @@ mod tests {
     }
 
     #[test]
+    fn mtk_holds_partition_manager_and_seccfg() {
+        // Patch Misc (recovery wipe) vive DENTRO del
+        // submenú Partition manager, no como acción nueva
+        // de la sección: MTK sigue en 6 acciones y el
+        // conteo total en 38.
+        let items = Section::Mtk.console_items();
+        assert_eq!(items.len(), 6);
+        assert!(items.contains(&"MTK: Partition manager"));
+        assert!(!items.iter().any(|item| item.contains("Patch Misc")));
+        assert!(items.contains(&"MTK: Read Info"));
+        assert!(items.contains(&"MTK: Read partitions"));
+        assert!(items.contains(&"MTK: leer seccfg"));
+        assert!(items.contains(&"MTK: escribir seccfg (bloquear/desbloquear)"));
+        assert!(items.contains(&"MTK: BROM por serie COM"));
+    }
+
+    #[test]
     fn xiaomi_holds_device_info_anti_and_edl() {
         let items = Section::Xiaomi.console_items();
         assert_eq!(items.len(), 3);

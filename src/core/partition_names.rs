@@ -18,6 +18,11 @@ pub const USERDATA_PARTITION_NAME: &str = "userdata";
 /// que busque userdata en una PMT debe probar ambas (ver
 /// procedures::find_partition_spelling).
 pub const USERDATA_PMT_ALIAS: &str = "USRDATA";
+/// Partición misc: lleva el BCB (bootloader_message) que el
+/// bootloader lee al arrancar (ver mtk::bcb). Patch Misc
+/// escribe ahí el BCB de wipe_data; la PMT la trae como
+/// "MISC" en mayúsculas, como el resto de nombres.
+pub const MISC_PARTITION_NAME: &str = "misc";
 
 /// `true` si `name` es la partición de datos de usuario, por
 /// su nombre de GPT ("userdata") o su alias de PMT ("USRDATA").

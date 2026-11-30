@@ -178,6 +178,12 @@ pub struct MtkState {
     /// True mientras la ventana de confirmación de borrado
     /// por modos está abierta.
     pub confirm_mtk_erase_modes: bool,
+    /// True mientras la ventana de confirmación de Patch Misc
+    /// MTK está abierta.
+    pub confirm_mtk_patch_misc: bool,
+    /// Petición de Patch Misc MTK ya validada, esperando
+    /// confirmación. La ventana vive en el panel de borrado.
+    pub patch_misc_pending: Option<MtkPatchMiscRequest>,
     /// Ruta del fichero de copia (.bin raw o sparse) para
     /// restaurar una partición en el panel de borrado MTK.
     pub restore_backup_path: String,
@@ -241,6 +247,8 @@ impl Default for MtkState {
             erase_pending: None,
             erase_modes_pending: None,
             confirm_mtk_erase_modes: false,
+            confirm_mtk_patch_misc: false,
+            patch_misc_pending: None,
             restore_backup_path: String::new(),
             restore_output: Vec::new(),
             restore_error: String::new(),
@@ -332,6 +340,28 @@ pub struct MtkEraseRequest {
     /// Backup sparse de userdata antes de borrar (solo
     /// aplica si la partición es userdata; opcional).
     pub backup_userdata_sparse: bool,
+}
+
+/// Una petición de Patch Misc MTK ya validada en el hilo de
+/// UI: lo que necesita el job además de la cadena DA (que se
+/// repite dentro de cada job). La partición es siempre
+/// `misc`: el job la resuelve en la GPT/PMT del equipo y el
+/// flujo (patch_misc_wipe_data) exige que mida al menos
+/// 1088 B, hace su copia antes de escribir el BCB, verifica
+/// por readback y reinicia en modo Normal.
+#[derive(Debug, Clone)]
+pub struct MtkPatchMiscRequest {
+    /// Ruta del fichero DA.
+    pub da_path: String,
+    /// Ruta del preloader (opcional, para el EMI/DRAM).
+    pub preloader_path: String,
+    /// Ruta del fichero .auth (vacío = sin auth, sin SEND_AUTH):
+    /// la cadena DA lo envía si el BROM tiene DAA activo.
+    pub auth_path: String,
+    /// Ruta del fichero con la respuesta SLA de 256 bytes
+    /// (vacío = sin SLA): la cadena DA lo envía si la DA
+    /// XFlash tiene el SLA activado.
+    pub sla_key_path: String,
 }
 
 /// Una petición de borrado MTK por modos (Wipe FRP / Wipe

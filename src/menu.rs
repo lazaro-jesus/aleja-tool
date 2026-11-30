@@ -54,8 +54,9 @@ use crate::mtk::seccfg_chain::{
     SeccfgMsg, SeccfgOut, SeccfgReadContext,
 };
 use crate::mtk::{
-    find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, BromSerialSession,
-    MtkBromSession, MTK_PORT_WAIT_TIMEOUT, wait_for_mtk_port,
+    find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, patch_misc_wipe_data,
+    plan_patch_misc, BromSerialSession, MtkBromSession, PatchMiscOptions, MTK_PORT_WAIT_TIMEOUT,
+    wait_for_mtk_port,
 };
 use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang, DaChain};
 use crate::navigation::Section;
@@ -2379,9 +2380,10 @@ fn mtk_list_partitions() {
 
 /// MTK: Partition manager (submenú): listar particiones,
 /// los tres modos de borrado (Wipe FRP / Wipe data / Wipe
-/// FRP and data), borrar una partición por nombre y
-/// restaurar una copia. Cada acción abre su propia cadena
-/// DA (con su dispositivo del catálogo).
+/// FRP and data), Patch Misc (formateo por recovery),
+/// borrar una partición por nombre y restaurar una copia.
+/// Cada acción abre su propia cadena DA (con su dispositivo
+/// del catálogo).
 fn mtk_partition_manager(dry_run: bool) {
     loop {
         clog!();
@@ -2391,6 +2393,7 @@ fn mtk_partition_manager(dry_run: bool) {
             "Wipe FRP",
             "Wipe data",
             "Wipe FRP and data",
+            "Patch Misc (recovery wipe)",
             "Borrar una partición por nombre",
             "Restaurar copia de partición (.bin raw o sparse)",
             "Volver",
@@ -2410,7 +2413,8 @@ fn mtk_partition_manager(dry_run: bool) {
             1 => mtk_wipe_mode(MtkEraseMode::Frp, dry_run),
             2 => mtk_wipe_mode(MtkEraseMode::Userdata, dry_run),
             3 => mtk_wipe_mode(MtkEraseMode::FrpAndUserdata, dry_run),
-            4 => {
+            4 => mtk_patch_misc(dry_run),
+            5 => {
                 let Some(name) = ask_or_cancel("Partición a borrar", "frp") else {
                     continue;
                 };
@@ -2421,7 +2425,7 @@ fn mtk_partition_manager(dry_run: bool) {
                 }
                 mtk_erase_partition(&name, dry_run);
             }
-            5 => mtk_restore_partition_backup(dry_run),
+            6 => mtk_restore_partition_backup(dry_run),
             _ => return,
         }
     }
@@ -2744,6 +2748,108 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
     match chain.session.finish() {
         Ok(()) => clog!("DA finished"),
         Err(error) => clog!("DA finish falló: {error}"),
+    }
+}
+
+/// MTK: Patch Misc (recovery wipe): escribe en `misc` el
+/// BCB `boot-recovery --wipe_data` para que al reiniciar el
+/// teléfono entre en recovery y formatee la userdata él
+/// mismo (el "Format Userdata (Patch Misc Partition)" de
+/// EFT Pro). Envoltorio de consola de
+/// mtk::patch_misc_wipe_data, que hace el trabajo: backup
+/// de `misc` → escribir el BCB → verificar por readback →
+/// reiniciar en modo Normal. Aquí solo se muestra el plan
+/// antes de pedir confirmación y se imprime el resultado
+/// del flujo (incluidos sus errores, que llevan cada uno su
+/// instrucción: restaurar el backup y no reiniciar, o
+/// reiniciar a mano). En dry-run solo valida y anota el
+/// plan, sin escribir, leer ni reiniciar nada.
+///
+/// OJO con el finish: el flujo ya reinicia el teléfono por
+/// dentro al terminar bien (no hay que llamar a finish
+/// otra vez), y si el flujo falla NO se llama a finish: un
+/// readback que no coincide prohíbe reiniciar, y un aborto
+/// a mitad de escritura puede haber dejado `misc` a
+/// medias. En esos casos la sesión DA queda abierta y el
+/// teléfono se reinicia a mano. Antes del flujo (plan
+/// imposible, cancelación del usuario, sin directorio de
+/// backup) sí se hace finish, como en el borrado: ahí no se
+/// ha tocado nada.
+fn mtk_patch_misc(dry_run: bool) {
+    let Some(mut chain) = mtk_da_chain() else {
+        return;
+    };
+    chain.session.set_dry_run(dry_run);
+    if dry_run {
+        clog!("DRY-RUN activado: no se escribe nada en el equipo ni se copia nada a disco.");
+    }
+    // Qué se va a tocar, antes de pedir confirmación: `misc`
+    // tiene que existir y medir al menos 1088 B (el BCB). Si
+    // el plan falla, no se ha tocado nada: finish y vuelta.
+    match plan_patch_misc(chain.gpt.as_ref(), chain.pmt.as_ref()) {
+        Ok(plan) => {
+            clog!(
+                "Partición {}: offset 0x{:x}, {} bytes.",
+                plan.partition, plan.offset, plan.size
+            );
+        }
+        Err(error) => {
+            clog!("Patch Misc cancelado: {error}");
+            let _ = chain.session.finish();
+            return;
+        }
+    }
+    clog!("ATENCIÓN: esto escribe en misc el BCB boot-recovery --wipe_data y reinicia el teléfono: al arrancar entrará en recovery y formateará TODOS los datos de usuario (factory reset). El formateo lo hace el recovery del propio teléfono, no esta herramienta. Antes de escribir se guarda una copia de seguridad de misc.");
+    if !crate::ask_yes_no("¿Escribir el BCB de wipe_data en misc y reiniciar?") {
+        clog!("Cancelado.");
+        let _ = chain.session.finish();
+        return;
+    }
+    let backup_dir = if dry_run {
+        None
+    } else {
+        match default_backup_dir("partition-backups") {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                clog!("Patch Misc cancelado: no se pudo localizar el directorio de backup: {error}");
+                let _ = chain.session.finish();
+                return;
+            }
+        }
+    };
+    match patch_misc_wipe_data(
+        &mut chain.session,
+        chain.gpt.as_ref(),
+        chain.pmt.as_ref(),
+        &PatchMiscOptions {
+            backup_dir,
+            dry_run,
+            hw_code: chain.hw_code,
+        },
+    ) {
+        Ok(outcome) => {
+            for line in &outcome.log {
+                clog!("{line}");
+            }
+            if outcome.dry_run {
+                // En dry-run el flujo no reinicia: se cierra
+                // la sesión como en el borrado (finish
+                // reinicia en modo Normal, sin haber escrito
+                // nada).
+                clog!("Dry-run OK (nada escrito):");
+                clog!("{}", chain.session.dry_run_plan());
+                match chain.session.finish() {
+                    Ok(()) => clog!("DA finished"),
+                    Err(error) => clog!("DA finish falló: {error}"),
+                }
+            }
+            // Si se reinició, el flujo ya hizo finish por
+            // dentro: no se llama otra vez.
+        }
+        Err(error) => {
+            clog!("Patch Misc falló: {error}");
+            clog!("No se reinició nada: la sesión DA queda abierta, reinicia el teléfono a mano para salir del modo DA.");
+        }
     }
 }
 

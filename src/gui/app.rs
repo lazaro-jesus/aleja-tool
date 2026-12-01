@@ -619,7 +619,7 @@ impl Panel {
             Panel::Mtp => "MTP",
             Panel::OdinPit => "PIT",
             Panel::OdinLz4 => ".lz4",
-            Panel::OdinTar => "Firmware .tar",
+            Panel::OdinTar => "ODIN",
             Panel::OdinErase => "Borrar datos",
             Panel::OdinPitAlias => "PIT alias FRP",
             Panel::OdinZeroPartitions => "Limpiar con ceros",

@@ -152,9 +152,13 @@ pub struct SamsungState {
     /// (FirmwareSlot::order): un slot desactivado se excluye
     /// del plan aunque tenga fichero, y su desplegable de
     /// particiones no se muestra. La ruta se conserva por si
-    /// se reactiva. Todo desactivado por defecto: un slot
-    /// vacío nunca sale marcado; se marca al llenarse
-    /// (Autocompletar) y se desmarca al vaciarse.
+    /// se reactiva. Todo desactivado por defecto. La casilla
+    /// sigue a la ruta: se marca al aparecer un fichero
+    /// (Browse, tecleo o Autocompletar) y se desmarca al
+    /// vaciarse la ruta; el clic manual se respeta mientras
+    /// la ruta no cambie (un slot sin fichero sí se puede
+    /// marcar a mano; el plan solo incluye slots activados
+    /// CON fichero, ver collect_enabled_slots).
     pub tar_slot_enabled: [bool; 5],
     /// Casilla "Reboot": con ella encendida, tras un flasheo
     /// con éxito y trabajo se envía la orden de reinicio al
@@ -1937,6 +1941,24 @@ fn tar_slot_path_mut(state: &mut SamsungState, slot: FirmwareSlot) -> &mut Strin
     }
 }
 
+/// La casilla del slot sigue a la ruta: solo cambia cuando la
+/// ruta cambia (tecleo, Browse, Autocompletar o Clear). Si la
+/// ruta se vacía, el slot se desmarca; si aparece un fichero,
+/// se marca. Si la ruta no cambia, el estado manual se
+/// respeta tal cual: el clic en la casilla sobrevive entre
+/// frames. El guard antiguo apagaba la casilla en cada frame
+/// si la ruta estaba vacía, así que un slot sin fichero nunca
+/// se podía marcar; y como Browse estaba deshabilitado hasta
+/// marcar, el slot quedaba bloqueado por los dos lados.
+/// La comparación recorta espacios, como el resto del panel.
+fn slot_enabled_after_path_change(enabled: bool, path_before: &str, path_after: &str) -> bool {
+    if path_before.trim() == path_after.trim() {
+        enabled
+    } else {
+        !path_after.trim().is_empty()
+    }
+}
+
 /// "Autocompletar": rellena los 5 slots desde una carpeta de
 /// firmware (ver autofill_slots). La carpeta ES el conjunto:
 /// los slots con fichero en ella se ponen y los que no aparecen
@@ -2107,32 +2129,42 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     // "Browse…", con su desplegable de particiones debajo.
     // Un slot desactivado se excluye del plan aunque tenga
     // fichero (y su desplegable no se muestra); la ruta se
-    // conserva por si se reactiva. La casilla manda: el campo
-    // Browse solo se activa con la casilla marcada, y elegir
-    // un fichero no marca la casilla; solo Autocompletar
-    // marca/desmarca según haya fichero.
+    // conserva por si se reactiva. Browse va siempre
+    // habilitado, y la casilla sigue a la ruta: elegir un
+    // fichero (Browse o tecleo) marca el slot, vaciar la
+    // ruta lo desmarca, y el clic manual sobrevive mientras
+    // la ruta no cambie (slot_enabled_after_path_change).
+    // Autocompletar sigue marcando/desmarcando según haya
+    // fichero.
     for slot in FirmwareSlot::ALL {
-        // Un slot sin ruta nunca sale marcado: si se vació
-        // la ruta (a mano, con Clear o con Autocompletar),
-        // la casilla se apaga sola.
-        if tar_slot_path(&app.samsung_state, slot).trim().is_empty() {
-            app.samsung_state.tar_slot_enabled[slot.order()] = false;
-        }
+        // La ruta antes de la fila: open_file_field no dice
+        // si cambió el valor, así que se detecta por
+        // comparación (tecleo y Browse pasan por el mismo
+        // String).
+        let path_before = tar_slot_path(&app.samsung_state, slot)
+            .trim()
+            .to_string();
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut app.samsung_state.tar_slot_enabled[slot.order()],
                 slot.label(),
             );
-            let enabled = app.samsung_state.tar_slot_enabled[slot.order()];
-            ui.add_enabled_ui(enabled, |ui| {
-                pickers::open_file_field(
-                    ui,
-                    tar_slot_path_mut(&mut app.samsung_state, slot),
-                    pickers::TAR_FILTERS,
-                    None,
-                );
-            });
+            pickers::open_file_field(
+                ui,
+                tar_slot_path_mut(&mut app.samsung_state, slot),
+                pickers::TAR_FILTERS,
+                None,
+            );
         });
+        // Solo si cambió la ruta se toca la casilla: un slot
+        // sin fichero sí se puede marcar a mano (el plan solo
+        // incluye slots activados CON fichero).
+        let path_after = tar_slot_path(&app.samsung_state, slot)
+            .trim()
+            .to_string();
+        let enabled = app.samsung_state.tar_slot_enabled[slot.order()];
+        app.samsung_state.tar_slot_enabled[slot.order()] =
+            slot_enabled_after_path_change(enabled, &path_before, &path_after);
         if slot == FirmwareSlot::Userdata {
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
@@ -3637,12 +3669,20 @@ mod tests {
     }
 
     #[test]
-    fn autofill_unchecks_empty_slots_and_keeps_manual_unchecks() {
+    fn autofill_marks_slots_with_files_and_unchecks_empty_ones() {
         // Carpeta con BL/AP/CP/CSC y sin USERDATA: tras
         // Autocompletar, USERDATA queda con la ruta vacía Y
-        // desmarcado (antes quedaba marcado sin fichero, 2026-11-23).
-        // Un slot desmarcado a mano (CSC) sigue desmarcado aunque
-        // tenga fichero: Autocompletar solo desmarca, nunca marca.
+        // desmarcado, y los slots con fichero quedan marcados.
+        // La casilla sigue al fichero (apply_autofill pone
+        // enabled = has_file): el test anterior afirmaba que
+        // Autocompletar "solo desmarca, nunca marca", pero ese
+        // comentario quedó obsoleto cuando apply_autofill pasó
+        // a marcar por fichero (si no, con el defecto
+        // desmarcado, Autocompletar dejaría los 5 slots llenos
+        // pero apagados). El clic manual se respeta solo
+        // mientras la ruta no cambia (ver
+        // slot_checkbox_follows_path_changes_only); un
+        // Autocompletar nuevo reescribe rutas y casillas.
         let dir = std::env::temp_dir()
             .join(format!("aleja-autofill-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3651,15 +3691,14 @@ mod tests {
             std::fs::write(dir.join(name), b"").expect("temp file");
         }
         let mut state = SamsungState::default();
-        state.tar_slot_enabled[FirmwareSlot::Csc.order()] = false;
         apply_autofill(&mut state, &dir);
         assert_eq!(tar_slot_path(&state, FirmwareSlot::Userdata), "");
         assert!(!state.tar_slot_enabled[FirmwareSlot::Userdata.order()]);
-        assert!(!state.tar_slot_enabled[FirmwareSlot::Csc.order()]);
+        assert!(state.tar_slot_enabled[FirmwareSlot::Csc.order()]);
         assert!(state.tar_slot_enabled[FirmwareSlot::Bl.order()]);
         assert!(!tar_slot_path(&state, FirmwareSlot::Bl).is_empty());
-        // Y el plan que se flashea excluye ambos: el vacío
-        // (USERDATA) y el desmarcado a mano con fichero (CSC).
+        // Y el plan que se flashea incluye los 4 con fichero
+        // y excluye el vacío (USERDATA).
         let paths = collect_enabled_slots(
             FirmwareSlot::ALL
                 .iter()
@@ -3672,10 +3711,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             state.tar_slot_enabled,
         );
-        assert_eq!(paths.len(), 3);
+        assert_eq!(paths.len(), 4);
         assert!(!paths.iter().any(|(s, _)| *s == FirmwareSlot::Userdata));
-        assert!(!paths.iter().any(|(s, _)| *s == FirmwareSlot::Csc));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slot_checkbox_follows_path_changes_only() {
+        // La casilla sigue a la ruta: sin cambio de ruta, el
+        // clic manual sobrevive (slot vacío marcado a mano, o
+        // slot con fichero desmarcado a mano).
+        assert!(slot_enabled_after_path_change(true, "", ""));
+        assert!(!slot_enabled_after_path_change(false, "", ""));
+        assert!(slot_enabled_after_path_change(
+            true,
+            "AP_X.tar.md5",
+            "AP_X.tar.md5"
+        ));
+        assert!(!slot_enabled_after_path_change(
+            false,
+            "AP_X.tar.md5",
+            "AP_X.tar.md5"
+        ));
+        // Aparece un fichero (Browse o tecleo): se marca.
+        assert!(slot_enabled_after_path_change(false, "", "AP_X.tar.md5"));
+        // Se vacía la ruta (tecleo, Clear): se desmarca.
+        assert!(!slot_enabled_after_path_change(true, "AP_X.tar.md5", ""));
+        // Cambia el fichero por otro: sigue marcado.
+        assert!(slot_enabled_after_path_change(
+            true,
+            "AP_X.tar.md5",
+            "AP_Y.tar.md5"
+        ));
+        // Solo espacios cuenta como vacía al vaciarse...
+        assert!(!slot_enabled_after_path_change(true, "AP_X.tar.md5", "   "));
+        // ...pero pasar de vacía a solo espacios no es cambio.
+        assert!(!slot_enabled_after_path_change(false, "", "   "));
+        assert!(slot_enabled_after_path_change(true, "", "   "));
     }
 
     #[test]

@@ -110,6 +110,11 @@ pub struct MappedEntry {
 pub struct SkippedEntry {
     pub planned: PlannedEntry,
     pub reason: String,
+    /// True si el salto es porque la imagen no tiene
+    /// partición en el PIT (nombre desconocido): el flujo
+    /// aborta antes de flashear nada en ese caso, en vez de
+    /// saltarla y seguir con el resto.
+    pub unknown_partition: bool,
 }
 
 /// Plan de flasheo ya mapeado al PIT: particiones a escribir,

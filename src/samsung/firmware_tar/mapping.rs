@@ -473,6 +473,7 @@ pub fn map_plan_to_pit(
                     mapped.skipped.push(SkippedEntry {
                         planned: planned.clone(),
                         reason: "additional PIT file (only the first is used)".to_string(),
+                        unknown_partition: false,
                     });
                 }
             } else {
@@ -480,6 +481,7 @@ pub fn map_plan_to_pit(
                     planned: planned.clone(),
                     reason: "omitido: repartition desactivado (la repartición con el .pit borra los datos)"
                         .to_string(),
+                    unknown_partition: false,
                 });
             }
             continue;
@@ -490,6 +492,7 @@ pub fn map_plan_to_pit(
             mapped.skipped.push(SkippedEntry {
                 planned: planned.clone(),
                 reason: "deselected by user (not flashed)".to_string(),
+                unknown_partition: false,
             });
             continue;
         }
@@ -497,6 +500,7 @@ pub fn map_plan_to_pit(
             mapped.skipped.push(SkippedEntry {
                 planned: planned.clone(),
                 reason: "empty file (0 bytes)".to_string(),
+                unknown_partition: false,
             });
             continue;
         }
@@ -507,6 +511,7 @@ pub fn map_plan_to_pit(
                         planned: planned.clone(),
                         reason: "omitido: borrado desactivado (la imagen USERDATA borra los datos del usuario)"
                             .to_string(),
+                        unknown_partition: false,
                     });
                 } else {
                     mapped.partitions.push(MappedEntry {
@@ -519,6 +524,7 @@ pub fn map_plan_to_pit(
             None => mapped.skipped.push(SkippedEntry {
                 planned: planned.clone(),
                 reason: format!("no partition '{}' in the PIT", planned.partition_base),
+                unknown_partition: true,
             }),
         }
     }

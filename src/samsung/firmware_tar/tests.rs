@@ -624,6 +624,29 @@ fn map_plan_skips_entries_without_pit_partition_and_empty_files() {
 }
 
 #[test]
+fn map_plan_to_pit_flags_unknown_partition_and_resolves_loose_images() {
+    let pit = pit_data(vec![
+        pit_entry("BOOT", "boot.img"),
+        pit_entry("RECOVERY", "recovery.img"),
+        pit_entry("SYSTEM", "system.img"),
+    ]);
+    let plan = vec![
+        planned("boot.img", "boot", 100, false, false, FirmwareSlot::Ap),
+        planned("recovery.img", "recovery", 200, false, false, FirmwareSlot::Ap),
+        planned("mystery.img", "mystery", 50, false, false, FirmwareSlot::Ap),
+        planned("system.img", "system", 0, false, false, FirmwareSlot::Ap),
+    ];
+    let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
+    assert_eq!(mapped.partitions.len(), 2);
+    assert_eq!(mapped.partitions[0].pit_name, "BOOT");
+    assert_eq!(mapped.partitions[1].pit_name, "RECOVERY");
+    assert_eq!(mapped.skipped.len(), 2);
+    assert!(mapped.skipped[0].unknown_partition);
+    assert_eq!(mapped.skipped[0].planned.entry_name, "mystery.img");
+    assert!(!mapped.skipped[1].unknown_partition);
+}
+
+#[test]
 fn flash_selection_marks_and_unmarks_entries() {
     let mut selection = FlashSelection::default();
     assert!(selection.is_empty());
@@ -1543,6 +1566,7 @@ fn flash_report_display_lists_flashed_skipped_and_failure() {
     report.skipped.push(SkippedEntry {
         planned: planned("unknown.img", "unknown", 100, false, false, FirmwareSlot::Ap),
         reason: "no partition 'unknown' in the PIT".to_string(),
+        unknown_partition: true,
     });
     let text = report.display();
     assert!(text.contains("A125U1.pit"));
@@ -1634,6 +1658,20 @@ fn tar_flash_messages_render_both_languages() {
         }
         .render(Spanish),
         "    x.img: se salta (deselected by user)"
+    );
+    assert_eq!(
+        TarFlashMsg::UnknownPartitionAbort {
+            names: vec!["mystery.img".to_string(), "other.img".to_string()],
+        }
+        .render(English),
+        "ABORTED: no partition in the PIT for: mystery.img, other.img — nothing was flashed. Check the image names against the phone's PIT (the PIT backup was saved)."
+    );
+    assert_eq!(
+        TarFlashMsg::UnknownPartitionAbort {
+            names: vec!["mystery.img".to_string()],
+        }
+        .render(Spanish),
+        "ABORTADO: sin partición en el PIT para: mystery.img — no se flasheó nada. Revisa los nombres de las imágenes contra el PIT del equipo (el respaldo del PIT quedó guardado)."
     );
     assert_eq!(
         TarFlashMsg::Md5Line(true).render(English),

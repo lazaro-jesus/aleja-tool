@@ -87,6 +87,10 @@ pub(crate) enum TarFlashMsg {
     DryRunEnabled,
     PitDumpFailed(String),
     WrongModelAbort(String),
+    /// Aborto porque una o más imágenes no tienen partición
+    /// en el PIT: no se adivina su destino y no se escribe
+    /// nada, ni la primera partición.
+    UnknownPartitionAbort { names: Vec<String> },
     NothingToFlash { repartition: bool },
     Cancelled,
     EraseLine(bool),
@@ -120,6 +124,10 @@ impl TarFlashMsg {
                 PitDumpFailed(error) => format!("Could not back up PIT file: {error}"),
                 WrongModelAbort(reason) => format!(
                     "ABORTED: refusing to repartition: {reason} — flash the firmware for this phone model instead."
+                ),
+                UnknownPartitionAbort { names } => format!(
+                    "ABORTED: no partition in the PIT for: {} — nothing was flashed. Check the image names against the phone's PIT (the PIT backup was saved).",
+                    names.join(", ")
                 ),
                 NothingToFlash { repartition } => if repartition {
                     "Nothing to flash: no entry has a partition in the PIT, and no .pit was found for the requested repartition."
@@ -179,6 +187,10 @@ impl TarFlashMsg {
                 }
                 WrongModelAbort(reason) => format!(
                     "ABORTADO: no se reparticiona: {reason} — flashea el firmware de este modelo."
+                ),
+                UnknownPartitionAbort { names } => format!(
+                    "ABORTADO: sin partición en el PIT para: {} — no se flasheó nada. Revisa los nombres de las imágenes contra el PIT del equipo (el respaldo del PIT quedó guardado).",
+                    names.join(", ")
                 ),
                 NothingToFlash { repartition } => if repartition {
                     "Nada que flashear: ninguna entrada tiene partición en el PIT, y no se encontró ningún .pit para la repartición pedida.".to_string()
@@ -402,6 +414,7 @@ pub(crate) fn run_tar_flash(
     let mut total_mapped = 0usize;
     let mut total_bytes = 0u64;
     let mut flashable: Vec<FlashableEntry> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
     ui.log(&TarFlashMsg::EraseLine(input.erase).render(lang));
     ui.log(&TarFlashMsg::RepartitionLine(input.repartition).render(lang));
     for (slot, path, plan) in &input.plans {
@@ -449,7 +462,22 @@ pub(crate) fn run_tar_flash(
                 }
                 .render(lang),
             );
+            if entry.unknown_partition {
+                unknown.push(entry.planned.entry_name.clone());
+            }
         }
+    }
+    // Una imagen sin partición en el PIT aborta TODO el
+    // trabajo antes de escribir nada: no se adivina su
+    // destino y no se flashea ni la primera partición. El
+    // plan ya se mostró arriba, con la línea de cada imagen
+    // desconocida, así que el motivo queda claro.
+    if !unknown.is_empty() {
+        ui.log(
+            &TarFlashMsg::UnknownPartitionAbort { names: unknown }.render(lang),
+        );
+        let _ = session.end_session();
+        return;
     }
     // Si solo hay un .pit y nada más que flashear, igual hay
     // algo que hacer (la repartición): total_mapped no lo

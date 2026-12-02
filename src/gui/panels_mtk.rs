@@ -38,7 +38,7 @@ use crate::gui::app::{GuiApp, JobEvent, JobOutput, Panel};
 use super::logos::Brand;
 use crate::gui::pickers;
 use crate::mtk::da::assets::{
-    DefaultAssetPath, default_da_path, default_da_status, default_da_x_path,
+    verify_all_assets, DefaultAssetPath, default_da_path, default_da_status, default_da_x_path,
     default_da_x_status, default_da_xml_path, default_da_xml_status,
 };
 use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
@@ -1087,6 +1087,32 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
                 Ok(()) => send_line(&tx, "DA finished"),
                 Err(error) => send_line(&tx, &format!("DA finish failed: {error}")),
             }
+        });
+    }
+    // Verificar los 78 assets en disco (tamaño + SHA-256):
+    // no va al arrancar (hashear ~150 MB en cada inicio es
+    // demasiado lento) y corre en un job, no en el hilo de
+    // UI, para no congelar el panel. El informe sale en el
+    // log de este panel (da_output), igual que la cadena DA;
+    // no toca el stepper (sus marcas no aparecen en el
+    // informe).
+    if ui
+        .add_enabled(
+            !busy,
+            egui::Button::new("Verify all MTK DA assets (78)"),
+        )
+        .clicked()
+    {
+        app.spawn_job("MTK verify DA assets", JobOutput::MtkDa, move |tx| {
+            send_line(
+                &tx,
+                "Verificando los assets MTK DA en disco (tamaño + SHA-256)...",
+            );
+            let report = verify_all_assets();
+            for problem in report.problems() {
+                send_line(&tx, &problem.line());
+            }
+            send_line(&tx, &report.summary_line());
         });
     }
     show_output(ui, &app.mtk_state.da_output, app.is_busy());

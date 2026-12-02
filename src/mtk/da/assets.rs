@@ -20,6 +20,7 @@
 // host, sin USB: la tabla PTRT en da_x y el contenedor v6
 // en da_xml); el extloader sigue sin pedirlo ningún panel.
 
+use std::fs;
 use std::path::PathBuf;
 
 use super::extensions::{EXT_BINARY_XFLASH_FILE, EXT_BINARY_XML_FILE};
@@ -532,6 +533,253 @@ pub fn asset_path(asset: MtkAsset) -> Option<PathBuf> {
     resolve_asset(asset).ok()
 }
 
+/// Estado de un asset tras verificarlo en disco (tamaño +
+/// SHA-256 contra la tabla).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetStatus {
+    /// Tamaño y SHA-256 coinciden con la tabla.
+    Ok,
+    /// No está en ninguna carpeta base.
+    Missing,
+    /// Existe, pero su tamaño no coincide con la tabla.
+    SizeMismatch,
+    /// El tamaño coincide, pero el SHA-256 no: cambiado o
+    /// corrupto.
+    HashMismatch,
+    /// No se pudo leer (permiso, error de E/S...).
+    ReadError,
+}
+
+impl AssetStatus {
+    /// Etiqueta corta para el informe (consola y GUI).
+    pub fn label(&self) -> &'static str {
+        match self {
+            AssetStatus::Ok => "OK",
+            AssetStatus::Missing => "FALTA",
+            AssetStatus::SizeMismatch => "TAMAÑO DISTINTO",
+            AssetStatus::HashMismatch => "HASH DISTINTO",
+            AssetStatus::ReadError => "ERROR DE LECTURA",
+        }
+    }
+}
+
+/// Resultado de verificar un asset: su entrada de la tabla,
+/// el estado y el detalle (ruta donde se encontró, tamaño
+/// real, hash real o motivo del error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetCheck {
+    /// Ruta relativa en mtk-da/ (la de la tabla).
+    pub rel: &'static str,
+    /// Tamaño esperado en bytes (el de la tabla).
+    pub expected_size: u64,
+    /// Estado tras la verificación.
+    pub status: AssetStatus,
+    /// Detalle legible: ruta encontrada, tamaño/hash real o
+    /// motivo del error.
+    pub detail: String,
+}
+
+impl AssetCheck {
+    /// Una línea del informe: "OK da/...: <ruta>" o el
+    /// problema con su detalle.
+    pub fn line(&self) -> String {
+        format!("{} {}: {}", self.status.label(), self.rel, self.detail)
+    }
+
+    /// True si tamaño y SHA-256 coinciden con la tabla.
+    pub fn is_ok(&self) -> bool {
+        self.status == AssetStatus::Ok
+    }
+}
+
+/// Informe de verificar todos los assets: un resultado por
+/// entrada de la tabla, en el mismo orden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetVerificationReport {
+    /// Un resultado por entrada de la tabla verificada.
+    pub checks: Vec<AssetCheck>,
+}
+
+impl AssetVerificationReport {
+    /// Número de assets verificados (entradas de la tabla).
+    pub fn total(&self) -> usize {
+        self.checks.len()
+    }
+
+    /// Cuántos pasaron la verificación (tamaño + SHA-256).
+    pub fn ok_count(&self) -> usize {
+        self.checks.iter().filter(|check| check.is_ok()).count()
+    }
+
+    /// Cuántos hay en cada estado que no es Ok.
+    pub fn count_by_status(&self, status: AssetStatus) -> usize {
+        self.checks
+            .iter()
+            .filter(|check| check.status == status)
+            .count()
+    }
+
+    /// True si todos los assets pasaron la verificación.
+    /// (La usan los tests; la consola y la GUI se bastan con
+    /// `problems()` + `summary_line()`.)
+    #[allow(dead_code)]
+    pub fn is_ok(&self) -> bool {
+        self.checks.iter().all(|check| check.is_ok())
+    }
+
+    /// Los assets con problema, en el orden de la tabla.
+    pub fn problems(&self) -> Vec<&AssetCheck> {
+        self.checks
+            .iter()
+            .filter(|check| !check.is_ok())
+            .collect()
+    }
+
+    /// Resumen en una línea, p. ej. "78 assets: 78
+    /// correctos" o "78 assets: 75 correctos, 2 faltan, 1
+    /// con hash distinto".
+    pub fn summary_line(&self) -> String {
+        let total = self.total();
+        let ok = self.ok_count();
+        let mut summary = format!("{total} assets: {ok} correctos");
+        let missing = self.count_by_status(AssetStatus::Missing);
+        if missing > 0 {
+            summary.push_str(&format!(", {missing} faltan"));
+        }
+        let size = self.count_by_status(AssetStatus::SizeMismatch);
+        if size > 0 {
+            summary.push_str(&format!(", {size} con tamaño distinto"));
+        }
+        let hash = self.count_by_status(AssetStatus::HashMismatch);
+        if hash > 0 {
+            summary.push_str(&format!(", {hash} con hash distinto"));
+        }
+        let errors = self.count_by_status(AssetStatus::ReadError);
+        if errors > 0 {
+            summary.push_str(&format!(", {errors} con error de lectura"));
+        }
+        summary
+    }
+}
+
+/// Verifica un asset en las carpetas base, en orden: la
+/// primera donde exista y pase tamaño + SHA-256 vale (igual
+/// que `resolve_in`). Si ninguna sirve, el problema de la
+/// primera base donde se encontró el fichero; si no está en
+/// ninguna, Falta.
+fn verify_one_asset(
+    dirs: &[PathBuf],
+    rel: &'static str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> AssetCheck {
+    let mut first_problem: Option<AssetCheck> = None;
+    for base in dirs {
+        let path = base.join(rel);
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            // No está en esta base: se sigue con la siguiente.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                let check = AssetCheck {
+                    rel,
+                    expected_size,
+                    status: AssetStatus::ReadError,
+                    detail: format!("{}: {error}", path.display()),
+                };
+                if first_problem.is_none() {
+                    first_problem = Some(check);
+                }
+                continue;
+            }
+        };
+        if meta.len() != expected_size {
+            let check = AssetCheck {
+                rel,
+                expected_size,
+                status: AssetStatus::SizeMismatch,
+                detail: format!(
+                    "tamaño {} (esperado {expected_size}) en {}",
+                    meta.len(),
+                    path.display()
+                ),
+            };
+            if first_problem.is_none() {
+                first_problem = Some(check);
+            }
+            continue;
+        }
+        match crate::core::assets::sha256_hex_file(&path) {
+            Ok(actual) if actual == expected_sha256 => {
+                return AssetCheck {
+                    rel,
+                    expected_size,
+                    status: AssetStatus::Ok,
+                    detail: path.display().to_string(),
+                };
+            }
+            Ok(actual) => {
+                let check = AssetCheck {
+                    rel,
+                    expected_size,
+                    status: AssetStatus::HashMismatch,
+                    detail: format!(
+                        "SHA-256 {actual} (esperado {expected_sha256}) en {}",
+                        path.display()
+                    ),
+                };
+                if first_problem.is_none() {
+                    first_problem = Some(check);
+                }
+                continue;
+            }
+            Err(error) => {
+                let check = AssetCheck {
+                    rel,
+                    expected_size,
+                    status: AssetStatus::ReadError,
+                    detail: format!("{}: {error}", path.display()),
+                };
+                if first_problem.is_none() {
+                    first_problem = Some(check);
+                }
+                continue;
+            }
+        }
+    }
+    first_problem.unwrap_or(AssetCheck {
+        rel,
+        expected_size,
+        status: AssetStatus::Missing,
+        detail: "no encontrado en las carpetas mtk-da".to_string(),
+    })
+}
+
+/// Verifica TODA la tabla de assets (las 78 entradas, no
+/// solo las 11 variantes del enum) en las carpetas base y la
+/// tabla dadas. Pura y testeable: los tests la llaman con
+/// carpetas temporales y una tabla pequeña; el uso real pasa
+/// por `verify_all_assets()`.
+pub fn verify_all_assets_in(
+    dirs: &[PathBuf],
+    table: &[(&'static str, u64, &'static str)],
+) -> AssetVerificationReport {
+    let checks = table
+        .iter()
+        .map(|(rel, size, sha256)| verify_one_asset(dirs, rel, *size, sha256))
+        .collect();
+    AssetVerificationReport { checks }
+}
+
+/// Verifica TODA la tabla de assets MTK DA en disco (tamaño
+/// + SHA-256 contra `ASSET_FILES`). Solo bajo demanda: no se
+/// llama al arrancar, hashear 78 ficheros (~150 MB) en cada
+/// inicio es demasiado lento. La consola y el panel DA la
+/// lanzan cuando el usuario la pide.
+pub fn verify_all_assets() -> AssetVerificationReport {
+    verify_all_assets_in(&asset_dirs(), ASSET_FILES)
+}
+
 /// Estado de una ruta por defecto: fichero real en disco, o
 /// solo el nombre de fallback (que no existe en disco). La
 /// GUI y la consola deben mostrar el fallback con aviso, no
@@ -735,5 +983,136 @@ mod tests {
             DefaultAssetPath::Missing("da_x.bin")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // "abc": SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.
+    const ABC_SHA256: &str =
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    // "xyz": SHA-256 3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbfe7e906a9e3f8217.
+    const XYZ_SHA256: &str =
+        "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbfe7e906a9e3f8217";
+
+    fn verify_test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "aleja-tool-test-verify-assets-{name}-{}",
+            std::process::id()
+        ))
+    }
+
+    fn write_verify_file(dir: &std::path::Path, rel: &str, content: &[u8]) -> PathBuf {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// Tabla de prueba con un asset de cada estado: ok, uno
+    /// que falta, uno con tamaño distinto y uno con hash
+    /// distinto.
+    const TEST_TABLE: &[(&str, u64, &str)] = &[
+        ("da/ok.bin", 3, ABC_SHA256),
+        ("da/missing.bin", 3, ABC_SHA256),
+        ("da/size.bin", 4, ABC_SHA256),
+        ("da/hash.bin", 3, XYZ_SHA256),
+    ];
+
+    #[test]
+    fn verify_all_assets_in_reports_each_status() {
+        let dir = verify_test_dir("each-status");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_verify_file(&dir, "da/ok.bin", b"abc");
+        // missing.bin no se crea a propósito.
+        write_verify_file(&dir, "da/size.bin", b"abc");
+        write_verify_file(&dir, "da/hash.bin", b"abc");
+        let dirs = vec![dir.clone()];
+        let report = verify_all_assets_in(&dirs, TEST_TABLE);
+        assert_eq!(report.total(), 4);
+        assert_eq!(report.ok_count(), 1);
+        assert!(report.checks[0].is_ok());
+        assert_eq!(report.checks[0].status, AssetStatus::Ok);
+        assert_eq!(report.checks[1].status, AssetStatus::Missing);
+        assert_eq!(report.checks[2].status, AssetStatus::SizeMismatch);
+        assert_eq!(report.checks[3].status, AssetStatus::HashMismatch);
+        // El detalle dice el motivo: tamaño real y hash real.
+        assert!(report.checks[2].detail.contains("3 (esperado 4)"));
+        assert!(report.checks[3].detail.contains(ABC_SHA256));
+        assert!(report.checks[3].detail.contains(XYZ_SHA256));
+        // Resumen: 1 correcto y un problema de cada clase.
+        assert_eq!(report.problems().len(), 3);
+        assert!(!report.is_ok());
+        assert_eq!(
+            report.summary_line(),
+            "4 assets: 1 correctos, 1 faltan, 1 con tamaño distinto, 1 con hash distinto"
+        );
+        // Las líneas del informe nombran el asset y su estado.
+        assert!(report.checks[0].line().starts_with("OK da/ok.bin: "));
+        assert!(report.checks[1].line().starts_with("FALTA da/missing.bin: "));
+        assert!(report.checks[2]
+            .line()
+            .starts_with("TAMAÑO DISTINTO da/size.bin: "));
+        assert!(report.checks[3]
+            .line()
+            .starts_with("HASH DISTINTO da/hash.bin: "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_all_assets_in_falls_back_to_second_base() {
+        let first = verify_test_dir("fallback-first");
+        let second = verify_test_dir("fallback-second");
+        for dir in [&first, &second] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // En la primera base el fichero está corrupto (hash
+        // distinto) y en la segunda está bien: vale la segunda,
+        // igual que resolve_in.
+        write_verify_file(&first, "da/ok.bin", b"xyz");
+        write_verify_file(&second, "da/ok.bin", b"abc");
+        let dirs = vec![first.clone(), second.clone()];
+        let report = verify_all_assets_in(&dirs, &[("da/ok.bin", 3, ABC_SHA256)]);
+        assert!(report.is_ok());
+        assert_eq!(report.checks[0].status, AssetStatus::Ok);
+        assert!(report.checks[0].detail.contains(&second.display().to_string()));
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn verify_all_assets_in_missing_when_no_base_has_it() {
+        let dir = verify_test_dir("all-missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = vec![dir.clone()];
+        let report = verify_all_assets_in(&dirs, &[("da/nope.bin", 3, ABC_SHA256)]);
+        assert_eq!(report.checks[0].status, AssetStatus::Missing);
+        assert_eq!(report.summary_line(), "1 assets: 0 correctos, 1 faltan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_all_assets_checks_the_real_table() {
+        // La tabla completa contra los ficheros reales de
+        // assets/mtk-da/: las 78 entradas deben pasar (es el
+        // mismo chequeo que
+        // resolve_asset_checks_real_files_against_the_table,
+        // pero por el camino que usan la consola y la GUI).
+        // Como ese test, resuelve contra la raíz del repo en
+        // tiempo de compilación: el binario de test vive en
+        // target/debug/build/.../out y asset_dirs() no llega
+        // a la raíz desde ahí.
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let base = manifest.join("assets").join("mtk-da");
+        assert!(
+            base.is_dir(),
+            "assets/mtk-da no existe: build.rs debería haberlo descargado"
+        );
+        let report = verify_all_assets_in(&[base], ASSET_FILES);
+        assert_eq!(report.total(), 78);
+        assert!(report.is_ok(), "{}", report.summary_line());
+        assert_eq!(report.summary_line(), "78 assets: 78 correctos");
     }
 }

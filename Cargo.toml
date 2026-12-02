@@ -142,8 +142,12 @@ image = { version = "0.25.10", default-features = false, features = ["png", "web
 # Ojo: windows-sys 0.61 NO expone las interfaces
 # IPortableDevice* (solo las constantes), así que wpd_com.rs
 # define sus vtables a mano (ver su cabecera).
+# Win32_Storage_FileSystem: GetDiskFreeSpaceExW para el
+# pre-chequeo de espacio libre antes de un backup de partición
+# (src/mtk/da/backup.rs): sin ella no se puede saber si el
+# volumen destino tiene sitio para el .bin.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Com", "Win32_Devices_PortableDevices"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Com", "Win32_Devices_PortableDevices", "Win32_Storage_FileSystem"] }
 
 [build-dependencies]
 winres = "0.1.12"

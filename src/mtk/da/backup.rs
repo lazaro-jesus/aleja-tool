@@ -17,6 +17,17 @@
 // al original y el sidecar guarda el SHA-256 de los bytes
 // originales (no del fichero sparse).
 //
+// Antes de crear el fichero se comprueba el espacio libre
+// del volumen destino: en raw se exige el tamaño completo
+// más una reserva para el sidecar; en sparse solo un mínimo
+// prudente (cabecera + un trozo RAW + sidecar), porque el
+// tamaño en disco no se conoce por adelantado y exigir el
+// tamaño de la partición bloquearía casi todos los backups
+// de userdata. Si no hay sitio, el backup falla sin escribir
+// nada. Si la escritura falla a mitad (disco lleno), el .bin
+// parcial se borra: nunca queda un backup a medias con pinta
+// de válido.
+//
 // La marca temporal es UTC (SystemTime es UTC; no hay
 // dependencia de fecha/hora en el proyecto): el cálculo
 // civil (días -> año/mes/día) es el algoritmo de Howard
@@ -50,6 +61,140 @@ pub const BACKUP_WHOLE_READ_LIMIT: u64 = 16 * 1024 * 1024;
 /// Tamaño de tramo del volcado por streaming (256 MiB).
 const BACKUP_STREAM_CHUNK: u64 = 256 * 1024 * 1024;
 
+/// Reserva para el sidecar JSON en el pre-chequeo de espacio
+/// libre: el sidecar son unos cientos de bytes; 4 KiB cubren
+/// el JSON y el redondeo del sistema de ficheros, para que el
+/// disco no se llene justo al escribir el sidecar después
+/// del cuerpo.
+const BACKUP_SIDECAR_RESERVE: u64 = 4096;
+
+/// Mínimo de espacio libre que se exige para un backup
+/// sparse: cabecera sparse (28 B) + un trozo RAW entero
+/// (1 MiB, el máximo que acumula el codificador) con su
+/// cabecera (12 B) + reserva del sidecar. El tamaño real en
+/// disco de un sparse no se conoce por adelantado (depende
+/// de cuántos bloques tengan datos), así que NO se exige el
+/// tamaño de la partición: una userdata de 64 GB casi vacía
+/// se respalda en kilobytes y exigir 64 GB libres bloquearía
+/// casi todos los backups de userdata. Lo que se garantiza
+/// con este mínimo es poder empezar con sitio para la
+/// cabecera, un trozo de datos completo y el sidecar; si el
+/// disco se llena a mitad, la escritura falla como
+/// BackupError::Io y el parcial se limpia (ver
+/// write_backup_file).
+pub const SPARSE_MIN_FREE_SPACE: u64 = SPARSE_FILE_HEADER_SIZE as u64
+    + SPARSE_CHUNK_HEADER_SIZE as u64
+    + SPARSE_MAX_RAW_CHUNK_BYTES as u64
+    + BACKUP_SIDECAR_RESERVE;
+
+/// Consulta de espacio libre, inyectable para tests: recibe
+/// el directorio destino (que ya existe en el volumen) y
+/// devuelve los bytes libres de ese volumen, o None si no se
+/// puede saber. La lógica del pre-chequeo nunca llama a la
+/// API del sistema directamente: usa esta función, y en
+/// producción se pasa None (consulta real) o se deja que
+/// check_backup_free_space la resuelva.
+pub type FreeSpaceQuery = fn(&Path) -> Option<u64>;
+
+/// Bytes libres del volumen que contiene `path` en Windows
+/// (GetDiskFreeSpaceExW, bytes libres disponibles para el
+/// usuario que llama). En cualquier otro sistema devuelve
+/// None: std no tiene API para esto y la herramienta solo
+/// corre en Windows; el host de desarrollo (Linux, donde
+/// corren `cargo check`/`cargo test`) no necesita el chequeo
+/// y el backup sigue sin bloquearse. Un None nunca es un
+/// error: el pre-chequeo se salta y, si el disco está lleno
+/// de verdad, la escritura falla como BackupError::Io.
+fn query_free_space(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        query_free_space_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// GetDiskFreeSpaceExW sobre `path` (Windows). El path se
+/// pasa en UTF-16 con terminador nulo; la API resuelve el
+/// volumen que lo contiene aunque el fichero final no exista
+/// todavía (aquí se le pasa el directorio, que ya existe).
+#[cfg(windows)]
+fn query_free_space_windows(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_bytes_available: u64 = 0;
+    // Solo interesa el espacio libre disponible (el segundo
+    // parámetro): total y total libre no se usan. En
+    // windows-sys 0.61 PCWSTR es un alias de *const u16, así
+    // que el puntero se pasa directo.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some(free_bytes_available)
+    }
+}
+
+/// Bytes libres que debe haber antes de empezar un backup de
+/// `format` ("raw" o "sparse") y tamaño de partición `size`:
+/// en raw, el tamaño completo más la reserva del sidecar; en
+/// sparse, el mínimo prudente (el tamaño en disco no se
+/// conoce por adelantado, ver SPARSE_MIN_FREE_SPACE).
+fn required_free_space(format: &str, size: u64) -> u64 {
+    if format == "sparse" {
+        SPARSE_MIN_FREE_SPACE
+    } else {
+        size.saturating_add(BACKUP_SIDECAR_RESERVE)
+    }
+}
+
+/// Pre-chequeo de espacio libre antes de crear el fichero de
+/// backup: si el volumen destino no tiene sitio para lo que
+/// se va a escribir, error InsufficientDiskSpace SIN haber
+/// creado ni escrito nada. `query` es la consulta inyectada
+/// (tests); None usa la consulta real del sistema. Si la
+/// consulta no puede saber el espacio libre (None), el
+/// chequeo se salta: bloquear el backup por no poder
+/// preguntar sería peor que intentarlo, y el fallo real de
+/// escritura sigue llegando como BackupError::Io.
+fn check_backup_free_space(
+    dir: &Path,
+    path: &Path,
+    format: &str,
+    size: u64,
+    query: Option<FreeSpaceQuery>,
+) -> Result<(), BackupError> {
+    let needed = required_free_space(format, size);
+    let query = query.unwrap_or(query_free_space);
+    let Some(available) = query(dir) else {
+        return Ok(());
+    };
+    if available < needed {
+        return Err(BackupError::InsufficientDiskSpace {
+            needed,
+            available,
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
 /// Error de backup: nunca se escribe un backup a medias sin
 /// decirlo, y nunca se restaura un backup que no verifica.
 #[derive(Debug)]
@@ -65,6 +210,17 @@ pub enum BackupError {
     /// El backup (bytes o sidecar) no verifica: longitud,
     /// formato, hash o SHA-256 del sidecar.
     InvalidBackup(String),
+    /// No hay espacio libre suficiente en el volumen destino
+    /// para el backup: se detecta antes de escribir nada.
+    InsufficientDiskSpace {
+        /// Bytes que harían falta (tamaño del backup + reserva
+        /// del sidecar; en sparse, el mínimo prudente).
+        needed: u64,
+        /// Bytes libres que hay en el volumen destino.
+        available: u64,
+        /// Ruta del fichero de backup que se iba a escribir.
+        path: PathBuf,
+    },
     /// No se pudo localizar el directorio de backups
     /// (LOCALAPPDATA ausente).
     NoBackupDir(String),
@@ -84,6 +240,17 @@ impl fmt::Display for BackupError {
                 write!(f, "backup invalid partition: {message}")
             }
             Self::InvalidBackup(message) => write!(f, "backup invalid: {message}"),
+            Self::InsufficientDiskSpace {
+                needed,
+                available,
+                path,
+            } => write!(
+                f,
+                "insufficient disk space for backup {}: need {} bytes but only {} bytes are free on the destination volume",
+                path.display(),
+                needed,
+                available
+            ),
             Self::NoBackupDir(message) => write!(f, "backup directory error: {message}"),
         }
     }
@@ -225,6 +392,21 @@ impl PartitionBackupInfo {
 /// sidecar no debería existir. Es el embudo único de los
 /// backups de partición: quien escribe un backup pasa por
 /// aquí o el sidecar no existe.
+///
+/// Antes de crear el fichero se comprueba el espacio libre
+/// del volumen destino (check_backup_free_space): en raw se
+/// exige el tamaño completo más la reserva del sidecar; en
+/// sparse, solo el mínimo prudente (el tamaño en disco no se
+/// conoce por adelantado). `free_space` es la consulta
+/// inyectada (tests); None usa la consulta real del sistema.
+///
+/// Si el cuerpo o el sidecar fallan a mitad, NO queda un
+/// .bin parcial con pinta de válido: el .bin se borra (y el
+/// sidecar también si llegó a crearse). Sin sidecar, un .bin
+/// huérfano no se puede verificar ni restaurar, así que
+/// borrarlo es lo seguro; el sidecar solo se borra si lo creó
+/// esta llamada (uno preexistente, que hizo fallar la
+/// creación con AlreadyExists, no se toca).
 fn write_backup_file<F>(
     dir: &Path,
     name: &str,
@@ -232,6 +414,7 @@ fn write_backup_file<F>(
     size: u64,
     hw_code: Option<u16>,
     format: &str,
+    free_space: Option<FreeSpaceQuery>,
     write_body: F,
 ) -> Result<PartitionBackupInfo, BackupError>
 where
@@ -264,7 +447,10 @@ where
             path.display()
         )));
     }
-    let mut file = OpenOptions::new()
+    // Pre-chequeo de espacio libre ANTES de crear el fichero:
+    // si no hay sitio, error sin haber escrito nada.
+    check_backup_free_space(dir, &path, format, size, free_space)?;
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
@@ -278,47 +464,67 @@ where
                 ))
             }
         })?;
-    let sha256 = write_body(&mut file)?;
-    file.flush()?;
-    let file_size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
     let sidecar_path = path.with_extension("json");
-    let sidecar = json!({
-        "partition": name,
-        "format": format,
-        "address": address,
-        "size": size,
-        "file_size": file_size,
-        "sha256": sha256,
-        "hw_code": hw_code,
-        "timestamp": timestamp,
-    });
-    let mut sidecar_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&sidecar_path)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                BackupError::AlreadyExists(sidecar_path.clone())
-            } else {
-                BackupError::Io(io::Error::new(
-                    error.kind(),
-                    format!(
-                        "cannot create backup sidecar {}: {error}",
-                        sidecar_path.display()
-                    ),
-                ))
-            }
-        })?;
-    sidecar_file.write_all(serde_json::to_string_pretty(&sidecar)?.as_bytes())?;
-    sidecar_file.flush()?;
-    Ok(PartitionBackupInfo {
-        path,
-        sha256,
-        address,
-        size,
-        format: format.to_string(),
-        file_size,
-    })
+    // Cuerpo + sidecar dentro de un cierre que es dueño del
+    // fichero: al salir del cierre (éxito o error) el
+    // descriptor ya está cerrado, y en Windows un fichero
+    // abierto no se puede borrar, así que la limpieza del
+    // parcial tiene que ir después del cierre.
+    let mut sidecar_created = false;
+    let result = (|| {
+        let mut file = file;
+        let sha256 = write_body(&mut file)?;
+        file.flush()?;
+        let file_size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let sidecar = json!({
+            "partition": name,
+            "format": format,
+            "address": address,
+            "size": size,
+            "file_size": file_size,
+            "sha256": sha256,
+            "hw_code": hw_code,
+            "timestamp": timestamp,
+        });
+        let mut sidecar_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sidecar_path)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    BackupError::AlreadyExists(sidecar_path.clone())
+                } else {
+                    BackupError::Io(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "cannot create backup sidecar {}: {error}",
+                            sidecar_path.display()
+                        ),
+                    ))
+                }
+            })?;
+        sidecar_created = true;
+        sidecar_file.write_all(serde_json::to_string_pretty(&sidecar)?.as_bytes())?;
+        sidecar_file.flush()?;
+        Ok(PartitionBackupInfo {
+            path: path.clone(),
+            sha256,
+            address,
+            size,
+            format: format.to_string(),
+            file_size,
+        })
+    })();
+    if result.is_err() {
+        // Limpieza del parcial: el .bin sin sidecar (o a
+        // medias) no debe quedar con pinta de válido. El
+        // sidecar solo se borra si lo creó esta llamada.
+        let _ = fs::remove_file(&path);
+        if sidecar_created {
+            let _ = fs::remove_file(&sidecar_path);
+        }
+    }
+    result
 }
 
 /// Escribe un backup de partición a partir de unos bytes ya
@@ -333,7 +539,7 @@ pub fn write_partition_backup_bytes(
     data: &[u8],
 ) -> Result<PartitionBackupInfo, BackupError> {
     let size = data.len() as u64;
-    write_backup_file(dir, name, address, size, hw_code, "raw", |file| {
+    write_backup_file(dir, name, address, size, hw_code, "raw", None, |file| {
         file.write_all(data)?;
         Ok(sha256_hex(data))
     })
@@ -351,7 +557,7 @@ pub fn write_partition_backup_stream(
     reader: &mut dyn Read,
     size: u64,
 ) -> Result<PartitionBackupInfo, BackupError> {
-    write_backup_file(dir, name, address, size, hw_code, "raw", |file| {
+    write_backup_file(dir, name, address, size, hw_code, "raw", None, |file| {
         let mut hasher = Sha256::new();
         let mut remaining = size;
         let mut buf = vec![0u8; 1024 * 1024];
@@ -467,7 +673,7 @@ pub fn backup_partition_to_file(
     let address = offset;
     let storage = session.storage;
     let part = session.part;
-    write_backup_file(dir, name, offset, size, hw_code, "raw", |file| {
+    write_backup_file(dir, name, offset, size, hw_code, "raw", None, |file| {
         let mut hasher = Sha256::new();
         let mut remaining = size;
         let mut chunk_offset: u64 = 0;
@@ -763,7 +969,7 @@ pub fn write_partition_backup_sparse_bytes(
     data: &[u8],
 ) -> Result<PartitionBackupInfo, BackupError> {
     let size = data.len() as u64;
-    write_backup_file(dir, name, address, size, hw_code, "sparse", |file| {
+    write_backup_file(dir, name, address, size, hw_code, "sparse", None, |file| {
         let mut encoder = SparseEncoder::new(&mut *file, size)?;
         encoder.write_all(data)?;
         let (sha256, _written) = encoder.finish()?;
@@ -782,7 +988,7 @@ pub fn write_partition_backup_sparse_stream(
     reader: &mut dyn Read,
     size: u64,
 ) -> Result<PartitionBackupInfo, BackupError> {
-    write_backup_file(dir, name, address, size, hw_code, "sparse", |file| {
+    write_backup_file(dir, name, address, size, hw_code, "sparse", None, |file| {
         let mut encoder = SparseEncoder::new(&mut *file, size)?;
         let mut remaining = size;
         let mut buf = vec![0u8; 1024 * 1024];
@@ -846,7 +1052,7 @@ pub fn backup_partition_to_sparse_file(
     let address = offset;
     let storage = session.storage;
     let part = session.part;
-    write_backup_file(dir, name, offset, size, hw_code, "sparse", |file| {
+    write_backup_file(dir, name, offset, size, hw_code, "sparse", None, |file| {
         let mut encoder = SparseEncoder::new(&mut *file, size)?;
         let mut remaining = size;
         let mut chunk_offset: u64 = 0;
@@ -1649,5 +1855,248 @@ mod tests {
         );
         assert!(info.path.is_file());
         remove_test_dir(&dir);
+    }
+
+    #[test]
+    fn raw_precheck_fails_without_writing_anything() {
+        let dir = test_dir("precheck-raw-fail");
+        // 10 000 bytes de cuerpo + 4096 de reserva del sidecar
+        // = 14 096 necesarios; solo hay 100 libres.
+        let error = write_backup_file(&dir, "frp", 0x100000, 10_000, None, "raw", Some(|_| Some(100)), |file| {
+            file.write_all(b"must never be written")?;
+            Ok(sha256_hex(b"must never be written"))
+        })
+        .expect_err("backup without free space must fail");
+        match &error {
+            BackupError::InsufficientDiskSpace {
+                needed,
+                available,
+                path,
+            } => {
+                assert_eq!(*needed, 10_000 + 4096, "needed must be size + sidecar reserve");
+                assert_eq!(*available, 100);
+                let file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                assert!(
+                    file_name.starts_with("frp-") && file_name.ends_with(".bin"),
+                    "error path must be the backup file: {}",
+                    path.display()
+                );
+            }
+            other => panic!("expected InsufficientDiskSpace, got: {other}"),
+        }
+        let message = error.to_string();
+        assert!(
+            message.contains("14096") && message.contains("100"),
+            "message must say how much is needed and how much is free: {message}"
+        );
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "failed pre-check must not create any file"
+        );
+        remove_test_dir(&dir);
+    }
+
+    /// Espacio libre justo para un backup raw de 11 bytes de
+    /// cuerpo ("backup data") + 4096 de reserva del sidecar:
+    /// la consulta inyectada es un puntero `fn`, así que los
+    /// valores fijos van en funciones nombradas, no en
+    /// cierres que capturen variables.
+    fn free_space_exact_for_backup_data(_path: &Path) -> Option<u64> {
+        Some(11 + 4096)
+    }
+
+    #[test]
+    fn raw_precheck_passes_when_space_is_enough() {
+        let dir = test_dir("precheck-raw-ok");
+        let data = b"backup data";
+        // Justo lo necesario: disponible == necesario pasa.
+        let info = write_backup_file(
+            &dir,
+            "frp",
+            0x100000,
+            data.len() as u64,
+            None,
+            "raw",
+            Some(free_space_exact_for_backup_data),
+            |file| {
+                file.write_all(data)?;
+                Ok(sha256_hex(data))
+            },
+        )
+        .expect("backup with exactly enough space must be written");
+        assert_eq!(fs::read(&info.path).expect("backup must be readable"), data);
+        assert!(info.path.with_extension("json").exists(), "sidecar must exist");
+        // Espacio desconocido (la consulta devuelve None): el
+        // chequeo se salta y el backup sigue adelante.
+        let info = write_backup_file(
+            &dir,
+            "frp-unknown",
+            0x100000,
+            data.len() as u64,
+            None,
+            "raw",
+            Some(|_| None),
+            |file| {
+                file.write_all(data)?;
+                Ok(sha256_hex(data))
+            },
+        )
+        .expect("backup with unknown free space must be written");
+        assert!(info.path.exists());
+        remove_test_dir(&dir);
+    }
+
+    #[test]
+    fn sparse_precheck_uses_minimum_not_partition_size() {
+        // El mínimo sparse es cabecera (28) + cabecera de
+        // trozo (12) + un trozo RAW entero (1 MiB) + reserva
+        // del sidecar (4096).
+        assert_eq!(SPARSE_MIN_FREE_SPACE, 28 + 12 + 1024 * 1024 + 4096);
+        let dir = test_dir("precheck-sparse");
+        // Una userdata de 64 GiB con solo 2 GiB libres: el
+        // pre-chequeo pasa, porque el sparse no ocupa 64 GiB.
+        let size_64gib = 64 * 1024 * 1024 * 1024u64;
+        let info = write_backup_file(
+            &dir,
+            "userdata",
+            0x1000000,
+            size_64gib,
+            None,
+            "sparse",
+            Some(|_| Some(2 * 1024 * 1024 * 1024)),
+            |file| {
+                file.write_all(b"sparse")?;
+                Ok(sha256_hex(b"sparse"))
+            },
+        )
+        .expect("sparse backup of a 64 GiB partition with 2 GiB free must pass the pre-check");
+        assert!(info.path.exists());
+        // Un byte por debajo del mínimo: falla, y dice cuánto
+        // falta (el mínimo, no el tamaño de la partición).
+        let error = write_backup_file(
+            &dir,
+            "userdata-small",
+            0x1000000,
+            size_64gib,
+            None,
+            "sparse",
+            Some(|_| Some(SPARSE_MIN_FREE_SPACE - 1)),
+            |file| {
+                file.write_all(b"sparse")?;
+                Ok(sha256_hex(b"sparse"))
+            },
+        )
+        .expect_err("sparse backup below the minimum must fail");
+        match error {
+            BackupError::InsufficientDiskSpace { needed, .. } => {
+                assert_eq!(needed, SPARSE_MIN_FREE_SPACE);
+            }
+            other => panic!("expected InsufficientDiskSpace, got: {other}"),
+        }
+        remove_test_dir(&dir);
+    }
+
+    #[test]
+    fn partial_body_is_removed_on_write_failure() {
+        let dir = test_dir("partial-body");
+        // Simula "disco lleno a mitad de escritura": el cuerpo
+        // escribe unos bytes y luego falla con StorageFull.
+        let error = write_backup_file(
+            &dir,
+            "frp",
+            0x100000,
+            10_000,
+            None,
+            "raw",
+            Some(|_| Some(u64::MAX)),
+            |file| {
+                file.write_all(b"partial backup bytes")?;
+                file.flush()?;
+                Err(BackupError::Io(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "simulated disk full mid-write",
+                )))
+            },
+        )
+        .expect_err("mid-write failure must error");
+        assert!(
+            matches!(error, BackupError::Io(_)),
+            "mid-write failure must propagate as BackupError::Io: {error}"
+        );
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "a failed body must not leave a partial .bin behind"
+        );
+        remove_test_dir(&dir);
+    }
+
+    #[test]
+    fn sidecar_failure_removes_bin_too() {
+        // El sidecar se crea con create_new: si ya existe, el
+        // backup falla con AlreadyExists DESPUÉS de haber
+        // creado el .bin. Ese .bin no debe quedar huérfano
+        // (sin sidecar no se puede verificar ni restaurar) y
+        // el sidecar preexistente, que no es nuestro, no se
+        // toca. El nombre del sidecar depende del segundo
+        // actual, así que se pre-crean los del segundo actual
+        // y los dos siguientes; si el reloj se cruza de
+        // segundo y no hay colisión, se reintenta con otro
+        // directorio.
+        for _attempt in 0..5 {
+            let dir = test_dir("sidecar-fail");
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock must be after the UNIX epoch")
+                .as_secs();
+            for offset in 0..3u64 {
+                let name = format!("frp-{}.json", timestamp_from_unix(secs + offset));
+                fs::write(dir.join(name), b"{}").expect("pre-created sidecar must be written");
+            }
+            let result = write_backup_file(
+                &dir,
+                "frp",
+                0x100000,
+                4,
+                None,
+                "raw",
+                Some(|_| Some(u64::MAX)),
+                |file| {
+                    file.write_all(b"data")?;
+                    Ok(sha256_hex(b"data"))
+                },
+            );
+            match result {
+                Err(BackupError::AlreadyExists(_)) => {
+                    let entries: Vec<_> = fs::read_dir(&dir)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect();
+                    assert!(
+                        !entries.iter().any(|name| name.ends_with(".bin")),
+                        "a failed sidecar must not leave the .bin behind: {entries:?}"
+                    );
+                    assert_eq!(
+                        entries.iter().filter(|name| name.ends_with(".json")).count(),
+                        3,
+                        "the pre-existing sidecars must not be deleted: {entries:?}"
+                    );
+                    remove_test_dir(&dir);
+                    return;
+                }
+                Ok(_) => {
+                    // El reloj se cruzó de segundo y no hubo
+                    // colisión: reintentar con otro directorio.
+                    remove_test_dir(&dir);
+                    continue;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        panic!("could not force a sidecar collision in 5 attempts");
     }
 }

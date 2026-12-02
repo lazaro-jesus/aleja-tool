@@ -30,7 +30,7 @@
 //   Spreadtrum:     versión, particiones, borrar, escribir
 //   MTK:            procedimientos (Read Info, Read
 //                   partitions, Partition manager, seccfg,
-//                   BROM por serie)
+//                   BROM por serie, verificar assets DA)
 //   Xiaomi:         device-info, anti-rollback, entrar a EDL
 //
 // El toggle de dry-run y la entrada a la GUI no son acciones
@@ -137,6 +137,7 @@ impl Section {
                 "MTK: leer seccfg",
                 "MTK: escribir seccfg (bloquear/desbloquear)",
                 "MTK: BROM por serie COM",
+                "MTK: verificar assets DA",
             ],
             Section::Xiaomi => &[
                 "Xiaomi: estado del bootloader (oem device-info)",
@@ -164,14 +165,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_42() {
+    fn console_action_count_is_43() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 7 ADB/Fastboot + 18 Samsung + 1 EDL +
-        // 4 Spreadtrum + 6 MTK + 3 Xiaomi = 42.
-        assert_eq!(total, 42);
+        // 4 Spreadtrum + 7 MTK + 3 Xiaomi = 43.
+        assert_eq!(total, 43);
     }
 
     #[test]
@@ -265,10 +266,11 @@ mod tests {
     fn mtk_holds_partition_manager_and_seccfg() {
         // Patch Misc (recovery wipe) vive DENTRO del
         // submenú Partition manager, no como acción nueva
-        // de la sección: MTK sigue en 6 acciones y el
-        // conteo total en 38.
+        // de la sección. La verificación de assets DA sí es
+        // acción propia: MTK tiene 7 acciones y el conteo
+        // total es 43.
         let items = Section::Mtk.console_items();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 7);
         assert!(items.contains(&"MTK: Partition manager"));
         assert!(!items.iter().any(|item| item.contains("Patch Misc")));
         assert!(items.contains(&"MTK: Read Info"));
@@ -276,6 +278,7 @@ mod tests {
         assert!(items.contains(&"MTK: leer seccfg"));
         assert!(items.contains(&"MTK: escribir seccfg (bloquear/desbloquear)"));
         assert!(items.contains(&"MTK: BROM por serie COM"));
+        assert!(items.contains(&"MTK: verificar assets DA"));
     }
 
     #[test]

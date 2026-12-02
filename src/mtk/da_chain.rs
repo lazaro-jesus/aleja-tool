@@ -48,13 +48,14 @@ use crate::core::format::human_size;
 use crate::core::gpt::{read_gpt_table_with_reader, GptReadEvent, GptTable};
 use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
 
+use super::brom_serial::DA_BAUD_RATE;
 use super::da::{
     chip_for_brom_hw_code, damode_for_brom_hw_code, extract_emi, select_da_for_hw_code,
     xf_user_area_params, DaBootMode, DaMode, DaSession, FlashKind, LegacyFlashType,
     XFlashSession, XmlSession,
 };
 use super::da::xflash::{sla_challenge_from_dev_fw_info, validate_sla_signature};
-use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession, MtkDevice, TargetConfig};
+use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession, MtkChannel, MtkDevice, TargetConfig};
 use crate::core::bulk_channel::ChannelError;
 
 /// Idioma de las líneas que emite la cadena: la GUI en
@@ -104,8 +105,10 @@ pub(crate) enum ChainMsg {
     EmiReadFailed { path: String, error: String },
     DaStartFailed(String),
     // Cambio de velocidad serie del DA a 460800 (opt-in):
-    // cambiado con éxito, o fallido con fallback a 115200
-    // (la cadena sigue en cualquier caso).
+    // intento, cambiado con éxito (la DA contestó al sync a
+    // esa velocidad) o fallido con fallback a 115200 (la
+    // cadena sigue en cualquier caso).
+    DaBaudTrying { baud: u32 },
     DaBaudChanged { baud: u32 },
     DaBaudFallback(String),
     NoDa2Bytes,
@@ -205,7 +208,12 @@ impl ChainMsg {
                     format!("Could not read preloader {path}: {error}")
                 }
                 DaStartFailed(error) => format!("DA start failed: {error}"),
-                DaBaudChanged { baud } => format!("DA baud rate changed to {baud}"),
+                DaBaudTrying { baud } => {
+                    format!("Trying to change the DA baud rate to {baud}")
+                }
+                DaBaudChanged { baud } => format!(
+                    "DA baud rate changed to {baud} (DA answered the sync at {baud})"
+                ),
                 DaBaudFallback(error) => {
                     format!("DA baud change failed, continuing at 115200: {error}")
                 }
@@ -314,8 +322,13 @@ impl ChainMsg {
                     format!("No se pudo leer el preloader {path}: {error}")
                 }
                 DaStartFailed(error) => format!("DA start falló: {error}"),
+                DaBaudTrying { baud } => {
+                    format!("Intentando cambiar la velocidad serie de la DA a {baud}")
+                }
                 DaBaudChanged { baud } => {
-                    format!("Velocidad serie de la DA cambiada a {baud}")
+                    format!(
+                        "Velocidad serie de la DA cambiada a {baud} (la DA contestó al sync a {baud})"
+                    )
                 }
                 DaBaudFallback(error) => {
                     format!("El cambio de velocidad de la DA falló, se sigue a 115200: {error}")
@@ -1023,6 +1036,16 @@ fn run_da_chain_inner<'a>(
         },
     };
     let channel = session.into_channel();
+    // Si se pidió el cambio de velocidad del DA, se lee aquí:
+    // el flag vive en el canal serie y DaSession::start() lo
+    // consume al pasárselo, y DaSession no lo expone, así que
+    // después ya no se puede preguntar. Solo lo usa la rama
+    // Legacy (el D2 es un comando del DA legacy); en XFlash y
+    // XML el flag queda sin aplicar, como antes.
+    let da_high_baud_requested = matches!(
+        &channel,
+        MtkChannel::Serial(serial) if serial.da_high_baud_requested()
+    );
     match damode {
         DaMode::Legacy => {
             let mut da_session = match DaSession::start(channel) {
@@ -1042,11 +1065,18 @@ fn run_da_chain_inner<'a>(
             // y con fallback (ver SerialChannel::change_baud):
             // solo se intenta si se pidió antes de la cadena
             // (por defecto no se pide y todo sigue a 115200);
-            // si falla, el puerto ya volvió a 115200 y la
-            // cadena sigue: el setup lo dirá si la DA no
-            // contesta. Solo Legacy: el D2 es un comando del
-            // DA legacy (SPEED_CMD en dalegacy_param.py); las
-            // DA XFlash/XML no lo hablan.
+            // el intento se registra antes de aplicarlo (la
+            // línea Trying), el éxito dice que la DA contestó
+            // al sync a 460800 y el fallo trae el motivo con
+            // el estado del fallback a 115200. Si falla, el
+            // puerto ya volvió a 115200 y la cadena sigue: el
+            // setup lo dirá si la DA no contesta. Solo Legacy:
+            // el D2 es un comando del DA legacy (SPEED_CMD en
+            // dalegacy_param.py); las DA XFlash/XML no lo
+            // hablan.
+            if da_high_baud_requested {
+                out.say(ChainMsg::DaBaudTrying { baud: DA_BAUD_RATE });
+            }
             match da_session.apply_requested_da_baud() {
                 Ok(Some(baud)) => out.say(ChainMsg::DaBaudChanged { baud }),
                 Ok(None) => {}
@@ -1524,14 +1554,23 @@ mod tests {
             "auth aceptado (SEND_AUTH OK)"
         );
         // Las líneas del cambio de velocidad del DA (opt-in):
-        // éxito a 460800, o fallback a 115200 con el motivo.
+        // intento a 460800, éxito con el sync contestado a
+        // esa velocidad, o fallback a 115200 con el motivo.
+        assert_eq!(
+            ChainMsg::DaBaudTrying { baud: 460800 }.render(ChainLang::English),
+            "Trying to change the DA baud rate to 460800"
+        );
+        assert_eq!(
+            ChainMsg::DaBaudTrying { baud: 460800 }.render(ChainLang::Spanish),
+            "Intentando cambiar la velocidad serie de la DA a 460800"
+        );
         assert_eq!(
             ChainMsg::DaBaudChanged { baud: 460800 }.render(ChainLang::English),
-            "DA baud rate changed to 460800"
+            "DA baud rate changed to 460800 (DA answered the sync at 460800)"
         );
         assert_eq!(
             ChainMsg::DaBaudChanged { baud: 460800 }.render(ChainLang::Spanish),
-            "Velocidad serie de la DA cambiada a 460800"
+            "Velocidad serie de la DA cambiada a 460800 (la DA contestó al sync a 460800)"
         );
         assert_eq!(
             ChainMsg::DaBaudFallback("no sync".to_string()).render(ChainLang::English),

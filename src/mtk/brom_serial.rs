@@ -201,6 +201,9 @@ pub(crate) fn da_sync_echo_found(replies: &[u8]) -> bool {
 /// 115200. Si no re-sincronizó, la DA puede seguir a 460800
 /// (el cambio le llegó pero el eco no) y el setup lo dirá con
 /// su propio error: la cadena sigue a 115200 en cualquier caso.
+/// Sin prefijo "DA baud change failed: ": la línea de fallback
+/// de la cadena (DaBaudFallback) ya dice que el cambio falló
+/// y repetirlo tartamudea en el log.
 pub(crate) fn da_baud_failed_error(
     cause: &str,
     reverted: bool,
@@ -216,7 +219,7 @@ pub(crate) fn da_baud_failed_error(
     } else {
         "the DA did not answer the sync again at 115200 (it may still be at 460800)"
     };
-    ChannelError::Protocol(format!("DA baud change failed: {cause}; {revert}, {da}"))
+    ChannelError::Protocol(format!("{cause}; {revert}, {da}"))
 }
 
 /// Un puerto serie candidato a puerto BROM/Preloader de MediaTek.
@@ -478,12 +481,25 @@ impl SerialChannel {
     }
 
     /// Si se pidió el cambio de velocidad del DA (ver
+    /// `set_da_high_baud`). La cadena DA lo lee antes de
+    /// pasar el canal a DaSession::start() para registrar
+    /// el intento en el log: DaSession no expone el flag y
+    /// `apply_requested_da_baud` lo consume al intentarlo,
+    /// así que después ya no se puede preguntar.
+    pub(crate) fn da_high_baud_requested(&self) -> bool {
+        self.da_high_baud_requested
+    }
+
+    /// Si se pidió el cambio de velocidad del DA (ver
     /// `set_da_high_baud`), lo intenta una sola vez y devuelve
     /// Some(460800) si la DA contestó al sync a esa velocidad.
     /// Sin pedirlo devuelve Ok(None) sin mandar nada: por
     /// defecto no cambia nada. Si el intento falla, el puerto
     /// ya volvió a 115200 (ver `change_baud`) y se devuelve el
-    /// error: quien llama lo informa y sigue a 115200.
+    /// error: quien llama lo informa y sigue a 115200. Quien
+    /// llama registra el intento antes (DaBaudTrying, con el
+    /// flag que lee `da_high_baud_requested`) y el resultado
+    /// después (DaBaudChanged / DaBaudFallback).
     pub(crate) fn apply_requested_da_baud(&mut self) -> Result<Option<u32>, ChannelError> {
         if !self.da_high_baud_requested {
             return Ok(None);
@@ -1222,5 +1238,17 @@ mod tests {
             text.contains("could not be set back to 115200"),
             "{text}"
         );
+        // Sin prefijo "DA baud change failed: ": el mensaje
+        // empieza por el motivo (tras el "protocol error: "
+        // del Display de ChannelError), que es lo que la
+        // línea de fallback de la cadena pone tras "failed, ...".
+        let error =
+            da_baud_failed_error("the DA did not answer the sync at 460800", true, true);
+        let text = error.to_string();
+        assert!(
+            text.contains("the DA did not answer the sync at 460800; host reverted to 115200"),
+            "{text}"
+        );
+        assert!(!text.contains("DA baud change failed"), "{text}");
     }
 }

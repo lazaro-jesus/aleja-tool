@@ -43,7 +43,9 @@ use crate::mtk::da::{
     SeccfgLockState,
 };
 use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
-use crate::mtk::da::assets::{DefaultAssetPath, default_da_path, default_da_status};
+use crate::mtk::da::assets::{
+    verify_all_assets, ASSET_FILES, DefaultAssetPath, default_da_path, default_da_status,
+};
 use crate::core::port_wait::PortAppearance;
 use crate::mtk::devices::{embedded_devices, MtkDevice};
 use crate::mtk::procedures::{backup_partition_before_erase, erase_partition_any,
@@ -249,6 +251,7 @@ fn run_section_action(
         (Section::Mtk, 3) => mtk_read_seccfg(),
         (Section::Mtk, 4) => mtk_write_seccfg(dry_run),
         (Section::Mtk, 5) => mtk_brom_serial_info(),
+        (Section::Mtk, 6) => mtk_verify_assets(),
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
@@ -2476,6 +2479,24 @@ fn mtk_brom_serial_info() {
     clog!("Puerto serie: {}", session.port_name());
     let mut session = MtkBromSession::Serial(session);
     print_mtk_brom_info(&mut session);
+}
+
+/// MTK: verificar los assets DA/payloads en disco (tamaño +
+/// SHA-256 contra la tabla de mtk::da::assets). Solo bajo
+/// demanda: hashear los 78 ficheros (~150 MB) en cada
+/// arranque sería demasiado lento. Imprime una línea por
+/// asset con problema y el resumen final; si todo está bien,
+/// solo el resumen.
+fn mtk_verify_assets() {
+    clog!(
+        "Verificando los {} assets MTK DA en disco (tamaño + SHA-256)...",
+        ASSET_FILES.len()
+    );
+    let report = verify_all_assets();
+    for problem in report.problems() {
+        clog!("{}", problem.line());
+    }
+    clog!("{}", report.summary_line());
 }
 
 /// Elige un dispositivo del catálogo MTK para el

@@ -87,10 +87,13 @@ pub(crate) enum TarFlashMsg {
     DryRunEnabled,
     PitDumpFailed(String),
     WrongModelAbort(String),
-    /// Aborto porque una o más imágenes no tienen partición
-    /// en el PIT: no se adivina su destino y no se escribe
-    /// nada, ni la primera partición.
-    UnknownPartitionAbort { names: Vec<String> },
+    /// Aviso porque una o más imágenes no tienen partición
+    /// en el PIT: no se adivina su destino, se saltan y se
+    /// sigue flasheando el resto. El firmware stock trae de
+    /// rutina imágenes sin partición en el PIT (sboot, param,
+    /// cm, modem, fota.zip...), así que esto NO aborta el
+    /// trabajo (antes de b8093134 se saltaban en silencio).
+    UnknownPartitionWarn { names: Vec<String> },
     NothingToFlash { repartition: bool },
     Cancelled,
     EraseLine(bool),
@@ -125,8 +128,8 @@ impl TarFlashMsg {
                 WrongModelAbort(reason) => format!(
                     "ABORTED: refusing to repartition: {reason} — flash the firmware for this phone model instead."
                 ),
-                UnknownPartitionAbort { names } => format!(
-                    "ABORTED: no partition in the PIT for: {} — nothing was flashed. Check the image names against the phone's PIT (the PIT backup was saved).",
+                UnknownPartitionWarn { names } => format!(
+                    "WARNING: no partition in the PIT for: {} — skipping these images and flashing the rest.",
                     names.join(", ")
                 ),
                 NothingToFlash { repartition } => if repartition {
@@ -188,8 +191,8 @@ impl TarFlashMsg {
                 WrongModelAbort(reason) => format!(
                     "ABORTADO: no se reparticiona: {reason} — flashea el firmware de este modelo."
                 ),
-                UnknownPartitionAbort { names } => format!(
-                    "ABORTADO: sin partición en el PIT para: {} — no se flasheó nada. Revisa los nombres de las imágenes contra el PIT del equipo (el respaldo del PIT quedó guardado).",
+                UnknownPartitionWarn { names } => format!(
+                    "ATENCIÓN: sin partición en el PIT para: {} — se saltan estas imágenes y se flashea el resto.",
                     names.join(", ")
                 ),
                 NothingToFlash { repartition } => if repartition {
@@ -467,17 +470,16 @@ pub(crate) fn run_tar_flash(
             }
         }
     }
-    // Una imagen sin partición en el PIT aborta TODO el
-    // trabajo antes de escribir nada: no se adivina su
-    // destino y no se flashea ni la primera partición. El
-    // plan ya se mostró arriba, con la línea de cada imagen
-    // desconocida, así que el motivo queda claro.
+    // Una imagen sin partición en el PIT ya NO aborta el
+    // trabajo: el firmware stock trae de rutina imágenes
+    // que no van a ninguna partición del PIT (sboot, param,
+    // cm, modem, fota.zip...). Se avisa bien visible y se
+    // sigue flasheando el resto, como antes de b8093134.
+    // La sesión NO se cierra por esto.
     if !unknown.is_empty() {
         ui.log(
-            &TarFlashMsg::UnknownPartitionAbort { names: unknown }.render(lang),
+            &TarFlashMsg::UnknownPartitionWarn { names: unknown }.render(lang),
         );
-        let _ = session.end_session();
-        return;
     }
     // Si solo hay un .pit y nada más que flashear, igual hay
     // algo que hacer (la repartición): total_mapped no lo

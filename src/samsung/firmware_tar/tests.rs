@@ -1660,18 +1660,18 @@ fn tar_flash_messages_render_both_languages() {
         "    x.img: se salta (deselected by user)"
     );
     assert_eq!(
-        TarFlashMsg::UnknownPartitionAbort {
+        TarFlashMsg::UnknownPartitionWarn {
             names: vec!["mystery.img".to_string(), "other.img".to_string()],
         }
         .render(English),
-        "ABORTED: no partition in the PIT for: mystery.img, other.img — nothing was flashed. Check the image names against the phone's PIT (the PIT backup was saved)."
+        "WARNING: no partition in the PIT for: mystery.img, other.img — skipping these images and flashing the rest."
     );
     assert_eq!(
-        TarFlashMsg::UnknownPartitionAbort {
+        TarFlashMsg::UnknownPartitionWarn {
             names: vec!["mystery.img".to_string()],
         }
         .render(Spanish),
-        "ABORTADO: sin partición en el PIT para: mystery.img — no se flasheó nada. Revisa los nombres de las imágenes contra el PIT del equipo (el respaldo del PIT quedó guardado)."
+        "ATENCIÓN: sin partición en el PIT para: mystery.img — se saltan estas imágenes y se flashea el resto."
     );
     assert_eq!(
         TarFlashMsg::Md5Line(true).render(English),

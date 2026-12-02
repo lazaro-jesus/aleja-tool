@@ -136,6 +136,7 @@ pub enum Panel {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
+    XiaomiDisableUpdates,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -308,13 +309,14 @@ pub enum JobOutput {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
+    XiaomiDisableUpdates,
 }
 
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 39] = [
+    pub const ALL: [JobOutput; 40] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -354,6 +356,7 @@ impl JobOutput {
         JobOutput::XiaomiDeviceInfo,
         JobOutput::XiaomiAnti,
         JobOutput::XiaomiEdl,
+        JobOutput::XiaomiDisableUpdates,
     ];
 }
 
@@ -519,7 +522,10 @@ impl Panel {
             | Panel::MtkDa
             | Panel::MtkSeccfg
             | Panel::MtkErase => Section::Mtk,
-            Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl => Section::Xiaomi,
+            Panel::XiaomiDeviceInfo
+            | Panel::XiaomiAnti
+            | Panel::XiaomiEdl
+            | Panel::XiaomiDisableUpdates => Section::Xiaomi,
         }
     }
 
@@ -598,6 +604,7 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
             Panel::XiaomiEdl => "Xiaomi: entrar a EDL",
+            Panel::XiaomiDisableUpdates => "Xiaomi: desactivar actualizaciones",
         }
     }
 
@@ -647,6 +654,7 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Bootloader",
             Panel::XiaomiAnti => "Anti-rollback",
             Panel::XiaomiEdl => "Entrar a EDL",
+            Panel::XiaomiDisableUpdates => "Sin actualizaciones",
         }
     }
 }
@@ -780,6 +788,7 @@ impl NavDestination {
                 Panel::XiaomiDeviceInfo,
                 Panel::XiaomiAnti,
                 Panel::XiaomiEdl,
+                Panel::XiaomiDisableUpdates,
             ],
         }
     }
@@ -1189,6 +1198,7 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &mut self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &mut self.xiaomi_state.edl_output,
+            JobOutput::XiaomiDisableUpdates => &mut self.xiaomi_state.disable_updates_output,
         }
     }
 
@@ -1239,6 +1249,7 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &self.xiaomi_state.edl_output,
+            JobOutput::XiaomiDisableUpdates => &self.xiaomi_state.disable_updates_output,
         }
     }
 
@@ -1448,6 +1459,9 @@ impl GuiApp {
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
             Panel::XiaomiAnti => panels_xiaomi::show_xiaomi_anti(self, ui),
             Panel::XiaomiEdl => panels_xiaomi::show_xiaomi_edl(self, ui),
+            Panel::XiaomiDisableUpdates => {
+                panels_xiaomi::show_xiaomi_disable_updates(self, ui)
+            }
         }
     }
 
@@ -1948,14 +1962,14 @@ mod tests {
     #[test]
     fn panel_distribution_matches_sections() {
         // General 5, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 3 = 39.
+        // Spreadtrum 6, MTK 6, Xiaomi 4 = 40.
         assert_eq!(panels_in(Section::General).len(), 5);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 4);
         assert_eq!(panels_in(Section::Samsung).len(), 10);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
-        assert_eq!(panels_in(Section::Xiaomi).len(), 3);
+        assert_eq!(panels_in(Section::Xiaomi).len(), 4);
     }
 
     #[test]
@@ -2001,7 +2015,12 @@ mod tests {
         let xiaomi = panels_in(Section::Xiaomi);
         assert_eq!(
             xiaomi,
-            vec![Panel::XiaomiDeviceInfo, Panel::XiaomiAnti, Panel::XiaomiEdl,]
+            vec![
+                Panel::XiaomiDeviceInfo,
+                Panel::XiaomiAnti,
+                Panel::XiaomiEdl,
+                Panel::XiaomiDisableUpdates,
+            ]
         );
     }
 
@@ -2040,7 +2059,7 @@ mod tests {
             assert!(destination.panels().contains(&destination.entry_panel()));
             assert_eq!(destination.entry_panel().destination(), destination);
         }
-        assert_eq!(total, 39);
+        assert_eq!(total, 40);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2066,7 +2085,7 @@ mod tests {
 
     /// Reparto de paneles por destino: Portada 1, Equipos 3,
     /// Probados 1, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
-    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 39.
+    /// Spreadtrum 6, MTK 6, Xiaomi 4 = 40.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
@@ -2078,7 +2097,7 @@ mod tests {
         assert_eq!(count(super::NavDestination::QualcommEdl), 5);
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);
-        assert_eq!(count(super::NavDestination::Xiaomi), 3);
+        assert_eq!(count(super::NavDestination::Xiaomi), 4);
     }
 
     /// Las etiquetas de los destinos son únicas (la barra
@@ -2256,7 +2275,7 @@ mod tests {
         let unique: HashSet<super::JobOutput> =
             super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 39);
+        assert_eq!(super::JobOutput::ALL.len(), 40);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

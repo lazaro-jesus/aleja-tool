@@ -41,7 +41,8 @@
 //   panels_frp.rs      (workers B/C) FRP por AT, FRP 14/15 y
 //                      vigilancia.
 //   panels_xiaomi.rs   Xiaomi: estado del bootloader,
-//                      anti-rollback y entrada a EDL.
+//                      anti-rollback, entrada a EDL y
+//                      desactivar/restaurar actualizaciones.
 //   panels_tested_devices.rs catálogo local persistente de equipos probados.
 //   pickers.rs         campo de ruta + botón "Browse…" con el
 //                      diálogo nativo (rfd) y "Reset to

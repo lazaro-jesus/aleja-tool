@@ -9,6 +9,13 @@
 // - Entrada a EDL (Qualcomm 9008): `adb reboot edl` y
 //   `fastboot oem edl`. Una vez en EDL, el que habla es el módulo
 //   qualcomm/ (Sahara + Firehose): aquí no se duplica nada.
+// - Quitar/restaurar las actualizaciones del sistema por ADB
+//   (disable_updates.rs): suspender `com.android.updater`,
+//   negarle WRITE_SETTINGS y pararlo; reversible con
+//   unsuspend + appops allow. Método traído por Lachi
+//   (2026-12-02), sin probar aún en un Xiaomi real: en
+//   algunas builds de HyperOS el suspend puede fallar y se
+//   informa por comando sin parar los demás.
 //
 // Qué NO cubre, a propósito:
 // - El desbloqueo del bootloader con cuenta Mi queda FUERA DE
@@ -33,12 +40,18 @@
 // Sin dependencias nuevas: reutiliza adb/, fastboot/ y qualcomm/.
 
 mod bootloader;
+mod disable_updates;
 
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::bootloader::{
     anti_rollback, device_info, enter_edl_via_adb, enter_edl_via_fastboot,
     parse_anti_rollback_value, parse_oem_device_info, XiaomiBootloaderInfo,
+};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::disable_updates::{
+    disable_xiaomi_system_updates, restore_xiaomi_system_updates, XIAOMI_UPDATER_PACKAGE,
 };
 
 /// Vendor ID de Xiaomi (también Redmi y POCO).

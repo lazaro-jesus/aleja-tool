@@ -255,6 +255,8 @@ fn run_section_action(
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
+        (Section::Xiaomi, 3) => xiaomi_disable_updates_action(),
+        (Section::Xiaomi, 4) => xiaomi_restore_updates_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -3478,5 +3480,44 @@ fn xiaomi_enter_edl_action() {
             }
         }
         _ => clog!("Cancelado."),
+    }
+}
+
+/// Xiaomi: quita las actualizaciones del sistema por ADB.
+///
+/// Suspende el actualizador (`com.android.updater`) con
+/// `cmd package suspend`, le niega WRITE_SETTINGS con `cmd
+/// appops set` y lo para con `am force-stop`: sin root, sin
+/// borrar datos, y reversible con la acción de restaurar
+/// (unsuspend + appops allow). El método lo trajo Lachi
+/// (2026-12-02); sin probar aún en un Xiaomi real: en
+/// algunas builds de HyperOS el suspend puede fallar y se
+/// informa por comando sin parar los demás.
+fn xiaomi_disable_updates_action() {
+    let Some(device) = pick_xiaomi_device(DeviceMode::Adb) else {
+        return;
+    };
+    match open_adb_shell_console(&device) {
+        Ok(mut opened) => {
+            let mut log = |line: &str| clog!("{line}");
+            crate::xiaomi::disable_xiaomi_system_updates(&mut opened.shell, &mut log);
+        }
+        Err(error) => clog!("No se pudo conectar por ADB: {error}"),
+    }
+}
+
+/// Xiaomi: restaura las actualizaciones del sistema por ADB
+/// (unsuspend + appops allow). Es el deshacer de
+/// xiaomi_disable_updates_action.
+fn xiaomi_restore_updates_action() {
+    let Some(device) = pick_xiaomi_device(DeviceMode::Adb) else {
+        return;
+    };
+    match open_adb_shell_console(&device) {
+        Ok(mut opened) => {
+            let mut log = |line: &str| clog!("{line}");
+            crate::xiaomi::restore_xiaomi_system_updates(&mut opened.shell, &mut log);
+        }
+        Err(error) => clog!("No se pudo conectar por ADB: {error}"),
     }
 }

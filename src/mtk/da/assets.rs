@@ -1,6 +1,6 @@
 // assets.rs — assets MTK en disco (modelo zip).
 //
-// Los 78 binarios (71 DA + 7 payloads Penumbra) los descarga
+// Los 81 binarios (74 DA + 7 payloads Penumbra) los descarga
 // build.rs del repo público mtk-assets (si faltan en
 // assets/mtk-da/) y aquí ya NO se incrustan en el .exe: viajan
 // en el zip junto a él (aleja-tool.exe + mtk-da/) y se
@@ -133,6 +133,11 @@ pub const ASSET_FILES: &[(&str, u64, &str)] = &[
         "15b35ca44c1cae705f1e8ee73cf2760e354567b7ab5d0947719ec02f81b2f8b2",
     ),
     (
+        "da/MT6765_Redmi_A3.bin",
+        584_784,
+        "571b856f43b6d84560fa52135c5ebf68ca931f91e2895eb1f49b2f394b681558",
+    ),
+    (
         "da/MT6765_XT2229.bin",
         563_008,
         "b75001dec3d72a0592ad5332a8818715448044911726e260cf449801619324b2",
@@ -208,9 +213,19 @@ pub const ASSET_FILES: &[(&str, u64, &str)] = &[
         "9aa4516da041960cd166b95bcd18c162fa899db9f2a77ec2b4f9eae90170ae06",
     ),
     (
+        "da/MT6768_Redmi_13C.bin",
+        634_480,
+        "f6d2c91c1fd1966690049ed2bb47d537a0950d4735d0da510e2f07cf0423f16a",
+    ),
+    (
         "da/MT6768_Redmi_13C_Gale_ENG.bin",
         633_984,
         "df9057675f3557102da78012908a17829397102c5c653b9e81e622a2640848e4",
+    ),
+    (
+        "da/MT6768_Redmi_14C.bin",
+        634_352,
+        "9d9e0967ff375849822612eaec1b3a410e045d6aab1dd0de29cee1aaa32c4205",
     ),
     (
         "da/MT6768_SLA.bin",
@@ -635,8 +650,8 @@ impl AssetVerificationReport {
             .collect()
     }
 
-    /// Resumen en una línea, p. ej. "78 assets: 78
-    /// correctos" o "78 assets: 75 correctos, 2 faltan, 1
+    /// Resumen en una línea, p. ej. "81 assets: 81
+    /// correctos" o "81 assets: 78 correctos, 2 faltan, 1
     /// con hash distinto".
     pub fn summary_line(&self) -> String {
         let total = self.total();
@@ -755,7 +770,7 @@ fn verify_one_asset(
     })
 }
 
-/// Verifica TODA la tabla de assets (las 78 entradas, no
+/// Verifica TODA la tabla de assets (las 81 entradas, no
 /// solo las 11 variantes del enum) en las carpetas base y la
 /// tabla dadas. Pura y testeable: los tests la llaman con
 /// carpetas temporales y una tabla pequeña; el uso real pasa
@@ -773,7 +788,7 @@ pub fn verify_all_assets_in(
 
 /// Verifica TODA la tabla de assets MTK DA en disco (tamaño
 /// + SHA-256 contra `ASSET_FILES`). Solo bajo demanda: no se
-/// llama al arrancar, hashear 78 ficheros (~150 MB) en cada
+/// llama al arrancar, hashear 81 ficheros (~150 MB) en cada
 /// inicio es demasiado lento. La consola y el panel DA la
 /// lanzan cuando el usuario la pide.
 pub fn verify_all_assets() -> AssetVerificationReport {
@@ -875,13 +890,13 @@ mod tests {
 
     #[test]
     fn asset_table_is_sane() {
-        // 78 entradas, rutas únicas, tamaños > 0 y hashes de
+        // 81 entradas, rutas únicas, tamaños > 0 y hashes de
         // 64 hex en minúsculas.
-        assert_eq!(ASSET_FILES.len(), 78);
+        assert_eq!(ASSET_FILES.len(), 81);
         let mut rels: Vec<&str> = ASSET_FILES.iter().map(|(rel, _, _)| *rel).collect();
         rels.sort_unstable();
         rels.dedup();
-        assert_eq!(rels.len(), 78);
+        assert_eq!(rels.len(), 81);
         for (rel, size, sha256) in ASSET_FILES {
             assert!(*size > 0, "{rel} sin tamaño");
             assert_eq!(sha256.len(), 64, "{rel} sin hash de 64 hex");
@@ -1096,7 +1111,7 @@ mod tests {
     #[test]
     fn verify_all_assets_checks_the_real_table() {
         // La tabla completa contra los ficheros reales de
-        // assets/mtk-da/: las 78 entradas deben pasar (es el
+        // assets/mtk-da/: las 81 entradas deben pasar (es el
         // mismo chequeo que
         // resolve_asset_checks_real_files_against_the_table,
         // pero por el camino que usan la consola y la GUI).
@@ -1111,8 +1126,8 @@ mod tests {
             "assets/mtk-da no existe: build.rs debería haberlo descargado"
         );
         let report = verify_all_assets_in(&[base], ASSET_FILES);
-        assert_eq!(report.total(), 78);
+        assert_eq!(report.total(), 81);
         assert!(report.is_ok(), "{}", report.summary_line());
-        assert_eq!(report.summary_line(), "78 assets: 78 correctos");
+        assert_eq!(report.summary_line(), "81 assets: 81 correctos");
     }
 }

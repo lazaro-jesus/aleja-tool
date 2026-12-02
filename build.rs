@@ -251,8 +251,11 @@ const MTK_ASSETS_BASE_URL: &str =
 /// Los hashes son los verificados en 2026-11-21 (ver README
 /// del repo mtk-assets; los 67 DA extra se añadieron en
 /// 2026-11-24 (verificados contra disco y plan5.json, 0
-/// discrepancias). Si un fichero cambia en el repo, hay que
-/// actualizar su hash aquí; si no, el build falla.
+/// discrepancias) y 3 DA de Telegram (Redmi 13C, Redmi 14C,
+/// Redmi A3) el 2026-12-02 (verificados con el parser del
+/// tool: 1 entrada cada uno, dacodes 0x6768/0x6768/0x6765).
+/// Si un fichero cambia en el repo, hay que actualizar su
+/// hash aquí; si no, el build falla.
 const MTK_ASSETS: &[(&str, u64, &str)] = &[
     (
         "da/MTK_DA_V5.bin",
@@ -355,6 +358,11 @@ const MTK_ASSETS: &[(&str, u64, &str)] = &[
         "15b35ca44c1cae705f1e8ee73cf2760e354567b7ab5d0947719ec02f81b2f8b2",
     ),
     (
+        "da/MT6765_Redmi_A3.bin",
+        584_784,
+        "571b856f43b6d84560fa52135c5ebf68ca931f91e2895eb1f49b2f394b681558",
+    ),
+    (
         "da/MT6765_XT2229.bin",
         563_008,
         "b75001dec3d72a0592ad5332a8818715448044911726e260cf449801619324b2",
@@ -430,9 +438,19 @@ const MTK_ASSETS: &[(&str, u64, &str)] = &[
         "9aa4516da041960cd166b95bcd18c162fa899db9f2a77ec2b4f9eae90170ae06",
     ),
     (
+        "da/MT6768_Redmi_13C.bin",
+        634_480,
+        "f6d2c91c1fd1966690049ed2bb47d537a0950d4735d0da510e2f07cf0423f16a",
+    ),
+    (
         "da/MT6768_Redmi_13C_Gale_ENG.bin",
         633_984,
         "df9057675f3557102da78012908a17829397102c5c653b9e81e622a2640848e4",
+    ),
+    (
+        "da/MT6768_Redmi_14C.bin",
+        634_352,
+        "9d9e0967ff375849822612eaec1b3a410e045d6aab1dd0de29cee1aaa32c4205",
     ),
     (
         "da/MT6768_SLA.bin",
@@ -647,7 +665,7 @@ const MTK_ASSETS: &[(&str, u64, &str)] = &[
 ];
 
 /// Descarga (solo los que falten o no coincidan) y verifica
-/// los 78 assets MTK en `assets/mtk-da/`. No toca la red si
+/// los 81 assets MTK en `assets/mtk-da/`. No toca la red si
 /// todos están ya con su tamaño y SHA-256 correctos.
 fn ensure_mtk_assets(dir: &Path) -> Result<(), String> {
     let marker = dir.join(".ok");

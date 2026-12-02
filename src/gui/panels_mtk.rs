@@ -1089,7 +1089,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         });
     }
-    // Verificar los 78 assets en disco (tamaño + SHA-256):
+    // Verificar los 81 assets en disco (tamaño + SHA-256):
     // no va al arrancar (hashear ~150 MB en cada inicio es
     // demasiado lento) y corre en un job, no en el hilo de
     // UI, para no congelar el panel. El informe sale en el
@@ -1099,7 +1099,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     if ui
         .add_enabled(
             !busy,
-            egui::Button::new("Verify all MTK DA assets (78)"),
+            egui::Button::new("Verify all MTK DA assets (81)"),
         )
         .clicked()
     {

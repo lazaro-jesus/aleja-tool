@@ -827,4 +827,43 @@ mod tests {
             assert!(!parsed.entries[0].regions.is_empty());
         }
     }
+
+    /// Los 3 DA de Telegram (lote 2026-12-02: Redmi 13C,
+    /// Redmi 14C, Redmi A3) parsean con el parser del tool:
+    /// 1 entrada cada uno con el dacode esperado (MT6768,
+    /// MT6768, MT6765), 3 regiones, y el loader (región 0)
+    /// empieza por el magic "MMM". Lee de assets/mtk-da/da/
+    /// del árbol (build.rs los descarga de mtk-assets); si
+    /// faltan en disco, el test falla como el de assets.rs.
+    #[test]
+    fn telegram_da_files_parse() {
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let base = manifest.join("assets").join("mtk-da").join("da");
+        for (name, dacode) in [
+            ("MT6768_Redmi_13C.bin", 0x6768u16),
+            ("MT6768_Redmi_14C.bin", 0x6768u16),
+            ("MT6765_Redmi_A3.bin", 0x6765u16),
+        ] {
+            let bytes = std::fs::read(base.join(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let parsed = parse_da_file(&bytes).expect("el DA de Telegram parsea");
+            assert_eq!(parsed.entries.len(), 1, "{name}: 1 entrada");
+            assert_eq!(parsed.entries[0].hw_code, dacode, "{name}: dacode");
+            assert_eq!(parsed.entries[0].regions.len(), 3, "{name}: 3 regiones");
+            let entry = &parsed.entries[0];
+            let loader = parsed
+                .loader_bytes(&bytes, entry)
+                .expect("loader del DA de Telegram");
+            assert_eq!(&loader[..3], b"MMM", "{name}: el loader empieza por MMM");
+            assert!(
+                parsed.find_entry_for_brom_hw_code(if dacode == 0x6768 {
+                    0x0707
+                } else {
+                    0x0766
+                })
+                .is_some(),
+                "{name}: la entrada cubre su chip por hw_code BROM"
+            );
+        }
+    }
 }

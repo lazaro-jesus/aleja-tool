@@ -68,8 +68,12 @@ pub use self::pit_alias::{
 pub use self::discovery::{find_devices, find_download_device, wait_for_download_device};
 pub use self::opener::OdinOpener;
 // Internos del crate: los usan la sesión (mod.rs) y los tests.
+// lz4_header_checksum solo lo usan los tests hoy (las cabeceras
+// mínimas de firmware_tar/tests.rs); el allow cubre ese uso.
+#[allow(unused_imports)]
 pub(crate) use self::lz4::{
-    lz4_compressed_slices, lz4_frame_info, parse_lz4_frame_header, Lz4CompressedSlice,
+    lz4_compressed_slices, lz4_frame_info, lz4_header_checksum, parse_lz4_frame_header,
+    Lz4CompressedSlice,
 };
 // Solo lo usan los tests (construyen Lz4FrameInfo a mano): en el
 // binario sin tests no existe y no avisa.
@@ -813,6 +817,16 @@ pub struct OdinSession {
     /// (None = aún no se anunció): cuando está puesto, los
     /// flasheos de partición ya no anuncian su propio total.
     announced_session_total: Option<u64>,
+    /// Aviso del último dump_pit() si el cierre de la
+    /// transferencia (0x65/0x03) falló: el PIT se aceptó igual
+    /// (best-effort, ver dump_pit), pero el bootloader puede
+    /// no haber terminado limpio. None si el último volcado
+    /// cerró bien o no hubo volcado. Se consume al leerlo con
+    /// take_pit_close_warning(): un aviso viejo no se relee
+    /// dos veces. La sesión no tiene sumidero de log, así que
+    /// este hueco es el canal: el llamador lo lee tras
+    /// dump_pit() y lo registra en su log.
+    pit_close_warning: Option<String>,
 }
 
 /// Hueco compartido para UNA sesión Odin entre el job de
@@ -1042,6 +1056,9 @@ impl OdinSession {
             // flashear varias particiones, o cada flasheo anuncia
             // su propio total si nadie lo anunció.
             announced_session_total: None,
+            // Sin aviso de cierre de PIT: lo pone dump_pit()
+            // solo si el 0x65/0x03 falla.
+            pit_close_warning: None,
         };
 
         // Iniciar sesión: 0x64/0x00, intData[0] = versión pedida.
@@ -1457,9 +1474,22 @@ impl OdinSession {
         })
     }
 
+    /// Aviso del último dump_pit() si su cierre (0x65/0x03)
+    /// falló (ver dump_pit): el PIT se aceptó igual, pero el
+    /// bootloader puede no haber terminado limpio. Se consume
+    /// al leerlo: un aviso viejo no se relee dos veces. None
+    /// si el último volcado cerró bien o no hubo volcado.
+    pub fn take_pit_close_warning(&mut self) -> Option<String> {
+        self.pit_close_warning.take()
+    }
+
     /// Descarga el PIT del equipo (0x65/0x01 tamaño, bloques de 500
     /// bytes con 0x65/0x02, fin con 0x65/0x03) y lo parsea y valida.
     pub fn dump_pit(&mut self) -> Result<PitData, ChannelError> {
+        // El aviso es del volcado en curso: uno viejo no
+        // sobrevive a un volcado nuevo (ver
+        // take_pit_close_warning).
+        self.pit_close_warning = None;
         let total =
             self.request_and_response(ODIN_CMD_PIT, 0x01, &[], ODIN_COMMAND_TIMEOUT)? as usize;
         if total == 0 || total > 1 << 20 {
@@ -1494,8 +1524,15 @@ impl OdinSession {
         // siendo válido. libmjolnir hace lo mismo (r3pwn y el
         // fork lineageos-infra: try/catch con "continuing
         // anyways..."). Antes, un fallo aquí descartaba un PIT
-        // ya recibido y válido.
-        let _ = self.request_ok(ODIN_CMD_PIT, 0x03, &[0], ODIN_COMMAND_TIMEOUT);
+        // ya recibido y válido. El fallo ya NO se traga en
+        // silencio: queda en pit_close_warning para que el
+        // llamador lo registre en su log (la sesión no tiene
+        // sumidero de log propio).
+        if let Err(error) = self.request_ok(ODIN_CMD_PIT, 0x03, &[0], ODIN_COMMAND_TIMEOUT) {
+            self.pit_close_warning = Some(format!(
+                "PIT transfer close (0x65/0x03) failed: {error}; the PIT data was still accepted and validated, but the bootloader may not have finished the transfer cleanly"
+            ));
+        }
         parse_pit(&buffer)
     }
 
@@ -1769,6 +1806,14 @@ impl OdinSession {
     /// o None si no lo conoce: si se pasa y la cabecera del
     /// frame trae content size, ambos deben coincidir.
     ///
+    /// Si el tamaño final no cuadra, el error dice que la
+    /// partición puede quedar escrita a medias y hay que
+    /// reflashearla (ver flash_lz4_from_reader; lo mismo vale
+    /// para un fallo de decodificación a mitad, que es como se
+    /// descubre en la práctica una cabecera que miente: el
+    /// decoder valida el content size antes que el chequeo
+    /// final).
+    ///
     /// Envoltorio fino sobre flash_lz4_from_reader para los
     /// llamadores que ya tienen el frame en memoria (flasheo
     /// de un .lz4 suelto en consola/GUI). El camino de
@@ -1821,6 +1866,14 @@ impl OdinSession {
     /// descomprimía primero. Los frames honestos (todos los
     /// del firmware Samsung, que traen content size) no se
     /// ven afectados: el pre-chequeo los cubre.
+    /// Si el tamaño final no cuadra, se supera el límite a
+    /// mitad o la decodificación falla tras haber escrito
+    /// slices, el error lo dice explícito: la partición puede
+    /// quedar escrita a medias y hay que reflashearla (en
+    /// dry-run no se escribió nada: la nota no aparece). En la
+    /// práctica una cabecera que miente se descubre por el
+    /// fallo de decodificación (el decoder valida el content
+    /// size), no por el chequeo final.
     ///
     /// En dry-run se decodifica por bloques igual (solo CPU,
     /// sin tráfico USB) para validar el tamaño real y que el
@@ -1868,6 +1921,28 @@ impl OdinSession {
             }
         }
         let dry_run = self.dry_run.is_enabled();
+        // Nota de escritura parcial para los errores que llegan
+        // tras haber podido escribir slices: en vivo, la
+        // partición puede quedar a medias y hay que
+        // reflashearla; en dry-run no se escribió nada.
+        let partial_note = if dry_run {
+            String::new()
+        } else {
+            format!(
+                "; partition {} (id {}) may be partially written, reflash required",
+                entry.name, entry.partition_id
+            )
+        };
+        // Envuelve un error de límite LZ4 con la nota de
+        // escritura parcial (sin duplicar el prefijo
+        // "protocol error:" cuando el error ya es de protocolo,
+        // como pit_step_error).
+        let with_partial_note = |error: ChannelError| match error {
+            ChannelError::Protocol(message) => {
+                ChannelError::Protocol(format!("{message}{partial_note}"))
+            }
+            other => other,
+        };
         if !dry_run {
             if let Some(tracker) = &mut self.flash_progress {
                 // Sin tamaño conocido el total real se fija al
@@ -1905,14 +1980,22 @@ impl OdinSession {
             while slice_buf.len() < ODIN_MAX_SLICE_SIZE {
                 let want =
                     ODIN_LZ4_DECODE_CHUNK_SIZE.min(ODIN_MAX_SLICE_SIZE - slice_buf.len());
-                let n = decoder.read(&mut scratch[..want]).map_err(|error| {
-                    ChannelError::Protocol(format!("LZ4 frame decode failed: {error}"))
-                })?;
+                // Un fallo de decodificación también puede
+                // llegar tras haber escrito slices (la cabecera
+                // que miente a la baja solo se descubre al final
+                // del frame): lleva la misma nota.
+                let n = decoder
+                    .read(&mut scratch[..want])
+                    .map_err(|error| {
+                        ChannelError::Protocol(format!("LZ4 frame decode failed: {error}"))
+                    })
+                    .map_err(&with_partial_note)?;
                 if n == 0 {
                     eof = true;
                     break;
                 }
-                decoded_total = add_decoded_len(decoded_total, n, max_bytes)?;
+                decoded_total =
+                    add_decoded_len(decoded_total, n, max_bytes).map_err(&with_partial_note)?;
                 slice_buf.extend_from_slice(&scratch[..n]);
             }
             if eof {
@@ -1924,16 +2007,22 @@ impl OdinSession {
             // Slice lleno (30 MiB): leer un bloque más para
             // saber si es el último antes de confirmarlo (el
             // commit del slice lleva el flag de último slice).
-            let n = decoder.read(&mut scratch).map_err(|error| {
-                ChannelError::Protocol(format!("LZ4 frame decode failed: {error}"))
-            })?;
+            // Como arriba: un fallo aquí puede llegar con
+            // slices ya escritos y lleva la nota.
+            let n = decoder
+                .read(&mut scratch)
+                .map_err(|error| {
+                    ChannelError::Protocol(format!("LZ4 frame decode failed: {error}"))
+                })
+                .map_err(&with_partial_note)?;
             if n == 0 {
                 if !dry_run {
                     self.flash_slice(entry, &slice_buf, true)?;
                 }
                 break;
             }
-            decoded_total = add_decoded_len(decoded_total, n, max_bytes)?;
+            decoded_total =
+                add_decoded_len(decoded_total, n, max_bytes).map_err(&with_partial_note)?;
             if !dry_run {
                 self.flash_slice(entry, &slice_buf, false)?;
             }
@@ -1943,14 +2032,14 @@ impl OdinSession {
         if let Some(size) = header_size {
             if decoded_total != size {
                 return Err(ChannelError::Protocol(format!(
-                    "LZ4 decompressed size mismatch: got {decoded_total} bytes, header says {size}"
+                    "LZ4 decompressed size mismatch: got {decoded_total} bytes, header says {size}{partial_note}"
                 )));
             }
         }
         if let Some(expected) = expected_size {
             if decoded_total != expected {
                 return Err(ChannelError::Protocol(format!(
-                    "LZ4 decompressed size mismatch: got {decoded_total} bytes, expected {expected}"
+                    "LZ4 decompressed size mismatch: got {decoded_total} bytes, expected {expected}{partial_note}"
                 )));
             }
         }
@@ -2202,6 +2291,18 @@ impl OdinSession {
         // cualquier resto es basura o un frame concatenado.
         let chained = Cursor::new(header).chain(reader);
         let mut stream = chained;
+        // Saltar la cabecera reinyectada: read_lz4_header
+        // leyó hasta 19 bytes y solo los primeros header_len
+        // son cabecera; el resto (si lo hay) ya es el primer
+        // bloque. Sin este salto, el bucle lee el magic LZ4
+        // (0x184D2204) como prefijo de bloque y rechaza el
+        // frame entero.
+        let mut header_skip = vec![0u8; info.header_len];
+        stream.read_exact(&mut header_skip).map_err(|error| {
+            ChannelError::Protocol(format!(
+                "LZ4 frame truncated: missing header bytes: {error}"
+            ))
+        })?;
         let mut consumed: u64 = info.header_len as u64;
         let block_max_size = info.block_max_size as usize;
         // Al menos un bloque por slice, aunque block_max_size
@@ -2248,6 +2349,11 @@ impl OdinSession {
                     ))
                 })?;
                 consumed += block_len as u64;
+                // Cada bloque va con su prefijo de 4 bytes
+                // (bit 0x80000000 = bloque sin comprimir):
+                // LOKE delimita los bloques por el prefijo,
+                // igual que en lz4_compressed_slices().
+                slice_buf.extend_from_slice(&prefix);
                 slice_buf.extend_from_slice(&block_buf);
                 blocks += 1;
                 // Los bloques recogidos ya cubren lo que queda
@@ -2324,6 +2430,27 @@ impl OdinSession {
     }
 
     /// Flashea un slice de como máximo 30 MiB de una partición.
+    /// Envuelve un error de envío de slice con el contexto de
+    /// escritura parcial: los slices anteriores ya quedaron
+    /// confirmados por el equipo y la partición puede quedar a
+    /// medias; hay que reflashearla. Sin duplicar el prefijo
+    /// "protocol error:" cuando el error ya es de protocolo
+    /// (como pit_step_error). Un `Cancelled` pasa tal cual: el
+    /// Stop no es un fallo.
+    fn slice_partial_write_error(entry: &PitEntry, error: ChannelError) -> ChannelError {
+        match error {
+            ChannelError::Cancelled => error,
+            ChannelError::Protocol(message) => ChannelError::Protocol(format!(
+                "partial write to partition {} (id {}): {message}; previous slices committed, reflash recommended",
+                entry.name, entry.partition_id
+            )),
+            other => ChannelError::Protocol(format!(
+                "partial write to partition {} (id {}): {other}; previous slices committed, reflash recommended",
+                entry.name, entry.partition_id
+            )),
+        }
+    }
+
     fn flash_slice(
         &mut self,
         entry: &PitEntry,
@@ -2331,17 +2458,21 @@ impl OdinSession {
         is_last: bool,
     ) -> Result<(), ChannelError> {
         // Iniciar la transferencia del fichero (0x66/0x00).
-        self.request_ok(ODIN_CMD_TRANSMIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)?;
+        self.request_ok(ODIN_CMD_TRANSMIT, 0x00, &[], ODIN_COMMAND_TIMEOUT)
+            .map_err(|error| Self::slice_partial_write_error(entry, error))?;
         // Anunciar el slice: tamaño redondeado a 128 KiB (0x66/0x02).
         let announced = (slice.len() as u32).div_ceil(0x20000) * 0x20000;
-        self.request_ok(ODIN_CMD_TRANSMIT, 0x02, &[announced], ODIN_COMMAND_TIMEOUT)?;
-        self.send_slice_chunks(slice)?;
+        self.request_ok(ODIN_CMD_TRANSMIT, 0x02, &[announced], ODIN_COMMAND_TIMEOUT)
+            .map_err(|error| Self::slice_partial_write_error(entry, error))?;
+        self.send_slice_chunks(slice)
+            .map_err(|error| Self::slice_partial_write_error(entry, error))?;
 
         // Confirmar el slice (0x66/0x03) con el tamaño REAL del slice
         // (no el anunciado) y la entrada del PIT. Puede tardar lo que
         // tarde el bootloader en escribir, así que usa slice_timeout.
         let commit = self.slice_commit_data(entry, slice.len() as u32, is_last);
         self.request_ok(ODIN_CMD_TRANSMIT, 0x03, &commit, self.slice_timeout)
+            .map_err(|error| Self::slice_partial_write_error(entry, error))
     }
 
     /// Flashea un slice LZ4 comprimido (ver flash_lz4_compressed):
@@ -2360,7 +2491,8 @@ impl OdinSession {
             ODIN_TRANSMIT_LZ4_FLASH,
             &[],
             ODIN_COMMAND_TIMEOUT,
-        )?;
+        )
+        .map_err(|error| Self::slice_partial_write_error(entry, error))?;
         // Anunciar el slice (0x66/0x06): tamaño comprimido exacto
         // (SIN redondeo a 128 KiB) y tamaño descomprimido. El slice
         // comprimido mide como mucho ~30 MiB, así que cabe en u32.
@@ -2369,8 +2501,10 @@ impl OdinSession {
             ODIN_TRANSMIT_LZ4_SLICE,
             &[slice.data.len() as u32, slice.decompressed_size as u32],
             ODIN_COMMAND_TIMEOUT,
-        )?;
-        self.send_slice_chunks(slice.data)?;
+        )
+        .map_err(|error| Self::slice_partial_write_error(entry, error))?;
+        self.send_slice_chunks(slice.data)
+            .map_err(|error| Self::slice_partial_write_error(entry, error))?;
 
         // Confirmar el slice (0x66/0x07) con el tamaño
         // DESCOMPRIMIDO y la entrada del PIT. Puede tardar lo que
@@ -2383,6 +2517,7 @@ impl OdinSession {
             &commit,
             self.slice_timeout,
         )
+        .map_err(|error| Self::slice_partial_write_error(entry, error))
     }
 
     /// Manda `data` en trozos de packet_size, cada uno con su ACK

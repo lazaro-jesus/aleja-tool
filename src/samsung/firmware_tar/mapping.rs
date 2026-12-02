@@ -77,7 +77,8 @@ fn pit_entry_bytes(entry: &PitEntry) -> Option<u64> {
 }
 
 /// Un cambio en una partición que existe en los dos PIT
-/// (mismo nombre, distinto tamaño, id o tipo de dispositivo).
+/// (mismo nombre, distinto tamaño, id, tipo de dispositivo
+/// o bloque inicial).
 #[derive(Debug, Clone)]
 pub struct PitPartitionChange {
     /// Nombre tal cual lo trae el PIT del teléfono.
@@ -93,20 +94,28 @@ pub struct PitPartitionChange {
     /// True si cambió el device_type (MMC/UFS): cambio de
     /// medio aunque los bloques coincidan.
     pub device_type_changed: bool,
+    /// Bloque inicial de la partición en cada PIT (el campo
+    /// PIT `block_size` NO es un tamaño: es el bloque inicial,
+    /// ver pit.rs). Si cambia, la partición se REUBICA aunque
+    /// conserve el tamaño: el cambio se muestra en
+    /// describe_pit_change y cae en `changed` (aviso +
+    /// confirmación de resize, no aborto).
+    pub device_start_block: u32,
+    pub csc_start_block: u32,
 }
 
 /// Diferencia entre el .pit del CSC y el PIT del teléfono.
 /// Campos del PIT que se comparan: nombre (sin distinguir
 /// mayúsculas: el PIT trae "BOOT" o "boot" según el equipo),
-/// partition_id, block_count (tamaño, en bloques y en bytes)
-/// y device_type. flash_filename / fota_filename NO se
+/// partition_id, block_count (tamaño, en bloques y en bytes),
+/// block_size (bloque inicial) y device_type. flash_filename / fota_filename NO se
 /// comparan: son el nombre del fichero a flashear, no la
 /// identidad de la partición (el mapeo ya los usa como alias
 /// del nombre en find_pit_entry_for).
 #[derive(Debug, Clone, Default)]
 pub struct PitDiff {
     /// Particiones en ambos PIT que cambiaron de tamaño, de
-    /// id o de device_type.
+    /// id, de device_type o de bloque inicial.
     pub changed: Vec<PitPartitionChange>,
     /// Particiones del teléfono que NO existen en el .pit del
     /// CSC: la repartición las sacaría de la tabla.
@@ -134,7 +143,8 @@ impl PitDiff {
     ///   tabla y el plan mapeado contra ese PIT ni siquiera
     ///   vería su imagen. Un PIT del mismo modelo trae las
     ///   mismas particiones en todas sus revisiones de
-    ///   firmware; solo se mueven los tamaños.
+    ///   firmware; solo se mueven los tamaños o las posiciones
+    ///   (bloques iniciales).
     /// - Si más de la mitad de las entradas del .pit del CSC
     ///   son nombres que el teléfono no conoce, aborta
     ///   también: la tabla parece de otro modelo aunque por
@@ -208,7 +218,7 @@ impl PitDiff {
         match self.wrong_model_reason() {
             Some(reason) => out.push_str(&format!("\n  Verdict: ABORT — {reason}.")),
             None if self.new_in_csc.is_empty() => out.push_str(
-                "\n  Verdict: same partition set, only sizes/ids changed — warn only, see above.",
+                "\n  Verdict: same partition set, only sizes/ids/start blocks changed — warn only, see above.",
             ),
             None => out.push_str(
                 "\n  Verdict: same partition set plus a few new partitions — warn only, see above.",
@@ -233,10 +243,14 @@ fn join_limited(names: &[String]) -> String {
     out
 }
 
-/// Una línea de cambio de tamaño/id/tipo: "BOOT: 200 blocks
-/// (102400 bytes) -> 300 blocks (153600 bytes)"; con id o
-/// device_type si cambiaron, y sin bytes si no se pudieron
-/// inferir.
+/// Una línea de cambio de tamaño/id/tipo/bloque inicial:
+/// "BOOT: 200 blocks (102400 bytes) -> 300 blocks (153600
+/// bytes)"; con id, device_type o bloque inicial si
+/// cambiaron, y sin bytes si no se pudieron inferir. Una
+/// partición solo reubicada (mismo tamaño, distinto bloque
+/// inicial) se ve como "200 blocks -> 200 blocks (...)
+/// (start block 100 -> 500)": sin el bloque inicial, el
+/// cambio sería invisible en el log.
 fn describe_pit_change(change: &PitPartitionChange) -> String {
     let mut out = format!("{}: ", change.name);
     if change.device_partition_id != change.csc_partition_id {
@@ -255,6 +269,12 @@ fn describe_pit_change(change: &PitPartitionChange) -> String {
         }
         _ => out.push_str(" (size in bytes unknown: device_type is neither MMC nor UFS)"),
     }
+    if change.device_start_block != change.csc_start_block {
+        out.push_str(&format!(
+            " (start block {} -> {})",
+            change.device_start_block, change.csc_start_block
+        ));
+    }
     if change.device_type_changed {
         out.push_str(" (device_type changed)");
     }
@@ -262,7 +282,7 @@ fn describe_pit_change(change: &PitPartitionChange) -> String {
 }
 
 /// Compara el .pit del CSC con el PIT del teléfono (puro,
-/// sin USB): nombres/ids/tamaños. Los nombres se comparan
+/// sin USB): nombres/ids/tamaños/bloques iniciales. Los nombres se comparan
 /// sin distinguir mayúsculas; si un PIT trae el mismo nombre
 /// dos veces con distinta mayúscula, gana la primera
 /// entrada (parse_pit no lo prohíbe, pero un PIT real no lo
@@ -294,6 +314,7 @@ pub fn compare_pit_with_device(csc_pit: &PitData, device_pit: &PitData) -> PitDi
                 let device_type_changed = device_entry.device_type != csc_entry.device_type;
                 if device_entry.partition_id != csc_entry.partition_id
                     || device_entry.block_count != csc_entry.block_count
+                    || device_entry.block_size != csc_entry.block_size
                     || device_type_changed
                 {
                     diff.changed.push(PitPartitionChange {
@@ -305,6 +326,8 @@ pub fn compare_pit_with_device(csc_pit: &PitData, device_pit: &PitData) -> PitDi
                         device_bytes: pit_entry_bytes(device_entry),
                         csc_bytes: pit_entry_bytes(csc_entry),
                         device_type_changed,
+                        device_start_block: device_entry.block_size,
+                        csc_start_block: csc_entry.block_size,
                     });
                 } else {
                     diff.unchanged.push(device_entry.name.clone());

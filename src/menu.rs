@@ -1076,6 +1076,12 @@ fn odin_backup_pit() {
     );
     match session.dump_pit() {
         Ok(pit) => {
+            // Aviso del cierre del volcado (ver
+            // OdinSession::take_pit_close_warning): el PIT se
+            // acepta igual, pero el fallo queda en el log.
+            if let Some(warning) = session.take_pit_close_warning() {
+                clog!("Aviso: {warning}");
+            }
             clog!("{}", pit.display());
             match crate::samsung::odin::save_pit_backup(&pit) {
                 Ok(path) => clog!("PIT backup saved: {}", path.display()),
@@ -1223,6 +1229,12 @@ fn odin_flash_lz4(dry_run: bool) {
             return;
         }
     };
+    // Aviso del cierre del volcado (ver
+    // OdinSession::take_pit_close_warning): el PIT se acepta
+    // igual, pero el fallo queda en el log.
+    if let Some(warning) = session.take_pit_close_warning() {
+        clog!("Aviso: {warning}");
+    }
     clog!("{}", pit.display());
     let name = ask("Partición a flashear (nombre del PIT, p. ej. BOOT): ");
     if name.is_empty() {
@@ -1900,6 +1912,12 @@ fn odin_zero_partitions(dry_run: bool) {
             return;
         }
     };
+    // Aviso del cierre del volcado (ver
+    // OdinSession::take_pit_close_warning): el PIT se acepta
+    // igual, pero el fallo queda en el log.
+    if let Some(warning) = session.take_pit_close_warning() {
+        clog!("Aviso: {warning}");
+    }
     clog!("{}", pit.display());
     match crate::samsung::odin::save_pit_backup(&pit) {
         Ok(path) => clog!("PIT backup saved: {}", path.display()),

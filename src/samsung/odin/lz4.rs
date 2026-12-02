@@ -7,6 +7,8 @@
 
 use std::io::Read;
 
+use twox_hash::XxHash32;
+
 use super::ODIN_MAX_SLICE_SIZE;
 use crate::core::bulk_channel::ChannelError;
 
@@ -71,11 +73,12 @@ use crate::core::bulk_channel::ChannelError;
 //   BD: bit 7 reservado (0), bits 6-4 tamaño máximo de bloque
 //   (4 = 64 KiB, 5 = 256 KiB, 6 = 1 MiB, 7 = 4 MiB), bits 3-0
 //   reservados (0).
-// El checksum de cabecera NO se verifica aquí (no hay xxhash32
-// en las dependencias); la integridad de los bloques y el
-// checksum de contenido, si el frame los trae, los comprueba el
-// decoder de lz4_flex durante la lectura (comportamiento de la
-// librería, no re-verificado en su código fuente: hueco menor).
+// El checksum de cabecera SÍ se verifica aquí (segundo byte del
+// xxhash32 con seed 0 de FLG, BD y campos opcionales); la
+// integridad de los bloques y el checksum de contenido, si el
+// frame los trae, los comprueba el decoder de lz4_flex durante la
+// lectura (comportamiento de la librería, no re-verificado en su
+// código fuente: hueco menor).
 // Lo que sí se verifica siempre aquí: estructura de la cabecera,
 // tamaño descomprimido frente al de la cabecera y frente al
 // límite que pasa el que llama, y encaje en la partición PIT.
@@ -125,6 +128,7 @@ pub fn is_lz4_frame(data: &[u8]) -> bool {
 /// Info de la cabecera de un frame LZ4: lo que necesitan el
 /// passthrough (longitud de cabecera, tamaño descomprimido,
 /// tamaño máximo de bloque y flags) y la validación del frame.
+#[derive(Debug)]
 pub(crate) struct Lz4FrameInfo {
     /// Longitud de la cabecera en bytes (7-19 según los opcionales).
     pub(crate) header_len: usize,
@@ -142,12 +146,21 @@ pub(crate) struct Lz4FrameInfo {
     pub(crate) has_dict_id: bool,
 }
 
+/// Checksum de cabecera de un frame LZ4: segundo byte del
+/// xxhash32 (seed 0) del descriptor (FLG, BD y campos
+/// opcionales, sin el magic y sin el propio byte de checksum).
+/// Fórmula de la especificación del formato LZ4 frame; la
+/// valida el test xxh32_matches_encoder_header_checksum.
+pub(crate) fn lz4_header_checksum(descriptor: &[u8]) -> u8 {
+    (XxHash32::oneshot(0, descriptor) >> 8) as u8
+}
+
 /// Parsea y valida la cabecera de un frame LZ4. Rechaza: datos
 /// demasiado cortos, magic que no es de frame (incluidos los
 /// frames "skippable", que no son imágenes de firmware), versión
 /// distinta de 1, bits reservados a 1, id de tamaño máximo de
-/// bloque reservado (0-3) y cabeceras truncadas en sus campos
-/// opcionales.
+/// bloque reservado (0-3), cabeceras truncadas en sus campos
+/// opcionales y checksum de cabecera que no coincide.
 pub(crate) fn lz4_frame_info(data: &[u8]) -> Result<Lz4FrameInfo, ChannelError> {
     if data.len() < LZ4_FRAME_MIN_HEADER_LEN {
         return Err(ChannelError::Protocol(format!(
@@ -219,8 +232,7 @@ pub(crate) fn lz4_frame_info(data: &[u8]) -> Result<Lz4FrameInfo, ChannelError> 
         }
     };
     // Campos opcionales: content size (8 bytes) y dict id
-    // (4 bytes), y al final 1 byte de checksum de cabecera
-    // (se salta, no se verifica: ver el comentario del bloque).
+    // (4 bytes), y al final 1 byte de checksum de cabecera.
     let mut pos = 6usize;
     let mut content_size = None;
     if flg & 0x08 != 0 {
@@ -247,6 +259,16 @@ pub(crate) fn lz4_frame_info(data: &[u8]) -> Result<Lz4FrameInfo, ChannelError> 
         return Err(ChannelError::Protocol(
             "LZ4 frame truncated: missing header checksum".to_string(),
         ));
+    }
+    // Checksum de cabecera (ver lz4_header_checksum): un frame
+    // con la cabecera corrupta se rechaza aquí, antes de pasar
+    // al decoder o al passthrough.
+    let stored = data[pos];
+    let expected = lz4_header_checksum(&data[4..pos]);
+    if stored != expected {
+        return Err(ChannelError::Protocol(format!(
+            "LZ4 frame has a bad header checksum: got 0x{stored:02x}, expected 0x{expected:02x}"
+        )));
     }
     Ok(Lz4FrameInfo {
         header_len: pos + 1,

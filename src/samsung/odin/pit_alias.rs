@@ -22,10 +22,11 @@
 // antes (en vivo). El que llama DEBE pedir confirmación
 // explícita antes de correr el flujo.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::core::bulk_channel::ChannelError;
 use crate::core::cancel::cancel_requested;
+use crate::core::partition_names::is_critical_partition_name;
 
 use super::{is_userdata_partition, save_pit_backup, serialize_pit, OdinSession, PitData};
 
@@ -93,8 +94,11 @@ pub struct PitAliasOutcome {
 ///
 /// Rechaza con `ChannelError::Protocol` si falta `userdata`,
 /// falta el objetivo, el objetivo tiene `block_count == 0`,
-/// o `userdata` y el objetivo son la misma entrada (mismo
-/// `partition_id`). No toca el equipo.
+/// `userdata` y el objetivo son la misma entrada (mismo
+/// `partition_id`), o el rango del objetivo se solapa con una
+/// partición crítica (defensa en profundidad contra un PIT
+/// malformado: en un PIT válido no hay solape). No toca el
+/// equipo.
 pub fn build_aliased_pit(pit: &PitData, target: PitAliasTarget) -> Result<PitData, ChannelError> {
     let userdata_index = pit
         .entries
@@ -130,6 +134,40 @@ pub fn build_aliased_pit(pit: &PitData, target: PitAliasTarget) -> Result<PitDat
             target.name(),
             target_entry.partition_id
         )));
+    }
+    // Defensa en profundidad: el rango del objetivo no debe
+    // solaparse con ninguna partición crítica (bootloader,
+    // EFS...): un PIT malformado no debe poder convertir el
+    // alias en un borrado de lo crítico. En un PIT válido no
+    // hay solape, así que esto no cambia nada en PITs buenos.
+    // block_size es el bloque INICIAL (no el tamaño); la
+    // aritmética va en u64 (start+count puede desbordar u32).
+    // Se salta la propia userdata (el alias reemplaza su
+    // rango: solaparse con su rango original es lo normal)
+    // y el propio objetivo, y las entradas de 0 bloques.
+    let target_start = target_entry.block_size as u64;
+    let target_end = target_start + target_entry.block_count as u64;
+    for other in &pit.entries {
+        if other.partition_id == target_entry.partition_id
+            || other.partition_id == pit.entries[userdata_index].partition_id
+            || other.block_count == 0
+            || !is_critical_partition_name(&other.name)
+        {
+            continue;
+        }
+        let other_start = other.block_size as u64;
+        let other_end = other_start + other.block_count as u64;
+        if target_start < other_end && other_start < target_end {
+            return Err(ChannelError::Protocol(format!(
+                "PIT {} partition range (start block {}, {} blocks) overlaps critical partition {} (start block {}, {} blocks): refusing to alias userdata to it",
+                target.name(),
+                target_entry.block_size,
+                target_entry.block_count,
+                other.name,
+                other.block_size,
+                other.block_count
+            )));
+        }
     }
     let target_block_size = target_entry.block_size;
     let target_block_count = target_entry.block_count;
@@ -194,13 +232,34 @@ const ORIGINAL_PIT_FLOW: &str = "original PIT send";
 
 /// Envuelve el error de un paso con el flujo, su nombre y lo
 /// ya completado. Un `Cancelled` pasa tal cual: el Stop no es
-/// un fallo y el que llama lo distingue.
-fn fail(flow: &str, step: &str, completed: &str, error: ChannelError) -> ChannelError {
+/// un fallo y el que llama lo distingue. Si `backup` es Some
+/// (el respaldo del PIT original ya existe, en vivo), el error
+/// añade la frase de recuperación: el PIT puede seguir
+/// aliasado y el respaldo dice dónde restaurarlo. En pasos
+/// previos al respaldo y en dry-run (sin fichero) es None y
+/// no hay frase.
+fn fail(
+    flow: &str,
+    step: &str,
+    completed: &str,
+    backup: Option<&Path>,
+    error: ChannelError,
+) -> ChannelError {
     match error {
         ChannelError::Cancelled => error,
-        other => ChannelError::Protocol(format!(
-            "{flow}: failed at {step} (completed so far: {completed}): {other}"
-        )),
+        other => {
+            let recovery = backup
+                .map(|path| {
+                    format!(
+                        "; PIT may still be aliased; restore the original PIT from the backup at {}",
+                        path.display()
+                    )
+                })
+                .unwrap_or_default();
+            ChannelError::Protocol(format!(
+                "{flow}: failed at {step} (completed so far: {completed}): {other}{recovery}"
+            ))
+        }
     }
 }
 
@@ -262,9 +321,17 @@ pub fn run_pit_alias_targets(
             PIT_ALIAS_FLOW,
             "read PIT (dump_pit)",
             &tracker.summary(None),
+            None,
             error,
         )
     })?;
+
+    // Aviso del cierre del volcado (ver
+    // OdinSession::take_pit_close_warning): el PIT se acepta
+    // igual, pero el fallo queda en el log.
+    if let Some(warning) = session.take_pit_close_warning() {
+        log(&format!("Warning: {warning}"));
+    }
 
     // Respaldo del PIT original, antes de nada destructivo.
     let backup_path = if dry_run {
@@ -294,6 +361,7 @@ pub fn run_pit_alias_targets(
                 PIT_ALIAS_FLOW,
                 &format!("build {target_name} alias"),
                 &tracker.summary(None),
+                backup_path.as_deref(),
                 error,
             )
         })?;
@@ -316,6 +384,7 @@ pub fn run_pit_alias_targets(
                     PIT_ALIAS_FLOW,
                     &format!("{target_name} alias, send_pit #{step}"),
                     &tracker.summary(Some((target_name, set_pit, erase))),
+                    backup_path.as_deref(),
                     error,
                 )
             })?;
@@ -327,6 +396,7 @@ pub fn run_pit_alias_targets(
                         PIT_ALIAS_FLOW,
                         &format!("{target_name} alias, erase #{step}"),
                         &tracker.summary(Some((target_name, set_pit, erase))),
+                        backup_path.as_deref(),
                         error,
                     )
                 })?;
@@ -366,6 +436,7 @@ pub fn run_pit_alias_targets(
             PIT_ALIAS_FLOW,
             "final reboot (finish)",
             &tracker.summary(None),
+            backup_path.as_deref(),
             error,
         )
     })?;
@@ -401,9 +472,17 @@ pub fn send_original_pit(
             ORIGINAL_PIT_FLOW,
             "read PIT (dump_pit)",
             &tracker.summary(None),
+            None,
             error,
         )
     })?;
+
+    // Aviso del cierre del volcado (ver
+    // OdinSession::take_pit_close_warning): el PIT se acepta
+    // igual, pero el fallo queda en el log.
+    if let Some(warning) = session.take_pit_close_warning() {
+        log(&format!("Warning: {warning}"));
+    }
 
     // Respaldo del PIT original, antes de escribir nada.
     let backup_path = if dry_run {
@@ -425,11 +504,17 @@ pub fn send_original_pit(
     };
 
     check_cancel()?;
+    // Sin frase de recuperación: este diagnóstico manda el
+    // PIT ORIGINAL, nunca un alias; si el envío falla, el PIT
+    // del equipo sigue siendo el original (el respaldo existe
+    // y se registra en el log de éxito, pero no hay nada que
+    // restaurar por un alias).
     session.send_pit(&pit.raw).map_err(|error| {
         fail(
             ORIGINAL_PIT_FLOW,
             "send_pit",
             &tracker.summary(None),
+            None,
             error,
         )
     })?;
@@ -700,6 +785,71 @@ mod tests {
     }
 
     #[test]
+    fn alias_rejects_target_range_overlapping_critical_partition() {
+        // persistent 2000..2128 solapa efs 2050..2066: el alias
+        // se rechaza (defensa en profundidad contra un PIT
+        // malformado).
+        let pit = parse_pit(&pit_bytes(&[
+            ("userdata", 1, 1000, 5000),
+            ("persistent", 2, 2000, 128),
+            ("efs", 3, 2050, 16),
+            ("boot", 4, 4000, 64),
+        ]))
+        .expect("test PIT must parse");
+        let error = build_aliased_pit(&pit, PitAliasTarget::Persistent)
+            .expect_err("alias overlapping a critical partition must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("overlaps critical partition efs"),
+            "error must name the critical overlap, got: {text}"
+        );
+    }
+
+    #[test]
+    fn alias_allows_target_adjacent_to_critical_partition() {
+        // persistent 2000..2128 y efs 2128..2144: adyacentes,
+        // sin solape (el fin es exclusivo): el alias se construye.
+        let pit = parse_pit(&pit_bytes(&[
+            ("userdata", 1, 1000, 5000),
+            ("persistent", 2, 2000, 128),
+            ("efs", 3, 2128, 16),
+            ("boot", 4, 4000, 64),
+        ]))
+        .expect("test PIT must parse");
+        build_aliased_pit(&pit, PitAliasTarget::Persistent)
+            .expect("an adjacent critical partition must not block the alias");
+    }
+
+    #[test]
+    fn alias_allows_target_overlapping_noncritical_partition() {
+        // persistent 2000..2128 solapa boot 2050..2066, pero
+        // boot no es crítica: el alias se construye.
+        let pit = parse_pit(&pit_bytes(&[
+            ("userdata", 1, 1000, 5000),
+            ("persistent", 2, 2000, 128),
+            ("boot", 3, 2050, 16),
+        ]))
+        .expect("test PIT must parse");
+        build_aliased_pit(&pit, PitAliasTarget::Persistent)
+            .expect("overlap with a non-critical partition must not block the alias");
+    }
+
+    #[test]
+    fn alias_ignores_zero_block_critical_partition() {
+        // efs con 0 bloques no tiene rango: se salta y el alias
+        // se construye.
+        let pit = parse_pit(&pit_bytes(&[
+            ("userdata", 1, 1000, 5000),
+            ("persistent", 2, 2000, 128),
+            ("efs", 3, 2050, 0),
+            ("boot", 4, 4000, 64),
+        ]))
+        .expect("test PIT must parse");
+        build_aliased_pit(&pit, PitAliasTarget::Persistent)
+            .expect("a zero-block critical partition must not block the alias");
+    }
+
+    #[test]
     fn pit_matches_backup_compares_raw_bytes() {
         let pit = sample_pit();
         let same = sample_pit();
@@ -752,6 +902,51 @@ mod tests {
     }
 
     #[test]
+    fn fail_includes_recovery_note_only_when_backup_exists() {
+        let error = ChannelError::Protocol("boom".to_string());
+        let with_backup = fail(
+            PIT_ALIAS_FLOW,
+            "send_pit #1",
+            "nothing",
+            Some(Path::new("/tmp/pit-backup.pit")),
+            error,
+        );
+        let text = with_backup.to_string();
+        assert!(
+            text.contains("PIT may still be aliased"),
+            "error must warn the PIT may still be aliased, got: {text}"
+        );
+        assert!(
+            text.contains("/tmp/pit-backup.pit"),
+            "error must name the backup path, got: {text}"
+        );
+        let error = ChannelError::Protocol("boom".to_string());
+        let without = fail(
+            PIT_ALIAS_FLOW,
+            "read PIT (dump_pit)",
+            "nothing",
+            None,
+            error,
+        );
+        assert!(
+            !without.to_string().contains("PIT may still be aliased"),
+            "without a backup there must be no recovery note, got: {without}"
+        );
+        // Cancelled pasa tal cual, con o sin respaldo.
+        let cancelled = fail(
+            PIT_ALIAS_FLOW,
+            "send_pit #1",
+            "nothing",
+            Some(Path::new("/tmp/pit-backup.pit")),
+            ChannelError::Cancelled,
+        );
+        assert!(
+            matches!(cancelled, ChannelError::Cancelled),
+            "Cancelled must pass through unchanged, got: {cancelled:?}"
+        );
+    }
+
+    #[test]
     fn flow_failure_names_step_and_what_was_done() {
         crate::core::cancel::clear_cancel();
         // PIT sin frp: el alias a persistent se completa y el
@@ -782,6 +977,12 @@ mod tests {
         assert!(
             text.contains("persistent alias: 3 SetPit, 2 erase done"),
             "error must name what was already done, got: {text}"
+        );
+        // En dry-run no hay respaldo: el error no lleva la
+        // frase de recuperación.
+        assert!(
+            !text.contains("PIT may still be aliased"),
+            "dry-run error must not name a recovery, got: {text}"
         );
         // El alias a persistent sí quedó anotado en el plan.
         let plan = session.dry_run_plan();

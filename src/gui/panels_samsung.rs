@@ -667,6 +667,12 @@ fn odin_dump_pit_job(tx: &Sender<JobEvent>, device: UsbDevice, port: Option<Stri
     );
     match session.dump_pit() {
         Ok(pit) => {
+            // Aviso del cierre del volcado (ver
+            // OdinSession::take_pit_close_warning): el PIT se
+            // acepta igual, pero el fallo queda en el log.
+            if let Some(warning) = session.take_pit_close_warning() {
+                send_line(tx, &format!("Warning: {warning}"));
+            }
             send_block(tx, &pit.display());
             match crate::samsung::odin::save_pit_backup(&pit) {
                 Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
@@ -1332,14 +1338,28 @@ fn odin_pit_alias_verify_job(
         ),
     );
     match verify_pit_against_backup(&mut session, &backup) {
-        Ok(true) => send_line(
-            tx,
-            "PIT intact: the PIT on the phone matches the backup byte for byte.",
-        ),
-        Ok(false) => send_line(
-            tx,
-            "PIT CHANGED: the PIT on the phone no longer matches the backup. Restore the PIT from the backup before using the phone; this tool does not restore it automatically.",
-        ),
+        Ok(intact) => {
+            // Aviso del cierre del volcado (ver
+            // OdinSession::take_pit_close_warning): el PIT se
+            // acepta igual, pero el fallo queda en el log.
+            // verify_pit_against_backup no tiene canal de log en
+            // su firma (no se cambia); el aviso lo dejó dump_pit
+            // en el slot de la sesión y se lee aquí.
+            if let Some(warning) = session.take_pit_close_warning() {
+                send_line(tx, &format!("Warning: {warning}"));
+            }
+            if intact {
+                send_line(
+                    tx,
+                    "PIT intact: the PIT on the phone matches the backup byte for byte.",
+                );
+            } else {
+                send_line(
+                    tx,
+                    "PIT CHANGED: the PIT on the phone no longer matches the backup. Restore the PIT from the backup before using the phone; this tool does not restore it automatically.",
+                );
+            }
+        }
         Err(error) => send_line(tx, &format!("Could not verify the PIT: {error}")),
     }
     let _ = session.end_session();
@@ -1568,6 +1588,12 @@ fn odin_flash_lz4_job(
             return;
         }
     };
+    // Aviso del cierre del volcado (ver
+    // OdinSession::take_pit_close_warning): el PIT se acepta
+    // igual, pero el fallo queda en el log.
+    if let Some(warning) = session.take_pit_close_warning() {
+        send_line(tx, &format!("Warning: {warning}"));
+    }
     let Some(entry) = pit.find_entry(&request.partition).cloned() else {
         send_line(
             tx,
@@ -3292,6 +3318,12 @@ fn odin_zero_partitions_read_job(
             return;
         }
     };
+    // Aviso del cierre del volcado (ver
+    // OdinSession::take_pit_close_warning): el PIT se acepta
+    // igual, pero el fallo queda en el log.
+    if let Some(warning) = session.take_pit_close_warning() {
+        send_line(tx, &format!("Warning: {warning}"));
+    }
     match crate::samsung::odin::save_pit_backup(&pit) {
         Ok(path) => send_line(tx, &format!("PIT backup saved: {}", path.display())),
         Err(error) => send_line(tx, &format!("PIT read, but backup failed: {error}")),

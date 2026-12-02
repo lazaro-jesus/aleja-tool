@@ -952,6 +952,131 @@ fn dump_pit_respects_cancel_before_first_block() {
     );
 }
 
+/// PIT de 160 bytes (1 entrada) para los tests de volcado:
+/// 28 de cabecera + 132 de entrada, 1 solo bloque de 500.
+fn dump_pit_160b_bytes() -> Vec<u8> {
+    pit_with_partition_fields(PIT_DEVICE_TYPE_MMC, 0, 8)
+}
+
+#[test]
+fn dump_pit_close_failure_records_warning_but_returns_pit() {
+    // El cierre 0x65/0x03 contesta valor != 0: el volcado
+    // sigue siendo válido (best-effort), pero el fallo queda
+    // registrado para que el llamador lo vea en su log.
+    let pit = dump_pit_160b_bytes();
+    let replies = vec![
+        odin_response(ODIN_CMD_PIT, pit.len() as u32),
+        pit.clone(),
+        odin_response(ODIN_CMD_PIT, 1),
+    ];
+    let (mut session, _written) = fake_session_with_replies(replies);
+    let dumped = session.dump_pit().expect("PIT must dump despite the failed close");
+    assert_eq!(dumped.raw, pit, "dumped PIT must be the canned one");
+    let warning = session
+        .take_pit_close_warning()
+        .expect("a close failure must leave a warning");
+    assert!(
+        warning.contains("0x65/0x03"),
+        "warning must name the close step, got: {warning}"
+    );
+    assert!(
+        session.take_pit_close_warning().is_none(),
+        "taking the warning must consume it"
+    );
+}
+
+#[test]
+fn dump_pit_clean_close_leaves_no_warning() {
+    let pit = dump_pit_160b_bytes();
+    let replies = vec![
+        odin_response(ODIN_CMD_PIT, pit.len() as u32),
+        pit.clone(),
+        odin_response(ODIN_CMD_PIT, 0),
+    ];
+    let (mut session, _written) = fake_session_with_replies(replies);
+    session.dump_pit().expect("PIT must dump with a clean close");
+    assert!(
+        session.take_pit_close_warning().is_none(),
+        "a clean close must leave no warning"
+    );
+}
+
+#[test]
+fn dump_pit_second_clean_close_clears_previous_warning() {
+    // Un aviso viejo no sobrevive a un volcado nuevo: el
+    // segundo volcado (cierre limpio) lo borra aunque nadie
+    // lo haya leído.
+    let pit = dump_pit_160b_bytes();
+    let replies = vec![
+        odin_response(ODIN_CMD_PIT, pit.len() as u32),
+        pit.clone(),
+        odin_response(ODIN_CMD_PIT, 1),
+        odin_response(ODIN_CMD_PIT, pit.len() as u32),
+        pit.clone(),
+        odin_response(ODIN_CMD_PIT, 0),
+    ];
+    let (mut session, _written) = fake_session_with_replies(replies);
+    session.dump_pit().expect("first PIT must dump");
+    session.dump_pit().expect("second PIT must dump");
+    assert!(
+        session.take_pit_close_warning().is_none(),
+        "a clean second dump must clear the previous warning"
+    );
+}
+
+#[test]
+fn flash_chunk_rejection_names_partial_write() {
+    // LOKE rechaza el trozo 0: el error envuelve el rechazo
+    // con la partición y el aviso de escritura parcial (mismo
+    // patrón que el zero-overwrite).
+    let data = vec![0xABu8; 300];
+    let replies = vec![
+        odin_response(ODIN_CMD_SESSION, 0),
+        odin_response(ODIN_CMD_TRANSMIT, 0),
+        odin_response(ODIN_CMD_TRANSMIT, 0),
+        odin_response(ODIN_STATUS_FAIL, 0),
+    ];
+    let (mut session, _written) = fake_session_with_replies(replies);
+    let error = session
+        .flash(&super_entry(), &data)
+        .expect_err("a rejected chunk must fail the flash");
+    let text = error.to_string();
+    assert!(
+        text.contains("partial write to partition SUPER (id 7)"),
+        "error must name the partition, got: {text}"
+    );
+    assert!(
+        text.contains("chunk 0 rejected"),
+        "error must keep the chunk rejection, got: {text}"
+    );
+    assert!(
+        text.contains("previous slices committed"),
+        "error must say previous slices were committed, got: {text}"
+    );
+    assert!(
+        text.contains("reflash recommended"),
+        "error must recommend a reflash, got: {text}"
+    );
+}
+
+#[test]
+fn flash_cancel_passes_through_unchanged() {
+    // Stop a mitad de flasheo: el Cancelled sube tal cual,
+    // sin envolverse en un error de escritura parcial.
+    crate::core::cancel::clear_cancel();
+    let data = vec![0xABu8; 300];
+    let (mut session, _written) = fake_session_with_replies(flash_300b_replies());
+    crate::core::cancel::request_cancel();
+    let result = session.flash(&super_entry(), &data);
+    // Limpiar el flag ANTES de afirmar: es global y un
+    // test que lo deja puesto envenena los demás.
+    crate::core::cancel::clear_cancel();
+    assert!(
+        matches!(result, Err(ChannelError::Cancelled)),
+        "expected Cancelled, got {result:?}"
+    );
+}
+
 #[test]
 fn overwrite_partitions_with_zeros_respects_cancel() {
     // Stop antes de poner a cero: no se asigna el búfer
@@ -2194,6 +2319,158 @@ fn lz4_lying_content_size_smaller_errors() {
     }
 }
 
+/// Entrada PIT sintética con capacidad MMC (512 B/bloque):
+/// para los tests de flasheo LZ4 con límite de capacidad,
+/// donde la capacidad del PIT acota la descompresión.
+fn mmc_entry(block_count: u32) -> PitEntry {
+    PitEntry {
+        binary_type: 0,
+        device_type: PIT_DEVICE_TYPE_MMC,
+        partition_id: 7,
+        attributes: 0,
+        update_attributes: 0,
+        block_size: 0,
+        block_count,
+        name: "SUPER".to_string(),
+        flash_filename: String::new(),
+        fota_filename: String::new(),
+    }
+}
+
+#[test]
+fn lz4_lying_header_decode_error_names_partial_write() {
+    // Cabecera que miente a la baja (anuncia 30 MiB, trae 31):
+    // el decoder LZ4 solo lo descubre al final del frame,
+    // DESPUÉS de flashear el primer slice de 30 MiB; el error
+    // de decodificación debe decir que la partición puede
+    // quedar escrita a medias y que hay que reflashearla.
+    // (El chequeo final de tamaño por cabecera es inalcanzable
+    // en la práctica: el decoder valida el content size antes;
+    // el que sí se alcanza es el de expected_size, ver el test
+    // siguiente.) Capacidad MMC 70000 bloques (35,8 MB): ni el
+    // pre-chequeo ni el límite duro saltan antes.
+    let mib = 1024 * 1024;
+    let data = vec![0u8; 31 * mib];
+    let frame = frame_with_lying_content_size(&data, (30 * mib) as u64);
+    let total = data.len() as u64;
+    let (mut session, _written) =
+        fake_session_with_replies(flash_replies_for_len(total));
+    let error = session
+        .flash_lz4_from_reader(
+            &mmc_entry(70000),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+            None,
+        )
+        .expect_err("lying header must fail at the end of the frame");
+    let text = error.to_string();
+    assert!(
+        text.contains("LZ4 frame decode failed"),
+        "error must name the decode failure, got: {text}"
+    );
+    assert!(
+        text.contains("may be partially written"),
+        "error must warn about the partial write, got: {text}"
+    );
+    assert!(
+        text.contains("reflash required"),
+        "error must say a reflash is required, got: {text}"
+    );
+}
+
+#[test]
+fn lz4_lying_header_decode_error_dry_run_has_no_partial_write_note() {
+    // El mismo frame mentiroso en dry-run: el error llega
+    // igual, pero sin la nota de escritura parcial (en
+    // dry-run no se escribió nada).
+    let data = pseudo_random_bytes(1000, 12);
+    let frame = frame_with_lying_content_size(&data, 500);
+    let (mut session, _written) = fake_session_with_replies(vec![]);
+    session.set_dry_run(true);
+    let error = session
+        .flash_lz4_from_reader(
+            &mmc_entry(100),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+            None,
+        )
+        .expect_err("lying header must fail in dry-run too");
+    let text = error.to_string();
+    assert!(
+        text.contains("LZ4 frame decode failed"),
+        "error must name the decode failure, got: {text}"
+    );
+    assert!(
+        !text.contains("may be partially written"),
+        "dry-run must not warn about a partial write, got: {text}"
+    );
+}
+
+#[test]
+fn lz4_expected_size_mismatch_names_partial_write() {
+    // Frame sin content size y expected_size distinto de lo
+    // decodificado: el chequeo final por expected_size también
+    // llega tras flashear el slice y lleva la misma nota.
+    let data = pseudo_random_bytes(1000, 13);
+    let frame = encode_lz4_frame(&data, None);
+    let (mut session, _written) =
+        fake_session_with_replies(flash_replies_for_len(data.len() as u64));
+    let error = session
+        .flash_lz4_from_reader(
+            &mmc_entry(100),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+            Some(999),
+        )
+        .expect_err("expected size mismatch must fail");
+    let text = error.to_string();
+    assert!(
+        text.contains("LZ4 decompressed size mismatch"),
+        "error must name the mismatch, got: {text}"
+    );
+    assert!(
+        text.contains("may be partially written"),
+        "error must warn about the partial write, got: {text}"
+    );
+    assert!(
+        text.contains("reflash required"),
+        "error must say a reflash is required, got: {text}"
+    );
+}
+
+#[test]
+fn lz4_limit_error_names_partial_write() {
+    // Capacidad MMC de 1 bloque (512 B) y frame honesto de
+    // 2000 B SIN content size en la cabecera (si lo trajera,
+    // el pre-chequeo lo rechazaría antes de decodificar): el
+    // límite duro salta a mitad de decodificación y el error
+    // lleva la nota de escritura parcial.
+    let data = pseudo_random_bytes(2000, 14);
+    let frame = encode_lz4_frame(&data, None);
+    let (mut session, _written) = fake_session_with_replies(vec![]);
+    let error = session
+        .flash_lz4_from_reader(
+            &mmc_entry(1),
+            &mut std::io::Cursor::new(frame.as_slice()),
+            frame.len() as u64,
+            None,
+        )
+        .expect_err("decoded data over capacity must fail");
+    let text = error.to_string();
+    assert!(
+        text.contains("exceeds limit of 512 bytes"),
+        "error must name the limit, got: {text}"
+    );
+    assert!(
+        text.contains("may be partially written"),
+        "error must warn about the partial write, got: {text}"
+    );
+    assert!(
+        text.contains("reflash required"),
+        "error must say a reflash is required, got: {text}"
+    );
+}
+
 #[test]
 fn lz4_content_size_over_max_bytes_errors() {
     // El content size anunciado ya supera el límite: se
@@ -2346,6 +2623,24 @@ fn xxh32_matches_encoder_header_checksum() {
         (xxh32(&frame[4..info.header_len - 1]) >> 8) as u8,
         "xxh32 must reproduce the header checksum the encoder wrote"
     );
+}
+
+#[test]
+fn lz4_frame_info_rejects_bad_header_checksum() {
+    // Corromper el byte de checksum de cabecera debe rechazarse
+    // en lz4_frame_info, con y sin content size; el frame intacto
+    // sigue parseando (los frames del encoder traen el checksum
+    // correcto).
+    for content_size in [Some(8u64), None] {
+        let mut frame = encode_lz4_frame(b"checksum", content_size);
+        let info = lz4_frame_info(&frame).expect("encoder frame must parse");
+        frame[info.header_len - 1] ^= 0xFF;
+        let error = lz4_frame_info(&frame).expect_err("bad header checksum must fail");
+        assert!(
+            error.to_string().contains("header checksum"),
+            "error must name the header checksum, got: {error}"
+        );
+    }
 }
 
 // --- Transporte serie / begin_with_transport (sin hardware) ---
@@ -2924,7 +3219,9 @@ fn flash_lz4_compressed_from_reader_matches_passthrough() {
     let info = lz4_frame_info(&frame).expect("fixture frame must parse");
     let slice_len = frame.len() - info.header_len - 4;
     let bytes = written_bytes(&new_written);
-    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    // DVIF (4) + ODIN (4) + 5 cajas antes del trozo: 0x64/0x00,
+    // 0x64/0x05, 0x64/0x02 (total), 0x66/0x05 y 0x66/0x06.
+    let chunk_start = 8 + 5 * ODIN_REQUEST_SIZE;
     assert_eq!(
         &bytes[chunk_start..chunk_start + slice_len],
         &frame[info.header_len..frame.len() - 4]

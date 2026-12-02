@@ -17,6 +17,32 @@ use super::plan::{
 };
 use super::slots::FirmwareSlot;
 
+/// Nota de escritura parcial para `report.failed` (revisión
+/// Grok S4a, hallazgo 1): si el flasheo de una entrada falla
+/// tras haber podido escribir slices, la partición puede
+/// quedar a medias y hay que reflashearla. Se aplica donde el
+/// error cae en el informe, no en cada camino, así cubre todos
+/// los orígenes por igual (crudo, LZ4 en host, passthrough y
+/// errores de lectura del tar). En dry-run no se escribió nada
+/// y la nota va vacía. Si el error ya trae una nota de
+/// escritura parcial (caminos crudo y LZ4 en host, lote S1+S2)
+/// no se duplica.
+/// No se aplica a los fallos del envío del PIT (antes de
+/// escribir ninguna partición), ni al borrado final NandErase
+/// (las particiones ya están completas; el fallo es el borrado,
+/// no una escritura), ni al error de inspección de un slot (el
+/// plan falló antes de flashear esa entrada).
+fn with_partial_write_note(session: &OdinSession, error: String) -> String {
+    if session.dry_run().is_enabled()
+        || error.contains("partial write")
+        || error.contains("partially written")
+    {
+        error
+    } else {
+        format!("{error}; one or more partitions may be partially written, reflash required")
+    }
+}
+
 /// Flashea los ficheros de firmware dados en una sola sesión Odin
 /// ya abierta: si el plan trae un .pit (repartition encendido), se
 /// envía PRIMERO por 0x65 (repartición, como samloader-rs) y
@@ -175,7 +201,10 @@ pub fn flash_firmware_slots_with_plans(
             log,
             &mut report,
         ) {
-            report.failed = Some(error);
+            // El flasheo de la entrada falló a mitad: la
+            // partición puede quedar a medias (ver
+            // with_partial_write_note).
+            report.failed = Some(with_partial_write_note(session, error));
             break;
         }
     }

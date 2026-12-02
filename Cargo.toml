@@ -56,6 +56,13 @@ dialoguer = "0.12.0"
 # NO está en Cargo.lock todavía; la primera compilación lo
 # resuelve y actualiza el lock automáticamente (cargo lo hace solo).
 lz4_flex = { version = "0.14", features = ["frame"] }
+# xxhash32 (seed 0) para verificar el checksum de cabecera de los
+# frames LZ4 (samsung/odin/lz4.rs): el segundo byte del xxhash32
+# de FLG, BD y campos opcionales. Ya estaba en el árbol como
+# dependencia transitiva de lz4_flex (Cargo.lock: twox-hash 2.1.5);
+# aquí se promueve a directa, sin crates nuevos en el build.
+# 2.1.5 es la última estable de la serie 2 (crates.io).
+twox-hash = "2"
 # MD5 para verificar los .tar.md5 de Samsung cuando el usuario
 # activa "Check MD5" en el panel de flasheo (samsung/firmware_tar.rs):
 # el trailer del .tar.md5 trae el md5 del tar, y verificarlo

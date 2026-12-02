@@ -135,6 +135,14 @@ fn pit_entry_sized(name: &str, id: u32, blocks: u32) -> PitEntry {
     }
 }
 
+/// Como pit_entry_sized, pero con bloque inicial: para
+/// probar la reubicación (mismo tamaño, distinta posición).
+fn pit_entry_sized_at(name: &str, id: u32, blocks: u32, start_block: u32) -> PitEntry {
+    let mut entry = pit_entry_sized(name, id, blocks);
+    entry.block_size = start_block;
+    entry
+}
+
 fn pit_data(entries: Vec<PitEntry>) -> PitData {
     PitData {
         raw: Vec::new(),
@@ -688,13 +696,17 @@ fn lz4_frame_header_with_content_size(size: u64) -> Vec<u8> {
     out.push(0x68); // versión 01 + content size + bloques independientes
     out.push(0x60); // bloque máximo 1 MiB
     out.extend_from_slice(&size.to_le_bytes());
-    out.push(0); // checksum de cabecera (no se verifica)
+    // Checksum de cabecera real (se verifica en lz4_frame_info):
+    // antes era un 0 fijo, válido solo porque no se verificaba.
+    out.push(crate::samsung::odin::lz4_header_checksum(&out[4..]));
     out
 }
 
 /// Cabecera mínima sin content size (7 bytes).
 fn lz4_frame_header_without_content_size() -> Vec<u8> {
-    vec![0x04, 0x22, 0x4D, 0x18, 0x60, 0x60, 0]
+    let mut out = vec![0x04, 0x22, 0x4D, 0x18, 0x60, 0x60];
+    out.push(crate::samsung::odin::lz4_header_checksum(&out[4..]));
+    out
 }
 
 #[test]
@@ -1169,6 +1181,40 @@ fn compare_pit_size_only_change_warns_without_abort() {
 }
 
 #[test]
+fn compare_pit_start_block_only_change_warns() {
+    // Punto ciego (revisión Grok S4a): SYSTEM se MUEVE
+    // (mismo tamaño, distinto bloque inicial) sin cambiar
+    // nada más. Antes daba diff vacío, sin confirmación, y
+    // se flasheaba en silencio; ahora cae en `changed` y el
+    // log muestra la reubicación.
+    let device = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized_at("SYSTEM", 2, 200, 100),
+    ]);
+    let csc = pit_data(vec![
+        pit_entry_sized("BOOT", 1, 100),
+        pit_entry_sized_at("SYSTEM", 2, 200, 500),
+    ]);
+    let diff = compare_pit_with_device(&csc, &device);
+    assert!(!diff.is_empty());
+    assert!(diff.wrong_model_reason().is_none());
+    assert_eq!(diff.changed.len(), 1);
+    assert_eq!(diff.changed[0].name, "SYSTEM");
+    assert_eq!(diff.changed[0].device_blocks, 200);
+    assert_eq!(diff.changed[0].csc_blocks, 200);
+    assert_eq!(diff.changed[0].device_start_block, 100);
+    assert_eq!(diff.changed[0].csc_start_block, 500);
+    assert_eq!(diff.unchanged, vec!["BOOT".to_string()]);
+    let description = diff.describe();
+    assert!(description.contains("SYSTEM"));
+    assert!(
+        description.contains("start block 100 -> 500"),
+        "describe must show the relocation, got: {description}"
+    );
+    assert!(description.contains("warn only"));
+}
+
+#[test]
 fn compare_pit_id_change_is_a_warning_not_an_abort() {
     let device = pit_data(vec![pit_entry_sized("BOOT", 1, 100)]);
     let csc = pit_data(vec![pit_entry_sized("BOOT", 5, 100)]);
@@ -1303,6 +1349,148 @@ fn compare_pit_empty_pit_aborts() {
     let diff = compare_pit_with_device(&empty, &empty);
     assert!(diff.is_empty());
     assert!(diff.wrong_model_reason().is_none());
+}
+
+/// Respuesta Odin de 8 bytes (id + valor, little-endian),
+/// como odin_response() en odin/tests.rs (allí privado).
+fn odin_response_8(id: u32, value: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&value.to_le_bytes());
+    out
+}
+
+/// Frame LZ4 mínimo válido para passthrough (bloque sin
+/// comprimir de 8 bytes, content size presente, bloques
+/// independientes, sin checksum) + 4 bytes de basura tras
+/// el EndMark: el flasheo por passthrough manda el slice y
+/// SOLO al final rechaza los bytes sobrantes ("trailing
+/// bytes"). La inspección solo lee la cabecera, así que el
+/// plan pasa y el fallo llega en el flasheo.
+fn lz4_passthrough_frame_with_trailing_bytes() -> Vec<u8> {
+    let content: [u8; 8] = *b"ABCDEFGH";
+    let mut frame = vec![0x04, 0x22, 0x4D, 0x18];
+    // FLG: versión 01, bloques independientes, content size
+    // presente, sin checksum de contenido ni de bloque.
+    frame.push(0x68);
+    // BD: bloque máximo de 1 MiB.
+    frame.push(0x60);
+    frame.extend_from_slice(&8u64.to_le_bytes());
+    frame.push(crate::samsung::odin::lz4_header_checksum(&frame[4..]));
+    // Un bloque sin comprimir (bit alto del prefijo).
+    let prefix = 8u32 | 0x8000_0000;
+    frame.extend_from_slice(&prefix.to_le_bytes());
+    frame.extend_from_slice(&content);
+    // EndMark.
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    // Basura tras el EndMark: 4 bytes sobrantes.
+    frame.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    frame
+}
+
+/// Respuestas exactas del transporte falso para un flasheo
+/// por passthrough de un solo slice (tras las dos del
+/// inicio): anuncio de total, 0x66/0x05, 0x66/0x06, ACK del
+/// trozo y 0x66/0x07. Los comandos son 0x64 (sesión) y 0x66
+/// (transmisión); el ACK de trozo es tipo 0x00, valor = índice.
+fn passthrough_flash_replies() -> Vec<Vec<u8>> {
+    vec![
+        odin_response_8(0x64, (2 << 16) | 0x8000),
+        odin_response_8(0x64, 0),
+        odin_response_8(0x64, 0),
+        odin_response_8(0x66, 0),
+        odin_response_8(0x66, 0),
+        odin_response_8(0x00, 0),
+        odin_response_8(0x66, 0),
+    ]
+}
+
+#[test]
+fn flash_failed_mid_partition_reports_partial_write() {
+    // Revisión Grok S4a, hallazgo 1: el error que cae en
+    // report.failed debe avisar de posible escritura parcial.
+    // El camino de passthrough no trae la nota interna del
+    // lote S1+S2 (esa solo cubre crudo y LZ4 en host), así
+    // que aquí la pone la nota a nivel de informe. El frame
+    // trae basura tras el EndMark: el slice se manda y el
+    // fallo llega al final, con la partición ya escrita.
+    let frame = lz4_passthrough_frame_with_trailing_bytes();
+    let tar = ustar_archive(&[("boot.img.lz4", &frame)]);
+    let path = temp_file("s4a", "AP.tar.md5", &tar);
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).expect("plan must inspect");
+    let device_pit = pit_data(vec![pit_entry_sized("BOOT", 1, 100)]);
+    let mapping = MappingPit {
+        pit: device_pit,
+        pit_bytes: None,
+        pit_source: None,
+    };
+    // Sesión falsa (protocolo 2 + LZ4). Tarda ~3 s por la
+    // pausa de inicio, como los demás tests con begin.
+    let (mut session, _written, _dropped, _controls) =
+        crate::samsung::odin::fake_transport::session_with_controls(
+            vec![b"LOKE".to_vec()],
+            passthrough_flash_replies(),
+        );
+    let plans = vec![(FirmwareSlot::Ap, path.clone(), Ok(plan))];
+    let report = flash_firmware_slots_with_plans(
+        &mut session,
+        &mapping,
+        &plans,
+        false,
+        false,
+        &FlashSelection::default(),
+        &mut |_| {},
+    );
+    let failed = report.failed.expect("flash must fail on trailing bytes");
+    assert!(
+        failed.contains("trailing bytes"),
+        "failed must name the trailing bytes, got: {failed}"
+    );
+    assert!(
+        failed.contains("one or more partitions may be partially written"),
+        "failed must warn about a possible partial write, got: {failed}"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn flash_failed_in_dry_run_has_no_partial_write_note() {
+    // Misma entrada que el test anterior, pero en dry-run:
+    // nada se escribe, así que el error NO lleva la nota de
+    // escritura parcial (aunque el fallo sea el mismo).
+    let frame = lz4_passthrough_frame_with_trailing_bytes();
+    let tar = ustar_archive(&[("boot.img.lz4", &frame)]);
+    let path = temp_file("s4a-dry", "AP.tar.md5", &tar);
+    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).expect("plan must inspect");
+    let device_pit = pit_data(vec![pit_entry_sized("BOOT", 1, 100)]);
+    let mapping = MappingPit {
+        pit: device_pit,
+        pit_bytes: None,
+        pit_source: None,
+    };
+    let (mut session, _written, _dropped, _controls) =
+        crate::samsung::odin::fake_transport::session_with_controls(
+            vec![b"LOKE".to_vec()],
+            passthrough_flash_replies(),
+        );
+    session.set_dry_run(true);
+    let plans = vec![(FirmwareSlot::Ap, path.clone(), Ok(plan))];
+    let report = flash_firmware_slots_with_plans(
+        &mut session,
+        &mapping,
+        &plans,
+        false,
+        false,
+        &FlashSelection::default(),
+        &mut |_| {},
+    );
+    let failed = report.failed.expect("dry-run flash must fail on trailing bytes");
+    assert!(failed.contains("trailing bytes"), "got: {failed}");
+    assert!(
+        !failed.contains("partially written") && !failed.contains("partial write"),
+        "dry-run must not warn about a partial write, got: {failed}"
+    );
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

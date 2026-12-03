@@ -1056,3 +1056,25 @@ fn read_mtk_info_falls_back_to_individual_calls() {
         "display:\n{shown}"
     );
 }
+
+#[test]
+fn unlocked_from_securestate_maps_motorola_states() {
+    // El Motorola kansas (MT6835) contesta `securestate:
+    // flashing_unlocked` porque `getvar unlocked` no existe.
+    assert_eq!(
+        fastboot::unlocked_from_securestate("flashing_unlocked"),
+        Some("yes")
+    );
+    assert_eq!(
+        fastboot::unlocked_from_securestate("flashing_locked"),
+        Some("no")
+    );
+    // Cualquier otro valor no se interpreta: no inventar.
+    assert_eq!(fastboot::unlocked_from_securestate(""), None);
+    assert_eq!(fastboot::unlocked_from_securestate("unknown"), None);
+    assert_eq!(fastboot::unlocked_from_securestate("not found"), None);
+    assert_eq!(
+        fastboot::unlocked_from_securestate(" flashing_unlocked "),
+        Some("yes")
+    );
+}

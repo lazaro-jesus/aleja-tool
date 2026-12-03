@@ -757,6 +757,13 @@ pub fn parse_fastboot_command_output(text: &str) -> Result<(), ChannelError> {
                 message.push_str("\n--- fastboot output ---\n");
                 message.push_str(full);
             }
+            // Lección del Motorola kansas (MT6835): un init_boot
+            // parcheado con Magisk 28.1+ lo rechaza el bootloader
+            // con `Preflash validation failed`; el mismo init_boot
+            // parcheado con Magisk 27.0 flashea bien.
+            if text.contains("Preflash validation failed") {
+                message.push_str("\nPista: en Motorola esto suele ser un init_boot parcheado con Magisk 28.1+ (el bootloader lo rechaza). Re-parchea el init_boot stock con Magisk 27.0 o prueba KernelSU.");
+            }
             return Err(ChannelError::Usb(message));
         }
     }
@@ -778,6 +785,19 @@ fn validate_partition(partition: &str) -> Result<String, ChannelError> {
         )));
     }
     Ok(partition.to_string())
+}
+
+/// `is-userspace: yes` es la forma estándar de saber que el
+/// equipo está en fastbootd (userspace fastboot).
+fn is_userspace_fastbootd(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("yes")
+}
+
+/// Comparación defensiva del nombre de partición: el flash por
+/// fastboot es sensible a mayúsculas, pero la guarda de fastbootd
+/// no debe saltarse por un `INIT_BOOT`.
+fn is_init_boot_partition(partition: &str) -> bool {
+    partition.trim().eq_ignore_ascii_case("init_boot")
 }
 
 /// Ruta de fichero como &str para pasársela a fastboot.exe.
@@ -808,6 +828,15 @@ fn validate_file_arg(file: &Path) -> Result<String, ChannelError> {
 /// aquí NO hay respaldo previo posible — el punto de
 /// restauración son los propios ficheros del firmware. El
 /// llamador (GUI/consola) debe avisar antes de flashear.
+///
+/// fastbootd: antes de flashear se comprueba con `getvar
+/// is-userspace` si el equipo está en fastbootd. Ahí `init_boot`
+/// no está expuesta en algunos equipos (Motorola kansas: tamaño
+/// 0, el flash falla con `No such file or directory`), así que
+/// ese caso se rechaza sin intentarlo; con otra partición el
+/// flash sigue pero el aviso queda al inicio de la salida para
+/// el log. Si el getvar no responde (bootloader viejo sin esa
+/// variable), no se bloquea nada: aviso y se sigue.
 pub fn fastboot_flash(
     fastboot: &Path,
     serial: &str,
@@ -817,6 +846,17 @@ pub fn fastboot_flash(
 ) -> Result<String, ChannelError> {
     let partition = validate_partition(partition)?;
     let file_arg = validate_file_arg(file)?;
+    let is_userspace = fastboot_getvar(fastboot, serial, "is-userspace").ok();
+    let in_fastbootd = is_userspace
+        .as_deref()
+        .map(is_userspace_fastbootd)
+        .unwrap_or(false);
+    if in_fastbootd && is_init_boot_partition(&partition) {
+        return Err(ChannelError::Protocol(
+            "el equipo está en fastbootd y ahí `init_boot` no está expuesta en estos equipos (tamaño 0 / 'No such file or directory'): flashea desde el fastboot del bootloader con `fastboot reboot bootloader` y reintenta"
+                .to_string(),
+        ));
+    }
     let command = if raw { "flash:raw" } else { "flash" };
     let output = run_program(
         fastboot,
@@ -824,8 +864,19 @@ pub fn fastboot_flash(
         FASTBOOT_FLASH_TIMEOUT,
         "fastboot",
     )?;
-    let text = program_output(&output);
+    let mut text = program_output(&output);
     parse_fastboot_command_output(&text)?;
+    if in_fastbootd {
+        text.insert_str(
+            0,
+            "ATENCIÓN: el equipo está en fastbootd, donde algunas particiones pueden no estar visibles; si el flash falla con 'No such file or directory', reintenta desde el fastboot del bootloader.\n",
+        );
+    } else if is_userspace.is_none() {
+        text.insert_str(
+            0,
+            "Aviso: no se pudo comprobar si el equipo está en fastbootd (getvar is-userspace sin respuesta).\n",
+        );
+    }
     Ok(text)
 }
 
@@ -938,6 +989,11 @@ pub fn fastboot_reboot_to_fastbootd(
 
 /// Extrae el valor de una salida `fastboot getvar`, que puede llegar
 /// por stdout o stderr y suele incluir el prefijo `(bootloader)`.
+///
+/// Ojo: los bootloaders MTK de Motorola contestan la variable
+/// inexistente con el valor literal `not found` en vez de con un
+/// FAILED (`(bootloader) unlocked: not found`); ese centinela se
+/// trata como variable ausente, no como valor.
 pub fn parse_fastboot_getvar_output(text: &str, name: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
@@ -948,7 +1004,13 @@ pub fn parse_fastboot_getvar_output(text: &str, name: &str) -> Option<String> {
             .trim();
         if let Some((key, value)) = line.split_once(':') {
             if key.trim().eq_ignore_ascii_case(name) && !value.trim().is_empty() {
-                return Some(value.trim().to_string());
+                let value = value.trim();
+                // Centinela de variable inexistente (ver el doc
+                // de la función): se ignora y se sigue buscando.
+                if value.eq_ignore_ascii_case("not found") {
+                    continue;
+                }
+                return Some(value.to_string());
             }
         }
     }
@@ -1232,6 +1294,66 @@ mod tests {
     }
 
     #[test]
+    fn parse_fastboot_getvar_reads_securestate_and_is_userspace() {
+        // Salida realista de un Motorola kansas (MT6835) en el
+        // fastboot del bootloader.
+        let output = "(bootloader) securestate: flashing_unlocked\n\
+                      (bootloader) is-userspace: no\n\
+                      Finished. Total time: 0.001s\n";
+        assert_eq!(
+            parse_fastboot_getvar_output(output, "securestate").as_deref(),
+            Some("flashing_unlocked")
+        );
+        assert_eq!(
+            parse_fastboot_getvar_output(output, "is-userspace").as_deref(),
+            Some("no")
+        );
+        let fastbootd = "(bootloader) is-userspace: yes\n\
+                         Finished. Total time: 0.001s\n";
+        assert_eq!(
+            parse_fastboot_getvar_output(fastbootd, "is-userspace").as_deref(),
+            Some("yes")
+        );
+    }
+
+    #[test]
+    fn parse_fastboot_getvar_not_found_means_missing() {
+        // El bootloader MTK de Motorola contesta la variable
+        // inexistente con el valor literal `not found`.
+        let output = "(bootloader) unlocked: not found\n\
+                      Finished. Total time: 0.001s\n";
+        assert_eq!(parse_fastboot_getvar_output(output, "unlocked"), None);
+        // Si otra línea trae el valor real, esa manda.
+        let output = "(bootloader) unlocked: not found\n\
+                      (bootloader) unlocked: yes\n\
+                      Finished. Total time: 0.001s\n";
+        assert_eq!(
+            parse_fastboot_getvar_output(output, "unlocked").as_deref(),
+            Some("yes")
+        );
+    }
+
+    #[test]
+    fn is_userspace_fastbootd_values() {
+        assert!(is_userspace_fastbootd("yes"));
+        assert!(is_userspace_fastbootd("YES"));
+        assert!(is_userspace_fastbootd(" yes "));
+        assert!(!is_userspace_fastbootd("no"));
+        assert!(!is_userspace_fastbootd(""));
+        assert!(!is_userspace_fastbootd("not found"));
+    }
+
+    #[test]
+    fn is_init_boot_partition_values() {
+        assert!(is_init_boot_partition("init_boot"));
+        assert!(is_init_boot_partition("INIT_BOOT"));
+        assert!(is_init_boot_partition(" init_boot "));
+        assert!(!is_init_boot_partition("boot"));
+        assert!(!is_init_boot_partition("init_boot_a"));
+        assert!(!is_init_boot_partition("vendor_boot"));
+    }
+
+    #[test]
     fn reboot_modes_have_unique_labels() {
         use std::collections::HashSet;
         let labels: HashSet<&str> = AdbRebootMode::ALL.iter().map(|mode| mode.label()).collect();
@@ -1318,6 +1440,30 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("FAILED"), "{message}");
         assert!(message.contains("partition not found"), "{message}");
+    }
+
+    #[test]
+    fn parse_fastboot_command_output_preflash_validation_hint() {
+        // Salida realista del fallo del Motorola kansas con un
+        // init_boot parcheado con Magisk 28.1+ (probado 31.1).
+        let error = parse_fastboot_command_output(
+            "(bootloader) Preflash validation failed\n\
+             Sending 'init_boot' (8192 KB)                  OKAY [  0.123s]\n\
+             Writing 'init_boot'                            FAILED (remote: 'Preflash validation failed')\n\
+             Finished. Total time: 0.200s\n",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("Preflash validation failed"), "{message}");
+        assert!(message.contains("Magisk 27.0"), "{message}");
+        assert!(message.contains("KernelSU"), "{message}");
+        // Sin ese texto no hay pista.
+        let error = parse_fastboot_command_output(
+            "Writing 'boot'                                 FAILED (remote: 'partition not found')\n",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("Magisk 27.0"), "{message}");
     }
 
     #[test]

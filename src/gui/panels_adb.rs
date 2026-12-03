@@ -21,7 +21,7 @@ use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::core::bulk_channel::ChannelError;
 use crate::device_info::{read_adb_info, read_fastboot_info};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::fastboot::{FastbootCli, FastbootRebootMode, FastbootScript};
+use crate::fastboot::{FastbootCli, FastbootRebootMode, FastbootScript, diagnose_after_flash};
 
 use super::app::{
     GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
@@ -42,6 +42,10 @@ pub struct AdbState {
     /// Flash por Fastboot: partición y fichero a flashear.
     pub fastboot_flash_partition: String,
     pub fastboot_flash_file: String,
+    /// Diagnóstico post-flash (opt-in, por defecto apagado):
+    /// tras flashear, reiniciar a sistema y leer build, slot
+    /// y kernel por ADB.
+    pub fastboot_flash_diagnose: bool,
     /// Erase por Fastboot: partición a borrar.
     pub fastboot_erase_partition: String,
     /// Script de flasheo (.bat/.xml): ruta, pasos parseados y
@@ -64,6 +68,9 @@ pub struct AdbState {
 pub struct FastbootFlashRequest {
     pub partition: String,
     pub file: String,
+    /// Diagnóstico post-flash pedido (reiniciar a sistema y
+    /// leer build, slot y kernel por ADB tras el flash).
+    pub diagnose: bool,
 }
 
 /// Manda una línea al log (por el canal del job). Si el receptor
@@ -259,6 +266,10 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
         pickers::FASTBOOT_IMAGE_FILTERS,
         None,
     );
+    ui.checkbox(
+        &mut app.adb_state.fastboot_flash_diagnose,
+        "Diagnóstico post-flash: reiniciar a sistema y leer build, slot y kernel por ADB (hasta 2 min; si ADB no aparece, solo queda un aviso)",
+    );
     if !app.adb_state.fastboot_error.is_empty() {
         ui.colored_label(
             error_text_color(ui.visuals().dark_mode),
@@ -280,8 +291,11 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
                     format!("No existe el fichero: {file}");
             } else {
                 app.pin_confirm_device(Some(&device));
-                app.adb_state.fastboot_flash_pending =
-                    Some(FastbootFlashRequest { partition, file });
+                app.adb_state.fastboot_flash_pending = Some(FastbootFlashRequest {
+                    partition,
+                    file,
+                    diagnose: app.adb_state.fastboot_flash_diagnose,
+                });
                 app.adb_state.fastboot_confirm_flash = true;
             }
         }
@@ -382,13 +396,17 @@ fn fastboot_reboot_job(tx: &Sender<JobEvent>, display: &str, serial: &str, mode:
 /// Trabajo del job de flasheo por Fastboot (hilo de trabajo,
 /// nunca UI): conecta y flashea la partición. Sin respaldo
 /// previo posible por fastboot: la confirmación ya se pidió
-/// en la ventana modal.
+/// en la ventana modal. Con `diagnose`, tras el flash corre
+/// el diagnóstico post-flash (reinicia a sistema y lee por
+/// ADB); el diagnóstico nunca convierte un flash bueno en
+/// un fallo: si no puede correr, solo deja un aviso.
 fn fastboot_flash_job(
     tx: &Sender<JobEvent>,
     display: &str,
     serial: &str,
     partition: &str,
     file: &str,
+    diagnose: bool,
 ) {
     send_line(
         tx,
@@ -399,6 +417,10 @@ fn fastboot_flash_job(
             Ok(output) => {
                 send_block(tx, &output);
                 send_line(tx, "Flash OK.");
+                if diagnose {
+                    let mut log = |line: &str| send_line(tx, line);
+                    diagnose_after_flash(&mut connection, serial, &mut log);
+                }
             }
             Err(error) => send_line(tx, &format!("Flash falló: {error}")),
         },
@@ -462,7 +484,16 @@ fn launch_fastboot_flash_job(
     app.spawn_job(
         "Fastboot flash",
         JobOutput::FastbootReboot,
-        move |tx| fastboot_flash_job(&tx, &display, &serial, &request.partition, &request.file),
+        move |tx| {
+            fastboot_flash_job(
+                &tx,
+                &display,
+                &serial,
+                &request.partition,
+                &request.file,
+                request.diagnose,
+            )
+        },
     );
 }
 
@@ -512,6 +543,14 @@ fn show_fastboot_flash_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             );
             ui.label(format!("Partition: {}", request.partition));
             ui.label(format!("File: {}", request.file));
+            ui.label(format!(
+                "Diagnóstico post-flash: {}",
+                if request.diagnose {
+                    "sí (reinicia a sistema y lee build, slot y kernel por ADB)"
+                } else {
+                    "no"
+                }
+            ));
             ui.horizontal(|ui| {
                 if row_button(ui, "Flash for real").clicked() {
                     confirmed = true;

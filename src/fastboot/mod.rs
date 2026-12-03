@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use crate::adb::cli;
 use crate::core::bulk_channel::ChannelError;
 
+pub mod post_flash;
 pub mod script;
 
 pub use crate::adb::cli::FastbootRebootMode;
+pub use post_flash::diagnose_after_flash;
 pub use script::FastbootScript;
 
 /// Cliente Fastboot ligado a una serie, ejecutado por subprocess.

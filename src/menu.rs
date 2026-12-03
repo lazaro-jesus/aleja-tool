@@ -35,7 +35,7 @@ use crate::core::parse::parse_u32;
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
 };
-use crate::fastboot::{FastbootCli, FastbootScript};
+use crate::fastboot::{FastbootCli, FastbootScript, diagnose_after_flash};
 use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 use crate::mtk::da::{
@@ -581,11 +581,27 @@ fn fastboot_flash_partition() {
         clog!("Cancelado.");
         return;
     }
+    // Diagnóstico post-flash (opt-in, por defecto no): tras
+    // el flash, reinicia a sistema y lee build, slot y kernel
+    // por ADB. Nunca convierte un flash bueno en un fallo.
+    let diagnose = match Select::new()
+        .with_prompt("¿Diagnóstico post-flash? (reinicia a sistema y lee build, slot y kernel por ADB; si ADB no aparece, solo queda un aviso)")
+        .items(&["No", "Sí"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(1)) => true,
+        _ => false,
+    };
     match FastbootCli::connect(&serial) {
         Ok(mut connection) => match connection.flash(&partition, Path::new(&file), false) {
             Ok(output) => {
                 clog!("{output}");
                 clog!("Flash OK.");
+                if diagnose {
+                    let mut log = |line: &str| clog!("{line}");
+                    diagnose_after_flash(&mut connection, &serial, &mut log);
+                }
             }
             Err(error) => clog!("Flash falló: {error}"),
         },

@@ -20,7 +20,7 @@ use crate::adb::apk_manager::{self, ApkEntry, ApkManagerStore, DEFAULT_LIST_NAME
 use crate::adb::cli;
 use crate::core::usb_monitor::DeviceMode;
 
-use super::app::{GuiApp, JobOutput};
+use super::app::{GuiApp, JobOutput, panel_button, panel_button_enabled, row_button};
 use super::panels_adb::send_line;
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use super::pickers::{pick_file, pick_folder, APK_FILTERS};
@@ -365,13 +365,11 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         && visible
                             .iter()
                             .all(|(_, entry)| state.checked.contains(&entry.path));
-                    if ui
-                        .button(if all_visible_checked {
-                            "Quitar selección"
-                        } else {
-                            "Seleccionar todas"
-                        })
-                        .clicked()
+                    if panel_button(
+                        ui,
+                        if all_visible_checked { "Quitar selección" } else { "Seleccionar todas" },
+                    )
+                    .clicked()
                     {
                         if all_visible_checked {
                             for (_, entry) in &visible {
@@ -485,7 +483,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
 
         ui.horizontal(|ui| {
-            if ui.button("Agregar APK/XAPK…").clicked() {
+            if row_button(ui, "Agregar APK/XAPK…").clicked() {
                 match state.selected_list.clone() {
                     Some(list_name) => {
                         if let Some(picked) = pick_file(APK_FILTERS, None) {
@@ -504,7 +502,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                     None => state.status = "Crea primero un listado.".to_string(),
                 }
             }
-            if ui.button("Agregar carpeta…").clicked() {
+            if row_button(ui, "Agregar carpeta…").clicked() {
                 match state.selected_list.clone() {
                     Some(list_name) => {
                         if let Some(folder) = pick_folder(None) {
@@ -577,21 +575,16 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         .cloned()
                         .collect();
                     let can_install_checked = !busy && !checked_entries.is_empty();
-                    if ui
-                        .add_enabled(can_install_list, egui::Button::new("Instalar todas"))
-                        .clicked()
+                    if panel_button_enabled(ui, can_install_list, "Instalar todas").clicked()
                     {
                         install_request = Some((serial.clone(), list_entries));
                     }
-                    if ui
-                        .add_enabled(
-                            can_install_checked,
-                            egui::Button::new(format!(
-                                "Instalar seleccionadas ({})",
-                                checked_entries.len()
-                            )),
-                        )
-                        .clicked()
+                    if panel_button_enabled(
+                        ui,
+                        can_install_checked,
+                        format!("Instalar seleccionadas ({})", checked_entries.len()),
+                    )
+                    .clicked()
                     {
                         install_request = Some((serial, checked_entries));
                     }

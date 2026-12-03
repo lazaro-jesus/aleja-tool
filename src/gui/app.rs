@@ -1873,6 +1873,68 @@ fn nav_text_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) ->
         .on_hover_text(hover)
 }
 
+/// Altura uniforme de los botones internos de los paneles
+/// (40 px, como los de navegación y operaciones): la
+/// auditoría de botones de 2026-12-02 unificó todos los
+/// botones de acción de los paneles a esta altura. Solo
+/// presentación: ningún helper cambia texto, acción ni lógica.
+pub(crate) const PANEL_BUTTON_HEIGHT: f32 = 40.0;
+
+/// Botón de acción principal de un panel, solo en su fila:
+/// 40 px de alto y ancho completo, pegado al margen (mismo
+/// criterio que `nav_text_button`).
+pub(crate) fn panel_button(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.add_sized(
+        egui::vec2(ui.available_width(), PANEL_BUTTON_HEIGHT),
+        egui::Button::new(label),
+    )
+}
+
+/// Como [`panel_button`], con el botón desactivado (gris y
+/// sin acción) cuando `enabled` es falso. `add_sized` no
+/// tiene variante con `enabled`, así que el ancho y la
+/// altura van por `min_size` del botón.
+pub(crate) fn panel_button_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(label)
+            .min_size(egui::vec2(ui.available_width(), PANEL_BUTTON_HEIGHT)),
+    )
+}
+
+/// Botón dentro de una fila horizontal (`ui.horizontal`):
+/// 40 px de alto y ancho natural — el ancho completo no
+/// encaja porque comparte la fila con otros botones o con
+/// etiquetas (p. ej. los modos de reboot, los pares de
+/// confirmación "X for real"/"Cancel" o las marcas de paso
+/// "[x] done"/"[!] failed"/"[-] skip").
+pub(crate) fn row_button(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.add(egui::Button::new(label).min_size(egui::vec2(0.0, PANEL_BUTTON_HEIGHT)))
+}
+
+/// Como [`row_button`], con el botón desactivado cuando
+/// `enabled` es falso.
+pub(crate) fn row_button_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(label).min_size(egui::vec2(0.0, PANEL_BUTTON_HEIGHT)),
+    )
+}
+
 impl eframe::App for GuiApp {
     /// Trabajo por frame sin pintar: vaciar el canal de
     /// trabajos (eventos al registro, JobEvent::Done limpia busy) y

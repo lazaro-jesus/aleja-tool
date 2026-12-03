@@ -27,7 +27,7 @@ use crate::mtk::open_mtk_brom;
 use crate::qualcomm::SaharaSession;
 use crate::spreadtrum::SpdSession;
 
-use super::app::{GuiApp, JobEvent, JobOutput};
+use super::app::{GuiApp, JobEvent, JobOutput, panel_button_enabled};
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 
 /// Estado propio de los paneles de dispositivos (lo guarda
@@ -593,9 +593,7 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         return;
     };
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Leer información"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Leer información").clicked()
     {
         launch_read_info(app, device);
     }

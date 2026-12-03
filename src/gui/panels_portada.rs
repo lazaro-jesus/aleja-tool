@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use super::app::{job_outcome_color, GuiApp, Panel};
+use super::app::{job_outcome_color, GuiApp, Panel, row_button, row_button_enabled};
 use super::logos::{BRAND_BUTTON_SIZE, Brand};
 use super::panels_devices::{
     card, launch_read_info, refresh_devices, selected_device, show_output,
@@ -57,9 +57,7 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy && device.is_some(), egui::Button::new("Leer información"))
-                .clicked()
+            if row_button_enabled(ui, !busy && device.is_some(), "Leer información").clicked()
             {
                 // El botón solo se activa con selección: el
                 // job REAL del panel Info, no un stub.
@@ -67,11 +65,11 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                     launch_read_info(app, device);
                 }
             }
-            if ui.button("Refrescar USB").clicked() {
+            if row_button(ui, "Refrescar USB").clicked() {
                 refresh_devices(app);
                 app.devices_state.last_refresh = Some(Instant::now());
             }
-            if ui.button("Abrir flujo Samsung").clicked() {
+            if row_button(ui, "Abrir flujo Samsung").clicked() {
                 app.go_to_panel(Panel::OdinTar);
             }
         });
@@ -79,16 +77,16 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     card(ui, "Accesos rápidos", |ui| {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Flashear firmware .tar").clicked() {
+            if row_button(ui, "Flashear firmware .tar").clicked() {
                 app.go_to_panel(Panel::OdinTar);
             }
-            if ui.button("MTK BROM → DA").clicked() {
+            if row_button(ui, "MTK BROM → DA").clicked() {
                 app.go_to_panel(Panel::MtkDa);
             }
-            if ui.button("FRP Samsung").clicked() {
+            if row_button(ui, "FRP Samsung").clicked() {
                 app.go_to_panel(Panel::Mtp);
             }
-            if ui.button("Vigilar USB").clicked() {
+            if row_button(ui, "Vigilar USB").clicked() {
                 app.go_to_panel(Panel::Watch);
             }
         });

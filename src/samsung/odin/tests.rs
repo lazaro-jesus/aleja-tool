@@ -3127,20 +3127,35 @@ fn flash_zeros_writes_only_zeros() {
         .flash_zeros(&super_entry(), 300)
         .expect("fake flash_zeros must succeed");
     let bytes = written_bytes(&written);
-    // "ODIN" + inicio (2 cajas) + set_total (1) + slice
-    // (3 cajas) + 1 trozo de 1 MiB.
-    assert_eq!(bytes.len(), 4 + 6 * ODIN_REQUEST_SIZE + 1_048_576);
-    assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
-    assert_eq!(written_int_data(&bytes, 2, 0), 300);
-    assert_eq!(written_box(&bytes, 4), (ODIN_CMD_TRANSMIT, 0x02));
-    assert_eq!(written_int_data(&bytes, 4, 0), 131_072);
-    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    // "DVIF" + "ODIN" + inicio (2 cajas) + set_total (1) +
+    // slice (3 cajas) + 1 trozo de 1 MiB. El prefijo es de
+    // 8 bytes, no 4: el probe DVIF escribe "DVIF" antes del
+    // handshake "ODIN" (mismo desfase que el fix O1 en
+    // flash_lz4_compressed_from_reader). Los helpers
+    // written_box/written_int_data asumen solo "ODIN" (base
+    // 4), así que aquí se usan box_at/int_data_at con
+    // offsets absolutos de base 8.
+    assert_eq!(bytes.len(), 8 + 6 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(box_at(&bytes, 8 + 2 * ODIN_REQUEST_SIZE), (0x64, 0x02));
+    assert_eq!(
+        int_data_at(&bytes, 8 + 2 * ODIN_REQUEST_SIZE, 0),
+        300
+    );
+    assert_eq!(
+        box_at(&bytes, 8 + 4 * ODIN_REQUEST_SIZE),
+        (ODIN_CMD_TRANSMIT, 0x02)
+    );
+    assert_eq!(
+        int_data_at(&bytes, 8 + 4 * ODIN_REQUEST_SIZE, 0),
+        131_072
+    );
+    let chunk_start = 8 + 5 * ODIN_REQUEST_SIZE;
     assert!(bytes[chunk_start..chunk_start + 1_048_576]
         .iter()
         .all(|byte| *byte == 0));
     // El commit lleva el tamaño REAL del slice (300), no el
     // anunciado.
-    let commit = 4 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
+    let commit = 8 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
     assert_eq!(box_at(&bytes, commit), (ODIN_CMD_TRANSMIT, 0x03));
     assert_eq!(int_data_at(&bytes, commit, 1), 300);
 }

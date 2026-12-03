@@ -22,7 +22,7 @@ use crate::device_info::{read_adb_info, read_fastboot_info};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::fastboot::{FastbootCli, FastbootRebootMode};
 
-use super::app::{GuiApp, JobEvent, JobOutput};
+use super::app::{GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button_enabled};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 
 /// Estado propio de los paneles ADB/Fastboot (lo guarda GuiApp
@@ -102,7 +102,7 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         for mode in AdbRebootMode::ALL {
             let label = format!("Reboot: {}", mode.label());
-            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+            if row_button_enabled(ui, !busy, label).clicked() {
                 let serial = device.serial_number.clone().unwrap_or_default();
                 let display = device.display();
                 app.spawn_job(
@@ -117,9 +117,7 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     });
     ui.separator();
     ui.label("Información del equipo por ADB (solo lectura, sin campos en blanco):");
-    if ui
-        .add_enabled(!busy, egui::Button::new("Leer información"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Leer información").clicked()
     {
         app.spawn_job(
             "ADB info",
@@ -189,7 +187,7 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         for mode in FastbootRebootMode::ALL {
             let label = format!("Reboot: {}", mode.label());
-            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+            if row_button_enabled(ui, !busy, label).clicked() {
                 let serial = serial.clone();
                 let display = display.clone();
                 app.spawn_job(
@@ -201,9 +199,7 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     });
     ui.separator();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Leer información"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Leer información").clicked()
     {
         let serial = serial.clone();
         app.spawn_job("Fastboot info", JobOutput::FastbootReboot, move |tx| {

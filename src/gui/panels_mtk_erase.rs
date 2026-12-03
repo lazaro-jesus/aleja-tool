@@ -30,7 +30,9 @@ use eframe::egui;
 use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{
+    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
+};
 use super::logos::Brand;
 use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -113,33 +115,23 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Erase partition"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Erase partition").clicked()
         {
             mtk_erase_clicked(app);
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Wipe FRP"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Wipe FRP").clicked()
         {
             mtk_erase_modes_clicked(app, MtkEraseMode::Frp);
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Wipe data"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Wipe data").clicked()
         {
             mtk_erase_modes_clicked(app, MtkEraseMode::Userdata);
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Wipe FRP and data"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Wipe FRP and data").clicked()
         {
             mtk_erase_modes_clicked(app, MtkEraseMode::FrpAndUserdata);
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Patch Misc (recovery wipe)"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Patch Misc (recovery wipe)").clicked()
         {
             mtk_patch_misc_clicked(app);
         }
@@ -176,9 +168,7 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.colored_label(error_text_color(ui.visuals().dark_mode), app.mtk_state.restore_error.clone());
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Restore backup"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Restore backup").clicked()
     {
         mtk_restore_clicked(app);
     }
@@ -283,10 +273,10 @@ fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
             ui.label("The backup is verified in full (structure + SHA-256 against the sidecar) before anything is written; the size must match the partition exactly. Each 16 MiB chunk is read back and compared after writing.");
             ui.horizontal(|ui| {
-                if ui.button("Restore for real").clicked() {
+                if row_button(ui, "Restore for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -467,10 +457,10 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
             ui.label("The address and size are resolved from the GPT/PMT in the job; after the erase, the first 4 KiB are re-read and checked to be zero (spot-check only: a full readback of a multi-GB partition is not feasible).");
             ui.horizontal(|ui| {
-                if ui.button("Erase for real").clicked() {
+                if row_button(ui, "Erase for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -573,10 +563,10 @@ fn show_mtk_patch_misc_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             );
             ui.label("The wipe itself is NOT confirmed by this tool: after the reboot the phone leaves DA mode and the format happens in recovery, unseen. Check that the phone enters recovery and formats userdata. If the readback does not match what was written, the phone is NOT rebooted: restore the misc backup first.");
             ui.horizontal(|ui| {
-                if ui.button("Patch Misc for real").clicked() {
+                if row_button(ui, "Patch Misc for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -819,10 +809,10 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
             ui.label("The addresses and sizes are resolved from the GPT/PMT in the job; partitions of the set that are not in the phone's table are skipped with a warning. After each erase, the first 4 KiB are re-read and checked to be zero (spot-check only: a full readback of a multi-GB partition is not feasible).");
             ui.horizontal(|ui| {
-                if ui.button("Erase for real").clicked() {
+                if row_button(ui, "Erase for real").clicked() {
                     confirmed_button = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });

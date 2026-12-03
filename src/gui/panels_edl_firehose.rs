@@ -25,7 +25,9 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{
+    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
+};
 use crate::qualcomm::{
     edl_critical_reason, is_critical_edl_partition_name, FirehoseSession,
 };
@@ -62,9 +64,7 @@ pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
         None,
     );
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Read partition"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Read partition").clicked()
     {
         let device = match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => device,
@@ -223,9 +223,7 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Program"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Program").clicked()
     {
         app.edl_state.program_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Edl) {
@@ -302,10 +300,10 @@ fn show_program_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
             ui.label("A backup of the current contents is taken automatically before writing; its path is shown in the job output.");
             ui.horizontal(|ui| {
-                if ui.button("Program for real").clicked() {
+                if row_button(ui, "Program for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -432,20 +430,18 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.colored_label(error_text_color(ui.visuals().dark_mode), app.edl_state.erase_error.clone());
     }
     let busy = app.is_busy();
-    if ui.add_enabled(!busy, egui::Button::new("Erase")).clicked() {
+    if panel_button_enabled(ui, !busy, "Erase").clicked() {
         let partition = app.edl_state.erase_partition.trim().to_string();
         start_erase_confirm(app, partition, "Erase partition");
     }
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Wipe FRP"))
+        if row_button_enabled(ui, !busy, "Wipe FRP")
             .on_hover_text("Erase the frp partition by name (backup taken first).")
             .clicked()
         {
             start_erase_confirm(app, "frp".to_string(), "Wipe FRP");
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Wipe data (factory reset)"))
+        if row_button_enabled(ui, !busy, "Wipe data (factory reset)")
             .on_hover_text("Erase userdata: factory reset. No backup is taken for userdata.")
             .clicked()
         {
@@ -547,10 +543,10 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.label("A backup of the current contents is taken automatically before erasing; its path is shown in the job output.");
             }
             ui.horizontal(|ui| {
-                if ui.button("Erase for real").clicked() {
+                if row_button(ui, "Erase for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });

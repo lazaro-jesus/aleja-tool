@@ -20,7 +20,7 @@ use crate::adb::cli::{self, CliShell};
 use crate::adb::device_apps::{self, DeviceApp};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 
-use super::app::{GuiApp, JobEvent, JobOutput};
+use super::app::{GuiApp, JobEvent, JobOutput, row_button};
 use super::panels_adb::{send_event, send_line};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use super::pickers::pick_folder;
@@ -297,10 +297,10 @@ fn show_uninstall_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.label("Se conservan los datos de la app (-k).");
             }
             ui.horizontal(|ui| {
-                if ui.button("Desinstalar").clicked() {
+                if row_button(ui, "Desinstalar").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancelar").clicked() {
+                if row_button(ui, "Cancelar").clicked() {
                     cancelled = true;
                 }
             });

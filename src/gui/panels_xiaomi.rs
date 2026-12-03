@@ -19,13 +19,11 @@
 // está aquí: exige cuenta Mi y es decisión del servidor de
 // Xiaomi (ver xiaomi/mod.rs).
 
-use std::sync::mpsc::Sender;
-
 use eframe::egui;
 
-use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+use crate::core::usb_monitor::DeviceMode;
 use crate::fastboot::FastbootCli;
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{GuiApp, JobOutput, panel_button_enabled};
 use super::logos::Brand;
 use crate::xiaomi::{
     anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb,
@@ -86,9 +84,7 @@ pub fn show_xiaomi_device_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     };
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Leer estado del bootloader"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Leer estado del bootloader").clicked()
     {
         let serial = device.serial_number.clone().unwrap_or_default();
         app.spawn_job(
@@ -127,9 +123,7 @@ pub fn show_xiaomi_anti(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     };
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Leer anti-rollback"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Leer anti-rollback").clicked()
     {
         let serial = device.serial_number.clone().unwrap_or_default();
         app.spawn_job("Xiaomi anti-rollback", JobOutput::XiaomiAnti, move |tx| {
@@ -171,9 +165,7 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
         // modo ADB y autorizado.
         let adb_device = selected_device_in_mode(app, DeviceMode::Adb);
         let adb_ok = adb_device.is_ok();
-        if ui
-            .add_enabled(!busy && adb_ok, egui::Button::new("Entrar a EDL por ADB"))
-            .clicked()
+        if panel_button_enabled(ui, !busy && adb_ok, "Entrar a EDL por ADB").clicked()
         {
             // adb_ok garantiza Ok: el error solo existe para
             // deshabilitar el botón sin el equipo adecuado.
@@ -204,12 +196,7 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
         // deshabilitado y devuelve FAIL.
         let fastboot_device = selected_device_in_mode(app, DeviceMode::Fastboot);
         let fastboot_ok = fastboot_device.is_ok();
-        if ui
-            .add_enabled(
-                !busy && fastboot_ok,
-                egui::Button::new("Entrar a EDL por Fastboot"),
-            )
-            .clicked()
+        if panel_button_enabled(ui, !busy && fastboot_ok, "Entrar a EDL por Fastboot").clicked()
         {
             let Ok(device) = fastboot_device else {
                 return;

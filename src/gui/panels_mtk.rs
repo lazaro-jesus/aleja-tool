@@ -34,7 +34,7 @@ use eframe::egui;
 use crate::device_info::read_mtk_info;
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput, Panel};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput, Panel, panel_button_enabled, row_button_enabled};
 use super::logos::Brand;
 use crate::gui::pickers;
 use crate::mtk::da::assets::{
@@ -631,9 +631,7 @@ pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(procedure.label());
             ui.label(procedure.description());
-            if ui
-                .add_enabled(!busy, egui::Button::new("Run"))
-                .clicked()
+            if row_button_enabled(ui, !busy, "Run").clicked()
             {
                 run_procedure_from_hub(app, procedure);
             }
@@ -719,9 +717,7 @@ pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
         "Handshake with the BROM/Preloader, then chip info, target config, ME ID and device info.",
     );
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("BROM handshake + chip info"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "BROM handshake + chip info").clicked()
     {
         // Sin equipo seleccionado no se falla: el job espera a
         // que aparezca el puerto MTK (ver resolve_mtk_brom_session).
@@ -871,9 +867,7 @@ pub fn show_mtk_serial(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Manual COM port (empty = auto-detect only):");
     ui.text_edit_singleline(&mut app.mtk_state.serial_port);
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("BROM handshake over COM"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "BROM handshake over COM").clicked()
     {
         let port = app.mtk_state.serial_port.trim().to_string();
         app.spawn_job("MTK BROM over COM", JobOutput::MtkSerial, move |tx| {
@@ -1051,9 +1045,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         mtk_finished,
     );
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Upload DA + read flash info"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Upload DA + read flash info").clicked()
     {
         // Sin equipo seleccionado no se falla: el job espera a
         // que aparezca el puerto MTK (ver resolve_mtk_brom_session).
@@ -1096,12 +1088,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     // log de este panel (da_output), igual que la cadena DA;
     // no toca el stepper (sus marcas no aparecen en el
     // informe).
-    if ui
-        .add_enabled(
-            !busy,
-            egui::Button::new("Verify all MTK DA assets (81)"),
-        )
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Verify all MTK DA assets (81)").clicked()
     {
         app.spawn_job("MTK verify DA assets", JobOutput::MtkDa, move |tx| {
             send_line(

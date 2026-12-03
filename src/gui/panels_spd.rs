@@ -28,7 +28,9 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{
+    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
+};
 use super::logos::Brand;
 use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -205,9 +207,7 @@ pub fn show_spd_version(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label(selected_device_line(app));
     ui.label("Connects and asks the BootROM/FDL version. Connect the device while it is off: the BootROM only answers for ~20 s after plug-in.");
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Get version"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Get version").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => {
@@ -253,15 +253,11 @@ pub fn show_spd_fdl(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.text_edit_singleline(&mut app.spd_state.fdl2_address);
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Upload FDL1"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Upload FDL1").clicked()
         {
             upload_fdl_clicked(app, true);
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Upload FDL2"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Upload FDL2").clicked()
         {
             upload_fdl_clicked(app, false);
         }
@@ -367,9 +363,7 @@ pub fn show_spd_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label(selected_device_line(app));
     ui.label("Lists the partition table announced by FDL2. Needs FDL running (upload FDL1, then FDL2, first).");
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("List partitions"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "List partitions").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => {
@@ -435,9 +429,7 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.read_error.clone());
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Read flash"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Read flash").clicked()
     {
         app.spd_state.read_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
@@ -545,7 +537,7 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.erase_error.clone());
     }
     let busy = app.is_busy();
-    if ui.add_enabled(!busy, egui::Button::new("Erase")).clicked() {
+    if panel_button_enabled(ui, !busy, "Erase").clicked() {
         app.spd_state.erase_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => device,
@@ -621,10 +613,10 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 SpdSession::erase_backup_path(request.address, request.size).display()
             ));
             ui.horizontal(|ui| {
-                if ui.button("Erase for real").clicked() {
+                if row_button(ui, "Erase for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -713,7 +705,7 @@ pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.write_error.clone());
     }
     let busy = app.is_busy();
-    if ui.add_enabled(!busy, egui::Button::new("Write flash")).clicked() {
+    if panel_button_enabled(ui, !busy, "Write flash").clicked() {
         app.spd_state.write_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => device,
@@ -801,10 +793,10 @@ fn show_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 if request.feature_phone { "yes" } else { "no" }
             ));
             ui.horizontal(|ui| {
-                if ui.button("Write for real").clicked() {
+                if row_button(ui, "Write for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });

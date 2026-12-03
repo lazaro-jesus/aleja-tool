@@ -63,7 +63,9 @@ use crate::samsung::frp::{
 
 use super::panels_adb::{open_adb_shell_for, send_block, send_event, send_line};
 use super::panels_devices::{selected_device, show_output};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{
+    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
+};
 use super::theme::{error_text_color, warning_text_color};
 
 /// Estado propio de los paneles FRP. Vive en GuiApp::frp_state.
@@ -256,10 +258,10 @@ pub(crate) fn show_test_mode_popup(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label("Keep *#0*# active on the phone, then confirm below: the tool opens the modem port, sends the enable-ADB sequence (rapid mode, up to 10 rounds) and runs the FRP bypass over ADB when it appears.");
             ui.label(            "The phone must already expose its modem/AT port (modem mode).");
             ui.horizontal(|ui| {
-                if ui.button("I opened *#0*# — Continue").clicked() {
+                if row_button(ui, "I opened *#0*# — Continue").clicked() {
                     start = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -326,7 +328,7 @@ pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
             "No ADB device detected by this app (live scan, refreshed every 2 s).",
         );
         ui.label("If the phone already exposes ADB, verify its USB interface and serial; the job uses the embedded or installed adb.exe.");
-        ui.add_enabled(false, egui::Button::new("FRP (ADB)"));
+        panel_button_enabled(ui, false, "FRP (ADB)");
         return;
     }
     for device in &adb_devices {
@@ -346,9 +348,7 @@ pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("FRP (ADB)"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "FRP (ADB)").clicked()
     {
         if let Some(device) = adb_devices.into_iter().next() {
             app.spawn_job("FRP (ADB)", JobOutput::SamsungAdb, move |tx| {
@@ -881,21 +881,15 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
         ui.horizontal(|ui| {
             let busy = app.is_busy();
-            if ui
-                .add_enabled(!busy, egui::Button::new("[x] done"))
-                .clicked()
+            if row_button_enabled(ui, !busy, "[x] done").clicked()
             {
                 app.frp_state.guide.mark(id, Frp14StepStatus::Done);
             }
-            if ui
-                .add_enabled(!busy, egui::Button::new("[!] failed"))
-                .clicked()
+            if row_button_enabled(ui, !busy, "[!] failed").clicked()
             {
                 app.frp_state.guide.mark(id, Frp14StepStatus::Failed);
             }
-            if ui
-                .add_enabled(!busy, egui::Button::new("[-] skip"))
-                .clicked()
+            if row_button_enabled(ui, !busy, "[-] skip").clicked()
             {
                 app.frp_state.guide.mark(id, Frp14StepStatus::Skipped);
             }
@@ -915,9 +909,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("ADB half (needs USB debugging already enabled, e.g. by step 8):");
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Check Android version"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Check Android version").clicked()
         {
             match selected_adb_device(app) {
                 Ok(device) => {
@@ -932,12 +924,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         // (máximo 3 por equipo y día), como en menu.rs.
         let bypass_blocked =
             app.frp_state.guide.diagnostic_failed() || app.frp_state.attempts.attempts_left() == 0;
-        if ui
-            .add_enabled(
-                !busy && !bypass_blocked,
-                egui::Button::new("Run ADB bypass"),
-            )
-            .clicked()
+        if row_button_enabled(ui, !busy && !bypass_blocked, "Run ADB bypass").clicked()
         {
             match selected_adb_device(app) {
                 Ok(device) => match app.frp_state.attempts.record_attempt() {
@@ -951,9 +938,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
                 Err(message) => app.log_line(message),
             }
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Verify setup flags"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Verify setup flags").clicked()
         {
             match selected_adb_device(app) {
                 Ok(device) => {

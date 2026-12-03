@@ -19,7 +19,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput, row_button, row_button_enabled};
 use super::logos::Brand;
 use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -140,27 +140,19 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
         && (app.mtk_state.seccfg_backup.is_some()
             || app.mtk_state.seccfg_backup_override);
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Read seccfg"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Read seccfg").clicked()
         {
             seccfg_read_clicked(app);
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Backup seccfg"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Backup seccfg").clicked()
         {
             seccfg_backup_clicked(app);
         }
-        if ui
-            .add_enabled(write_enabled, egui::Button::new("Write seccfg"))
-            .clicked()
+        if row_button_enabled(ui, write_enabled, "Write seccfg").clicked()
         {
             seccfg_write_clicked(app);
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Restore seccfg from file"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Restore seccfg from file").clicked()
         {
             seccfg_restore_clicked(app);
         }
@@ -367,10 +359,10 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.label("A fresh backup is taken before writing; the write aborts if the backup fails.");
             }
             ui.horizontal(|ui| {
-                if ui.button("Write for real").clicked() {
+                if row_button(ui, "Write for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -465,10 +457,10 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
             }
             ui.horizontal(|ui| {
-                if ui.button("Restore for real").clicked() {
+                if row_button(ui, "Restore for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });

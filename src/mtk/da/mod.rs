@@ -202,64 +202,21 @@ pub mod xml;
 pub use self::backup::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
     erase_backup_plan, load_seccfg_backup, save_seccfg_backup, seccfg_backup_filename,
-    sha256_hex, timestamp_now, verify_seccfg_backup_bytes, write_partition_backup_bytes,
+    sha256_hex, timestamp_now, write_partition_backup_bytes,
     write_partition_backup_sparse_bytes, write_partition_backup_sparse_stream,
-    write_partition_backup_stream, BackupError, EraseBackupPlan, LoadedSeccfgBackup,
-    PartitionBackupInfo, SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
+    write_partition_backup_stream, EraseBackupPlan, SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
 };
-pub use self::chips::{
-    chip_for_brom_hw_code, dacode_for_brom_hw_code, damode_for_brom_hw_code, ChipDa, DaMode,
-};
-pub use self::emi::{
-    dram_match_keys, extract_emi, format_dram_id, reverse_dram_info, DramConfig, DramType,
-    EmiBlob, EmiEntry, EmiError, EmiSettings, EMI_EMMC_ID_LEN, EMI_ENTRY_SIZE, EMI_FW_ID_LEN,
-};
-pub use self::exploit::{get_carbonara_payload, CarbonaraPayload};
-pub use self::flash_info::{FlashInfo, FlashKind};
-pub use self::legacy::{
-    build_stage2_setup, legacy_bmt_settings, Da1FlashInfo, DaBootMode, DaInfo, DaSession,
-    LegacyFlashType, LegacyUsbSpeed,
-};
-pub use self::parser::{
-    parse_da_file, DaEntry, DaFile, DaFileHeader, DaRegion, DA_ENTRY_MAGIC, DA_ENTRY_SIZE_LEGACY,
-    DA_ENTRY_SIZE_XFLASH, DA_FILE_MAGIC, DA_MAX_REGIONS, DA_MAX_SOC_ENTRIES, DA_REGION_SIZE,
-};
-pub use self::restore::{
-    inspect_backup, restore_partition_backup, BackupFormat, BackupInspection, RestoreReport,
-    SparseImageReader, RESTORE_CHUNK_BYTES,
-};
-pub use self::seccfg::{
-    build_seccfg_bytes, build_seccfg_bytes_with_session, build_seccfg_bytes_with_transport,
-    parse_seccfg, parse_seccfg_with_session, parse_seccfg_with_transport, read_seccfg,
-    restore_seccfg, seccfg_header_hash, verify_hash_with_session, verify_hash_with_transport,
-    write_seccfg, Seccfg, SeccfgAlgo, SeccfgError, SeccfgLock, SeccfgLockState,
-    SeccfgRestoreReport, SeccfgVerity, SeccfgWriteReport, SECCFG_END_MAGIC, SECCFG_HASH_LEN,
-    SECCFG_HEADER_LEN, SECCFG_LOCK_LOCKED, SECCFG_LOCK_UNLOCKED, SECCFG_READ_LEN, SECCFG_SIZE,
-    SECCFG_START_MAGIC, SECCFG_VERSION,
-};
+pub use self::chips::{chip_for_brom_hw_code, damode_for_brom_hw_code, DaMode};
+pub use self::emi::{extract_emi};
+pub use self::flash_info::FlashKind;
+pub use self::legacy::{DaBootMode, DaSession, LegacyFlashType};
+pub use self::restore::{inspect_backup, restore_partition_backup, BackupInspection};
+pub use self::seccfg::{read_seccfg, restore_seccfg, write_seccfg, SeccfgLockState};
 pub use self::seccfg_v3::{
-    build_seccfg_v3_bytes, build_seccfg_v3_bytes_with_session,
-    build_seccfg_v3_bytes_with_transport, detect_seccfg_format, parse_seccfg_v3,
-    parse_seccfg_v3_with_session, parse_seccfg_v3_with_transport, read_seccfg_v3,
-    restore_seccfg_v3, write_seccfg_v3, SecCfgFormat, SeccfgV3, SeccfgV3Attr, SeccfgV3Error,
-    SeccfgV3RestoreReport, SeccfgV3Status, SeccfgV3WriteReport,
-    SECCFG_V3_ATTR_CUSTOM, SECCFG_V3_ATTR_DEFAULT, SECCFG_V3_ATTR_LOCK, SECCFG_V3_ATTR_MP_DEFAULT,
-    SECCFG_V3_ATTR_UNLOCK, SECCFG_V3_ATTR_VERIFIED, SECCFG_V3_DATA_LEN, SECCFG_V3_ENC_LEN_LOCKED,
-    SECCFG_V3_ENC_LEN_UNLOCKED, SECCFG_V3_END_MAGIC, SECCFG_V3_INFO_HEADER, SECCFG_V3_INFO_PREFIX,
-    SECCFG_V3_MAGIC, SECCFG_V3_PADDED_LEN, SECCFG_V3_READ_LEN, SECCFG_V3_SIZE,
-    SECCFG_V3_STATUS_COMPLETE, SECCFG_V3_STATUS_INCOMPLETE, SECCFG_V3_VERSION,
+    detect_seccfg_format, read_seccfg_v3, restore_seccfg_v3, write_seccfg_v3, SecCfgFormat,
 };
-pub use self::sej::{sej_base_for_hw_code, Sej, SejError, SejVariant};
-pub use self::sej_ext::{
-    read_seccfg_v3_xflash, read_seccfg_v3_xml, read_seccfg_xflash, read_seccfg_xml,
-    write_seccfg_v3_xflash, write_seccfg_v3_xml, write_seccfg_xflash, write_seccfg_xml,
-    SejAesTransport, SejExtError, SejKeyId, SejKeySize, SejParams,
-};
-pub use self::select::{select_da_for_hw_code, DaSelection, KNOWN_DA_ASSETS};
-pub use self::xflash::{
-    pack_read_write_params, xf_user_area_params, xflash_error_description, XFlashEmmcInfo,
-    XFlashNandInfo, XFlashNorInfo, XFlashSession, XFlashUfsInfo,
-};
+pub use self::select::select_da_for_hw_code;
+pub use self::xflash::{xf_user_area_params, XFlashSession};
 pub use self::xml::XmlSession;
 
 use std::time::Duration;

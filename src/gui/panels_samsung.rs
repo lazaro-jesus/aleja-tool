@@ -37,7 +37,9 @@ use crate::samsung::{
     ZERO_OVERWRITE_NOT_AN_ERASE, DEFAULT_PLATFORM,
 };
 
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{
+    GuiApp, JobEvent, JobOutput, panel_button, panel_button_enabled, row_button, row_button_enabled,
+};
 use super::logos::Brand;
 use super::theme::{error_text_color, ok_text_color, warning_text_color};
 use crate::gui::pickers;
@@ -356,9 +358,7 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label(selected_device_line(app));
     ui.label("Reads the device information through the Samsung modem (AT), completed with MTP.");
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Read Info"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Read Info").clicked()
     {
         match selected_device(app) {
             Some(device) => {
@@ -370,9 +370,7 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     ui.label("AT: reboot the phone from normal/MTP mode into Download mode with AT+SUDDLMOD=0,0 over the modem serial port (fsinnes/Mobile-Diagnostics-Research; verified on A125U1, 2026-11-22). The reply is shown as received; it does not confirm the reboot.");
-    if ui
-        .add_enabled(!busy, egui::Button::new("Reboot to Download"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Reboot to Download").clicked()
     {
         let port = app.selected_samsung_port();
         app.spawn_job(
@@ -468,13 +466,11 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             "FRP bypass commands delivered over ADB; check the output for reboot status.",
         );
         ui.label("Next step on the device: Backup and reset > Factory data reset.");
-        if ui.button("Start again").clicked() {
+        if panel_button(ui, "Start again").clicked() {
             reset_frp_at(app);
         }
     }
-    if ui
-        .add_enabled(!busy, egui::Button::new("Enable ADB (MTP) (Test Mode)"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Enable ADB (MTP) (Test Mode)").clicked()
     {
         // El botón no lanza el trabajo: abre la ventana
         // emergente con la instrucción *#0*#, y es el botón
@@ -548,9 +544,7 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("This does not read or back up the content of any partition.");
     ui.label("%LOCALAPPDATA%\\ALEJA Tool\\pit-backups");
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Dump PIT"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Dump PIT").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
@@ -575,9 +569,7 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Reboot to Download");
     ui.label("Reboots the phone back into Download Mode (it does NOT reboot to the system). Confirm it by seeing the phone re-enumerate in Download Mode (PIT read).");
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Reboot to Download"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Reboot to Download").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
@@ -708,9 +700,7 @@ pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
         "This erases the device for real. Confirmation is required.",
     );
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Erase userdata"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Erase userdata").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
@@ -751,10 +741,10 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label("Back up anything important before erasing.");
             ui.label("After the erase, the phone restarts to the system on its own.");
             ui.horizontal(|ui| {
-                if ui.button("Erase for real").clicked() {
+                if row_button(ui, "Erase for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -967,9 +957,7 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
         "This erases frp and persistent for real. Confirmation is required.",
     );
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Run PIT alias FRP (7.6)"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Run PIT alias FRP (7.6)").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
@@ -999,9 +987,7 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
             PitAliasJobKind::OriginalPit,
         ),
     ] {
-        if ui
-            .add_enabled(!busy, egui::Button::new(label))
-            .clicked()
+        if panel_button_enabled(ui, !busy, label).clicked()
         {
             match selected_device_in_mode(app, DeviceMode::DownloadMode) {
                 Ok(device) => {
@@ -1033,9 +1019,7 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let busy = app.is_busy();
     let backup = app.samsung_state.pit_alias_backup.clone();
-    if ui
-        .add_enabled(!busy && backup.is_some(), egui::Button::new("Verify PIT against backup"))
-        .clicked()
+    if panel_button_enabled(ui, !busy && backup.is_some(), "Verify PIT against backup").clicked()
     {
         let Some(backup_path) = backup else {
             return;
@@ -1087,10 +1071,10 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label(kind.confirm_verify_line());
             ui.horizontal(|ui| {
                 let label = kind.confirm_button();
-                if ui.button(label).clicked() {
+                if row_button(ui, label).clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -1334,7 +1318,7 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     let busy = app.is_busy();
-    if ui.add_enabled(!busy, egui::Button::new("Flash")).clicked() {
+    if panel_button_enabled(ui, !busy, "Flash").clicked() {
         // Validación en el hilo de UI: sin USB, sin bloqueo.
         app.samsung_state.lz4_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::DownloadMode) {
@@ -1422,10 +1406,10 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 None => ui.label("Expected decompressed size: unknown"),
             };
             ui.horizontal(|ui| {
-                if ui.button("Flash for real").clicked() {
+                if row_button(ui, "Flash for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -2121,10 +2105,10 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             .on_hover_text("Send the .pit from the CSC file first (0x65) so the phone re-partitions. OFF: no PIT is sent; the phone keeps its current partition table (HOME_CSC-style, no repartition).");
         ui.checkbox(&mut app.samsung_state.tar_erase_userdata, "NAND erase")
             .on_hover_text("Flash the USERDATA factory image AND run NandErase (0x64/0x07) at the end. Erases all user data (factory reset); cannot be undone. The wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
-        if ui.add_enabled(!busy, egui::Button::new("FLASH")).clicked() {
+        if panel_button_enabled(ui, !busy, "FLASH").clicked() {
             flash_clicked = true;
         }
-        if ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
+        if panel_button_enabled(ui, !busy, "Clear").clicked() {
             clear_tar_form(&mut app.samsung_state);
         }
     });
@@ -2534,10 +2518,10 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 );
             }
             ui.horizontal(|ui| {
-                if ui.button("Flash for real").clicked() {
+                if row_button(ui, "Flash for real").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -2963,12 +2947,7 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
             "Sin sesión Odin guardada: la escritura abrirá una sesión nueva."
         });
     }
-    if ui
-        .add_enabled(
-            !busy,
-            egui::Button::new("Read PIT, reboot to Download and list partitions"),
-        )
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Read PIT, reboot to Download and list partitions").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
@@ -3030,9 +3009,12 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         .map(|(entry, _)| entry.clone())
         .filter(|entry| !is_userdata_partition(entry))
         .collect();
-    if ui
-        .add_enabled(!busy && !selected.is_empty(), egui::Button::new("Overwrite selected partitions with zeros"))
-        .clicked()
+    if panel_button_enabled(
+        ui,
+        !busy && !selected.is_empty(),
+        "Overwrite selected partitions with zeros",
+    )
+    .clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
@@ -3089,10 +3071,10 @@ fn show_zero_partitions_confirm_window(
                 "There is no backup of the original content: only the PIT was backed up.",
             );
             ui.horizontal(|ui| {
-                if ui.button("Overwrite with zeros").clicked() {
+                if row_button(ui, "Overwrite with zeros").clicked() {
                     confirmed = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if row_button(ui, "Cancel").clicked() {
                     cancelled = true;
                 }
             });
@@ -3415,9 +3397,7 @@ pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Quita las actualizaciones del sistema (OTA) desinstalando para el usuario 0 los paquetes com.sec.android.soagent y com.wssyncmldm, con sus datos conservados (-k). Sin root y reversible: el botón de restaurar los vuelve a instalar.");
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Desactivar actualizaciones"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Desactivar actualizaciones").clicked()
         {
             match selected_device_in_mode(app, DeviceMode::Adb) {
                 Ok(device) => {
@@ -3432,9 +3412,7 @@ pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
                 Err(message) => app.log_line(message),
             }
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Restaurar actualizaciones"))
-            .clicked()
+        if row_button_enabled(ui, !busy, "Restaurar actualizaciones").clicked()
         {
             match selected_device_in_mode(app, DeviceMode::Adb) {
                 Ok(device) => {

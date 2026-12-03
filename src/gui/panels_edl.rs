@@ -28,7 +28,7 @@ use std::sync::mpsc::Sender;
 use eframe::egui;
 
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput};
+use crate::gui::app::{GuiApp, JobEvent, JobOutput, panel_button_enabled};
 use super::logos::Brand;
 use super::theme::error_text_color;
 use crate::gui::pickers;
@@ -327,9 +327,7 @@ pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label(selected_device_line(app));
     ui.label("Reads the Sahara HELLO of the device in EDL mode (9008).");
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Handshake Sahara"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Handshake Sahara").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => {
@@ -344,9 +342,7 @@ pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Ramdump (0x900e, Memory Debug mode): dumps the device memory regions to files.");
     ui.label("Output directory:");
     ui.text_edit_singleline(&mut app.edl_state.ramdump_dir);
-    if ui
-        .add_enabled(!busy, egui::Button::new("Read ramdump"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Read ramdump").clicked()
     {
         match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => {
@@ -531,9 +527,7 @@ pub fn show_edl_gpt(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("LUN:");
     ui.text_edit_singleline(&mut app.edl_state.gpt_lun);
     let busy = app.is_busy();
-    if ui
-        .add_enabled(!busy, egui::Button::new("Read GPT"))
-        .clicked()
+    if panel_button_enabled(ui, !busy, "Read GPT").clicked()
     {
         let device = match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => device,

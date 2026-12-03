@@ -725,6 +725,217 @@ pub fn fastboot_oem_edl(fastboot: &Path, serial: &str) -> Result<(), ChannelErro
     Ok(())
 }
 
+/// Timeouts de flasheo por Fastboot: flashear una imagen
+/// grande tarda minutos (una partición super de 2 GB, o un
+/// `fastboot update` entero), así que el timeout es largo a
+/// propósito. El usuario puede parar con Stop en cualquier
+/// momento (run_program lo vigila).
+pub const FASTBOOT_FLASH_TIMEOUT: Duration = Duration::from_secs(600);
+const FASTBOOT_ERASE_TIMEOUT: Duration = Duration::from_secs(300);
+const FASTBOOT_UPDATE_TIMEOUT: Duration = Duration::from_secs(900);
+const FASTBOOT_SHORT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Revisa la salida de un comando fastboot: fastboot imprime
+/// líneas `(bootloader)` y termina en OKAY o FAILED. Un FAILED
+/// debe ser error con el texto real, nunca un Ok silencioso:
+/// hay versiones de fastboot que salen con código 0 aunque el
+/// comando falló, así que el código de salida no basta. El
+/// FAILED va en la misma línea de la operación (`Writing
+/// 'boot'  FAILED (remote: ...)`), así que se busca como
+/// palabra suelta, no al inicio de línea. La ausencia de
+/// FAILED es éxito (getvar y reboot no imprimen OKAY, solo
+/// `Finished.`).
+pub fn parse_fastboot_command_output(text: &str) -> Result<(), ChannelError> {
+    for line in text.lines() {
+        if line.split_whitespace().any(|word| word == "FAILED") {
+            let trimmed = line.trim();
+            let mut message = format!("fastboot FAILED: {trimmed}");
+            // La salida completa, recortada, para no perder el
+            // motivo cuando la línea FAILED es genérica.
+            let full = text.trim();
+            if !full.is_empty() && full.len() <= 2000 {
+                message.push_str("\n--- fastboot output ---\n");
+                message.push_str(full);
+            }
+            return Err(ChannelError::Usb(message));
+        }
+    }
+    Ok(())
+}
+
+/// Valida un nombre de partición fastboot: no vacío y sin
+/// espacios (fastboot lo partiría en dos argumentos).
+fn validate_partition(partition: &str) -> Result<String, ChannelError> {
+    let partition = partition.trim();
+    if partition.is_empty() {
+        return Err(ChannelError::Protocol(
+            "fastboot partition name must not be empty".to_string(),
+        ));
+    }
+    if partition.chars().any(char::is_whitespace) {
+        return Err(ChannelError::Protocol(format!(
+            "fastboot partition name must not contain spaces: {partition}"
+        )));
+    }
+    Ok(partition.to_string())
+}
+
+/// Ruta de fichero como &str para pasársela a fastboot.exe.
+/// Comprueba que existe antes de lanzar nada, para fallar
+/// pronto con un mensaje claro en vez de con el FAILED del
+/// bootloader.
+fn validate_file_arg(file: &Path) -> Result<String, ChannelError> {
+    if !file.is_file() {
+        return Err(ChannelError::Protocol(format!(
+            "no existe el fichero: {}",
+            file.display()
+        )));
+    }
+    file.to_str().map(str::to_string).ok_or_else(|| {
+        ChannelError::Protocol(format!(
+            "la ruta no es UTF-8 válido: {}",
+            file.display()
+        ))
+    })
+}
+
+/// Flashea una imagen en una partición: `fastboot -s <serial>
+/// flash <partition> <file>`. Con `raw` usa `flash:raw`
+/// (escribe la imagen tal cual, sin sparse). Devuelve la
+/// salida de fastboot para el log.
+///
+/// Honestidad: fastboot NO puede leer particiones, así que
+/// aquí NO hay respaldo previo posible — el punto de
+/// restauración son los propios ficheros del firmware. El
+/// llamador (GUI/consola) debe avisar antes de flashear.
+pub fn fastboot_flash(
+    fastboot: &Path,
+    serial: &str,
+    partition: &str,
+    file: &Path,
+    raw: bool,
+) -> Result<String, ChannelError> {
+    let partition = validate_partition(partition)?;
+    let file_arg = validate_file_arg(file)?;
+    let command = if raw { "flash:raw" } else { "flash" };
+    let output = run_program(
+        fastboot,
+        &["-s", serial, command, &partition, &file_arg],
+        FASTBOOT_FLASH_TIMEOUT,
+        "fastboot",
+    )?;
+    let text = program_output(&output);
+    parse_fastboot_command_output(&text)?;
+    Ok(text)
+}
+
+/// Borra una partición: `fastboot -s <serial> erase
+/// <partition>`. Destructivo y sin respaldo posible por
+/// fastboot (ver fastboot_flash): la GUI y la consola piden
+/// confirmación antes de llamar aquí.
+pub fn fastboot_erase(
+    fastboot: &Path,
+    serial: &str,
+    partition: &str,
+) -> Result<String, ChannelError> {
+    let partition = validate_partition(partition)?;
+    let output = run_program(
+        fastboot,
+        &["-s", serial, "erase", &partition],
+        FASTBOOT_ERASE_TIMEOUT,
+        "fastboot",
+    )?;
+    let text = program_output(&output);
+    parse_fastboot_command_output(&text)?;
+    Ok(text)
+}
+
+/// Cambia el slot activo (A/B): `fastboot -s <serial>
+/// set_active <a|b>`. Se acepta también `_a`/`_b` (algunos
+/// scripts lo escriben así) y se normaliza.
+pub fn fastboot_set_active(
+    fastboot: &Path,
+    serial: &str,
+    slot: &str,
+) -> Result<String, ChannelError> {
+    let slot = slot.trim().trim_start_matches('_').to_ascii_lowercase();
+    if slot != "a" && slot != "b" {
+        return Err(ChannelError::Protocol(format!(
+            "fastboot set_active slot must be a or b, got: {slot}"
+        )));
+    }
+    let output = run_program(
+        fastboot,
+        &["-s", serial, "set_active", &slot],
+        FASTBOOT_SHORT_TIMEOUT,
+        "fastboot",
+    )?;
+    let text = program_output(&output);
+    parse_fastboot_command_output(&text)?;
+    Ok(text)
+}
+
+/// Comando OEM genérico: `fastboot -s <serial> oem <args...>`
+/// (p. ej. `fb_mode_set`, `config unset console`). Lo usan los
+/// pasos `oem` de los scripts de flasheo.
+pub fn fastboot_oem(
+    fastboot: &Path,
+    serial: &str,
+    args: &[String],
+) -> Result<String, ChannelError> {
+    if args.is_empty() {
+        return Err(ChannelError::Protocol(
+            "fastboot oem needs at least one argument".to_string(),
+        ));
+    }
+    let mut argv: Vec<&str> = vec!["-s", serial, "oem"];
+    argv.extend(args.iter().map(String::as_str));
+    let output = run_program(fastboot, &argv, FASTBOOT_SHORT_TIMEOUT, "fastboot")?;
+    let text = program_output(&output);
+    parse_fastboot_command_output(&text)?;
+    Ok(text)
+}
+
+/// Flashea un zip de actualización: `fastboot -s <serial>
+/// update <zip>` (el zip lleva android-info.txt y las
+/// imágenes; fastboot decide qué particiones toca). No hace
+/// falta cwd: el zip se pasa por ruta. Timeout largo: es un
+/// flasheo completo.
+pub fn fastboot_update(
+    fastboot: &Path,
+    serial: &str,
+    zip: &Path,
+) -> Result<String, ChannelError> {
+    let zip_arg = validate_file_arg(zip)?;
+    let output = run_program(
+        fastboot,
+        &["-s", serial, "update", &zip_arg],
+        FASTBOOT_UPDATE_TIMEOUT,
+        "fastboot",
+    )?;
+    let text = program_output(&output);
+    parse_fastboot_command_output(&text)?;
+    Ok(text)
+}
+
+/// Reinicia al fastbootd (modo fastboot en userspace):
+/// `fastboot -s <serial> reboot fastboot`. Lo usan los pasos
+/// `reboot fastboot` de los scripts.
+pub fn fastboot_reboot_to_fastbootd(
+    fastboot: &Path,
+    serial: &str,
+) -> Result<String, ChannelError> {
+    let output = run_program(
+        fastboot,
+        &["-s", serial, "reboot", "fastboot"],
+        FASTBOOT_SHORT_TIMEOUT,
+        "fastboot",
+    )?;
+    let text = program_output(&output);
+    parse_fastboot_command_output(&text)?;
+    Ok(text)
+}
+
 /// Extrae el valor de una salida `fastboot getvar`, que puede llegar
 /// por stdout o stderr y suele incluir el prefijo `(bootloader)`.
 pub fn parse_fastboot_getvar_output(text: &str, name: &str) -> Option<String> {
@@ -1077,6 +1288,67 @@ mod tests {
                 &["oem", "poweroff"][..],
             ]
         );
+    }
+
+    #[test]
+    fn parse_fastboot_command_output_accepts_okay_and_finished() {
+        // Flasheo típico: OKAY por envío y por escritura.
+        assert!(parse_fastboot_command_output(
+            "Sending 'boot' (12345 KB)                      OKAY [  0.123s]\n\
+             Writing 'boot'                                 OKAY [  0.456s]\n\
+             Finished. Total time: 0.579s\n"
+        )
+        .is_ok());
+        // getvar/reboot no imprimen OKAY, solo Finished.
+        assert!(parse_fastboot_command_output(
+            "(bootloader) unlocked: yes\nFinished. Total time: 0.001s\n"
+        )
+        .is_ok());
+        assert!(parse_fastboot_command_output("").is_ok());
+    }
+
+    #[test]
+    fn parse_fastboot_command_output_rejects_failed() {
+        let error = parse_fastboot_command_output(
+            "Sending 'boot' (12345 KB)                      OKAY [  0.123s]\n\
+             Writing 'boot'                                 FAILED (remote: 'partition not found')\n\
+             Finished. Total time: 0.200s\n",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("FAILED"), "{message}");
+        assert!(message.contains("partition not found"), "{message}");
+    }
+
+    #[test]
+    fn fastboot_flash_validates_without_spawning() {
+        let fastboot = Path::new("no-existe-fastboot.exe");
+        // Partición vacía o con espacios: error antes de lanzar nada.
+        assert!(fastboot_flash(fastboot, "SERIAL", "", Path::new("boot.img"), false).is_err());
+        assert!(
+            fastboot_flash(fastboot, "SERIAL", "boot img", Path::new("boot.img"), false).is_err()
+        );
+        // Fichero que no existe: error antes de lanzar nada.
+        assert!(
+            fastboot_flash(fastboot, "SERIAL", "boot", Path::new("no-existe.img"), false).is_err()
+        );
+        assert!(
+            fastboot_flash(fastboot, "SERIAL", "boot", Path::new("no-existe.img"), true).is_err()
+        );
+    }
+
+    #[test]
+    fn fastboot_erase_and_set_active_validate_without_spawning() {
+        let fastboot = Path::new("no-existe-fastboot.exe");
+        assert!(fastboot_erase(fastboot, "SERIAL", "").is_err());
+        assert!(fastboot_erase(fastboot, "SERIAL", "user data").is_err());
+        assert!(fastboot_set_active(fastboot, "SERIAL", "c").is_err());
+        assert!(fastboot_set_active(fastboot, "SERIAL", "").is_err());
+        // Slot válido con un binario que no existe: el error ya
+        // es del lanzamiento, no de la validación (sigue siendo Err).
+        assert!(fastboot_set_active(fastboot, "SERIAL", "a").is_err());
+        assert!(fastboot_oem(fastboot, "SERIAL", &[]).is_err());
+        assert!(fastboot_update(fastboot, "SERIAL", Path::new("no-existe.zip")).is_err());
     }
 
     #[test]

@@ -35,7 +35,7 @@ use crate::core::parse::parse_u32;
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
 };
-use crate::fastboot::FastbootCli;
+use crate::fastboot::{FastbootCli, FastbootScript};
 use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 use crate::mtk::da::{
@@ -202,6 +202,8 @@ fn run_section_action(
         (Section::AdbFastboot, 4) => device_apps_list(),
         (Section::AdbFastboot, 5) => device_app_backup(),
         (Section::AdbFastboot, 6) => device_app_uninstall(),
+        (Section::AdbFastboot, 7) => fastboot_flash_partition(),
+        (Section::AdbFastboot, 8) => fastboot_run_script(),
         (Section::Samsung, 0) => odin_backup_pit(),
         (Section::Samsung, 1) => odin_flash_lz4(),
         (Section::Samsung, 2) => odin_erase_userdata(),
@@ -539,6 +541,108 @@ fn adb_read_info() {
             Err(error) => clog!("No se pudo leer la información: {error}"),
         },
         Err(error) => clog!("No se pudo conectar por ADB: {error}"),
+    }
+}
+
+/// Fastboot: flashear una partición con un fichero. Pide
+/// partición y fichero, confirma, y flashea. Sin respaldo
+/// previo posible por fastboot: se avisa antes de confirmar.
+fn fastboot_flash_partition() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Fastboot) else {
+        return;
+    };
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let partition = ask("Partición a flashear (p. ej. boot, init_boot): ");
+    if partition.is_empty() {
+        return;
+    }
+    let file = ask("Fichero de imagen: ");
+    if file.is_empty() {
+        return;
+    }
+    if !Path::new(&file).is_file() {
+        clog!("No existe el fichero: {file}");
+        return;
+    }
+    clog!("AVISO: fastboot no puede respaldar la partición antes de flashear.");
+    let confirmed = match Select::new()
+        .with_prompt(format!(
+            "Flashear {partition} con {file} en {}?",
+            device.display()
+        ))
+        .items(&["Sí, flashear", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    match FastbootCli::connect(&serial) {
+        Ok(mut connection) => match connection.flash(&partition, Path::new(&file), false) {
+            Ok(output) => {
+                clog!("{output}");
+                clog!("Flash OK.");
+            }
+            Err(error) => clog!("Flash falló: {error}"),
+        },
+        Err(error) => clog!("No se pudo conectar por Fastboot: {error}"),
+    }
+}
+
+/// Fastboot: ejecutar un script de flasheo (.bat estilo
+/// Xiaomi o .xml estilo Motorola). Lo parsea, muestra los
+/// pasos, confirma y los ejecuta en orden, abortando en el
+/// primero que falle.
+fn fastboot_run_script() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Fastboot) else {
+        return;
+    };
+    let serial = device.serial_number.clone().unwrap_or_default();
+    let path = ask("Script (.bat o .xml): ");
+    if path.is_empty() {
+        return;
+    }
+    let script = match FastbootScript::parse_file(Path::new(&path)) {
+        Ok(script) => script,
+        Err(error) => {
+            clog!("No se pudo cargar el script: {error}");
+            return;
+        }
+    };
+    clog!(
+        "Script {}: {} pasos",
+        script.source_name,
+        script.steps.len()
+    );
+    for line in script.describe() {
+        clog!("  {line}");
+    }
+    clog!("AVISO: fastboot no puede respaldar las particiones antes de flashear.");
+    let confirmed = match Select::new()
+        .with_prompt("¿Ejecutar el script?")
+        .items(&["Sí, ejecutar", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    match FastbootCli::connect(&serial) {
+        Ok(mut connection) => {
+            let mut log = |line: &str| clog!("  {line}");
+            if let Err(error) = script.run(&mut connection, &mut log) {
+                clog!("Script abortado: {error}");
+            }
+        }
+        Err(error) => clog!("No se pudo conectar por Fastboot: {error}"),
     }
 }
 

@@ -52,6 +52,19 @@ pub const APK_FILTERS: FileFilters<'static> = &[
     ("All files", &["*"]),
 ];
 
+/// Imágenes a flashear por Fastboot (.img, .bin, .mbn, .elf).
+pub const FASTBOOT_IMAGE_FILTERS: FileFilters<'static> = &[
+    ("Image files", &["img", "bin", "mbn", "elf"]),
+    ("All files", &["*"]),
+];
+
+/// Scripts de flasheo por Fastboot: .bat estilo Xiaomi y .xml
+/// estilo Motorola (flashfile.xml / servicefile.xml).
+pub const SCRIPT_FILTERS: FileFilters<'static> = &[
+    ("Fastboot scripts", &["bat", "xml"]),
+    ("All files", &["*"]),
+];
+
 /// Firmware Samsung en .tar/.tar.md5 (o imagen suelta
 /// .img/.img.lz4): el .tar.md5 se reconoce por la extensión
 /// "md5" (el nombre entero es "AP.tar.md5").

@@ -101,6 +101,8 @@ impl Section {
                 "Apps: listar apps del equipo (ADB)",
                 "Apps: hacer backup de los APK de una app",
                 "Apps: desinstalar una app",
+                "Fastboot: flashear partición",
+                "Fastboot: ejecutar script (.bat/.xml)",
             ],
             Section::Samsung => &[
                 "Download/Odin: respaldar archivo PIT",
@@ -178,9 +180,9 @@ mod tests {
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 7 ADB/Fastboot + 18 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 3 Xiaomi = 50.
-        assert_eq!(total, 50);
+        // 3 general + 9 ADB/Fastboot + 18 Samsung + 8 EDL +
+        // 4 Spreadtrum + 7 MTK + 3 Xiaomi = 52.
+        assert_eq!(total, 52);
     }
 
     #[test]
@@ -301,7 +303,7 @@ mod tests {
     #[test]
     fn adb_fastboot_section_combines_both_protocols() {
         let items = Section::AdbFastboot.console_items();
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 9);
         assert!(items.iter().any(|item| item.contains("reboot")));
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("APK: instalar")));
@@ -309,6 +311,8 @@ mod tests {
         assert!(items.iter().any(|item| item.contains("Apps: listar")));
         assert!(items.iter().any(|item| item.contains("Apps: hacer backup")));
         assert!(items.iter().any(|item| item.contains("Apps: desinstalar")));
+        assert!(items.iter().any(|item| item.contains("Fastboot: flashear")));
+        assert!(items.iter().any(|item| item.contains("Fastboot: ejecutar script")));
         assert!(!items.iter().any(|item| item.contains("shell")));
         assert!(!items.iter().any(|item| item.contains("/sdcard")));
     }

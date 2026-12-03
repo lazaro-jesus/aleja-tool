@@ -1,11 +1,21 @@
 //! Fastboot mediante `fastboot.exe` de platform-tools.
+//!
+//! Además de info/reboot/oem, este módulo flashea: `flash`,
+//! `erase`, `set_active`, `update` y los scripts de flasheo
+//! (.bat estilo Xiaomi y .xml estilo Motorola, ver script.rs).
+//! Fastboot NO puede leer particiones: no hay respaldo previo
+//! posible por esta vía — el punto de restauración son los
+//! propios ficheros del firmware.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::adb::cli;
 use crate::core::bulk_channel::ChannelError;
 
+pub mod script;
+
 pub use crate::adb::cli::FastbootRebootMode;
+pub use script::FastbootScript;
 
 /// Cliente Fastboot ligado a una serie, ejecutado por subprocess.
 pub struct FastbootCli {
@@ -65,5 +75,45 @@ impl FastbootCli {
     /// Ejecuta la orden Xiaomi ya expuesta `oem edl`.
     pub fn enter_edl(&mut self) -> Result<(), ChannelError> {
         cli::fastboot_oem_edl(&self.executable, &self.serial)
+    }
+
+    /// Flashea una imagen en una partición (`flash`, o
+    /// `flash:raw` con `raw`). Sin respaldo previo posible por
+    /// fastboot (ver el encabezado del módulo): la GUI y la
+    /// consola avisan y piden confirmación antes de llamar.
+    /// Devuelve la salida de fastboot para el log.
+    pub fn flash(
+        &mut self,
+        partition: &str,
+        file: &Path,
+        raw: bool,
+    ) -> Result<String, ChannelError> {
+        cli::fastboot_flash(&self.executable, &self.serial, partition, file, raw)
+    }
+
+    /// Borra una partición (`erase`). Destructivo y sin
+    /// respaldo posible por fastboot: confirmar antes de llamar.
+    pub fn erase(&mut self, partition: &str) -> Result<String, ChannelError> {
+        cli::fastboot_erase(&self.executable, &self.serial, partition)
+    }
+
+    /// Cambia el slot activo (`set_active a|b`).
+    pub fn set_active(&mut self, slot: &str) -> Result<String, ChannelError> {
+        cli::fastboot_set_active(&self.executable, &self.serial, slot)
+    }
+
+    /// Flashea un zip de actualización (`update`).
+    pub fn update(&mut self, zip: &Path) -> Result<String, ChannelError> {
+        cli::fastboot_update(&self.executable, &self.serial, zip)
+    }
+
+    /// Comando OEM genérico (`oem <args...>`).
+    pub fn oem(&mut self, args: &[String]) -> Result<String, ChannelError> {
+        cli::fastboot_oem(&self.executable, &self.serial, args)
+    }
+
+    /// Reinicia al fastbootd (`reboot fastboot`).
+    pub fn reboot_fastbootd(&mut self) -> Result<String, ChannelError> {
+        cli::fastboot_reboot_to_fastbootd(&self.executable, &self.serial)
     }
 }

@@ -1,0 +1,72 @@
+<?xml version="1.0" ?>
+<flashing>
+    <header>
+        <phone_model model="kansas_g_sys"/>
+        <software_version version="kansas_g_sys-user 16 W1VKS36H.9-12-12 29757-6de7c release-keys MW-209"/>
+        <sparsing enabled="True" max-sparse-size="268435456"/>
+        <subsidy_lock_config MD5="a5c8fb565fecca5553aef26dbc29bed7" name="slcf_mediatek_dish_wild_v1.0.atc"/>
+        <regulatory_config SHA1="da39a3ee5e6b4b0d3255bfef95601890afd80709" name="regulatory_info_default.png"/>
+        <cid_template_config SHA1="cfc1136c36955ba5ffe514efdf0037e95e47bef3" name="cid_template.dat"/>
+        <cid_value value="0x0032"/>
+        <iqtuning_rescue enabled="false"/>
+        <apex_rescue enabled="false"/>
+    </header>
+    <steps>
+        <step MD5="0dfefa5d8d6a9504ed95372b79074b17" filename="PGPT" operation="flash" partition="gpt"/>
+        <step operation="getvar" var="max-sparse-size"/>
+        <step operation="oem" var="fb_mode_set"/>
+        <step MD5="1fbfc8896d8f8d0cdc8dd39726e113e5" filename="preloader.img" operation="flash" partition="preloader"/>
+        <step MD5="1736785acd17107fed82ad19ceba47eb" filename="lk.img" operation="flash" partition="lk_a"/>
+        <step MD5="34017a1b8d1b0eb137ab0f1c111e1409" filename="tee.img" operation="flash" partition="tee_a"/>
+        <step MD5="e1a4624a47c34a3862702688b15d37b6" filename="mcupm.img" operation="flash" partition="mcupm_a"/>
+        <step MD5="ffd1f24ab55a1620bfa729368b4ce79e" filename="pi_img.img" operation="flash" partition="pi_img_a"/>
+        <step MD5="617655fb33a73c26dbe4be8521f3bba7" filename="sspm.img" operation="flash" partition="sspm_a"/>
+        <step MD5="d4c57c9ebf932912945f18b557132337" filename="dtbo.img" operation="flash" partition="dtbo_a"/>
+        <step MD5="28311d9bf97018eb66650ffe45c14533" filename="logo.img" operation="flash" partition="logo_a"/>
+        <step operation="erase" partition="nvdata"/>
+        <step MD5="9c4b823e403b7fa8c52d0ef055ccc275" filename="spmfw.img" operation="flash" partition="spmfw_a"/>
+        <step MD5="ef4f8ed0cf734981249bafa1ddb86d22" filename="scp.img" operation="flash" partition="scp_a"/>
+        <step MD5="7af414c1e2ec76d0d92703e363b62943" filename="vbmeta.img" operation="flash" partition="vbmeta_a"/>
+        <step MD5="6e08857e140fb9d62c46856070b1549e" filename="vbmeta_system.img" operation="flash" partition="vbmeta_system_a"/>
+        <step MD5="9fa8e74d0e0aa99e4a463127f228a5f8" filename="md1img.img" operation="flash" partition="md1img_a"/>
+        <step MD5="8f36619e5e5d6354c40ce96f07b8a6a0" filename="dpm.img" operation="flash" partition="dpm_a"/>
+        <step MD5="fc6dd1ee789e160f9dff935796d307b1" filename="gz.img" operation="flash" partition="gz_a"/>
+        <step MD5="880452bb56b6ebde6edbbbb84ee7e589" filename="mcf_ota.img" operation="flash" partition="mcf_ota_a"/>
+        <step MD5="1a226b6063fc18b1db1b458d32daafd0" filename="vcp.img" operation="flash" partition="vcp_a"/>
+        <step MD5="dc9350d2fb138976f4f18038e626e01d" filename="connsys_bt.img" operation="flash" partition="connsys_bt_a"/>
+        <step MD5="26f58c5f2d2c0c41d99da09a19dff763" filename="efuse.img" operation="flash" partition="efuseBackup"/>
+        <step MD5="04cf4c2feddba82bf6af7135efae2d13" filename="init_boot.img" operation="flash" partition="init_boot_a"/>
+        <step MD5="32e8333a6c6fc6c0bc325b6230869f97" filename="boot.img" operation="flash" partition="boot_a"/>
+        <step MD5="6ac7e3265fad9997f2f2103d5deec8f0" filename="vendor_boot.img" operation="flash" partition="vendor_boot_a"/>
+        <step MD5="8b4dec5a4e33a90b0a573e955aa2e8f4" filename="super.img_sparsechunk.0" operation="flash" partition="super"/>
+        <step MD5="eefa664d873d3cd39ae32c322d003ddd" filename="super.img_sparsechunk.1" operation="flash" partition="super"/>
+        <step MD5="f40578bcde739eebd7180174e0c11273" filename="super.img_sparsechunk.2" operation="flash" partition="super"/>
+        <step MD5="90ff4b73b9bcf052aeb4a57b6e4071f4" filename="super.img_sparsechunk.3" operation="flash" partition="super"/>
+        <step MD5="78227779621481e5995e1794b58af6d3" filename="super.img_sparsechunk.4" operation="flash" partition="super"/>
+        <step MD5="6b23c3141242459865f28c171e3ea918" filename="super.img_sparsechunk.5" operation="flash" partition="super"/>
+        <step MD5="1fe81a9b4345bbbb0170e51dab987d6b" filename="super.img_sparsechunk.6" operation="flash" partition="super"/>
+        <step MD5="2594d608762d9e105b5ec346b9528aba" filename="super.img_sparsechunk.7" operation="flash" partition="super"/>
+        <step MD5="61857010947d1aa805a1baa238f239fb" filename="super.img_sparsechunk.8" operation="flash" partition="super"/>
+        <step MD5="7a3bc0772b22352febb29b3ab3815a25" filename="super.img_sparsechunk.9" operation="flash" partition="super"/>
+        <step MD5="a0cbeb69b5bf2d5a334a2513d3764665" filename="super.img_sparsechunk.10" operation="flash" partition="super"/>
+        <step MD5="5c6f3e4ef00c527dfe3b769856d4a837" filename="super.img_sparsechunk.11" operation="flash" partition="super"/>
+        <step MD5="1ba9b0a9a67eedb0b3c4513c7028f569" filename="super.img_sparsechunk.12" operation="flash" partition="super"/>
+        <step MD5="0fddda8561a1734a1971d0e1b967f751" filename="super.img_sparsechunk.13" operation="flash" partition="super"/>
+        <step MD5="0602f5d09bb48421f61f72c79bcfce41" filename="super.img_sparsechunk.14" operation="flash" partition="super"/>
+        <step MD5="4410b8d6b534acbd6a573d87366f2ec0" filename="super.img_sparsechunk.15" operation="flash" partition="super"/>
+        <step MD5="395ba51645e0870fa70f9079912bcfad" filename="super.img_sparsechunk.16" operation="flash" partition="super"/>
+        <step MD5="2ef604febf6785d6dff3ecdc2cb94788" filename="super.img_sparsechunk.17" operation="flash" partition="super"/>
+        <step MD5="f736445b936cd4a8f770c38ce93a6c3f" filename="super.img_sparsechunk.18" operation="flash" partition="super"/>
+        <step MD5="07ce8186df0d94771defab8e8dda57df" filename="super.img_sparsechunk.19" operation="flash" partition="super"/>
+        <step MD5="123a26d5200b39518cc05411f756482c" filename="super.img_sparsechunk.20" operation="flash" partition="super"/>
+        <step MD5="2ebcc3be30f61aa8622ae763ae8c8df1" filename="super.img_sparsechunk.21" operation="flash" partition="super"/>
+        <step MD5="0f1f720841d2a29540a3de496b534327" filename="super.img_sparsechunk.22" operation="flash" partition="super"/>
+        <step MD5="27c3c9eb5c20736f9f09e7dfdc29ae55" filename="super.img_sparsechunk.23" operation="flash" partition="super"/>
+        <step operation="erase" partition="userdata"/>
+        <step operation="erase" partition="metadata"/>
+        <step operation="erase" partition="debug_token"/>
+        <step operation="oem" var="fb_mode_clear"/>
+        <step operation="oem" var="config unset console"/>
+        <step operation="oem" var="config unset cmdl"/>
+    </steps>
+</flashing>

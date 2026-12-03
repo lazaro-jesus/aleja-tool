@@ -761,8 +761,11 @@ pub fn parse_fastboot_command_output(text: &str) -> Result<(), ChannelError> {
             // parcheado con Magisk lo rechaza el bootloader
             // con `Preflash validation failed`; en ese teléfono
             // fallaron el 27.0 y el 31.1, y funcionó KernelSU Next.
+            // Otra vía: flashear el vbmeta con la verificación
+            // desactivada y luego el init_boot parcheado con
+            // Magisk (la guía avisa que puede borrar datos).
             if text.contains("Preflash validation failed") {
-                message.push_str("\nPista: en Motorola esto suele ser un init_boot parcheado con Magisk (en el kansas fallan el 27.0 y el 31.1). Re-parchea el init_boot stock con KernelSU Next.");
+                message.push_str("\nPista: en Motorola esto suele ser un init_boot parcheado con Magisk (en el kansas fallan el 27.0 y el 31.1). Re-parchea el init_boot stock con KernelSU Next, o flashea el vbmeta con la verificación desactivada (`fastboot flash vbmeta --disable-verity --disable-verification vbmeta.img`) y luego el init_boot parcheado con Magisk (puede borrar datos).");
             }
             return Err(ChannelError::Usb(message));
         }
@@ -1446,7 +1449,9 @@ mod tests {
     fn parse_fastboot_command_output_preflash_validation_hint() {
         // Salida realista del fallo del Motorola kansas con un
         // init_boot parcheado con Magisk (fallaron el 27.0 y el
-        // 31.1; funcionó KernelSU Next).
+        // 31.1; funcionó KernelSU Next). La pista menciona la
+        // vía KernelSU y la vía vbmeta con verificación
+        // desactivada.
         let error = parse_fastboot_command_output(
             "(bootloader) Preflash validation failed\n\
              Sending 'init_boot' (8192 KB)                  OKAY [  0.123s]\n\
@@ -1457,6 +1462,7 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Preflash validation failed"), "{message}");
         assert!(message.contains("KernelSU"), "{message}");
+        assert!(message.contains("vbmeta"), "{message}");
         assert!(!message.contains("Magisk 27.0"), "{message}");
         // Sin ese texto no hay pista.
         let error = parse_fastboot_command_output(

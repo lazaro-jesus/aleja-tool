@@ -8,7 +8,8 @@
 # los assets la primera vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 #   aleja-tool.exe
 #   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
-#   mtk-da\...         (78 archivos: da\ + payloads\)
+#   mtk-da\...         (81 archivos: da\ + payloads\)
+#   qualcomm-firehose\... (84 loaders Firehose)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
 # El zip se crea con 7z si está instalado (se busca en PATH y en
 # C:\Program Files\7-Zip\7z.exe y C:\Program Files (x86)\7-Zip\7z.exe);
@@ -40,6 +41,7 @@ $root = $PSScriptRoot
 $exe = Join-Path $root "target\release\aleja-tool.exe"
 $libusbDll = Join-Path $root "assets\libusb\libusb-1.0.dll"
 $mtkDir = Join-Path $root "assets\mtk-da"
+$qcomDir = Join-Path $root "assets\qualcomm-firehose"
 $ptDir = Join-Path $root "assets\platform-tools"
 
 if (-not (Test-Path $exe)) {
@@ -51,13 +53,20 @@ if (-not (Test-Path $libusbDll)) {
 if (-not (Test-Path $mtkDir)) {
     throw "No está la carpeta MTK: $mtkDir (la descarga build.rs en la primera compilación)"
 }
+if (-not (Test-Path $qcomDir)) {
+    throw "No está la carpeta de loaders Qualcomm: $qcomDir (la descarga build.rs en la primera compilación, si el repo qualcomm-loaders existe)"
+}
 if (-not (Test-Path $ptDir)) {
     throw "No está la carpeta platform-tools: $ptDir (la descarga build.rs en la primera compilación)"
 }
 
 $mtkFiles = Get-ChildItem -Recurse -File $mtkDir | Where-Object { $_.Name -ne ".ok" }
-if ($mtkFiles.Count -ne 78) {
-    throw "mtk-da/ trae $($mtkFiles.Count) ficheros, se esperaban 78 — borra assets\mtk-da y recompila para que build.rs los vuelva a bajar"
+if ($mtkFiles.Count -ne 81) {
+    throw "mtk-da/ trae $($mtkFiles.Count) ficheros, se esperaban 81 — borra assets\mtk-da y recompila para que build.rs los vuelva a bajar"
+}
+$qcomFiles = Get-ChildItem -Recurse -File $qcomDir | Where-Object { $_.Name -ne ".ok" }
+if ($qcomFiles.Count -ne 84) {
+    throw "qualcomm-firehose/ trae $($qcomFiles.Count) ficheros, se esperaban 84 — borra assets\qualcomm-firehose y recompila para que build.rs los vuelva a bajar"
 }
 $ptFiles = Get-ChildItem -Recurse -File $ptDir | Where-Object { $_.Name -ne ".ok" }
 if ($ptFiles.Count -ne 4) {
@@ -76,8 +85,10 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item -Path $exe -Destination (Join-Path $stage "aleja-tool.exe") -ErrorAction Stop
 Copy-Item -Path $libusbDll -Destination (Join-Path $stage "libusb-1.0.dll") -ErrorAction Stop
 Copy-Item -Recurse -Path $mtkDir -Destination (Join-Path $stage "mtk-da") -ErrorAction Stop
+Copy-Item -Recurse -Path $qcomDir -Destination (Join-Path $stage "qualcomm-firehose") -ErrorAction Stop
 Copy-Item -Recurse -Path $ptDir -Destination (Join-Path $stage "platform-tools") -ErrorAction Stop
 Remove-Item -Path (Join-Path $stage "mtk-da\.ok") -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path $stage "qualcomm-firehose\.ok") -ErrorAction SilentlyContinue
 Remove-Item -Path (Join-Path $stage "platform-tools\.ok") -ErrorAction SilentlyContinue
 
 $outPath = Join-Path $root $OutZip
@@ -110,4 +121,4 @@ Remove-Item -Recurse -Force $stage
 
 $zip = Get-Item $outPath
 Write-Host "Listo: $outPath ($([math]::Round($zip.Length / 1MB, 1)) MB)"
-Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (78 archivos) + platform-tools/ (4 archivos)"
+Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos)"

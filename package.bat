@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 rem package.bat - compila y empaqueta ALEJA Tool en un zip para distribuir.
 rem Uso (en Windows, desde la raiz del repo):
 rem   package.bat
@@ -6,7 +6,8 @@ rem Compila primero (cargo build --release; build.rs descarga
 rem los assets la primera vez) y luego empaqueta. Produce ALEJA-Tool.zip junto al script, con:
 rem   aleja-tool.exe
 rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
-rem   mtk-da\...         (78 archivos: da\ + payloads\)
+rem   mtk-da\...         (81 archivos: da\ + payloads\)
+rem   qualcomm-firehose\... (84 loaders Firehose)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
 rem El zip se crea con 7z si esta instalado (se busca en PATH y en
 rem C:\Program Files\7-Zip\7z.exe); si no hay 7z, con Compress-Archive.
@@ -34,6 +35,7 @@ set "ROOT=%~dp0"
 set "EXE=%ROOT%target\release\aleja-tool.exe"
 set "LIBUSB=%ROOT%assets\libusb\libusb-1.0.dll"
 set "MTKDIR=%ROOT%assets\mtk-da"
+set "QCOMDIR=%ROOT%assets\qualcomm-firehose"
 set "PTDIR=%ROOT%assets\platform-tools"
 
 if not exist "%EXE%" (
@@ -48,6 +50,10 @@ if not exist "%MTKDIR%" (
   echo No esta la carpeta MTK: %MTKDIR% - build.rs la descarga en la primera compilacion
   exit /b 1
 )
+if not exist "%QCOMDIR%" (
+  echo No esta la carpeta de loaders Qualcomm: %QCOMDIR% - build.rs la descarga en la primera compilacion, si el repo qualcomm-loaders existe
+  exit /b 1
+)
 if not exist "%PTDIR%" (
   echo No esta la carpeta platform-tools: %PTDIR% - build.rs la descarga en la primera compilacion
   exit /b 1
@@ -57,8 +63,16 @@ set MTKCOUNT=0
 for /R "%MTKDIR%" %%F in (*) do (
   if /I not "%%~nxF"==".ok" set /A MTKCOUNT+=1
 )
-if not "%MTKCOUNT%"=="78" (
-  echo mtk-da/ trae %MTKCOUNT% ficheros, se esperaban 78 - borra assets\mtk-da y recompila para que build.rs los vuelva a bajar
+if not "%MTKCOUNT%"=="81" (
+  echo mtk-da/ trae %MTKCOUNT% ficheros, se esperaban 81 - borra assets\mtk-da y recompila para que build.rs los vuelva a bajar
+  exit /b 1
+)
+set QCOMCOUNT=0
+for /R "%QCOMDIR%" %%F in (*) do (
+  if /I not "%%~nxF"==".ok" set /A QCOMCOUNT+=1
+)
+if not "%QCOMCOUNT%"=="84" (
+  echo qualcomm-firehose/ trae %QCOMCOUNT% ficheros, se esperaban 84 - borra assets\qualcomm-firehose y recompila para que build.rs los vuelva a bajar
   exit /b 1
 )
 set PTCOUNT=0
@@ -80,8 +94,10 @@ mkdir "%STAGE%" || (echo No se pudo crear el directorio temporal: %STAGE% & exit
 copy /Y "%EXE%" "%STAGE%\aleja-tool.exe" >nul || (echo No se pudo copiar el ejecutable a %STAGE% & exit /b 1)
 copy /Y "%LIBUSB%" "%STAGE%\libusb-1.0.dll" >nul || (echo No se pudo copiar libusb-1.0.dll a %STAGE% & exit /b 1)
 xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul || (echo No se pudo copiar mtk-da a %STAGE% & exit /b 1)
+xcopy /E /I /Y "%QCOMDIR%" "%STAGE%\qualcomm-firehose" >nul || (echo No se pudo copiar qualcomm-firehose a %STAGE% & exit /b 1)
 xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul || (echo No se pudo copiar platform-tools a %STAGE% & exit /b 1)
 if exist "%STAGE%\mtk-da\.ok" del "%STAGE%\mtk-da\.ok"
+if exist "%STAGE%\qualcomm-firehose\.ok" del "%STAGE%\qualcomm-firehose\.ok"
 if exist "%STAGE%\platform-tools\.ok" del "%STAGE%\platform-tools\.ok"
 
 set "OUTZIP=%ROOT%ALEJA-Tool.zip"
@@ -112,4 +128,4 @@ rmdir /S /Q "%STAGE%"
 
 for %%F in ("%OUTZIP%") do set ZSIZE=%%~zF
 echo Listo: %OUTZIP% (%ZSIZE% bytes)
-echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (78 archivos) + platform-tools/ (4 archivos)
+echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos)

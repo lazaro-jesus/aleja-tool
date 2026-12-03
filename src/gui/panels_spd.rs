@@ -30,7 +30,7 @@ use eframe::egui;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
-use super::theme::{error_text_color, ok_text_color, warning_text_color};
+use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::spreadtrum::{SpdSession, SpdStage};
 
@@ -523,27 +523,20 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Spreadtrum: borra una zona de flash por dirección y tamaño,
-/// como menu.rs::spd_erase. Pide confirmación; con dry-run
-/// solo valida y anota el plan. No borra por nombre. Antes de
-/// borrar valida el rango contra la tabla de particiones (rechaza
-/// el bootloader splloader/uboot y los rangos fuera de tabla) y
-/// guarda un backup de la zona (spd_erase_0x{address:08x}_{size}
-/// .bak); si el backup falla, no se borra nada. Tras borrar relee
-/// la zona y exige que esté a cero.
+/// como menu.rs::spd_erase. Pide confirmación. No borra por
+/// nombre. Antes de borrar valida el rango contra la tabla de
+/// particiones (rechaza el bootloader splloader/uboot y los
+/// rangos fuera de tabla) y guarda un backup de la zona
+/// (spd_erase_0x{address:08x}_{size}.bak); si el backup falla,
+/// no se borra nada. Tras borrar relee la zona y exige que esté
+/// a cero.
 pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Unisoc, "Spreadtrum: erase flash");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the erase is only validated and planned, nothing is written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: erasing writes to the device for real. Confirmation is required. The range is checked against the partition table (never erase the bootloader: splloader/uboot) and a backup is saved first.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Erasing writes to the device for real. Confirmation is required. The range is checked against the partition table (never erase the bootloader: splloader/uboot) and a backup is saved first.",
+    );
     ui.label("Address (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.erase_address);
     ui.label("Size in bytes (hex 0x... or decimal):");
@@ -584,13 +577,9 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
             return;
         }
         let request = SpdEraseRequest { address, size };
-        if app.dry_run {
-            launch_erase_job(app, device, request);
-        } else {
-            app.pin_confirm_device(Some(&device));
-            app.spd_state.erase_pending = Some(request);
-            app.spd_state.confirm_erase = true;
-        }
+        app.pin_confirm_device(Some(&device));
+        app.spd_state.erase_pending = Some(request);
+        app.spd_state.confirm_erase = true;
     }
     show_erase_confirm_window(app, ui);
     show_output(ui, &app.spd_state.erase_output, app.is_busy());
@@ -666,7 +655,6 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// luego readback a cero.
 fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseRequest) {
     app.spd_state.erase_pending = None;
-    let dry_run = app.dry_run;
     let backup_path = SpdSession::erase_backup_path(request.address, request.size);
     app.spawn_job("Spreadtrum erase", JobOutput::SpdErase, move |tx| {
         let Some(mut session) = connect_spd(&tx, &device) else {
@@ -675,33 +663,24 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseReques
         if !require_fdl(&tx, &session) {
             return;
         }
-        session.set_dry_run(dry_run);
-        if dry_run {
-            send_line(&tx, "DRY-RUN enabled: nothing is written to the device.");
-        }
         match session.erase_guarded(request.address, request.size, &backup_path) {
             Ok(backup_bytes) => {
-                if dry_run {
-                    send_line(&tx, "Dry-run OK (nothing written):");
-                    send_line(&tx, &session.dry_run_plan());
-                } else {
-                    send_line(
-                        &tx,
-                        &format!(
-                            "Backup of 0x{:08x} ({} bytes) saved to {}.",
-                            request.address,
-                            backup_bytes,
-                            backup_path.display()
-                        ),
-                    );
-                    send_line(
-                        &tx,
-                        &format!(
-                            "Erased 0x{:08x} (+{} bytes) OK, readback is all zeros (verified).",
-                            request.address, request.size
-                        ),
-                    );
-                }
+                send_line(
+                    &tx,
+                    &format!(
+                        "Backup of 0x{:08x} ({} bytes) saved to {}.",
+                        request.address,
+                        backup_bytes,
+                        backup_path.display()
+                    ),
+                );
+                send_line(
+                    &tx,
+                    &format!(
+                        "Erased 0x{:08x} (+{} bytes) OK, readback is all zeros (verified).",
+                        request.address, request.size
+                    ),
+                );
             }
             Err(error) => send_line(&tx, &format!("Erase failed: {error}")),
         }
@@ -717,17 +696,10 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseReques
 pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Unisoc, "Spreadtrum: write flash");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the write is only validated and planned, nothing is written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: writing changes the device for real. A backup of the target area is saved first (<file>.bak). Confirmation is required. Never write the bootloader (splloader/uboot).",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Writing changes the device for real. A backup of the target area is saved first (<file>.bak). Confirmation is required. Never write the bootloader (splloader/uboot).",
+    );
     ui.label("File to write:");
     pickers::open_file_field(ui, &mut app.spd_state.write_path, pickers::BIN_FILTERS, None);
     ui.label("Address (hex 0x... or decimal):");
@@ -783,13 +755,9 @@ pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
             size,
             feature_phone: app.spd_state.write_feature_phone,
         };
-        if app.dry_run {
-            launch_write_job(app, device, request);
-        } else {
-            app.pin_confirm_device(Some(&device));
-            app.spd_state.write_pending = Some(request);
-            app.spd_state.confirm_write = true;
-        }
+        app.pin_confirm_device(Some(&device));
+        app.spd_state.write_pending = Some(request);
+        app.spd_state.confirm_write = true;
     }
     show_write_confirm_window(app, ui);
     show_output(ui, &app.spd_state.write_output, app.is_busy());
@@ -866,7 +834,6 @@ fn show_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// backup primero, luego la escritura, luego readback.
 fn launch_write_job(app: &mut GuiApp, device: UsbDevice, request: SpdWriteRequest) {
     app.spd_state.write_pending = None;
-    let dry_run = app.dry_run;
     app.spawn_job("Spreadtrum write flash", JobOutput::SpdWrite, move |tx| {
         let data = match std::fs::read(&request.path) {
             Ok(bytes) => bytes,
@@ -881,73 +848,62 @@ fn launch_write_job(app: &mut GuiApp, device: UsbDevice, request: SpdWriteReques
         if !require_fdl(&tx, &session) {
             return;
         }
-        session.set_dry_run(dry_run);
         session.set_ignore_flash_cfg_error(request.feature_phone);
-        if dry_run {
-            send_line(&tx, "DRY-RUN enabled: nothing is written to the device.");
-        }
-        if !dry_run {
-            // Backup primero: si no se puede leer la zona, no
-            // se escribe nada (fail-closed).
-            let backup_path = format!("{}.bak", request.path);
-            match session.read_flash(request.address, 0, data.len()) {
-                Ok(backup) => match std::fs::write(&backup_path, &backup) {
-                    Ok(()) => send_line(
-                        &tx,
-                        &format!(
-                            "Backup of 0x{:08x} ({} bytes) saved to {backup_path}.",
-                            request.address,
-                            backup.len()
-                        ),
+        // Backup primero: si no se puede leer la zona, no
+        // se escribe nada (fail-closed).
+        let backup_path = format!("{}.bak", request.path);
+        match session.read_flash(request.address, 0, data.len()) {
+            Ok(backup) => match std::fs::write(&backup_path, &backup) {
+                Ok(()) => send_line(
+                    &tx,
+                    &format!(
+                        "Backup of 0x{:08x} ({} bytes) saved to {backup_path}.",
+                        request.address,
+                        backup.len()
                     ),
-                    Err(error) => {
-                        send_line(&tx, &format!("Could not save backup {backup_path}: {error}"));
-                        return;
-                    }
-                },
+                ),
                 Err(error) => {
-                    send_line(&tx, &format!("Backup read failed, not writing: {error}"));
+                    send_line(&tx, &format!("Could not save backup {backup_path}: {error}"));
                     return;
                 }
+            },
+            Err(error) => {
+                send_line(&tx, &format!("Backup read failed, not writing: {error}"));
+                return;
             }
         }
         match session.write_flash(request.address, &data) {
             Ok(()) => {
-                if dry_run {
-                    send_line(&tx, "Dry-run OK (nothing written):");
-                    send_line(&tx, &session.dry_run_plan());
-                } else {
-                    match session.read_flash(request.address, 0, data.len()) {
-                        Ok(back) => {
-                            if back == data {
-                                send_line(
-                                    &tx,
-                                    &format!(
-                                        "Wrote {} bytes at 0x{:08x} OK, readback matches.",
-                                        data.len(),
-                                        request.address
-                                    ),
-                                );
-                            } else {
-                                send_line(
-                                    &tx,
-                                    &format!(
-                                        "Wrote {} bytes at 0x{:08x} but the readback DIFFERS: do not reboot, restore the backup.",
-                                        data.len(),
-                                        request.address
-                                    ),
-                                );
-                            }
+                match session.read_flash(request.address, 0, data.len()) {
+                    Ok(back) => {
+                        if back == data {
+                            send_line(
+                                &tx,
+                                &format!(
+                                    "Wrote {} bytes at 0x{:08x} OK, readback matches.",
+                                    data.len(),
+                                    request.address
+                                ),
+                            );
+                        } else {
+                            send_line(
+                                &tx,
+                                &format!(
+                                    "Wrote {} bytes at 0x{:08x} but the readback DIFFERS: do not reboot, restore the backup.",
+                                    data.len(),
+                                    request.address
+                                ),
+                            );
                         }
-                        Err(error) => send_line(
-                            &tx,
-                            &format!(
-                                "Wrote {} bytes at 0x{:08x} OK, but the readback failed: {error}",
-                                data.len(),
-                                request.address
-                            ),
-                        ),
                     }
+                    Err(error) => send_line(
+                        &tx,
+                        &format!(
+                            "Wrote {} bytes at 0x{:08x} OK, but the readback failed: {error}",
+                            data.len(),
+                            request.address
+                        ),
+                    ),
                 }
             }
             Err(error) => send_line(&tx, &format!("Write flash failed: {error}")),

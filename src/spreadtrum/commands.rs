@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use nusb::transfer::TransferError;
 use nusb::{DeviceInfo, MaybeFuture};
 
-use crate::core::dry_run::DryRun;
 use crate::core::usb_monitor::UsbDevice;
 
 use super::protocol::{
@@ -193,12 +192,6 @@ pub struct SpdSession {
     stage: SpdStage,
     version: Option<String>,
     timeout: Duration,
-    /// Guardia de dry-run (§13.6 punto 9): con el dry-run activo,
-    /// write_flash() valida todo y anota la acción en el plan, sin
-    /// mandar nada que escriba al equipo. Nace desactivada: solo
-    /// escribe de verdad cuando el que llama pone
-    /// set_dry_run(false) a conciencia.
-    dry_run: DryRun,
     /// Permite ignorar BSL_FLASH_CFG_ERROR (0xA4) tras END_DATA en
     /// write_flash(). Solo para FDLs de feature phone (SC6531E).
     /// Nace en false: sin confirmación de que el chip es ese, 0xA4
@@ -221,7 +214,6 @@ impl SpdSession {
             stage: SpdStage::BootRom,
             version: None,
             timeout: SPD_DEFAULT_TIMEOUT,
-            dry_run: DryRun::new(),
             ignore_flash_cfg_error: false,
         };
         session.check_baud()?;
@@ -267,15 +259,6 @@ impl SpdSession {
         self.transcode = enabled;
     }
 
-    /// Activa o desactiva el dry-run (§13.6 punto 9): con el
-    /// dry-run activo, write_flash() valida todo y anota la acción
-    /// en el plan, sin mandar nada que escriba al equipo.
-    /// Desactivarlo es la confirmación explícita del que llama
-    /// para escribir de verdad (§13.4).
-    pub fn set_dry_run(&mut self, enabled: bool) {
-        self.dry_run.set_enabled(enabled);
-    }
-
     /// Permite ignorar BSL_FLASH_CFG_ERROR (0xA4) tras END_DATA en
     /// write_flash(). Solo para FDLs de feature phone (SC6531E),
     /// donde END_DATA puede devolver 0xA4 aunque la escritura
@@ -285,17 +268,6 @@ impl SpdSession {
     /// equipo en mal estado).
     pub fn set_ignore_flash_cfg_error(&mut self, allow: bool) {
         self.ignore_flash_cfg_error = allow;
-    }
-
-    /// La guardia de dry-run: su plan es lo que se habría
-    /// escrito, en orden, sin haber tocado el equipo.
-    pub fn dry_run(&self) -> &DryRun {
-        &self.dry_run
-    }
-
-    /// El plan de dry-run en texto, una acción por línea.
-    pub fn dry_run_plan(&self) -> String {
-        self.dry_run.display()
     }
 
     /// CHECK_BAUD: envía el byte 0x7E "pelado" y espera la versión.
@@ -541,13 +513,10 @@ impl SpdSession {
     /// donde el chip mapea la flash (0x10000000 en SC6531E).
     /// No verifica lo escrito: el llamador debe leer de vuelta y
     /// comparar. Operación destructiva, úsala con cuidado.
-    /// En dry-run solo se valida y se anota la acción, sin mandar
-    /// nada que escriba al equipo. No hay límite de tamaño que
-    /// validar aquí: el tamaño de la flash no se conoce en esta
-    /// sesión (no hay tabla de particiones por dirección), así que
-    /// el llamador debe comprobar que la dirección y el tamaño
-    /// caben en su zona. El borrado implícito de START_DATA en
-    /// FDL2 queda cubierto por esta misma anotación.
+    /// No hay límite de tamaño que validar aquí: el tamaño de la
+    /// flash no se conoce en esta sesión (no hay tabla de
+    /// particiones por dirección), así que el llamador debe
+    /// comprobar que la dirección y el tamaño caben en su zona.
     pub fn write_flash(&mut self, address: u32, data: &[u8]) -> Result<(), SpdError> {
         if self.stage == SpdStage::BootRom {
             return Err(SpdError::WrongStage(
@@ -556,17 +525,6 @@ impl SpdSession {
         }
         if data.is_empty() {
             return Err(SpdError::Protocol("empty write".to_string()));
-        }
-        // Dry-run (§13.6 punto 9): la fase y el vacío ya se
-        // validaron; se anota lo que se habría escrito y se vuelve
-        // sin mandar START_DATA ni los datos al equipo.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "spd write_flash",
-                format!("0x{address:08x}"),
-                data.len() as u64,
-            );
-            return Ok(());
         }
         let mut params = Vec::with_capacity(8);
         params.extend_from_slice(&address.to_be_bytes());
@@ -619,8 +577,7 @@ impl SpdSession {
     /// nombre no se verificó (spd_cmd.h solo documenta la forma por
     /// dirección); para borrar por nombre, primero partition_list()
     /// y luego erase() con la dirección y el tamaño que correspondan.
-    /// Operación destructiva: en dry-run solo se valida y se anota
-    /// la acción, sin mandar nada al equipo. Sin verificación de
+    /// Operación destructiva. Sin verificación de
     /// readback en este módulo: el ACK es la confirmación del equipo,
     /// y el llamador debe leer de vuelta la zona para confirmar el
     /// borrado. El timeout de 30 s es conservador (borrar una zona
@@ -637,14 +594,6 @@ impl SpdSession {
         }
         if size == 0 {
             return Err(SpdError::Protocol("erase size is zero".to_string()));
-        }
-        // Dry-run (§13.6 punto 9): la fase y el tamaño ya se
-        // validaron; se anota lo que se habría borrado y se vuelve
-        // sin mandar ERASE_FLASH al equipo.
-        if self.dry_run.is_enabled() {
-            self.dry_run
-                .record("spd erase", format!("0x{address:08x}"), size as u64);
-            return Ok(());
         }
         let mut params = Vec::with_capacity(8);
         params.extend_from_slice(&address.to_be_bytes());
@@ -672,20 +621,17 @@ impl SpdSession {
     ///    tamaño con validate_erase_range(): rechaza el bootloader
     ///    (splloader/uboot) y los rangos fuera de tabla. Sin tabla
     ///    no hay borrado (fail-closed).
-    /// 2. En dry-run solo valida y anota el plan, sin tocar la
-    ///    flash (la lectura de la tabla sí es una lectura real del
-    ///    equipo).
-    /// 3. Si no, lee la zona por trozos de 1 MiB y la guarda en
+    /// 2. Lee la zona por trozos de 1 MiB y la guarda en
     ///    `backup_path` (misma convención que spd_write:
     ///    `<...>.bak`); si la lectura o la escritura del backup
     ///    falla, no se borra nada.
-    /// 4. Borra con erase().
-    /// 5. Relee la zona por trozos y exige que esté toda a cero: si
+    /// 3. Borra con erase().
+    /// 4. Relee la zona por trozos y exige que esté toda a cero: si
     ///    no lo está, o si el readback falla, devuelve error (el
     ///    borrado ya se mandó: el mensaje dice que hay que
     ///    restaurar el backup antes de reiniciar).
     ///
-    /// Devuelve los bytes respaldados (0 en dry-run). El backup
+    /// Devuelve los bytes respaldados. El backup
     /// puede pesar lo mismo que la zona borrada: hace falta ese
     /// espacio libre en disco.
     pub fn erase_guarded(
@@ -701,14 +647,6 @@ impl SpdSession {
         }
         let partitions = self.partition_list()?;
         validate_erase_range(address, size, &partitions)?;
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "spd erase",
-                format!("0x{address:08x}"),
-                u64::from(size),
-            );
-            return Ok(0);
-        }
         // Backup por trozos (fail-closed): si no se puede leer la
         // zona o guardar la copia, no se borra nada.
         let mut backup_file = File::create(backup_path).map_err(|error| {
@@ -783,7 +721,7 @@ impl SpdSession {
     /// con parse_partition_table() (nombre UTF-16LE de 36 unidades +
     /// tamaño u32 LE en 0x48, stride 0x50). Necesita FDL1 o FDL2
     /// corriendo; en la práctica es FDL2 quien contesta la tabla.
-    /// Es solo lectura: el dry-run no aplica. Ojo con la unidad del
+    /// Es solo lectura. Ojo con la unidad del
     /// tamaño: en la mayoría de equipos el campo es en bytes, pero
     /// hay tablas que usan sectores de 4K (spd_dump tiene el comando
     /// partition_list_4k para esos casos y avisa "Wrong unit size");

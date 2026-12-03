@@ -47,9 +47,6 @@
 //   (no hay comando de lectura verificado): solo se respalda el
 //   PIT, como en el resto de flasheos Odin. La UI y la consola lo
 //   dicen tal cual.
-// - En dry-run solo se valida y se anota el plan, sin escribir:
-//   lo hacen los métodos de OdinSession, que ya lo respetan
-//   (incluido send_pit).
 // - Selección por partición (checkboxes en la ventana de
 //   confirmación de la GUI, lista numerada en la consola): las
 //   entradas desmarcadas se saltan con motivo "deselected by

@@ -188,9 +188,8 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
 
     // Datos que se necesitan antes de pedir el estado en
-    // préstamo mutable: equipo en modo ADB y dry-run.
+    // préstamo mutable: equipo en modo ADB.
     let device = selected_device_in_mode(app, DeviceMode::Adb);
-    let dry_run = app.dry_run;
     let busy = app.is_busy();
 
     // Carga perezosa del almacén al abrir el panel.
@@ -224,7 +223,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
     // Entrada cuya instalación individual pidió el usuario
     // con el botón "Instalar" de su fila: se convierte en
     // install_request (una sola entrada) en la sección de
-    // instalación, con el mismo job, log y dry-run.
+    // instalación, con el mismo job y log.
     let mut install_single: Option<ApkEntry> = None;
 
     {
@@ -425,7 +424,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                             action = Some(EntryAction::MoveDown(index));
                         }
                         // Instalar solo esta entrada (mismo
-                        // job, log y dry-run que "Instalar
+                        // job y log que "Instalar
                         // todas" / "Instalar seleccionadas"):
                         // deshabilitado sin equipo ADB o con
                         // un trabajo en curso.
@@ -597,9 +596,6 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         install_request = Some((serial, checked_entries));
                     }
                 });
-                if dry_run {
-                    ui.label("Dry-run activado: solo se mostrará el plan, sin instalar.");
-                }
             }
             Err(message) => {
                 ui.label(message);
@@ -609,36 +605,28 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 
     if let Some((serial, entries)) = install_request {
-        // En dry-run no hace falta adb.exe; sin dry-run, si
-        // no hay adb no se lanza el trabajo.
-        let adb_path = if dry_run {
-            None
-        } else {
-            match cli::find_adb() {
-                Some(location) => Some(location.adb),
-                None => {
-                    app.apk_manager_state.output.push(
-                        "No hay adb.exe (ni incluido ni instalado).".to_string(),
+        // Sin adb no se lanza el trabajo.
+        match cli::find_adb() {
+            Some(location) => {
+                let adb_path = location.adb;
+                app.spawn_job("APK: instalar", JobOutput::ApkManager, move |tx| {
+                    let (ok, failed) = apk_manager::install_list(
+                        Some(&adb_path),
+                        &serial,
+                        &entries,
+                        &mut |line| send_line(&tx, line),
                     );
-                    None
-                }
+                    send_line(
+                        &tx,
+                        &format!("Instalación terminada: {ok} ok, {failed} fallidas."),
+                    );
+                });
             }
-        };
-        let launch = dry_run || adb_path.is_some();
-        if launch {
-            app.spawn_job("APK: instalar", JobOutput::ApkManager, move |tx| {
-                let (ok, failed) = apk_manager::install_list(
-                    adb_path.as_deref(),
-                    &serial,
-                    &entries,
-                    dry_run,
-                    &mut |line| send_line(&tx, line),
+            None => {
+                app.apk_manager_state.output.push(
+                    "No hay adb.exe (ni incluido ni instalado).".to_string(),
                 );
-                send_line(
-                    &tx,
-                    &format!("Instalación terminada: {ok} ok, {failed} fallidas."),
-                );
-            });
+            }
         }
     }
 

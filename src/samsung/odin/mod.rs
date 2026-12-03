@@ -3,9 +3,7 @@
 // ODIN/LOKE, cajas de 1024 bytes, PIT y transferencia de archivos.
 // (Fuentes: odin4 docs/THOR_PROTOCOL.md; samloader-rs; Heimdall.)
 // Además: flasheo de .img.lz4 (frames LZ4, descompresión en el
-// host con lz4_flex) y modo dry-run (core::dry_run): en dry-run
-// flash()/flash_lz4()/send_pit()/erase_userdata() validan y
-// anotan sin USB.
+// host con lz4_flex).
 //
 // La tabla PIT vive en odin/pit.rs, los frames LZ4 en odin/lz4.rs
 // y los tests en odin/tests.rs; este fichero es la raíz del
@@ -24,7 +22,6 @@ use std::io::{Cursor, Read};
 use std::time::{Duration, Instant};
 
 use crate::core::bulk_channel::ChannelError;
-use crate::core::dry_run::DryRun;
 use crate::core::format::human_size;
 use crate::core::partition_names::is_critical_partition_name;
 
@@ -805,10 +802,6 @@ pub struct OdinSession {
     /// handshake (None si el teléfono no contestó DVIF).
     pub download_info: Option<DownloadInfo>,
     slice_timeout: Duration,
-    /// Guarda de dry-run: en dry-run, flash()/flash_lz4()/
-    /// send_pit() validan y anotan sin tráfico USB. Nace
-    /// DESACTIVADA (la sesión escribe de verdad por defecto).
-    dry_run: DryRun,
     /// Progreso del flasheo en curso (None = nadie lo pide):
     /// el callback se llama por cada trozo escrito, con los
     /// contadores del plan (ver FlashProgress).
@@ -935,8 +928,7 @@ pub struct ZeroOverwriteOutcome {
     /// (nombre de partición, bytes de ceros escritos), en el
     /// orden de la selección.
     pub overwritten: Vec<(String, u64)>,
-    /// True si se mandó el reinicio al sistema (solo en
-    /// escritura real; en dry-run siempre false).
+    /// True si se mandó el reinicio al sistema.
     pub reboot_sent: bool,
     /// True si el transporte se reabrió antes de la primera
     /// escritura (serie: el puerto se cierra y se vuelve a
@@ -948,11 +940,9 @@ pub struct ZeroOverwriteOutcome {
 /// sector de borrado y si el reinicio se mandó al sistema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EraseUserdataOutcome {
-    /// Tamaño de sector de borrado que contestó el equipo
-    /// (0 en dry-run, sin tamaño conocido).
+    /// Tamaño de sector de borrado que contestó el equipo.
     pub sectors: u32,
-    /// True si se mandó el reinicio al sistema (solo en
-    /// borrado real; en dry-run siempre false).
+    /// True si se mandó el reinicio al sistema.
     pub reboot_sent: bool,
 }
 
@@ -1045,9 +1035,6 @@ impl OdinSession {
             packet_size: ODIN_PACKET_SIZE_V1,
             download_info,
             slice_timeout: ODIN_SLICE_TIMEOUT_V1,
-            // Dry-run desactivado: la sesión nace escribiendo de
-            // verdad; el que llama lo activa con set_dry_run(true).
-            dry_run: DryRun::new(),
             // Sin informe de progreso: lo activa el que llama con
             // set_flash_progress() antes de flashear.
             flash_progress: None,
@@ -1106,39 +1093,6 @@ impl OdinSession {
     #[allow(dead_code)]
     pub fn set_zlp_after_commands(&mut self, enabled: bool) {
         self.transport.set_zlp_after_commands(enabled);
-    }
-
-    /// Activa o desactiva el dry-run. Desactivarlo es la
-    /// confirmación explícita del que llama para escribir de
-    /// verdad (§13.4, mismo patrón que DaSession/XFlashSession).
-    /// En dry-run, flash(), flash_lz4(), send_pit(),
-    /// erase_userdata(), erase_userdata_and_reboot() y
-    /// overwrite_partitions_with_zeros_and_reboot() validan
-    /// todo (límites, tamaños, partición destino) y anotan la
-    /// acción en el plan, sin tráfico USB. La sesión nace con
-    /// dry-run DESACTIVADO.
-    ///
-    /// Fuera del dry-run (no se guardan, por diseño): la
-    /// apertura (OdinOpener::open) (el handshake es necesario
-    /// para crear la sesión, como en el DA), dump_pit() (solo
-    /// lectura),
-    /// set_total_bytes() (solo actualiza el indicador de
-    /// progreso del equipo) y end_session()/reboot_*/finish()
-    /// (cierre y reinicio: no escriben flash, pero sí son
-    /// visibles en el equipo — no se debe pedir reinicio tras
-    /// un dry-run).
-    pub fn set_dry_run(&mut self, enabled: bool) {
-        self.dry_run.set_enabled(enabled);
-    }
-
-    /// La guarda de dry-run de esta sesión.
-    pub fn dry_run(&self) -> &DryRun {
-        &self.dry_run
-    }
-
-    /// El plan acumulado del dry-run, en texto.
-    pub fn dry_run_plan(&self) -> String {
-        self.dry_run.display()
     }
 
     /// Informa al equipo del total de bytes a flashear en la sesión
@@ -1223,8 +1177,7 @@ impl OdinSession {
     /// el doc THOR_PROTOCOL.md §4.1.3 lo define como "total
     /// firmware size to be transferred". Un total 0 no se
     /// anuncia (no hay nada que flashear) y anunciar dos veces
-    /// el mismo total no reenvía nada. En dry-run solo anota el
-    /// plan, sin tráfico.
+    /// el mismo total no reenvía nada.
     pub fn announce_session_total_bytes(
         &mut self,
         total_bytes: u64,
@@ -1235,15 +1188,7 @@ impl OdinSession {
         if self.announced_session_total == Some(total_bytes) {
             return Ok(());
         }
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "odin set session total bytes",
-                format!("session total {total_bytes} bytes (decompressed)"),
-                total_bytes,
-            );
-        } else {
-            self.set_total_bytes_with_reopen_retry(total_bytes)?;
-        }
+        self.set_total_bytes_with_reopen_retry(total_bytes)?;
         self.announced_session_total = Some(total_bytes);
         Ok(())
     }
@@ -1258,17 +1203,8 @@ impl OdinSession {
     /// la GUI, ask_yes_no en consola) antes de llamar aquí.
     /// Devuelve el tamaño de sector de borrado que contesta el
     /// equipo (valor del ack; samloader-rs lo llama "erased
-    /// sectors"). En dry-run no manda nada: anota la acción en
-    /// el plan y devuelve 0 (sin tamaño conocido).
+    /// sectors").
     pub fn erase_userdata(&mut self) -> Result<u32, ChannelError> {
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "odin erase userdata",
-                "userdata partition (all user data, factory reset)".to_string(),
-                0,
-            );
-            return Ok(0);
-        }
         // Stop antes de mandar el borrado: una vez enviado el
         // 0x64/0x07 no se puede interrumpir la espera (hasta
         // 60 s), el teléfono ya está borrando (Gemini tanda 8).
@@ -1286,18 +1222,11 @@ impl OdinSession {
     /// Borra TODOS los datos de usuario (0x64/0x07) y, si el
     /// borrado fue real, cierra la sesión y reinicia el equipo
     /// al sistema (0x67/0x01). Si el borrado falla, NO se
-    /// reinicia. En dry-run no se borra ni se reinicia: solo
-    /// anota el plan (lo hace erase_userdata()). El fallo del
+    /// reinicia. El fallo del
     /// reinicio no invalida el borrado ya hecho: se refleja en
     /// reboot_sent y se devuelve el tamaño igual.
     pub fn erase_userdata_and_reboot(&mut self) -> Result<EraseUserdataOutcome, ChannelError> {
         let sectors = self.erase_userdata()?;
-        if self.dry_run.is_enabled() {
-            return Ok(EraseUserdataOutcome {
-                sectors,
-                reboot_sent: false,
-            });
-        }
         // Como Heimdall: la sesión se termina siempre antes de
         // reiniciar. Ambos pasos son best-effort: el borrado ya
         // se hizo, y el que llama registra el resultado.
@@ -1343,9 +1272,7 @@ impl OdinSession {
     /// la limpieza solo tiene efecto en el arranque normal.
     /// Si una escritura falla, NO se reinicia. Si el
     /// reinicio falla, no invalida la escritura: se refleja
-    /// en reboot_sent. En dry-run valida todo, anota el plan
-    /// (partición + tamaño de ceros) y no envía nada ni
-    /// reinicia.
+    /// en reboot_sent.
     pub fn overwrite_partitions_with_zeros_and_reboot(
         &mut self,
         entries: &[PitEntry],
@@ -1396,26 +1323,6 @@ impl OdinSession {
                 )));
             }
             plan.push((entry, capacity));
-        }
-        if self.dry_run.is_enabled() {
-            for (entry, size) in &plan {
-                self.dry_run.record(
-                    "odin overwrite partition with zeros",
-                    format!(
-                        "partition {} (id {}): {} zero bytes (NOT a real erase; no backup of the original content)",
-                        entry.name, entry.partition_id, size
-                    ),
-                    *size,
-                );
-            }
-            return Ok(ZeroOverwriteOutcome {
-                overwritten: plan
-                    .iter()
-                    .map(|(entry, size)| (entry.name.clone(), *size))
-                    .collect(),
-                reboot_sent: false,
-                port_reopened: false,
-            });
         }
         // Reapertura proactiva del puerto (log 2026-11-20
         // 12:19 UTC, A505G): la sesión guardada mantuvo el
@@ -1575,17 +1482,6 @@ impl OdinSession {
             .map_err(|error| Self::pit_step_error("send_pit parse PIT", error))?;
         let size = pit.raw.len() as u32;
 
-        // En dry-run: el PIT ya está validado arriba; se anota y
-        // no se manda nada al equipo.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "odin send_pit",
-                format!("PIT with {} entries", pit.entries.len()),
-                size as u64,
-            );
-            return Ok(());
-        }
-
         // Los tres pasos usan request_and_response (la comprobación
         // de odin4 odin_fail_check: falla solo si el tipo no es
         // 0x65 o el valor es negativo), NO request_ok: el teléfono
@@ -1662,8 +1558,7 @@ impl OdinSession {
     /// llama a `callback` por cada trozo escrito, con el total
     /// general y el número de particiones que el que llama ya
     /// calculó del plan (los tamaños del plan: el fichero para
-    /// las crudas, el .lz4 para las comprimidas). Sin efecto
-    /// en dry-run (flash() vuelve antes de informar).
+    /// las crudas, el .lz4 para las comprimidas).
     /// Desactivar con clear_flash_progress().
     pub fn set_flash_progress(
         &mut self,
@@ -1703,8 +1598,6 @@ impl OdinSession {
     /// (announce_session_total_bytes), antes anuncia el tamaño
     /// de esta partición con set_total_bytes(); si ya hay total
     /// de sesión, no se re-anuncia por partición.
-    /// En dry-run valida el encaje en la partición y anota el
-    /// plan, sin leer el lector ni tráfico USB.
     pub fn flash_from_reader<R: Read + ?Sized>(
         &mut self,
         entry: &PitEntry,
@@ -1751,14 +1644,6 @@ impl OdinSession {
         display_total: u64,
     ) -> Result<(), ChannelError> {
         check_flash_bounds(entry, total_len)?;
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "odin flash",
-                format!("partition {} (id {})", entry.name, entry.partition_id),
-                total_len,
-            );
-            return Ok(());
-        }
         if let Some(tracker) = &mut self.flash_progress {
             tracker.begin_partition(&entry.name, total_len, display_total);
         }
@@ -1820,12 +1705,7 @@ impl OdinSession {
     /// firmware (tar e imagen suelta) usa
     /// flash_lz4_from_reader directamente.
     ///
-    /// En dry-run se descomprime igualmente en el host (solo
-    /// CPU, sin tráfico USB) para validar el tamaño real y
-    /// que el frame sea decodificable, y se anota el plan sin
-    /// tocar el equipo — pero por bloques y sin acumular la
-    /// imagen descomprimida (antes se descomprimía entera
-    /// también en dry-run). Para mandar el frame comprimido
+    /// Para mandar el frame comprimido
     /// al equipo (LOKE descomprime), ver
     /// flash_lz4_compressed().
     pub fn flash_lz4(
@@ -1869,16 +1749,11 @@ impl OdinSession {
     /// Si el tamaño final no cuadra, se supera el límite a
     /// mitad o la decodificación falla tras haber escrito
     /// slices, el error lo dice explícito: la partición puede
-    /// quedar escrita a medias y hay que reflashearla (en
-    /// dry-run no se escribió nada: la nota no aparece). En la
+    /// quedar escrita a medias y hay que reflashearla. En la
     /// práctica una cabecera que miente se descubre por el
     /// fallo de decodificación (el decoder valida el content
     /// size), no por el chequeo final.
     ///
-    /// En dry-run se decodifica por bloques igual (solo CPU,
-    /// sin tráfico USB) para validar el tamaño real y que el
-    /// frame sea decodificable, y se anota el plan sin tocar
-    /// el equipo.
     pub fn flash_lz4_from_reader<R: Read + ?Sized>(
         &mut self,
         entry: &PitEntry,
@@ -1920,19 +1795,13 @@ impl OdinSession {
                 )));
             }
         }
-        let dry_run = self.dry_run.is_enabled();
         // Nota de escritura parcial para los errores que llegan
-        // tras haber podido escribir slices: en vivo, la
-        // partición puede quedar a medias y hay que
-        // reflashearla; en dry-run no se escribió nada.
-        let partial_note = if dry_run {
-            String::new()
-        } else {
-            format!(
-                "; partition {} (id {}) may be partially written, reflash required",
-                entry.name, entry.partition_id
-            )
-        };
+        // tras haber podido escribir slices: la partición puede
+        // quedar a medias y hay que reflashearla.
+        let partial_note = format!(
+            "; partition {} (id {}) may be partially written, reflash required",
+            entry.name, entry.partition_id
+        );
         // Envuelve un error de límite LZ4 con la nota de
         // escritura parcial (sin duplicar el prefijo
         // "protocol error:" cuando el error ya es de protocolo,
@@ -1943,25 +1812,23 @@ impl OdinSession {
             }
             other => other,
         };
-        if !dry_run {
-            if let Some(tracker) = &mut self.flash_progress {
-                // Sin tamaño conocido el total real se fija al
-                // final (ver abajo): mientras tanto la barra
-                // de la partición no avanza, solo el total
-                // general al terminarla.
-                tracker.begin_partition(&entry.name, known_size.unwrap_or(0), compressed_len);
-            }
-            // Total de sesión ya anunciado
-            // (flash_firmware_slots): no se re-anuncia por
-            // partición. Sin total de sesión se anuncia el
-            // tamaño conocido; sin tamaño conocido no se
-            // anuncia nada (anunciar la capacidad mentiría
-            // sobre lo que se va a escribir y el teléfono
-            // podría rechazar el flasheo por no cuadrar).
-            if self.announced_session_total.is_none() {
-                if let Some(size) = known_size {
-                    self.set_total_bytes_with_reopen_retry(size)?;
-                }
+        if let Some(tracker) = &mut self.flash_progress {
+            // Sin tamaño conocido el total real se fija al
+            // final (ver abajo): mientras tanto la barra
+            // de la partición no avanza, solo el total
+            // general al terminarla.
+            tracker.begin_partition(&entry.name, known_size.unwrap_or(0), compressed_len);
+        }
+        // Total de sesión ya anunciado
+        // (flash_firmware_slots): no se re-anuncia por
+        // partición. Sin total de sesión se anuncia el
+        // tamaño conocido; sin tamaño conocido no se
+        // anuncia nada (anunciar la capacidad mentiría
+        // sobre lo que se va a escribir y el teléfono
+        // podría rechazar el flasheo por no cuadrar).
+        if self.announced_session_total.is_none() {
+            if let Some(size) = known_size {
+                self.set_total_bytes_with_reopen_retry(size)?;
             }
         }
         // El decoder lee del lector encadenado: la cabecera
@@ -1999,7 +1866,7 @@ impl OdinSession {
                 slice_buf.extend_from_slice(&scratch[..n]);
             }
             if eof {
-                if !slice_buf.is_empty() && !dry_run {
+                if !slice_buf.is_empty() {
                     self.flash_slice(entry, &slice_buf, true)?;
                 }
                 break;
@@ -2016,16 +1883,12 @@ impl OdinSession {
                 })
                 .map_err(&with_partial_note)?;
             if n == 0 {
-                if !dry_run {
-                    self.flash_slice(entry, &slice_buf, true)?;
-                }
+                self.flash_slice(entry, &slice_buf, true)?;
                 break;
             }
             decoded_total =
                 add_decoded_len(decoded_total, n, max_bytes).map_err(&with_partial_note)?;
-            if !dry_run {
-                self.flash_slice(entry, &slice_buf, false)?;
-            }
+            self.flash_slice(entry, &slice_buf, false)?;
             slice_buf.clear();
             slice_buf.extend_from_slice(&scratch[..n]);
         }
@@ -2044,17 +1907,6 @@ impl OdinSession {
             }
         }
         check_flash_bounds(entry, decoded_total)?;
-        if dry_run {
-            self.dry_run.record(
-                "odin flash (lz4)",
-                format!(
-                    "partition {} (id {}), {decoded_total} bytes decompressed from {compressed_len} bytes compressed",
-                    entry.name, entry.partition_id
-                ),
-                decoded_total,
-            );
-            return Ok(());
-        }
         if let Some(tracker) = &mut self.flash_progress {
             // Total real ya conocido: la barra de la partición
             // termina al 100% aunque al empezar no se supiera
@@ -2096,9 +1948,7 @@ impl OdinSession {
     /// passthrough; si no, error claro y el que llama usa
     /// flash_lz4() (descompresión en el host), que siempre funciona.
     ///
-    /// En dry-run valida todo (sobre, bloques, EndMark, encaje en
-    /// la partición) y anota el plan, sin tráfico USB. La imagen
-    /// descomprimida NUNCA vive en RAM en este camino: solo los
+    /// La imagen descomprimida NUNCA vive en RAM en este camino: solo los
     /// slices comprimidos, que son vistas del fichero de entrada.
     pub fn flash_lz4_compressed(
         &mut self,
@@ -2161,21 +2011,6 @@ impl OdinSession {
                 "LZ4 slice accounting mismatch: slices sum to {total} bytes, header says {content_size}"
             )));
         }
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "odin flash (lz4 passthrough)",
-                format!(
-                    "partition {} (id {}), {} bytes decompressed from {} bytes compressed in {} slices",
-                    entry.name,
-                    entry.partition_id,
-                    content_size,
-                    compressed.len(),
-                    slices.len()
-                ),
-                content_size,
-            );
-            return Ok(());
-        }
         // Total DESCOMPRIMIDO, como en el camino crudo (samloader
         // anuncia image.uncompressed_size() también en passthrough).
         // El progreso, en cambio, muestra el tamaño comprimido
@@ -2214,11 +2049,6 @@ impl OdinSession {
     /// EndMark, checksum de contenido, bytes sobrantes) es la
     /// misma que lz4_compressed_slices(), pero sobre el flujo
     /// en vez de sobre un &[u8] entero.
-    ///
-    /// En dry-run se recorren los bloques igual (solo CPU,
-    /// sin tráfico USB) para validar el sobre, los bloques,
-    /// el EndMark y el encaje en la partición, y se anota el
-    /// plan sin tocar el equipo.
     pub fn flash_lz4_compressed_from_reader<R: Read + ?Sized>(
         &mut self,
         entry: &PitEntry,
@@ -2270,18 +2100,15 @@ impl OdinSession {
             ));
         }
         check_flash_bounds(entry, content_size)?;
-        let dry_run = self.dry_run.is_enabled();
-        if !dry_run {
-            if let Some(tracker) = &mut self.flash_progress {
-                tracker.begin_partition(
-                    &entry.name,
-                    compressed_len,
-                    compressed_len,
-                );
-            }
-            if self.announced_session_total.is_none() {
-                self.set_total_bytes_with_reopen_retry(content_size)?;
-            }
+        if let Some(tracker) = &mut self.flash_progress {
+            tracker.begin_partition(
+                &entry.name,
+                compressed_len,
+                compressed_len,
+            );
+        }
+        if self.announced_session_total.is_none() {
+            self.set_total_bytes_with_reopen_retry(content_size)?;
         }
         // El flujo, con la cabecera ya leída reinyectada
         // delante: bloques, EndMark y (si lo hay) checksum.
@@ -2310,7 +2137,6 @@ impl OdinSession {
         // que son 30).
         let max_blocks = (ODIN_MAX_SLICE_SIZE / block_max_size).max(1);
         let mut remaining = content_size;
-        let mut slices: usize = 0;
         // Búfer del slice comprimido en curso y búfer
         // reutilizable de un bloque (1 MiB como mucho).
         let mut slice_buf: Vec<u8> = Vec::new();
@@ -2370,14 +2196,11 @@ impl OdinSession {
             // último).
             let decompressed = remaining.min(blocks as u64 * info.block_max_size) as usize;
             remaining -= decompressed as u64;
-            slices += 1;
-            if !dry_run {
-                let slice = Lz4CompressedSlice {
-                    data: &slice_buf,
-                    decompressed_size: decompressed,
-                };
-                self.flash_lz4_slice(entry, &slice, remaining == 0)?;
-            }
+            let slice = Lz4CompressedSlice {
+                data: &slice_buf,
+                decompressed_size: decompressed,
+            };
+            self.flash_lz4_slice(entry, &slice, remaining == 0)?;
             slice_buf.clear();
         }
         // EndMark: 4 bytes a cero tras el último bloque.
@@ -2411,17 +2234,6 @@ impl OdinSession {
                 "trailing bytes after LZ4 frame: {} bytes",
                 compressed_len.saturating_sub(consumed)
             )));
-        }
-        if dry_run {
-            self.dry_run.record(
-                "odin flash (lz4 passthrough)",
-                format!(
-                    "partition {} (id {}), {content_size} bytes decompressed from {compressed_len} bytes compressed in {slices} slices",
-                    entry.name, entry.partition_id
-                ),
-                content_size,
-            );
-            return Ok(());
         }
         if let Some(tracker) = &mut self.flash_progress {
             tracker.finish_partition();
@@ -2621,10 +2433,6 @@ impl OdinSession {
 
     /// Termina la sesión y reinicia si se pide. Como Heimdall, la
     /// sesión se termina siempre antes de reiniciar.
-    /// OJO: el dry-run NO cubre el cierre ni el reinicio — finish()
-    /// con reboot=true reinicia el equipo de verdad aunque el
-    /// flasheo previo fuera en dry-run. Tras un dry-run, no se
-    /// debe pedir reinicio: basta con end_session() (o nada).
     /// Si el cierre falla, NO se envía el reinicio: el error del
     /// cierre se devuelve tal cual. El éxito de finish(true)
     /// significa solo que la orden de reinicio se envió, nunca

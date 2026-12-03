@@ -121,12 +121,11 @@
 // (dalegacy_lib.py), FlashInfo con límite de escritura, los
 // getters de storage XFlash (xflash_lib.py) y GET-HW-INFO XML
 // (xml_lib.py), y el módulo core/gpt.rs (UEFI + Penumbra gpt.rs).
-// Punto 9 de la §13.6: modo dry-run (core/dry_run.rs):
-// DaSession (write_reg32, write_flash, erase), XFlashSession
-// (write_data, format, write_partition) y XmlSession
-// (write_partition) validan todo y anotan la acción en el
-// plan sin mandar nada al equipo; desactivar el dry-run es la
-// confirmación explícita para escribir (§13.4).
+// Las escrituras de DaSession (write_reg32, write_flash,
+// erase), XFlashSession (write_data, format,
+// write_partition) y XmlSession (write_partition) validan
+// todo antes de mandar nada al equipo; no hay modo de
+// simulación: escribir es siempre de verdad (§13.4).
 // Flujo DRAM (mtk/da/emi.rs + DaSession::
 // send_setup_with_dram): el errorcode 0xBC3 del setup ejecuta
 // el flujo ENABLE_DRAM de mtkclient (dalegacy_lib.py
@@ -147,7 +146,7 @@
 // (V2/V3/V4) se verifica y se crea con el motor SEJ/HACC del
 // equipo por registros (read_reg32/write_reg32 del DA legacy,
 // con `write_reg32_live` para que la verificación corra en vivo
-// incluso en dry-run: el motor es volátil, no escribe flash);
+// el motor es volátil, no escribe flash);
 // `write_seccfg` lo usa cuando el hash actual es HW. Sin base
 // SEJ conocida para el hw_code, o si el motor no responde, se
 // rechaza sin escribir.
@@ -156,7 +155,7 @@
 // cifrado de 0x1830 bytes con attr + enc_len): mismo motor SEJ
 // en multi-bloque (`decrypt_multi`/`encrypt_multi`) y mismo
 // algoritmo SW del host que V4; `write_seccfg_v3` con las
-// mismas defensas que `write_seccfg` (no-op, dry-run, readback
+// mismas defensas que `write_seccfg` (no-op, readback
 // + restauración). hacc y Penumbra no cubren V3: la única
 // fuente es mtkclient (`seccfg.py`, clase `SecCfgV3`).
 // Además, el endurecimiento legacy:
@@ -262,7 +261,6 @@ pub use self::xflash::{
     XFlashNandInfo, XFlashNorInfo, XFlashSession, XFlashUfsInfo,
 };
 pub use self::xml::XmlSession;
-pub use crate::core::dry_run::{DryRun, PlannedAction};
 
 use std::time::Duration;
 

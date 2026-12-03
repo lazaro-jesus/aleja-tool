@@ -23,8 +23,7 @@ use super::slots::FirmwareSlot;
 /// quedar a medias y hay que reflashearla. Se aplica donde el
 /// error cae en el informe, no en cada camino, así cubre todos
 /// los orígenes por igual (crudo, LZ4 en host, passthrough y
-/// errores de lectura del tar). En dry-run no se escribió nada
-/// y la nota va vacía. Si el error ya trae una nota de
+/// errores de lectura del tar). Si el error ya trae una nota de
 /// escritura parcial (caminos crudo y LZ4 en host, lote S1+S2)
 /// no se duplica.
 /// No se aplica a los fallos del envío del PIT (antes de
@@ -32,11 +31,8 @@ use super::slots::FirmwareSlot;
 /// (las particiones ya están completas; el fallo es el borrado,
 /// no una escritura), ni al error de inspección de un slot (el
 /// plan falló antes de flashear esa entrada).
-fn with_partial_write_note(session: &OdinSession, error: String) -> String {
-    if session.dry_run().is_enabled()
-        || error.contains("partial write")
-        || error.contains("partially written")
-    {
+fn with_partial_write_note(error: String) -> String {
+    if error.contains("partial write") || error.contains("partially written") {
         error
     } else {
         format!("{error}; one or more partitions may be partially written, reflash required")
@@ -52,8 +48,7 @@ fn with_partial_write_note(session: &OdinSession, error: String) -> String {
 /// ejecuta el NandErase garantizado (erase_userdata(), 0x64/0x07)
 /// antes de devolver el control. `log` recibe una línea por
 /// evento. Se detiene en el primer fallo (tras un fallo no se
-/// borra nada). En dry-run solo valida y anota el plan, sin
-/// escribir nada (lo hacen los métodos de OdinSession).
+/// borra nada).
 /// Sin llamadores hoy (desde P1-1, la consola pasa por
 /// run_tar_flash con el plan ya inspeccionado): se conserva
 /// como entrada de conveniencia para quien tenga rutas sin
@@ -204,7 +199,7 @@ pub fn flash_firmware_slots_with_plans(
             // El flasheo de la entrada falló a mitad: la
             // partición puede quedar a medias (ver
             // with_partial_write_note).
-            report.failed = Some(with_partial_write_note(session, error));
+            report.failed = Some(with_partial_write_note(error));
             break;
         }
     }
@@ -223,8 +218,6 @@ pub fn flash_firmware_slots_with_plans(
 /// flujo cierra la sesión con end_session() y el reinicio lo
 /// hace el usuario a mano, así que aquí no se cierra ni se
 /// reinicia nada. Tras un fallo de flasheo no se borra nada.
-/// En dry-run erase_userdata() solo anota el plan ("odin
-/// erase userdata") y no envía nada.
 /// Ni tras un fallo ni tras un Stop: si el usuario paró
 /// durante la última partición y el flasheo llegó a
 /// terminar, el borrado no debe arrancar igual (Gemini
@@ -239,12 +232,8 @@ fn finish_nand_erase(
         log("  NandErase: erasing userdata (0x64/0x07) at the end of the flash — guaranteed wipe, even if neither CSC nor USERDATA was flashed.");
         match session.erase_userdata() {
             Ok(sectors) => {
-                if session.dry_run().is_enabled() {
-                    log("  NandErase planned (dry-run): userdata erase would run at the end of the flash.");
-                } else {
-                    log(&format!("  Userdata erased (NandErase, {sectors} sectors)."));
-                    report.userdata_erased = true;
-                }
+                log(&format!("  Userdata erased (NandErase, {sectors} sectors)."));
+                report.userdata_erased = true;
             }
             Err(error) => {
                 report.failed =

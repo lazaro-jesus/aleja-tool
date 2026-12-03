@@ -5,7 +5,7 @@
 // viven una sola vez en mtk::seccfg_chain, compartidos con
 // la consola: la lectura verifica el hash (con el motor SEJ
 // si es HW) y la escritura pasa por write_seccfg /
-// write_seccfg_v3 (verificar antes, no-op, dry-run, readback
+// write_seccfg_v3 (verificar antes, no-op, readback
 // + restauración). Cada job repite la cadena BROM -> DA1 ->
 // DA2 de panels_mtk.rs (run_da_chain) y luego hace su
 // operación antes del finish(). Todo el trabajo USB que
@@ -21,7 +21,7 @@ use eframe::egui;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
-use super::theme::{error_text_color, ok_text_color, warning_text_color};
+use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::mtk::da::{load_seccfg_backup, SeccfgLockState};
 use crate::mtk::da_chain::ChainLang;
@@ -64,23 +64,15 @@ pub(crate) const SECCFG_CURRENT_SENTINEL: &str = "SECCFG-CURRENT:";
 /// MTK: seccfg en solo lectura primero, y escritura con sus
 /// guardas. La lectura verifica el hash (con el motor SEJ si
 /// es HW). La escritura pasa por write_seccfg / write_seccfg_v3:
-/// verificar antes, no-op, dry-run, readback + restauración.
-/// Con dry-run solo se valida y se anota el plan. Sin dry-run,
-/// pide confirmación en una ventana antes de escribir de verdad.
+/// verificar antes, no-op, readback + restauración. Pide
+/// confirmación en una ventana antes de escribir de verdad.
 pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::MediaTek, "MTK: seccfg (read / write)");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the seccfg write is only validated and planned, nothing is written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: writing seccfg changes the lock state of the device for real. Confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Writing seccfg changes the lock state of the device for real. Confirmation is required.",
+    );
     ui.label("DA file:");
     pickers::da_file_field(ui, &mut app.mtk_state.da_path);
     ui.label("Preloader file (optional, for the EMI blob if the DA needs DRAM config):");
@@ -143,12 +135,9 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
         None,
     );
     let busy = app.is_busy();
-    // En dry-run no se escribe nada, así que la puerta de la
-    // copia no aplica: el plan se puede probar sin copia. En
-    // vivo, Write exige copia o anulación explícita.
+    // Write exige copia o anulación explícita.
     let write_enabled = !busy
-        && (app.dry_run
-            || app.mtk_state.seccfg_backup.is_some()
+        && (app.mtk_state.seccfg_backup.is_some()
             || app.mtk_state.seccfg_backup_override);
     ui.horizontal(|ui| {
         if ui
@@ -198,8 +187,8 @@ fn seccfg_read_clicked(app: &mut GuiApp) {
 }
 
 /// Valida en el hilo de UI la petición de seccfg y lanza el
-/// job de escritura (directo en dry-run, con confirmación si
-/// escribe de verdad). La anulación de la copia se recoge de
+/// job de escritura (con confirmación antes de escribir de
+/// verdad). La anulación de la copia se recoge de
 /// la casilla del panel: con ella, el job escribe sin tomar
 /// copia antes; sin ella, el job toma una copia fresca y
 /// cancela si la copia falla.
@@ -213,13 +202,9 @@ fn seccfg_write_clicked(app: &mut GuiApp) {
         }
     };
     request.skip_backup = app.mtk_state.seccfg_backup_override;
-    if app.dry_run {
-        launch_seccfg_write_job(app, device, request);
-    } else {
-        app.pin_confirm_device(device.as_ref());
-        app.mtk_state.seccfg_write_pending = Some(request);
-        app.mtk_state.confirm_seccfg_write = true;
-    }
+    app.pin_confirm_device(device.as_ref());
+    app.mtk_state.seccfg_write_pending = Some(request);
+    app.mtk_state.confirm_seccfg_write = true;
 }
 
 /// Valida en el hilo de UI la petición de seccfg y lanza el
@@ -417,9 +402,8 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// nunca UI).
 fn launch_seccfg_write_job(app: &mut GuiApp, device: Option<UsbDevice>, request: MtkSeccfgRequest) {
     app.mtk_state.seccfg_write_pending = None;
-    let dry_run = app.dry_run;
     app.spawn_job("MTK write seccfg", JobOutput::MtkSeccfgWrite, move |tx| {
-        seccfg_write_job(&tx, device, request, dry_run);
+        seccfg_write_job(&tx, device, request);
     });
 }
 
@@ -513,20 +497,18 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 }
 
 /// Lanza el job de restauración de seccfg (hilo de trabajo,
-/// nunca UI). En dry-run solo se valida y se anota el plan,
-/// como en la escritura.
+/// nunca UI).
 fn launch_seccfg_restore_job(
     app: &mut GuiApp,
     device: Option<UsbDevice>,
     request: MtkSeccfgRestoreRequest,
 ) {
     app.mtk_state.seccfg_restore_pending = None;
-    let dry_run = app.dry_run;
     app.spawn_job(
         "MTK restore seccfg",
         JobOutput::MtkSeccfgWrite,
         move |tx| {
-            seccfg_restore_job(&tx, device, request, dry_run);
+            seccfg_restore_job(&tx, device, request);
         },
     );
 }
@@ -673,13 +655,11 @@ fn seccfg_backup_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request
 /// nunca UI): cadena DA y restauración del backup con
 /// restore_seccfg / restore_seccfg_v3, que verifican el backup
 /// con la sesión (hash HW incluido), no hacen nada si el
-/// equipo ya está en ese estado, y en dry-run solo validan y
-/// anotan el plan.
+/// equipo ya está en ese estado.
 fn seccfg_restore_job(
     tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkSeccfgRestoreRequest,
-    dry_run: bool,
 ) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
@@ -697,12 +677,8 @@ fn seccfg_restore_job(
         finish_chain(tx, chain);
         return;
     };
-    legacy.set_dry_run(dry_run);
     let mut emit = |line: String| send_line(tx, &line);
     let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
-    if dry_run {
-        out.say(SeccfgMsg::DryRunEnabled);
-    }
     restore_seccfg_op(
         &mut out,
         legacy,
@@ -710,7 +686,6 @@ fn seccfg_restore_job(
         request.explicit_address,
         request.format,
         &request.backup_bytes,
-        dry_run,
     );
     out.finish_session(legacy);
 }
@@ -719,15 +694,13 @@ fn seccfg_restore_job(
 /// nunca UI): cadena DA, detección de formato, copia de
 /// seguridad del seccfg actual y escritura por write_seccfg /
 /// write_seccfg_v3, con sus guardas (verificar antes, no-op,
-/// dry-run, readback + restauración). La copia se toma ANTES
-/// de escribir y la escritura se cancela si la copia falla
-/// (salvo anulación explícita del operador, o dry-run, donde
-/// no se escribe nada y se sigue con el plan avisando).
+/// readback + restauración). La copia se toma ANTES de
+/// escribir y la escritura se cancela si la copia falla
+/// (salvo anulación explícita del operador).
 fn seccfg_write_job(
     tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkSeccfgRequest,
-    dry_run: bool,
 ) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
@@ -745,14 +718,8 @@ fn seccfg_write_job(
         finish_chain(tx, chain);
         return;
     };
-    // La guarda de dry-run de la sesión es lo que hace que
-    // write_seccfg solo valide y anote el plan.
-    legacy.set_dry_run(dry_run);
     let mut emit = |line: String| send_line(tx, &line);
     let mut out = SeccfgOut::new(&mut emit, ChainLang::English);
-    if dry_run {
-        out.say(SeccfgMsg::DryRunEnabled);
-    }
     let format = match detect_seccfg(
         &mut out,
         legacy,
@@ -767,14 +734,10 @@ fn seccfg_write_job(
             return;
         }
     };
-    // Copia de seguridad ANTES de escribir (solo en vivo: en
-    // dry-run no se escribe nada, ni en el equipo ni en disco;
-    // el plan dice que la escritura en vivo tomaría la copia
-    // primero). Si la copia falla en vivo, la escritura se
-    // cancela: sin copia no se escribe nada.
-    if dry_run {
-        out.say(SeccfgMsg::DryRunNoBackup);
-    } else if !request.skip_backup {
+    // Copia de seguridad ANTES de escribir. Si la copia
+    // falla, la escritura se cancela: sin copia no se
+    // escribe nada.
+    if !request.skip_backup {
         match backup_current_seccfg(
             &mut out,
             legacy,
@@ -801,7 +764,6 @@ fn seccfg_write_job(
         format,
         request.desired,
         request.critical,
-        dry_run,
     );
     out.finish_session(legacy);
 }

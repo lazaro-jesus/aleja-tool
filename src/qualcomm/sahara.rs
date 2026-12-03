@@ -38,6 +38,11 @@ pub const SAHARA_EXECUTE_DATA_CMD: u32 = 0x0f;
 pub const SAHARA_MEM_DEBUG64_CMD: u32 = 0x10;
 pub const SAHARA_MEM_READ64_CMD: u32 = 0x11;
 pub const SAHARA_READ_DATA64_CMD: u32 = 0x12;
+
+/// Id Sahara del programmer Firehose (qdl
+/// SAHARA_ID_EHOSTDL_IMG): el equipo lo pide con READ_DATA
+/// cuando el programmer es la primera imagen multi-imagen.
+pub const SAHARA_ID_FIREHOSE_PROGRAMMER: u32 = 13;
 pub const SAHARA_RESET_STATE_CMD: u32 = 0x13;
 pub const SAHARA_WRITE_DATA_CMD: u32 = 0x14;
 
@@ -53,6 +58,37 @@ pub const SAHARA_EXECUTE_LENGTH: usize = 0x0c;
 pub const SAHARA_EXECUTE_RESP_LENGTH: usize = 16;
 pub const SAHARA_PACKET_MAX_SIZE: usize = 0xffff;
 
+// Longitudes de los paquetes de Memory Debug / ramdump (qdl
+// sahara.c L180-182; bkerler sahara_defs.py): MEM_DEBUG y
+// MEM_READ son de 0x10 bytes, MEM_DEBUG64 y MEM_READ64 de 0x18.
+pub const SAHARA_MEM_DEBUG_LENGTH: usize = 0x10;
+pub const SAHARA_MEM_READ_LENGTH: usize = 0x10;
+pub const SAHARA_MEM_DEBUG64_LENGTH: usize = 0x18;
+pub const SAHARA_MEM_READ64_LENGTH: usize = 0x18;
+
+// Tamaño de chunk para leer la memoria en ramdump: 512 KiB
+// (qdl DEBUG_BLOCK_SIZE, sahara.c L206; bkerler 0x080000).
+pub const SAHARA_DEBUG_BLOCK_SIZE: usize = 512 * 1024;
+// La tabla de regiones de ramdump no puede pasar de 64 KiB
+// (qdl sahara.c L1635-1643).
+pub const SAHARA_DEBUG_TABLE_MAX_SIZE: usize = 64 * 1024;
+// Tamaño de una entrada de la tabla de regiones: 64 B en 64
+// bits, 52 B en 32 bits (qdl sahara_debug_region64;
+// bkerler parttbl_64bit / parttbl).
+pub const SAHARA_DEBUG_REGION64_SIZE: usize = 64;
+pub const SAHARA_DEBUG_REGION32_SIZE: usize = 52;
+
+// Estados de END_OF_IMAGE de autenticación (qdl sahara.c,
+// sahara_status_str()): el PBL rechazó el programmer porque
+// su firma/hash no verifica contra la clave OEM fusionada.
+pub const SAHARA_STATUS_AUTH_HASH_TABLE: u32 = 0x21;
+pub const SAHARA_STATUS_AUTH_SEGMENT_HASH: u32 = 0x22;
+pub const SAHARA_STATUS_AUTH_NO_HASH_TABLE: u32 = 0x23;
+pub const SAHARA_STATUS_AUTH_INIT_FAILED: u32 = 0x2b;
+// 0x25 NO es autenticación: "failed to find valid ELF image
+// entry address" (qdl sahara.c L493-495).
+pub const SAHARA_STATUS_NO_ELF_ENTRY: u32 = 0x25;
+
 // Versión de protocolo que anuncia el host (qdl SAHARA_VERSION 2).
 pub const SAHARA_VERSION: u32 = 2;
 pub const SAHARA_VERSION_COMPATIBLE: u32 = 1;
@@ -66,7 +102,11 @@ pub const SAHARA_CMD_READ_CHIP_ID_V3: u32 = 0x0a;
 
 // Tiempos. Sahara usa 5 s por transferencia (como el resto de la
 // herramienta); Firehose sigue los tiempos de qdl firehose.c.
+// Las lecturas crudas de ramdump usan 30 s por chunk (qdl
+// sahara.c L996: qdl_read(..., 30000)), aparte del timeout de
+// paquetes de 5 s.
 const SAHARA_TIMEOUT: Duration = Duration::from_secs(5);
+pub const SAHARA_RAMDUMP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const EDL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const EDL_WRITE_CHUNK: usize = 1024 * 1024;
 
@@ -110,6 +150,96 @@ pub struct ChipId {
     /// Solo en protocolo v3+; en v2 queda en 0 (el word bajo de
     /// MSM_HW_ID_READ empaqueta oem/model sin separar aquí).
     pub model_id: u32,
+}
+
+/// Una región de memoria anunciada por el equipo en la tabla de
+/// Memory Debug (ramdump). Layout de la entrada (qdl
+/// sahara_debug_region64; bkerler parttbl_64bit / parttbl):
+/// 64 bits: type u64 @0, addr u64 @8, length u64 @16,
+/// region[20] @24, filename[20] @44 (64 B por entrada).
+/// 32 bits: type u32 @0, addr u32 @4, length u32 @8,
+/// region[20] @12, filename[20] @32 (52 B por entrada).
+/// Los campos de nombre pueden no llevar terminador NUL.
+/// El primer campo es `type` en qdl y `save_pref` en bkerler;
+/// su semántica no está documentada en ninguna de las dos
+/// fuentes: se expone tal cual, sin interpretarlo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaharaDebugRegion {
+    pub region_type: u64,
+    pub addr: u64,
+    pub length: u64,
+    pub region: String,
+    pub filename: String,
+}
+
+fn parse_debug_string(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn parse_debug_region64(entry: &[u8]) -> SaharaDebugRegion {
+    SaharaDebugRegion {
+        region_type: u64_le(entry, 0),
+        addr: u64_le(entry, 8),
+        length: u64_le(entry, 16),
+        region: parse_debug_string(&entry[24..44]),
+        filename: parse_debug_string(&entry[44..64]),
+    }
+}
+
+fn parse_debug_region32(entry: &[u8]) -> SaharaDebugRegion {
+    SaharaDebugRegion {
+        region_type: u32_le(entry, 0) as u64,
+        addr: u32_le(entry, 4) as u64,
+        length: u32_le(entry, 8) as u64,
+        region: parse_debug_string(&entry[12..32]),
+        filename: parse_debug_string(&entry[32..52]),
+    }
+}
+
+/// Valida el nombre de fichero de una región de ramdump (qdl
+/// sahara.c L927-945): no vacío, sin '/' ni '\'.
+fn validate_debug_filename(filename: &str) -> Result<(), ChannelError> {
+    if filename.is_empty() {
+        return Err(ChannelError::Protocol(
+            "memory debug region has an empty filename".to_string(),
+        ));
+    }
+    if filename.contains('/') || filename.contains('\\') {
+        return Err(ChannelError::Protocol(format!(
+            "unsafe memory debug filename {:?}",
+            filename
+        )));
+    }
+    Ok(())
+}
+
+/// Error de END_OF_IMAGE según su status (qdl sahara.c,
+/// sahara_status_str()). Los estados 0x21/0x22/0x23/0x2b son
+/// rechazo de firma por secure boot: ningún reintento del host
+/// ayuda, hace falta otro loader firmado para este SoC/OEM.
+/// 0x25 NO es autenticación: el ELF no tiene dirección de
+/// entrada válida.
+fn end_of_image_error(status: u32) -> ChannelError {
+    match status {
+        SAHARA_STATUS_AUTH_HASH_TABLE
+        | SAHARA_STATUS_AUTH_SEGMENT_HASH
+        | SAHARA_STATUS_AUTH_NO_HASH_TABLE
+        | SAHARA_STATUS_AUTH_INIT_FAILED => ChannelError::Protocol(format!(
+            "programmer rejected by secure boot: signature/hash verification failed \
+             — this loader is not signed for this device's OEM key; supply the correctly \
+             signed loader for this SoC/OEM (END_OF_IMAGE status 0x{:02x})",
+            status
+        )),
+        SAHARA_STATUS_NO_ELF_ENTRY => ChannelError::Protocol(
+            "END_OF_IMAGE failed: failed to find valid ELF image entry address (status 0x25)"
+                .to_string(),
+        ),
+        _ => ChannelError::Protocol(format!(
+            "END_OF_IMAGE failed with status {}",
+            status
+        )),
+    }
 }
 
 /// Construye un paquete Sahara: cabecera (cmd, length) + payload.
@@ -193,6 +323,20 @@ impl SaharaSession {
         self.transport.write(&build_sahara_packet(cmd, payload))
     }
 
+    /// Envía HELLO_RESP (versión 2, compatible 1, status 0,
+    /// mismo modo que pidió el equipo). Lo usa el handshake
+    /// inicial y también el re-handshake que algunos equipos
+    /// hacen entre imágenes de una subida multi-imagen.
+    fn send_hello_resp(&mut self, mode: SaharaMode) -> Result<(), ChannelError> {
+        let mut payload = Vec::with_capacity(40);
+        payload.extend_from_slice(&SAHARA_VERSION.to_le_bytes());
+        payload.extend_from_slice(&SAHARA_VERSION_COMPATIBLE.to_le_bytes());
+        payload.extend_from_slice(&SAHARA_SUCCESS.to_le_bytes());
+        payload.extend_from_slice(&(mode as u32).to_le_bytes());
+        payload.extend_from_slice(&[0u8; 24]);
+        self.send_packet(SAHARA_HELLO_RESP_CMD, &payload)
+    }
+
     /// Handshake Sahara: lee el HELLO del equipo y responde con
     /// HELLO_RESP (versión 2, compatible 1, status 0, mismo modo que
     /// pidió el equipo). Si el equipo ya está en Firehose (los
@@ -222,37 +366,83 @@ impl SaharaSession {
         }
         let mut packet = header;
         packet.extend_from_slice(&self.transport.read_exact(length - 8, SAHARA_TIMEOUT)?);
+        let mode = SaharaMode::from_u32(u32_le(&packet, 20)).ok_or_else(|| {
+            ChannelError::Protocol(format!(
+                "unknown Sahara mode {} in HELLO",
+                u32_le(&packet, 20)
+            ))
+        })?;
         let hello = SaharaHello {
             version: u32_le(&packet, 8),
             compatible: u32_le(&packet, 12),
             max_length: u32_le(&packet, 16),
-            mode: SaharaMode::from_u32(u32_le(&packet, 20)).ok_or_else(|| {
-                ChannelError::Protocol(format!(
-                    "unknown Sahara mode {} in HELLO",
-                    u32_le(&packet, 20)
-                ))
-            })?,
+            mode,
         };
         // HELLO_RESP: versión 2, compatible 1, status 0, mismo modo.
-        let mut payload = Vec::with_capacity(40);
-        payload.extend_from_slice(&SAHARA_VERSION.to_le_bytes());
-        payload.extend_from_slice(&SAHARA_VERSION_COMPATIBLE.to_le_bytes());
-        payload.extend_from_slice(&SAHARA_SUCCESS.to_le_bytes());
-        payload.extend_from_slice(&(hello.mode as u32).to_le_bytes());
-        payload.extend_from_slice(&[0u8; 24]);
-        self.send_packet(SAHARA_HELLO_RESP_CMD, &payload)?;
+        self.send_hello_resp(mode)?;
         self.hello = Some(hello);
         Ok(hello)
     }
 
     /// Sube el loader (programmer) respondiendo a los READ_DATA del
-    /// equipo hasta END_OF_IMAGE, y después envía DONE. Solo vale un
-    /// loader: si el equipo pide otra imagen (DONE_RESP con status 0),
-    /// devuelve error (multi-imagen no soportado).
+    /// equipo hasta END_OF_IMAGE, y después envía DONE. Modo
+    /// single-file (como bkerler con un solo .bin/.elf): el único
+    /// loader se sirve para CUALQUIER image_id pedido.
     /// Antes hay que haber hecho hello_handshake(). En modo
     /// ImageTxComplete no hay nada que subir (ya está); en modo
-    /// Command o MemoryDebug, error.
+    /// Command o MemoryDebug, error (para ramdump, dump_memory()).
     pub fn upload_loader(&mut self, loader: &[u8]) -> Result<(), ChannelError> {
+        self.upload_images(&[(0, loader)], true)
+    }
+
+    /// Sube varias imágenes Sahara: el equipo pide cada una por su
+    /// image_id en READ_DATA/READ_DATA64 y la sesión sirve los
+    /// bytes del mapa id → fichero (qdl: id:file por CLI, XML
+    /// sahara_config o archivo CPIO; bkerler: <image
+    /// image_id="N" image_path="..."/>). El número de imágenes
+    /// no se conoce de antemano: lo decide el equipo; la subida
+    /// termina solo cuando un DONE_RESP llega con status distinto
+    /// de 0 (0 = PENDING, más imágenes; 1 = COMPLETE, como qdl
+    /// sahara_run()). Un image_id desconocido se responde con
+    /// RESET + error (qdl). Quirk MSM8916 (qdl
+    /// sahara_has_done_pending_quirk()): si se suministró
+    /// exactamente una imagen con id 13, un DONE_RESP con
+    /// status 0 se trata como completo.
+    pub fn upload_loader_multi(
+        &mut self,
+        images: &[(u32, &[u8])],
+    ) -> Result<(), ChannelError> {
+        self.upload_images(images, false)
+    }
+
+    /// Sube el loader principal más imágenes extra
+    /// (multi-imagen): el loader se sirve como imagen 13 (el id
+    /// del programmer Firehose en qdl) y cada extra con su id;
+    /// si un extra trae id 13, manda el extra. Con extras
+    /// vacíos equivale a upload_loader() (sirve el loader para
+    /// cualquier id pedido). Las rutas de los extras hay que
+    /// leerlas antes (parse_image_map + fs::read en el llamador).
+    pub fn upload_loader_with_extras(
+        &mut self,
+        loader: &[u8],
+        extras: &[(u32, &[u8])],
+    ) -> Result<(), ChannelError> {
+        if extras.is_empty() {
+            return self.upload_loader(loader);
+        }
+        let mut images: Vec<(u32, &[u8])> = extras.to_vec();
+        images.push((SAHARA_ID_FIREHOSE_PROGRAMMER, loader));
+        self.upload_loader_multi(&images)
+    }
+
+    /// Bucle de subida compartido por upload_loader()
+    /// (single_file: el único fichero sirve para cualquier id)
+    /// y upload_loader_multi() (se busca cada id en el mapa).
+    fn upload_images(
+        &mut self,
+        images: &[(u32, &[u8])],
+        single_file: bool,
+    ) -> Result<(), ChannelError> {
         let hello = self
             .hello
             .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
@@ -266,35 +456,83 @@ impl SaharaSession {
             }
             SaharaMode::MemoryDebug => {
                 return Err(ChannelError::Protocol(
-                    "device is in Memory Debug mode (ramdump not supported)".to_string(),
+                    "device is in Memory Debug mode, not image transfer; use dump_memory() to read memory"
+                        .to_string(),
                 ))
             }
         }
+        // Quirk MSM8916: una sola imagen con id 13 que reporta
+        // DONE_RESP status 0 es completa (qdl).
+        let msm8916_quirk =
+            !single_file && images.len() == 1 && images[0].0 == 13;
+        // Resuelve qué bytes servir para un image_id pedido.
+        let resolve = |image_id: u32| -> Option<&[u8]> {
+            if single_file {
+                images.first().map(|(_, bytes)| *bytes)
+            } else {
+                images
+                    .iter()
+                    .find(|(id, _)| *id == image_id)
+                    .map(|(_, bytes)| *bytes)
+            }
+        };
         loop {
             let packet = self.read_packet()?;
             let cmd = u32_le(&packet, 0);
             match cmd {
+                SAHARA_HELLO_CMD => {
+                    // Algunos equipos re-hacen el handshake entre
+                    // imágenes (bkerler: "handle multiple hello
+                    // requests"; qdl despacha HELLO_CMD en
+                    // cualquier punto del bucle). Se responde
+                    // HELLO_RESP con el modo pedido y se sigue.
+                    if packet.len() < SAHARA_HELLO_LENGTH {
+                        return Err(ChannelError::Protocol(
+                            "short HELLO packet during upload".to_string(),
+                        ));
+                    }
+                    let mode = SaharaMode::from_u32(u32_le(&packet, 20)).ok_or_else(|| {
+                        ChannelError::Protocol(format!(
+                            "unknown Sahara mode {} in HELLO during upload",
+                            u32_le(&packet, 20)
+                        ))
+                    })?;
+                    self.send_hello_resp(mode)?;
+                    self.hello = Some(SaharaHello {
+                        version: u32_le(&packet, 8),
+                        compatible: u32_le(&packet, 12),
+                        max_length: u32_le(&packet, 16),
+                        mode,
+                    });
+                }
                 SAHARA_READ_DATA_CMD => {
                     if packet.len() < SAHARA_READ_DATA_LENGTH {
                         return Err(ChannelError::Protocol("short READ_DATA packet".to_string()));
                     }
+                    let image_id = u32_le(&packet, 8);
+                    let Some(image) = resolve(image_id) else {
+                        let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
+                        return Err(ChannelError::Protocol(format!(
+                            "device requested unknown image id {}, ensure that all Sahara images are provided",
+                            image_id
+                        )));
+                    };
                     let offset = u32_le(&packet, 12) as usize;
                     let length = u32_le(&packet, 16) as usize;
-                    // Modo single-image de qdl: el id pedido se ignora,
-                    // todo se sirve del único loader.
                     let end = offset.checked_add(length).ok_or_else(|| {
                         ChannelError::Protocol("READ_DATA offset overflow".to_string())
                     })?;
-                    if end > loader.len() {
+                    if end > image.len() {
                         let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
                         return Err(ChannelError::Protocol(format!(
-                            "READ_DATA out of range: offset {} length {} (loader is {} bytes)",
+                            "READ_DATA out of range: offset {} length {} (image {} is {} bytes)",
                             offset,
                             length,
-                            loader.len()
+                            image_id,
+                            image.len()
                         )));
                     }
-                    self.transport.write(&loader[offset..end])?;
+                    self.transport.write(&image[offset..end])?;
                 }
                 SAHARA_READ_DATA64_CMD => {
                     if packet.len() < SAHARA_READ_DATA64_LENGTH {
@@ -302,23 +540,32 @@ impl SaharaSession {
                             "short READ_DATA64 packet".to_string(),
                         ));
                     }
+                    let image_id = u32_le(&packet, 8);
+                    let Some(image) = resolve(image_id) else {
+                        let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
+                        return Err(ChannelError::Protocol(format!(
+                            "device requested unknown image id {}, ensure that all Sahara images are provided",
+                            image_id
+                        )));
+                    };
                     let offset = u64_le(&packet, 16);
                     let length = u64_le(&packet, 24);
                     let end = offset.checked_add(length).ok_or_else(|| {
                         ChannelError::Protocol("READ_DATA64 offset overflow".to_string())
                     })?;
-                    if end > loader.len() as u64 {
+                    if end > image.len() as u64 {
                         let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
                         return Err(ChannelError::Protocol(format!(
-                            "READ_DATA64 out of range: offset {} length {} (loader is {} bytes)",
+                            "READ_DATA64 out of range: offset {} length {} (image {} is {} bytes)",
                             offset,
                             length,
-                            loader.len()
+                            image_id,
+                            image.len()
                         )));
                     }
                     let offset = offset as usize;
                     let end = end as usize;
-                    self.transport.write(&loader[offset..end])?;
+                    self.transport.write(&image[offset..end])?;
                 }
                 SAHARA_END_OF_IMAGE_CMD => {
                     if packet.len() < SAHARA_END_OF_IMAGE_LENGTH {
@@ -328,10 +575,7 @@ impl SaharaSession {
                     }
                     let status = u32_le(&packet, 12);
                     if status != SAHARA_SUCCESS {
-                        return Err(ChannelError::Protocol(format!(
-                            "END_OF_IMAGE failed with status {}",
-                            status
-                        )));
+                        return Err(end_of_image_error(status));
                     }
                     self.send_packet(SAHARA_DONE_CMD, &[])?;
                     let done = self.read_packet()?;
@@ -341,17 +585,20 @@ impl SaharaSession {
                         ));
                     }
                     if done.len() < SAHARA_DONE_RESP_LENGTH {
+                        let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
                         return Err(ChannelError::Protocol(
                             "short DONE_RESPONSE packet".to_string(),
                         ));
                     }
                     let status = u32_le(&done, 8);
-                    if status == 1 {
+                    // DONE_RESP.status: 0 = PENDING (el equipo
+                    // espera más imágenes: se sigue el bucle),
+                    // cualquier valor distinto de 0 = COMPLETE
+                    // (qdl: done = status). Quirk MSM8916: una
+                    // sola imagen id 13 con status 0 es completa.
+                    if status != 0 || msm8916_quirk {
                         return Ok(());
                     }
-                    return Err(ChannelError::Protocol(
-                        "device expects more images (multi-image upload not supported)".to_string(),
-                    ));
                 }
                 SAHARA_RESET_RESP_CMD => {
                     return Err(ChannelError::Protocol(
@@ -364,6 +611,177 @@ impl SaharaSession {
                         cmd
                     )));
                 }
+            }
+        }
+    }
+
+    /// Lee memoria cruda del equipo (primitivo de ramdump,
+    /// compartido por la tabla de regiones y por cada región):
+    /// envía MEM_READ64 (0x11, 0x18) o MEM_READ (0x0a, 0x10)
+    /// en chunks de como máximo 512 KiB y lee exactamente los
+    /// bytes pedidos, sin framing de paquete (el equipo
+    /// responde con bytes crudos). Timeout de 30 s por chunk.
+    fn read_memory_raw(
+        &mut self,
+        addr: u64,
+        length: u64,
+        bit64: bool,
+    ) -> Result<Vec<u8>, ChannelError> {
+        let mut out = Vec::with_capacity(length as usize);
+        let mut offset = 0u64;
+        while offset < length {
+            let chunk_len = (length - offset).min(SAHARA_DEBUG_BLOCK_SIZE as u64);
+            let chunk_addr = addr.checked_add(offset).ok_or_else(|| {
+                ChannelError::Protocol("memory read address overflow".to_string())
+            })?;
+            if bit64 {
+                let mut payload = Vec::with_capacity(16);
+                payload.extend_from_slice(&chunk_addr.to_le_bytes());
+                payload.extend_from_slice(&chunk_len.to_le_bytes());
+                self.send_packet(SAHARA_MEM_READ64_CMD, &payload)?;
+            } else {
+                let chunk_addr32 = u32::try_from(chunk_addr).map_err(|_| {
+                    ChannelError::Protocol(format!(
+                        "memory read address 0x{:x} does not fit in 32 bits",
+                        chunk_addr
+                    ))
+                })?;
+                let chunk_len32 = u32::try_from(chunk_len).map_err(|_| {
+                    ChannelError::Protocol(format!(
+                        "memory read length {} does not fit in 32 bits",
+                        chunk_len
+                    ))
+                })?;
+                let mut payload = Vec::with_capacity(8);
+                payload.extend_from_slice(&chunk_addr32.to_le_bytes());
+                payload.extend_from_slice(&chunk_len32.to_le_bytes());
+                self.send_packet(SAHARA_MEM_READ_CMD, &payload)?;
+            }
+            let chunk = self
+                .transport
+                .read_exact(chunk_len as usize, SAHARA_RAMDUMP_READ_TIMEOUT)?;
+            out.extend_from_slice(&chunk);
+            offset += chunk_len;
+        }
+        Ok(out)
+    }
+
+    /// Ramdump (Memory Debug, PID 0x900e): tras un HELLO en
+    /// modo 2, lee el paquete MEM_DEBUG64 (0x10) o MEM_DEBUG
+    /// (0x09) del equipo, que da la dirección y longitud de la
+    /// tabla de regiones en memoria del equipo; lee la tabla
+    /// con read_memory_raw(), la parsea, y vuelca cada región
+    /// en chunks de 512 KiB invocando on_chunk(región, bytes)
+    /// por chunk, sin acumular el volcado entero en RAM. Al
+    /// final envía RESET. La elección 32/64 bits sale del
+    /// comando que envíe el equipo (MEM_DEBUG vs MEM_DEBUG64),
+    /// nunca del HELLO. NO se espera CMD_READY en este flujo
+    /// (solo aparece al entrar en modo comando) y NO se
+    /// ensambla minidump.elf (seguimiento aparte).
+    /// Antes hay que haber hecho hello_handshake() en modo 2.
+    pub fn dump_memory<F>(&mut self, mut on_chunk: F) -> Result<Vec<SaharaDebugRegion>, ChannelError>
+    where
+        F: FnMut(&SaharaDebugRegion, &[u8]) -> Result<(), ChannelError>,
+    {
+        let hello = self
+            .hello
+            .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
+        if hello.mode != SaharaMode::MemoryDebug {
+            return Err(ChannelError::Protocol(
+                "dump_memory needs Memory Debug mode (HELLO mode 2)".to_string(),
+            ));
+        }
+        let packet = self.read_packet()?;
+        let cmd = u32_le(&packet, 0);
+        let bit64 = match cmd {
+            SAHARA_MEM_DEBUG64_CMD => true,
+            SAHARA_MEM_DEBUG_CMD => false,
+            _ => {
+                return Err(ChannelError::Protocol(format!(
+                    "expected MEM_DEBUG (0x09) or MEM_DEBUG64 (0x10), got command 0x{:02x}",
+                    cmd
+                )));
+            }
+        };
+        let expected_len = if bit64 {
+            SAHARA_MEM_DEBUG64_LENGTH
+        } else {
+            SAHARA_MEM_DEBUG_LENGTH
+        };
+        if packet.len() != expected_len {
+            let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
+            return Err(ChannelError::Protocol(format!(
+                "malformed MEM_DEBUG{} packet: length {} (expected 0x{:02x})",
+                if bit64 { "64" } else { "" },
+                packet.len(),
+                expected_len
+            )));
+        }
+        let (table_addr, table_length) = if bit64 {
+            (u64_le(&packet, 8), u64_le(&packet, 16))
+        } else {
+            (u32_le(&packet, 8) as u64, u32_le(&packet, 12) as u64)
+        };
+        if table_length > SAHARA_DEBUG_TABLE_MAX_SIZE as u64 {
+            let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
+            return Err(ChannelError::Protocol(format!(
+                "memory debug table too large: {} bytes (max 64 KiB)",
+                table_length
+            )));
+        }
+        // A partir de aquí, cualquier fallo aborta el volcado
+        // con RESET (qdl: tras un fallo de lectura de región
+        // sigue enviando RESET; tabla mal formada, igual).
+        let result = (|| -> Result<Vec<SaharaDebugRegion>, ChannelError> {
+            let table = self.read_memory_raw(table_addr, table_length, bit64)?;
+            let entry_size = if bit64 {
+                SAHARA_DEBUG_REGION64_SIZE
+            } else {
+                SAHARA_DEBUG_REGION32_SIZE
+            };
+            if table.len() % entry_size != 0 {
+                return Err(ChannelError::Protocol(format!(
+                    "memory debug table length {} is not a multiple of the {}-byte entry size",
+                    table.len(),
+                    entry_size
+                )));
+            }
+            let mut regions = Vec::with_capacity(table.len() / entry_size);
+            for chunk in table.chunks_exact(entry_size) {
+                let region = if bit64 {
+                    parse_debug_region64(chunk)
+                } else {
+                    parse_debug_region32(chunk)
+                };
+                validate_debug_filename(&region.filename)?;
+                regions.push(region);
+            }
+            for region in &regions {
+                let mut offset = 0u64;
+                while offset < region.length {
+                    let chunk_len =
+                        (region.length - offset).min(SAHARA_DEBUG_BLOCK_SIZE as u64);
+                    let data = self.read_memory_raw(
+                        region.addr.checked_add(offset).ok_or_else(|| {
+                            ChannelError::Protocol("memory read address overflow".to_string())
+                        })?,
+                        chunk_len,
+                        bit64,
+                    )?;
+                    on_chunk(region, &data)?;
+                    offset += chunk_len;
+                }
+            }
+            Ok(regions)
+        })();
+        match result {
+            Ok(regions) => {
+                self.reset()?;
+                Ok(regions)
+            }
+            Err(error) => {
+                let _ = self.reset();
+                Err(error)
             }
         }
     }
@@ -455,6 +873,39 @@ impl SaharaSession {
             })
         }
     }
+}
+
+/// Parsea un mapa de imágenes Sahara en texto ("id:ruta,
+/// id:ruta", p. ej. "42:second.bin"): ids decimales, rutas no
+/// vacías, sin ids repetidos. Vacío (o solo espacios y comas) =
+/// sin imágenes extra. El ':' de la ruta Windows (C:\...) no
+/// molesta: se parte solo por el primer ':'.
+pub fn parse_image_map(text: &str) -> Result<Vec<(u32, String)>, String> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for item in text.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((id_text, path)) = item.split_once(':') else {
+            return Err(format!(
+                "\"{item}\": falta \"id:ruta\" (p. ej. 42:second.bin)"
+            ));
+        };
+        let id: u32 = id_text
+            .trim()
+            .parse()
+            .map_err(|_| format!("\"{item}\": el id no es un número"))?;
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(format!("\"{item}\": la ruta está vacía"));
+        }
+        if out.iter().any(|(seen, _)| *seen == id) {
+            return Err(format!("id {id} repetido en el mapa de imágenes"));
+        }
+        out.push((id, path.to_string()));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -745,6 +1196,427 @@ mod tests {
         );
     }
 
+    // --- Helpers multi-imagen / ramdump ---
+
+    fn read_data_packet(image_id: u32, offset: u32, length: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&image_id.to_le_bytes());
+        payload.extend_from_slice(&offset.to_le_bytes());
+        payload.extend_from_slice(&length.to_le_bytes());
+        build_sahara_packet(SAHARA_READ_DATA_CMD, &payload)
+    }
+
+    fn eoi_packet(image_id: u32, status: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&image_id.to_le_bytes());
+        payload.extend_from_slice(&status.to_le_bytes());
+        build_sahara_packet(SAHARA_END_OF_IMAGE_CMD, &payload)
+    }
+
+    fn done_resp_packet(status: u32) -> Vec<u8> {
+        build_sahara_packet(SAHARA_DONE_RESP_CMD, &status.to_le_bytes())
+    }
+
+    fn mem_debug64_packet(table_addr: u64, table_length: u64) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&table_addr.to_le_bytes());
+        payload.extend_from_slice(&table_length.to_le_bytes());
+        build_sahara_packet(SAHARA_MEM_DEBUG64_CMD, &payload)
+    }
+
+    fn mem_debug_packet(table_addr: u32, table_length: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&table_addr.to_le_bytes());
+        payload.extend_from_slice(&table_length.to_le_bytes());
+        build_sahara_packet(SAHARA_MEM_DEBUG_CMD, &payload)
+    }
+
+    fn region64_entry(
+        region_type: u64,
+        addr: u64,
+        length: u64,
+        region: &str,
+        filename: &str,
+    ) -> Vec<u8> {
+        let mut entry = vec![0u8; SAHARA_DEBUG_REGION64_SIZE];
+        entry[0..8].copy_from_slice(&region_type.to_le_bytes());
+        entry[8..16].copy_from_slice(&addr.to_le_bytes());
+        entry[16..24].copy_from_slice(&length.to_le_bytes());
+        entry[24..24 + region.len()].copy_from_slice(region.as_bytes());
+        entry[44..44 + filename.len()].copy_from_slice(filename.as_bytes());
+        entry
+    }
+
+    fn region32_entry(
+        region_type: u32,
+        addr: u32,
+        length: u32,
+        region: &str,
+        filename: &str,
+    ) -> Vec<u8> {
+        let mut entry = vec![0u8; SAHARA_DEBUG_REGION32_SIZE];
+        entry[0..4].copy_from_slice(&region_type.to_le_bytes());
+        entry[4..8].copy_from_slice(&addr.to_le_bytes());
+        entry[8..12].copy_from_slice(&length.to_le_bytes());
+        entry[12..12 + region.len()].copy_from_slice(region.as_bytes());
+        entry[32..32 + filename.len()].copy_from_slice(filename.as_bytes());
+        entry
+    }
+
+    #[test]
+    fn upload_loader_multi_serves_two_images_until_done_resp_complete() {
+        let img13: Vec<u8> = (0..8).collect();
+        let img42: Vec<u8> = (10..18).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(13, 0, 4));
+        exact.extend_from_slice(&eoi_packet(13, 0));
+        // DONE_RESP status 0 = PENDING: hay más imágenes.
+        exact.extend_from_slice(&done_resp_packet(0));
+        exact.extend_from_slice(&read_data_packet(42, 0, 8));
+        exact.extend_from_slice(&eoi_packet(42, 0));
+        // DONE_RESP status 1 = COMPLETE.
+        exact.extend_from_slice(&done_resp_packet(1));
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session
+            .upload_loader_multi(&[(13, &img13), (42, &img42)])
+            .expect("multi-image upload");
+        let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
+        let mut expected = img13[0..4].to_vec();
+        expected.extend_from_slice(&done);
+        expected.extend_from_slice(&img42);
+        expected.extend_from_slice(&done);
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn upload_loader_continues_after_done_resp_pending_single_file() {
+        let loader: Vec<u8> = (0..8).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(7, 0, 4));
+        exact.extend_from_slice(&eoi_packet(7, 0));
+        exact.extend_from_slice(&done_resp_packet(0));
+        exact.extend_from_slice(&read_data_packet(7, 4, 4));
+        exact.extend_from_slice(&eoi_packet(7, 0));
+        exact.extend_from_slice(&done_resp_packet(1));
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session.upload_loader(&loader).expect("upload");
+        let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
+        // Los dos READ_DATA sirven el loader en orden (0..4, 4..8);
+        // el orden en el cable es chunk, DONE, chunk, DONE.
+        let mut ordered = loader[0..4].to_vec();
+        ordered.extend_from_slice(&done);
+        ordered.extend_from_slice(&loader[4..8]);
+        ordered.extend_from_slice(&done);
+        assert_eq!(*written.lock().expect("written"), ordered);
+    }
+
+    #[test]
+    fn upload_loader_multi_answers_rehello_between_images() {
+        let img13: Vec<u8> = (0..8).collect();
+        let img42: Vec<u8> = (10..18).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(13, 0, 8));
+        exact.extend_from_slice(&eoi_packet(13, 0));
+        exact.extend_from_slice(&done_resp_packet(0));
+        // El equipo re-hace el handshake antes de la 2ª imagen.
+        exact.extend_from_slice(&hello_packet(0));
+        exact.extend_from_slice(&read_data_packet(42, 0, 8));
+        exact.extend_from_slice(&eoi_packet(42, 0));
+        exact.extend_from_slice(&done_resp_packet(1));
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session
+            .upload_loader_multi(&[(13, &img13), (42, &img42)])
+            .expect("multi-image upload with re-HELLO");
+        let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
+        let hello_resp = build_sahara_packet(
+            SAHARA_HELLO_RESP_CMD,
+            &hello_payload(2, 1, 0, 0),
+        );
+        let mut expected = img13.clone();
+        expected.extend_from_slice(&done);
+        expected.extend_from_slice(&hello_resp);
+        expected.extend_from_slice(&img42);
+        expected.extend_from_slice(&done);
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn upload_loader_multi_unknown_id_sends_reset_and_fails() {
+        let img13: Vec<u8> = (0..8).collect();
+        let exact = read_data_packet(99, 0, 4);
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let error = session
+            .upload_loader_multi(&[(13, &img13)])
+            .expect_err("unknown image id 99 must fail");
+        assert!(
+            error.to_string().contains("unknown image id 99"),
+            "{error}"
+        );
+        assert_eq!(
+            *written.lock().expect("written"),
+            build_sahara_packet(SAHARA_RESET_CMD, &[])
+        );
+    }
+
+    #[test]
+    fn upload_loader_single_file_serves_any_image_id() {
+        let loader: Vec<u8> = (0..8).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(42, 2, 4));
+        exact.extend_from_slice(&eoi_packet(42, 0));
+        exact.extend_from_slice(&done_resp_packet(1));
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session.upload_loader(&loader).expect("upload");
+        let mut expected = loader[2..6].to_vec();
+        expected.extend_from_slice(&build_sahara_packet(SAHARA_DONE_CMD, &[]));
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn upload_loader_multi_msm8916_quirk_treats_pending_as_complete() {
+        let img13: Vec<u8> = (0..8).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(13, 0, 8));
+        exact.extend_from_slice(&eoi_packet(13, 0));
+        // DONE_RESP status 0, pero una sola imagen id 13: completa.
+        exact.extend_from_slice(&done_resp_packet(0));
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session
+            .upload_loader_multi(&[(13, &img13)])
+            .expect("MSM8916 quirk: single image 13 with DONE_RESP 0 is complete");
+        let mut expected = img13.clone();
+        expected.extend_from_slice(&build_sahara_packet(SAHARA_DONE_CMD, &[]));
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn upload_loader_done_resp_nonzero_status_is_complete() {
+        // qdl: done = status, cualquier valor distinto de 0 es completo.
+        let loader: Vec<u8> = (0..8).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(0, 0, 8));
+        exact.extend_from_slice(&eoi_packet(0, 0));
+        exact.extend_from_slice(&done_resp_packet(2));
+        let (mut session, _) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session.upload_loader(&loader).expect("status 2 is complete");
+    }
+
+    #[test]
+    fn end_of_image_auth_statuses_report_signature_rejection() {
+        for status in [
+            SAHARA_STATUS_AUTH_HASH_TABLE,
+            SAHARA_STATUS_AUTH_SEGMENT_HASH,
+            SAHARA_STATUS_AUTH_NO_HASH_TABLE,
+            SAHARA_STATUS_AUTH_INIT_FAILED,
+        ] {
+            let exact = eoi_packet(0, status);
+            let (mut session, _) =
+                session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+            let error = session
+                .upload_loader(&[0u8; 8])
+                .expect_err("auth failure must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("programmer rejected by secure boot"),
+                "status 0x{:02x}: {error}",
+                status
+            );
+            assert!(
+                error.to_string().contains("not signed for this device"),
+                "status 0x{:02x}: {error}",
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn end_of_image_status_0x25_is_elf_entry_error_not_auth() {
+        let exact = eoi_packet(0, SAHARA_STATUS_NO_ELF_ENTRY);
+        let (mut session, _) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let error = session
+            .upload_loader(&[0u8; 8])
+            .expect_err("status 0x25 must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to find valid ELF image entry address"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("secure boot"),
+            "0x25 is not an auth failure: {error}"
+        );
+    }
+
+    #[test]
+    fn dump_memory_64bit_reads_table_and_regions_then_resets() {
+        let table = [
+            region64_entry(1, 0x2000, 16, "DDR", "ddr.bin"),
+            region64_entry(2, 0x3000, 8, "OCMEM", "ocmem.bin"),
+        ]
+        .concat();
+        let region0: Vec<u8> = (0x20..0x30).collect();
+        let region1: Vec<u8> = (0x40..0x48).collect();
+        let mut exact = mem_debug64_packet(0x1000, table.len() as u64);
+        exact.extend_from_slice(&table);
+        exact.extend_from_slice(&region0);
+        exact.extend_from_slice(&region1);
+        let (mut session, written) =
+            session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
+        let mut chunks: Vec<(String, Vec<u8>)> = Vec::new();
+        let regions = session
+            .dump_memory(|region, data| {
+                chunks.push((region.filename.clone(), data.to_vec()));
+                Ok(())
+            })
+            .expect("ramdump 64-bit");
+        assert_eq!(
+            regions,
+            vec![
+                SaharaDebugRegion {
+                    region_type: 1,
+                    addr: 0x2000,
+                    length: 16,
+                    region: "DDR".to_string(),
+                    filename: "ddr.bin".to_string(),
+                },
+                SaharaDebugRegion {
+                    region_type: 2,
+                    addr: 0x3000,
+                    length: 8,
+                    region: "OCMEM".to_string(),
+                    filename: "ocmem.bin".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                ("ddr.bin".to_string(), region0),
+                ("ocmem.bin".to_string(), region1),
+            ]
+        );
+        // MEM_READ64(tabla) + MEM_READ64(región 0) +
+        // MEM_READ64(región 1) + RESET final.
+        let mut expected = Vec::new();
+        for (addr, len) in [(0x1000u64, 128u64), (0x2000, 16), (0x3000, 8)] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&addr.to_le_bytes());
+            payload.extend_from_slice(&len.to_le_bytes());
+            expected.extend_from_slice(&build_sahara_packet(
+                SAHARA_MEM_READ64_CMD,
+                &payload,
+            ));
+        }
+        expected.extend_from_slice(&build_sahara_packet(SAHARA_RESET_CMD, &[]));
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn dump_memory_32bit_reads_table_and_regions_then_resets() {
+        let table = [
+            region32_entry(1, 0x2000, 16, "DDR", "ddr.bin"),
+            region32_entry(2, 0x3000, 8, "OCMEM", "ocmem.bin"),
+        ]
+        .concat();
+        let region0: Vec<u8> = (0x20..0x30).collect();
+        let region1: Vec<u8> = (0x40..0x48).collect();
+        let mut exact = mem_debug_packet(0x1000, table.len() as u32);
+        exact.extend_from_slice(&table);
+        exact.extend_from_slice(&region0);
+        exact.extend_from_slice(&region1);
+        let (mut session, written) =
+            session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
+        let mut chunks: Vec<(String, Vec<u8>)> = Vec::new();
+        let regions = session
+            .dump_memory(|region, data| {
+                chunks.push((region.filename.clone(), data.to_vec()));
+                Ok(())
+            })
+            .expect("ramdump 32-bit");
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].addr, 0x2000);
+        assert_eq!(regions[0].filename, "ddr.bin");
+        assert_eq!(regions[1].addr, 0x3000);
+        assert_eq!(regions[1].filename, "ocmem.bin");
+        assert_eq!(
+            chunks,
+            vec![
+                ("ddr.bin".to_string(), region0),
+                ("ocmem.bin".to_string(), region1),
+            ]
+        );
+        let mut expected = Vec::new();
+        for (addr, len) in [(0x1000u32, 104u32), (0x2000, 16), (0x3000, 8)] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&addr.to_le_bytes());
+            payload.extend_from_slice(&len.to_le_bytes());
+            expected.extend_from_slice(&build_sahara_packet(
+                SAHARA_MEM_READ_CMD,
+                &payload,
+            ));
+        }
+        expected.extend_from_slice(&build_sahara_packet(SAHARA_RESET_CMD, &[]));
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn dump_memory_rejects_unsafe_filename() {
+        let table = region64_entry(1, 0x2000, 16, "DDR", "a/b.bin");
+        let mut exact = mem_debug64_packet(0x1000, table.len() as u64);
+        exact.extend_from_slice(&table);
+        let (mut session, written) =
+            session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
+        let error = session
+            .dump_memory(|_, _| Ok(()))
+            .expect_err("a filename with '/' must fail");
+        assert!(error.to_string().contains("unsafe memory debug filename"), "{error}");
+        // Al abortar se envía RESET (además del MEM_READ64 de la tabla).
+        let written = written.lock().expect("written");
+        assert!(
+            written.ends_with(&build_sahara_packet(SAHARA_RESET_CMD, &[])),
+            "written: {written:?}"
+        );
+    }
+
+    #[test]
+    fn dump_memory_requires_memory_debug_mode() {
+        let (mut session, _) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
+        let error = session
+            .dump_memory(|_, _| Ok(()))
+            .expect_err("dump_memory needs mode 2");
+        assert!(
+            error.to_string().contains("Memory Debug mode"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn dump_memory_rejects_wrong_mem_debug_length() {
+        // MEM_DEBUG64 con longitud 0x10 en vez de 0x18.
+        let packet = build_sahara_packet(SAHARA_MEM_DEBUG64_CMD, &[0u8; 8]);
+        let (mut session, written) =
+            session_with_hello(SaharaMode::MemoryDebug, vec![], packet);
+        let error = session
+            .dump_memory(|_, _| Ok(()))
+            .expect_err("a short MEM_DEBUG64 must fail");
+        assert!(error.to_string().contains("malformed MEM_DEBUG64"), "{error}");
+        assert_eq!(
+            *written.lock().expect("written"),
+            build_sahara_packet(SAHARA_RESET_CMD, &[])
+        );
+    }
+
     #[test]
     fn chip_id_v3_parses_msm_oem_and_model() {
         let mut data = vec![0u8; 44];
@@ -811,5 +1683,71 @@ mod tests {
             session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
         let error = session.chip_id().expect_err("not Command mode");
         assert!(error.to_string().contains("chip_id needs Command mode"), "{error}");
+    }
+
+    #[test]
+    fn parse_image_map_accepts_empty_and_pairs() {
+        assert!(parse_image_map("").expect("vacío").is_empty());
+        assert!(parse_image_map("  , ").expect("comas").is_empty());
+        let map = parse_image_map("42:second.bin").expect("un par");
+        assert_eq!(map, vec![(42, "second.bin".to_string())]);
+        let map = parse_image_map("13:prog.elf, 42:C:\\firm\\second.bin").expect("dos pares");
+        assert_eq!(
+            map,
+            vec![
+                (13, "prog.elf".to_string()),
+                (42, "C:\\firm\\second.bin".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_image_map_rejects_bad_items() {
+        assert!(parse_image_map("second.bin").is_err(), "sin id");
+        assert!(parse_image_map("xx:second.bin").is_err(), "id no numérico");
+        assert!(parse_image_map("42:").is_err(), "ruta vacía");
+        assert!(parse_image_map("42:a.bin,42:b.bin").is_err(), "id repetido");
+    }
+
+    #[test]
+    fn upload_loader_with_extras_serves_loader_as_id_13_and_extra_as_42() {
+        let loader: Vec<u8> = (0..4).collect();
+        let extra: Vec<u8> = (10..14).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(13, 0, 4));
+        exact.extend_from_slice(&eoi_packet(13, 0));
+        exact.extend_from_slice(&done_resp_packet(0));
+        exact.extend_from_slice(&read_data_packet(42, 0, 4));
+        exact.extend_from_slice(&eoi_packet(42, 0));
+        exact.extend_from_slice(&done_resp_packet(1));
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session
+            .upload_loader_with_extras(&loader, &[(42, &extra)])
+            .expect("upload with extras");
+        let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
+        let mut expected = loader.clone();
+        expected.extend_from_slice(&done);
+        expected.extend_from_slice(&extra);
+        expected.extend_from_slice(&done);
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn upload_loader_with_extras_without_extras_behaves_like_single_loader() {
+        let loader: Vec<u8> = (0..8).collect();
+        let mut exact = Vec::new();
+        exact.extend_from_slice(&read_data_packet(7, 0, 4));
+        exact.extend_from_slice(&eoi_packet(7, 0));
+        exact.extend_from_slice(&done_resp_packet(1));
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session
+            .upload_loader_with_extras(&loader, &[])
+            .expect("upload sin extras");
+        let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
+        let mut expected = loader[0..4].to_vec();
+        expected.extend_from_slice(&done);
+        assert_eq!(*written.lock().expect("written"), expected);
     }
 }

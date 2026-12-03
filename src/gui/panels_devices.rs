@@ -33,8 +33,8 @@ use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 /// Estado propio de los paneles de dispositivos (lo guarda
 /// GuiApp en `devices_state`).
 pub struct DevicesState {
-    /// Auto-refresco de la lista cada 2 s (panel de dispositivos
-    /// y vigilancia).
+    /// Auto-refresco de la lista cada 2 s (columna 1 y
+    /// vigilancia).
     pub auto_refresh: bool,
     /// Vigilancia de conexiones activa (panel de vigilancia).
     pub watching: bool,
@@ -145,7 +145,7 @@ pub(crate) enum OutputLineClass {
     /// Aviso: "warning" (salvo cero/negadas), "atención:",
     /// "atencion:", "advertencia:", "stopped by user".
     Warning,
-    /// Éxito explícito: "flash ok", "dry-run ok", "erase ok",
+    /// Éxito explícito: "flash ok", "erase ok",
     /// "bypass ok", "check ok".
     Ok,
     /// Omitido: "skipped", "omitido", "omitted".
@@ -196,7 +196,6 @@ pub(crate) fn output_line_class(line: &str) -> OutputLineClass {
     {
         OutputLineClass::Warning
     } else if lower.contains("flash ok")
-        || lower.contains("dry-run ok")
         || lower.contains("erase ok")
         || lower.contains("bypass ok")
         || lower.contains("check ok")
@@ -375,10 +374,10 @@ pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
 /// NO se sigue por DeviceId (cambia al re-enumerar): se sigue
 /// por identidad (ver reselect_index en usb_monitor.rs), así que
 /// un equipo que cambia de modo al reiniciar (ADB -> Download:
-/// pierde la serie y cambia el PID) sigue seleccionado. La usa
-/// el panel de dispositivos, la vigilancia y el refresco global
-/// de la app (GuiApp::logic): la lista vive en toda la app, no
-/// solo en el panel donde se mira.
+/// pierde la serie y cambia el PID) sigue seleccionado. La usan
+/// la columna 1 (selector y refresco), la columna 2 de Portada,
+/// la vigilancia y el refresco global de la app (GuiApp::logic):
+/// la lista vive en toda la app, no solo donde se mira.
 pub(crate) fn refresh_devices(app: &mut GuiApp) {
     refresh_devices_with(app, list_devices());
 }
@@ -417,76 +416,6 @@ pub(crate) fn refresh_devices_with(app: &mut GuiApp, devices: Vec<UsbDevice>) {
             app.selection_memory.remember(device.identity());
         }
     }
-}
-
-/// Panel de dispositivos: lista en vivo con refresco manual y
-/// auto-refresco cada 2 s; filas seleccionables (VID/PID, modo,
-/// serie). El seleccionado queda en app.selected y lo usan los
-/// demás paneles.
-pub fn show_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Dispositivos USB");
-    // Auto-refresco: solo enumeración (sin abrir ningún equipo),
-    // cada 2 s, con repintado programado para la siguiente vuelta.
-    if app.devices_state.auto_refresh {
-        ui.ctx().request_repaint_after(Duration::from_secs(2));
-        let due = match app.devices_state.last_refresh {
-            None => true,
-            Some(last) => last.elapsed() >= Duration::from_secs(2),
-        };
-        if due {
-            refresh_devices(app);
-            app.devices_state.last_refresh = Some(Instant::now());
-        }
-    }
-    ui.horizontal(|ui| {
-        if ui.button("Refrescar").clicked() {
-            refresh_devices(app);
-            app.devices_state.last_refresh = Some(Instant::now());
-        }
-        ui.checkbox(&mut app.devices_state.auto_refresh, "Auto-refresco (2 s)");
-        ui.label(format!("{} dispositivos", app.devices.len()));
-    });
-    ui.separator();
-    if app.devices.is_empty() {
-        ui.label("No hay dispositivos conectados.");
-        return;
-    }
-    // Las filas se preparan antes, para poder cambiar
-    // app.selected dentro del bucle sin pelear con el préstamo.
-    let rows: Vec<String> = app
-        .devices
-        .iter()
-        .map(|device| {
-            let serial = device
-                .serial_number
-                .clone()
-                .map(|serial| format!(" serie={serial}"))
-                .unwrap_or_default();
-            format!(
-                "{:04x}:{:04x}  {}  {}{}",
-                device.vendor_id,
-                device.product_id,
-                device.mode.label(),
-                device.display_name(),
-                serial
-            )
-        })
-        .collect();
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for (index, row) in rows.iter().enumerate() {
-            let selected = app.selected == Some(index);
-            if ui.selectable_label(selected, row).clicked() {
-                app.selected = Some(index);
-                // El clic es la selección explícita: se
-                // recuerda para sobrevivir al hueco del
-                // reinicio a Download.
-                if let Some(device) = app.devices.get(index) {
-                    app.selection_memory.remember(device.identity());
-                }
-            }
-        }
-    });
-    ui.label("Selecciona un dispositivo para usarlo en los demás paneles.");
 }
 
 /// Lee la información del equipo en un job (hilo de trabajo, no

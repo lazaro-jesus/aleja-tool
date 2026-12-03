@@ -29,8 +29,7 @@
 // exacta del seccfg actual ANTES de escribir; si la copia
 // falla, la GUI cancela y la consola solo sigue con una
 // segunda confirmación explícita (anulación del operador,
-// que queda en el log). En dry-run no se copia ni se escribe
-// nada: solo se valida y se anota el plan.
+// que queda en el log).
 
 use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
@@ -47,10 +46,7 @@ use crate::core::partition_names::SECCFG_PARTITION_NAME;
 /// Sumidero de salida de los flujos de seccfg: el `emit` del
 /// llamador más el idioma. `say` emite un mensaje de seccfg;
 /// `line` emite una línea que ya es igual en los dos lados
-/// (display() del seccfg o del informe); `block` emite un
-/// texto multilínea línea a línea (el plan de dry-run: la
-/// consola lo imprimía con un solo clog! y la GUI con
-/// send_block; por líneas queda igual en los dos lados).
+/// (display() del seccfg o del informe).
 /// `finish_session` termina la sesión DA con el mensaje de
 /// finish (las marcas "DA finished" / "DA finish failed" son
 /// las de la cadena DA: no se duplican aquí).
@@ -71,12 +67,6 @@ impl<'a> SeccfgOut<'a> {
 
     pub(crate) fn line(&mut self, text: String) {
         (self.emit)(text);
-    }
-
-    pub(crate) fn block(&mut self, text: &str) {
-        for line in text.lines() {
-            (self.emit)(line.to_string());
-        }
     }
 
     pub(crate) fn finish_session(&mut self, session: &mut DaSession) {
@@ -126,12 +116,6 @@ pub(crate) enum SeccfgMsg {
     BackupSaved { path: String, sha256: String },
     /// El job de copia se cancela: no se detectó el formato.
     BackupAbortedFormatNotDetected,
-    /// Dry-run activado: no se escribe nada.
-    DryRunEnabled,
-    /// Cabecera del plan de dry-run.
-    DryRunPlanHeader,
-    /// En dry-run no se toma copia (job de escritura).
-    DryRunNoBackup,
     /// La escritura se cancela: la copia falló.
     WriteAbortedBackupFailed,
     /// Se escribe SIN copia (anulación del operador).
@@ -184,9 +168,6 @@ impl SeccfgMsg {
                 BackupAbortedFormatNotDetected => {
                     "Seccfg backup aborted: format not detected.".to_string()
                 }
-                DryRunEnabled => "DRY-RUN enabled: nothing is written to the device.".to_string(),
-                DryRunPlanHeader => "Dry-run plan:".to_string(),
-                DryRunNoBackup => "Dry-run: no backup is taken (dry-run writes nothing); the live write takes a fresh backup first.".to_string(),
                 WriteAbortedBackupFailed => {
                     "Seccfg write aborted: the backup failed (see above). Nothing was written."
                         .to_string()
@@ -250,14 +231,6 @@ impl SeccfgMsg {
                 BackupAbortedFormatNotDetected => {
                     "Copia de seccfg cancelada: formato no detectado.".to_string()
                 }
-                DryRunEnabled => {
-                    "DRY-RUN activado: no se escribe nada en el equipo ni se copia nada a disco."
-                        .to_string()
-                }
-                // Igual en los dos lados.
-                DryRunPlanHeader => "Dry-run plan:".to_string(),
-                // Solo existía en la GUI: traducción al español de ese mensaje; en la consola es línea nueva.
-                DryRunNoBackup => "Dry-run: no se toma copia (el dry-run no escribe nada); la escritura en vivo toma una copia fresca primero.".to_string(),
                 // Solo existía en la GUI: traducción al español de ese mensaje; en la consola es línea nueva.
                 WriteAbortedBackupFailed => {
                     "Escritura de seccfg cancelada: la copia falló (ver arriba). No se escribió nada."
@@ -572,8 +545,7 @@ pub(crate) fn backup_current_seccfg(
 
 /// Escribe el seccfg (bloquear/desbloquear) por
 /// write_seccfg / write_seccfg_v3, con sus guardas (verificar
-/// antes, no-op, dry-run, readback + restauración). Emite el
-/// informe y, en dry-run, la cabecera del plan y el plan. La
+/// antes, no-op, readback + restauración). Emite el informe. La
 /// copia de seguridad previa y la confirmación NO están aquí:
 /// las hace quien llama (la consola con sus preguntas, la GUI
 /// con su job y su ventana).
@@ -585,16 +557,11 @@ pub(crate) fn write_seccfg_op(
     format: SecCfgFormat,
     desired: SeccfgLockState,
     critical: bool,
-    dry_run: bool,
 ) {
     match format {
         SecCfgFormat::V3 => match write_seccfg_v3(session, desired, gpt, explicit_address) {
             Ok(report) => {
                 out.line(report.display());
-                if dry_run {
-                    out.say(SeccfgMsg::DryRunPlanHeader);
-                    out.block(&session.dry_run_plan());
-                }
             }
             Err(error) => out.say(SeccfgMsg::WriteV3Failed {
                 error: error.to_string(),
@@ -604,10 +571,6 @@ pub(crate) fn write_seccfg_op(
         {
             Ok(report) => {
                 out.line(report.display());
-                if dry_run {
-                    out.say(SeccfgMsg::DryRunPlanHeader);
-                    out.block(&session.dry_run_plan());
-                }
             }
             Err(error) => out.say(SeccfgMsg::WriteV4Failed {
                 error: error.to_string(),
@@ -620,9 +583,8 @@ pub(crate) fn write_seccfg_op(
 /// Restaura el seccfg desde un backup por restore_seccfg /
 /// restore_seccfg_v3, que verifican el backup con la sesión
 /// (hash HW incluido), no hacen nada si el equipo ya está en
-/// ese estado, y en dry-run solo validan y anotan el plan.
-/// Emite el informe y, en dry-run, la cabecera del plan y el
-/// plan. Solo la GUI tiene este flujo (la consola no
+/// ese estado. Emite el informe. Solo la GUI tiene este flujo
+/// (la consola no
 /// restaura); los mensajes en español son traducciones al
 /// español de los de la GUI (en la consola, líneas nuevas).
 pub(crate) fn restore_seccfg_op(
@@ -632,17 +594,12 @@ pub(crate) fn restore_seccfg_op(
     explicit_address: Option<u64>,
     format: SecCfgFormat,
     backup_bytes: &[u8],
-    dry_run: bool,
 ) {
     match format {
         SecCfgFormat::V3 => match restore_seccfg_v3(session, gpt, explicit_address, backup_bytes)
         {
             Ok(report) => {
                 out.line(report.display());
-                if dry_run {
-                    out.say(SeccfgMsg::DryRunPlanHeader);
-                    out.block(&session.dry_run_plan());
-                }
             }
             Err(error) => out.say(SeccfgMsg::RestoreV3Failed {
                 error: error.to_string(),
@@ -651,10 +608,6 @@ pub(crate) fn restore_seccfg_op(
         SecCfgFormat::V4 => match restore_seccfg(session, gpt, explicit_address, backup_bytes) {
             Ok(report) => {
                 out.line(report.display());
-                if dry_run {
-                    out.say(SeccfgMsg::DryRunPlanHeader);
-                    out.block(&session.dry_run_plan());
-                }
             }
             Err(error) => out.say(SeccfgMsg::RestoreV4Failed {
                 error: error.to_string(),
@@ -766,14 +719,6 @@ mod tests {
         assert_eq!(
             SeccfgMsg::UnknownFormat.render(ChainLang::Spanish),
             "Formato de seccfg desconocido (ni V3 ni V4)."
-        );
-        assert_eq!(
-            SeccfgMsg::DryRunEnabled.render(ChainLang::English),
-            "DRY-RUN enabled: nothing is written to the device."
-        );
-        assert_eq!(
-            SeccfgMsg::DryRunEnabled.render(ChainLang::Spanish),
-            "DRY-RUN activado: no se escribe nada en el equipo ni se copia nada a disco."
         );
     }
 

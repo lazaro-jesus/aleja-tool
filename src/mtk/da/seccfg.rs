@@ -100,8 +100,8 @@
 //     tráfico USB; no-op si los bytes nuevos son idénticos a los
 //     actuales; escribe por `DaSession::write_partition` (GPT) o
 //     por `write_flash` (dirección explícita), con lo que se
-//     aplican la guarda de dry-run del punto 9, los límites del
-//     punto 7 y el readback; tras escribir, relee y re-verifica, y
+//     aplican los límites del punto 7 y el readback; tras
+//     escribir, relee y re-verifica, y
 //     si el readback difiere intenta restaurar los bytes
 //     originales antes de devolver el error.
 //   - Nunca se escribe por dirección cruda sin resolver antes por
@@ -405,7 +405,7 @@ impl Seccfg {
         }
     }
 
-    /// Resumen en texto plano (para el log y el plan).
+    /// Resumen en texto plano (para el log).
     pub fn display(&self) -> String {
         format!(
             "seccfg V4: lock={}, dm-verity={}, sboot_runtime=0x{:08x}, hash algo={}, {} bytes",
@@ -1184,9 +1184,8 @@ pub fn build_seccfg_bytes(
 /// Como `build_seccfg_bytes`, pero con la sesión: un seccfg con
 /// algoritmo HW cifra el hash nuevo con el motor SEJ del equipo
 /// y lo verifica con el mismo motor antes de devolver los bytes.
-/// En dry-run la verificación SEJ corre en vivo (el motor es
-/// volátil, no escribe flash): es lo que permite validar el
-/// plan antes de la escritura real.
+/// La verificación SEJ corre en vivo (el motor es
+/// volátil, no escribe flash).
 /// Núcleo de construcción V4 (P0-7): prepara los bytes,
 /// cifra el hash nuevo con el algoritmo actual (host si es
 /// Sha/SW, motor si es HW) y lo verifica antes de
@@ -1259,9 +1258,8 @@ pub fn build_seccfg_bytes_with_session(
 /// extensión SEJ (`sej_aes`) en vez del motor por registros:
 /// un seccfg con algoritmo HW cifra el hash nuevo por la
 /// extensión y lo verifica por la misma vía antes de devolver
-/// los bytes. En dry-run la verificación por extensión corre
-/// en vivo (el motor es volátil, no escribe flash): es lo que
-/// permite validar el plan antes de la escritura real.
+/// los bytes. La verificación por extensión corre
+/// en vivo (el motor es volátil, no escribe flash).
 pub fn build_seccfg_bytes_with_transport(
     transport: &mut dyn SejAesTransport,
     current: &Seccfg,
@@ -1274,8 +1272,8 @@ pub fn build_seccfg_bytes_with_transport(
 
 /// Escribe los bytes del seccfg por el camino que corresponda:
 /// por nombre (GPT) o por dirección cruda (explícita). Ambas vías
-/// pasan por `write_flash_in`, así que se aplican la guarda de
-/// dry-run del punto 9, los límites del punto 7 y el readback.
+/// pasan por `write_flash_in`, así que se aplican los límites
+/// del punto 7 y el readback.
 fn write_seccfg_bytes(
     session: &mut DaSession,
     table: Option<&GptTable>,
@@ -1300,9 +1298,6 @@ pub struct SeccfgWriteReport {
     /// true si los bytes nuevos eran idénticos a los actuales:
     /// no se escribió nada (guarda de no-op).
     pub already_in_state: bool,
-    /// true si el dry-run estaba activado: se validó y se anotó
-    /// en el plan, sin escribir nada.
-    pub dry_run: bool,
     /// Algoritmo con el que se verificó y re-cifró el hash.
     pub algo: SeccfgAlgo,
     /// Estado de bloqueo que tenía el equipo.
@@ -1314,20 +1309,11 @@ pub struct SeccfgWriteReport {
 }
 
 impl SeccfgWriteReport {
-    /// Resumen en texto plano (para el log y el plan).
+    /// Resumen en texto plano (para el log).
     pub fn display(&self) -> String {
         if self.already_in_state {
             return format!(
                 "seccfg already in desired state ({}, algo {}, at 0x{:x}): nothing written",
-                self.desired.display(),
-                self.algo.display(),
-                self.address
-            );
-        }
-        if self.dry_run {
-            return format!(
-                "seccfg write planned (dry-run, not written): {} -> {} (algo {}, at 0x{:x})",
-                self.previous_lock.display(),
                 self.desired.display(),
                 self.algo.display(),
                 self.address
@@ -1349,17 +1335,13 @@ impl SeccfgWriteReport {
 ///      un seccfg no verificado; con sesión se prueban también
 ///      las variantes HW por el motor SEJ).
 ///   2. Construye los bytes nuevos y verifica el hash nuevo sin
-///      escribir flash (con el motor SEJ si el hash es HW; en
-///      dry-run esa verificación corre en vivo porque el motor
-///      es volátil).
+///      escribir flash (con el motor SEJ si el hash es HW; el
+///      motor es volátil, no escribe flash).
 ///   3. No-op: si los bytes nuevos son idénticos a los actuales,
 ///      no se escribe nada.
-///   4. Dry-run: si está activado, solo se valida y se anota en
-///      el plan (lo anota `write_partition`/`write_flash`); no se
-///      hace readback.
-///   5. Escritura real por `write_partition` (GPT) o `write_flash`
+///   4. Escritura real por `write_partition` (GPT) o `write_flash`
 ///      (dirección explícita), con límites del punto 7 y readback.
-///   6. Relectura y re-verificación: si el readback difiere de lo
+///   5. Relectura y re-verificación: si el readback difiere de lo
 ///      escrito, se intentan restaurar los bytes originales antes
 ///      de devolver el error.
 /// `critical` solo cambia `dm_verity_state` (mtkclient `create`):
@@ -1382,30 +1364,15 @@ pub fn write_seccfg(
     if new_bytes.as_slice() == current.raw.as_slice() {
         return Ok(SeccfgWriteReport {
             already_in_state: true,
-            dry_run: false,
             algo: current.algo,
             previous_lock: current.lock,
             desired,
             address: location.address,
         });
     }
-    // 4. Dry-run: la escritura anota el plan y vuelve sin
-    //    escribir (y sin readback: los bytes viejos no
-    //    coincidirían con los nuevos).
-    if session.dry_run().is_enabled() {
-        write_seccfg_bytes(session, table, &location, &new_bytes)?;
-        return Ok(SeccfgWriteReport {
-            already_in_state: false,
-            dry_run: true,
-            algo: current.algo,
-            previous_lock: current.lock,
-            desired,
-            address: location.address,
-        });
-    }
-    // 5. Escritura real.
+    // 4. Escritura real.
     write_seccfg_bytes(session, table, &location, &new_bytes)?;
-    // 6. Relectura + re-verificación (hash y bytes). Si la
+    // 5. Relectura + re-verificación (hash y bytes). Si la
     //    relectura misma falla (hash que no verifica, error de
     //    transporte), también se intenta restaurar: lo que hay en
     //    flash puede no ser lo que se quería escribir.
@@ -1444,7 +1411,6 @@ pub fn write_seccfg(
     }
     Ok(SeccfgWriteReport {
         already_in_state: false,
-        dry_run: false,
         algo: current.algo,
         previous_lock: current.lock,
         desired,
@@ -1458,9 +1424,6 @@ pub struct SeccfgRestoreReport {
     /// true si los bytes del backup ya eran los del equipo:
     /// no se escribió nada.
     pub already_in_state: bool,
-    /// true si el dry-run estaba activado: se validó y se
-    /// anotó en el plan, sin escribir nada.
-    pub dry_run: bool,
     /// Algoritmo con el que verificó el backup restaurado.
     pub algo: SeccfgAlgo,
     /// Estado de bloqueo que tenía el equipo antes de
@@ -1473,20 +1436,11 @@ pub struct SeccfgRestoreReport {
 }
 
 impl SeccfgRestoreReport {
-    /// Resumen en texto plano (para el log y el plan).
+    /// Resumen en texto plano (para el log).
     pub fn display(&self) -> String {
         if self.already_in_state {
             return format!(
                 "seccfg backup already matches the device (lock {}, algo {}, at 0x{:x}): nothing written",
-                self.restored_lock.display(),
-                self.algo.display(),
-                self.address
-            );
-        }
-        if self.dry_run {
-            return format!(
-                "seccfg restore planned (dry-run, not written): {} -> {} (algo {}, at 0x{:x})",
-                self.previous_lock.display(),
                 self.restored_lock.display(),
                 self.algo.display(),
                 self.address
@@ -1513,10 +1467,9 @@ impl SeccfgRestoreReport {
 ///      readback falla).
 ///   3. No-op: si los bytes del backup ya son los del equipo,
 ///      no se escribe nada.
-///   4. Dry-run: solo se valida y se anota en el plan.
-///   5. Escritura por write_partition (GPT) o write_flash
+///   4. Escritura por write_partition (GPT) o write_flash
 ///      (dirección explícita), con límites y readback.
-///   6. Relectura y re-verificación: si el readback difiere
+///   5. Relectura y re-verificación: si el readback difiere
 ///      de los bytes del backup, se intentan restaurar los
 ///      bytes originales antes de devolver el error.
 pub fn restore_seccfg(
@@ -1546,30 +1499,16 @@ pub fn restore_seccfg(
     if backup_bytes == current.raw.as_slice() {
         return Ok(SeccfgRestoreReport {
             already_in_state: true,
-            dry_run: false,
             algo: backup.algo,
             previous_lock: current.lock,
             restored_lock: backup.lock,
             address: location.address,
         });
     }
-    // 4. Dry-run: la escritura anota el plan y vuelve sin
-    //    escribir (y sin readback).
-    if session.dry_run().is_enabled() {
-        write_seccfg_bytes(session, table, &location, backup_bytes)?;
-        return Ok(SeccfgRestoreReport {
-            already_in_state: false,
-            dry_run: true,
-            algo: backup.algo,
-            previous_lock: current.lock,
-            restored_lock: backup.lock,
-            address: location.address,
-        });
-    }
-    // 5. Escritura real (bytes del backup, sin recalcular el
+    // 4. Escritura real (bytes del backup, sin recalcular el
     //    hash: son autoritativos).
     write_seccfg_bytes(session, table, &location, backup_bytes)?;
-    // 6. Relectura + re-verificación. Si la relectura misma
+    // 5. Relectura + re-verificación. Si la relectura misma
     //    falla, también se intenta restaurar: lo que hay en
     //    flash puede no ser lo que se quería escribir.
     let back = match read_seccfg(session, table, explicit_address) {
@@ -1605,7 +1544,6 @@ pub fn restore_seccfg(
     }
     Ok(SeccfgRestoreReport {
         already_in_state: false,
-        dry_run: false,
         algo: backup.algo,
         previous_lock: current.lock,
         restored_lock: backup.lock,

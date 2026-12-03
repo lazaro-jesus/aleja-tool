@@ -49,7 +49,7 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
                     egui::RichText::new(
-                        "Sin equipo seleccionado: conecta un equipo y elígelo en Dispositivos.",
+                        "Sin equipo seleccionado: conecta un equipo y elígelo en la columna 1.",
                     )
                     .strong(),
                 );

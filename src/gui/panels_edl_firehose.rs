@@ -7,8 +7,7 @@
 // el hilo de UI. Cada operación es un solo job que abre la
 // sesión con open_firehose (panels_edl.rs: Sahara + subida del
 // loader, o arranque directo si el programmer ya corre) y
-// luego hace su operación. Con dry-run solo se valida y se
-// anota el plan; sin dry-run, programar y borrar piden
+// luego hace su operación. Programar y borrar piden
 // confirmación en una ventana antes de escribir de verdad.
 // Antes de escribir/borrar, la sesión toma una copia de
 // seguridad exacta de la partición (misma convención que
@@ -31,10 +30,10 @@ use crate::qualcomm::{
     edl_critical_reason, is_critical_edl_partition_name, FirehoseSession,
 };
 use super::logos::Brand;
-use super::theme::{error_text_color, ok_text_color, warning_text_color};
+use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
 
-use super::panels_adb::{send_block, send_line};
+use super::panels_adb::send_line;
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use super::panels_edl::{firehose_fields, open_firehose, FirehoseProgramRequest};
 
@@ -87,6 +86,8 @@ pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
         let loader_path = app.edl_state.loader_path.trim().to_string();
         let memory_name = app.edl_state.memory_name.trim().to_string();
         let already_running = app.edl_state.firehose_running;
+        let extra_images = app.edl_state.extra_images.trim().to_string();
+        let vip_tables_dir = app.edl_state.vip_tables_dir.trim().to_string();
         if !already_running && loader_path.is_empty() {
             app.log_line("Loader path is empty: give the programmer file, or tick \"programmer already running\".".to_string());
             return;
@@ -98,6 +99,8 @@ pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
                 loader_path,
                 memory_name,
                 already_running,
+                extra_images,
+                vip_tables_dir,
                 partition,
                 out_path,
             );
@@ -113,11 +116,20 @@ fn edl_read_job(
     loader_path: String,
     memory_name: String,
     already_running: bool,
+    extra_images: String,
+    vip_tables_dir: String,
     partition: String,
     out_path: String,
 ) {
-    let Some(mut session) = open_firehose(tx, &device, &loader_path, &memory_name, already_running)
-    else {
+    let Some(mut session) = open_firehose(
+        tx,
+        &device,
+        &loader_path,
+        &memory_name,
+        already_running,
+        &extra_images,
+        &vip_tables_dir,
+    ) else {
         return;
     };
     // La partición se resuelve primero para saber su tamaño:
@@ -177,23 +189,15 @@ fn send_backup_line(tx: &Sender<JobEvent>, session: &FirehoseSession) {
 }
 
 /// EDL: programa una partición desde un fichero, como
-/// FirehoseSession::program. Con dry-run solo valida y anota
-/// el plan. Sin dry-run, pide confirmación en una ventana
+/// FirehoseSession::program. Pide confirmación en una ventana
 /// antes de escribir de verdad.
 pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Qualcomm, "EDL: program partition");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the program is only validated and planned, nothing is written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: programming writes to the device for real. Confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Programming writes to the device for real. Confirmation is required.",
+    );
     firehose_fields(app, ui);
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.program_partition);
@@ -249,13 +253,9 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
             return;
         }
         let request = FirehoseProgramRequest { partition, path };
-        if app.dry_run {
-            launch_program_job(app, device, request);
-        } else {
-            app.pin_confirm_device(Some(&device));
-            app.edl_state.program_pending = Some(request);
-            app.edl_state.confirm_program = true;
-        }
+        app.pin_confirm_device(Some(&device));
+        app.edl_state.program_pending = Some(request);
+        app.edl_state.confirm_program = true;
     }
     show_program_confirm_window(app, ui);
     show_output(ui, &app.edl_state.program_output, app.is_busy());
@@ -334,10 +334,11 @@ fn show_program_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Lanza el job de programar (hilo de trabajo, nunca UI).
 fn launch_program_job(app: &mut GuiApp, device: UsbDevice, request: FirehoseProgramRequest) {
     app.edl_state.program_pending = None;
-    let dry_run = app.dry_run;
     let loader_path = app.edl_state.loader_path.trim().to_string();
     let memory_name = app.edl_state.memory_name.trim().to_string();
     let already_running = app.edl_state.firehose_running;
+    let extra_images = app.edl_state.extra_images.trim().to_string();
+    let vip_tables_dir = app.edl_state.vip_tables_dir.trim().to_string();
     app.spawn_job("EDL program partition", JobOutput::EdlProgram, move |tx| {
         edl_program_job(
             &tx,
@@ -345,8 +346,9 @@ fn launch_program_job(app: &mut GuiApp, device: UsbDevice, request: FirehoseProg
             loader_path,
             memory_name,
             already_running,
+            extra_images,
+            vip_tables_dir,
             request,
-            dry_run,
         );
     });
 }
@@ -358,8 +360,9 @@ fn edl_program_job(
     loader_path: String,
     memory_name: String,
     already_running: bool,
+    extra_images: String,
+    vip_tables_dir: String,
     request: FirehoseProgramRequest,
-    dry_run: bool,
 ) {
     let data = match std::fs::read(&request.path) {
         Ok(bytes) => bytes,
@@ -368,14 +371,17 @@ fn edl_program_job(
             return;
         }
     };
-    let Some(mut session) = open_firehose(tx, &device, &loader_path, &memory_name, already_running)
-    else {
+    let Some(mut session) = open_firehose(
+        tx,
+        &device,
+        &loader_path,
+        &memory_name,
+        already_running,
+        &extra_images,
+        &vip_tables_dir,
+    ) else {
         return;
     };
-    session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
-    }
     // El nombre de fichero del <program> es el del fichero de
     // la imagen; sin nombre usable, la etiqueta de la partición.
     let filename = std::path::Path::new(&request.path)
@@ -390,40 +396,27 @@ fn edl_program_job(
     };
     match result {
         Ok(()) => {
-            if dry_run {
-                send_line(tx, "Dry-run OK (nothing written):");
-                send_block(tx, &session.dry_run_plan());
-            } else {
-                send_backup_line(tx, &session);
-                send_line(
-                    tx,
-                    &format!("Partition \"{}\" programmed OK.", request.partition),
-                );
-            }
+            send_backup_line(tx, &session);
+            send_line(
+                tx,
+                &format!("Partition \"{}\" programmed OK.", request.partition),
+            );
         }
         Err(error) => send_line(tx, &format!("Program failed: {error}")),
     }
 }
 
 /// EDL: borra una partición por su etiqueta del GPT, como
-/// FirehoseSession::erase. Con dry-run solo valida y anota el
-/// plan. Sin dry-run, pide confirmación en una ventana antes
+/// FirehoseSession::erase. Pide confirmación en una ventana antes
 /// de borrar de verdad. Nunca borres particiones de arranque
 /// sin saber lo que haces: el equipo puede no volver a arrancar.
 pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Qualcomm, "EDL: erase partition");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the erase is only validated and planned, nothing is written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: erasing writes to the device for real. Confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Erasing writes to the device for real. Confirmation is required.",
+    );
     firehose_fields(app, ui);
     ui.label("Partition (GPT label, e.g. boot):");
     ui.text_edit_singleline(&mut app.edl_state.erase_partition);
@@ -440,36 +433,69 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let busy = app.is_busy();
     if ui.add_enabled(!busy, egui::Button::new("Erase")).clicked() {
-        app.edl_state.erase_error.clear();
-        let device = match selected_device_in_mode(app, DeviceMode::Edl) {
-            Ok(device) => device,
-            Err(message) => {
-                app.edl_state.erase_error = message;
-                return;
-            }
-        };
         let partition = app.edl_state.erase_partition.trim().to_string();
-        if partition.is_empty() {
-            app.edl_state.erase_error =
-                "Partition name is empty: use a GPT label (e.g. boot).".to_string();
-            return;
-        }
-        let loader_path = app.edl_state.loader_path.trim().to_string();
-        if !app.edl_state.firehose_running && loader_path.is_empty() {
-            app.edl_state.erase_error =
-                "Loader path is empty: give the programmer file, or tick \"programmer already running\".".to_string();
-            return;
-        }
-        if app.dry_run {
-            launch_erase_job(app, device, partition);
-        } else {
-            app.pin_confirm_device(Some(&device));
-            app.edl_state.erase_pending = Some(partition);
-            app.edl_state.confirm_erase = true;
-        }
+        start_erase_confirm(app, partition, "Erase partition");
     }
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Wipe FRP"))
+            .on_hover_text("Erase the frp partition by name (backup taken first).")
+            .clicked()
+        {
+            start_erase_confirm(app, "frp".to_string(), "Wipe FRP");
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Wipe data (factory reset)"))
+            .on_hover_text("Erase userdata: factory reset. No backup is taken for userdata.")
+            .clicked()
+        {
+            start_erase_confirm(app, "userdata".to_string(), "Wipe data (factory reset)");
+        }
+    });
     show_erase_confirm_window(app, ui);
     show_output(ui, &app.edl_state.erase_output, app.is_busy());
+}
+
+/// Valida el borrado pedido (equipo en EDL, partición no
+/// vacía, loader salvo que el programmer ya corra), fija el
+/// equipo confirmado y abre la ventana de confirmación con
+/// la etiqueta de la operación ("Wipe FRP",
+/// "Wipe data (factory reset)" o "Erase partition").
+fn start_erase_confirm(app: &mut GuiApp, partition: String, label: &'static str) {
+    app.edl_state.erase_error.clear();
+    let device = match selected_device_in_mode(app, DeviceMode::Edl) {
+        Ok(device) => device,
+        Err(message) => {
+            app.edl_state.erase_error = message;
+            return;
+        }
+    };
+    if partition.is_empty() {
+        app.edl_state.erase_error =
+            "Partition name is empty: use a GPT label (e.g. boot).".to_string();
+        return;
+    }
+    let loader_path = app.edl_state.loader_path.trim().to_string();
+    if !app.edl_state.firehose_running && loader_path.is_empty() {
+        app.edl_state.erase_error =
+            "Loader path is empty: give the programmer file, or tick \"programmer already running\".".to_string();
+        return;
+    }
+    app.pin_confirm_device(Some(&device));
+    app.edl_state.erase_pending = Some(partition);
+    app.edl_state.erase_pending_label = Some(label.to_string());
+    app.edl_state.confirm_erase = true;
+}
+
+/// Texto que explica lo que hace el borrado pendiente en la
+/// ventana de confirmación, según la partición: frp y userdata
+/// son las dos operaciones con nombre (wipe frp, wipe data).
+fn edl_erase_explanation(partition: &str) -> &'static str {
+    match partition {
+        "frp" => "Removes the FRP partition (factory reset protection). A backup of the current contents is taken automatically before erasing.",
+        "userdata" => "Factory reset: erases ALL user data. No backup is taken for userdata (project rule).",
+        _ => "This erases a partition on the device for real.",
+    }
 }
 
 /// Ventana de confirmación del borrado real. La decisión se
@@ -485,6 +511,11 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         return;
     };
     let device_line = app.confirm_device_label();
+    let heading = app
+        .edl_state
+        .erase_pending_label
+        .clone()
+        .unwrap_or_else(|| "Confirm Firehose erase".to_string());
     let mut confirmed = false;
     let mut cancelled = false;
     // Modal (revisión profunda, ítem 4): mientras la
@@ -495,11 +526,11 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let response = egui::Modal::new(egui::Id::unique("confirm-firehose-erase")).show(
         ui.ctx(),
         |ui| {
-            ui.heading("Confirm Firehose erase");
+            ui.heading(heading.as_str());
             ui.label(device_line.as_str());
             ui.colored_label(
                 error_text_color(ui.visuals().dark_mode),
-                "This erases a partition on the device for real.",
+                edl_erase_explanation(&partition),
             );
             ui.label(format!("Partition: {partition}"));
             if let Some(reason) = edl_critical_reason(&partition) {
@@ -510,7 +541,11 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     ),
                 );
             }
-            ui.label("A backup of the current contents is taken automatically before erasing; its path is shown in the job output.");
+            if partition == "userdata" {
+                ui.label("No backup is taken for userdata (project rule).");
+            } else {
+                ui.label("A backup of the current contents is taken automatically before erasing; its path is shown in the job output.");
+            }
             ui.horizontal(|ui| {
                 if ui.button("Erase for real").clicked() {
                     confirmed = true;
@@ -544,10 +579,11 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Lanza el job de borrar (hilo de trabajo, nunca UI).
 fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, partition: String) {
     app.edl_state.erase_pending = None;
-    let dry_run = app.dry_run;
     let loader_path = app.edl_state.loader_path.trim().to_string();
     let memory_name = app.edl_state.memory_name.trim().to_string();
     let already_running = app.edl_state.firehose_running;
+    let extra_images = app.edl_state.extra_images.trim().to_string();
+    let vip_tables_dir = app.edl_state.vip_tables_dir.trim().to_string();
     app.spawn_job("EDL erase partition", JobOutput::EdlErase, move |tx| {
         edl_erase_job(
             &tx,
@@ -555,8 +591,9 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, partition: String) {
             loader_path,
             memory_name,
             already_running,
+            extra_images,
+            vip_tables_dir,
             partition,
-            dry_run,
         );
     });
 }
@@ -568,17 +605,21 @@ fn edl_erase_job(
     loader_path: String,
     memory_name: String,
     already_running: bool,
+    extra_images: String,
+    vip_tables_dir: String,
     partition: String,
-    dry_run: bool,
 ) {
-    let Some(mut session) = open_firehose(tx, &device, &loader_path, &memory_name, already_running)
-    else {
+    let Some(mut session) = open_firehose(
+        tx,
+        &device,
+        &loader_path,
+        &memory_name,
+        already_running,
+        &extra_images,
+        &vip_tables_dir,
+    ) else {
         return;
     };
-    session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
-    }
     let critical = is_critical_edl_partition_name(&partition);
     let result = if critical {
         session.erase_critical(&partition)
@@ -587,14 +628,27 @@ fn edl_erase_job(
     };
     match result {
         Ok(()) => {
-            if dry_run {
-                send_line(tx, "Dry-run OK (nothing written):");
-                send_block(tx, &session.dry_run_plan());
-            } else {
-                send_backup_line(tx, &session);
-                send_line(tx, &format!("Partition \"{partition}\" erased OK."));
-            }
+            send_backup_line(tx, &session);
+            send_line(tx, &format!("Partition \"{partition}\" erased OK."));
         }
         Err(error) => send_line(tx, &format!("Erase failed: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edl_erase_explanation;
+
+    #[test]
+    fn erase_explanation_names_frp_and_userdata() {
+        let frp = edl_erase_explanation("frp");
+        assert!(frp.contains("FRP"), "{frp}");
+        assert!(frp.contains("backup"), "{frp}");
+        let userdata = edl_erase_explanation("userdata");
+        assert!(userdata.contains("Factory reset"), "{userdata}");
+        assert!(userdata.contains("No backup"), "{userdata}");
+        let generic = edl_erase_explanation("boot");
+        assert!(generic.contains("erases a partition"), "{generic}");
+        assert!(!generic.contains("FRP"));
     }
 }

@@ -62,8 +62,7 @@
 // mismas defensas que `write_seccfg` / `write_seccfg_v3` en
 // legacy: leer y verificar el actual antes de nada,
 // construir y verificar los bytes nuevos SIN escribir, no-op
-// si son idénticos, dry-run que anota el plan sin escribir ni
-// hacer readback, escritura por nombre de partición (la DA
+// si son idénticos, escritura por nombre de partición (la DA
 // resuelve "seccfg" por sí misma, sin GPT ni direcciones) y
 // relectura con restauración de los originales si el readback
 // difiere. La dirección del informe es la de la GPT si el que
@@ -408,7 +407,7 @@ pub(crate) fn readback_matches(back: &[u8], expected: &[u8]) -> bool {
 
 /// Escribe el seccfg V4 por XFlash con las mismas defensas
 /// que `write_seccfg` en legacy (verificar antes de escribir,
-/// no-op si es idéntico, dry-run, readback y restauración).
+/// no-op si es idéntico, readback y restauración).
 /// `critical` es si también se cambia el dm-verity como
 /// mtkclient `create` (desbloquear + critical → 1, bloquear +
 /// critical → 0), igual que en legacy. La escritura es por
@@ -425,7 +424,6 @@ pub fn write_seccfg_xflash(
     if new_bytes.as_slice() == current.raw.as_slice() {
         return Ok(SeccfgWriteReport {
             already_in_state: true,
-            dry_run: false,
             algo: current.algo,
             previous_lock: current.lock,
             desired,
@@ -435,16 +433,6 @@ pub fn write_seccfg_xflash(
     session
         .write_partition(SECCFG_PARTITION_NAME, &new_bytes)
         .map_err(SeccfgError::Channel)?;
-    if session.dry_run().is_enabled() {
-        return Ok(SeccfgWriteReport {
-            already_in_state: false,
-            dry_run: true,
-            algo: current.algo,
-            previous_lock: current.lock,
-            desired,
-            address,
-        });
-    }
     let back = match read_seccfg_xflash(session) {
         Ok(back) => back,
         Err(error) => {
@@ -474,7 +462,6 @@ pub fn write_seccfg_xflash(
     }
     Ok(SeccfgWriteReport {
         already_in_state: false,
-        dry_run: false,
         algo: current.algo,
         previous_lock: current.lock,
         desired,
@@ -498,7 +485,6 @@ pub fn write_seccfg_xml(
     if new_bytes.as_slice() == current.raw.as_slice() {
         return Ok(SeccfgWriteReport {
             already_in_state: true,
-            dry_run: false,
             algo: current.algo,
             previous_lock: current.lock,
             desired,
@@ -508,16 +494,6 @@ pub fn write_seccfg_xml(
     session
         .write_partition(SECCFG_PARTITION_NAME, &new_bytes)
         .map_err(SeccfgError::Channel)?;
-    if session.dry_run().is_enabled() {
-        return Ok(SeccfgWriteReport {
-            already_in_state: false,
-            dry_run: true,
-            algo: current.algo,
-            previous_lock: current.lock,
-            desired,
-            address,
-        });
-    }
     let back = match read_seccfg_xml(session) {
         Ok(back) => back,
         Err(error) => {
@@ -547,7 +523,6 @@ pub fn write_seccfg_xml(
     }
     Ok(SeccfgWriteReport {
         already_in_state: false,
-        dry_run: false,
         algo: current.algo,
         previous_lock: current.lock,
         desired,
@@ -590,7 +565,7 @@ pub fn read_seccfg_v3_xml(session: &mut XmlSession) -> Result<SeccfgV3, SeccfgV3
 
 /// Escribe el seccfg V3 por XFlash con las mismas defensas
 /// que `write_seccfg_v3` en legacy (verificar antes de
-/// escribir, no-op si es idéntico, dry-run, readback y
+/// escribir, no-op si es idéntico, readback y
 /// restauración). La escritura es por nombre de partición.
 pub fn write_seccfg_v3_xflash(
     session: &mut XFlashSession,
@@ -603,7 +578,6 @@ pub fn write_seccfg_v3_xflash(
     if new_bytes.as_slice() == current.raw.as_slice() {
         return Ok(SeccfgV3WriteReport {
             already_in_state: true,
-            dry_run: false,
             algo: current.algo,
             previous_attr: current.attr,
             desired,
@@ -613,16 +587,6 @@ pub fn write_seccfg_v3_xflash(
     session
         .write_partition(SECCFG_PARTITION_NAME, &new_bytes)
         .map_err(SeccfgV3Error::Channel)?;
-    if session.dry_run().is_enabled() {
-        return Ok(SeccfgV3WriteReport {
-            already_in_state: false,
-            dry_run: true,
-            algo: current.algo,
-            previous_attr: current.attr,
-            desired,
-            address,
-        });
-    }
     let back = match read_seccfg_v3_xflash(session) {
         Ok(back) => back,
         Err(error) => {
@@ -652,7 +616,6 @@ pub fn write_seccfg_v3_xflash(
     }
     Ok(SeccfgV3WriteReport {
         already_in_state: false,
-        dry_run: false,
         algo: current.algo,
         previous_attr: current.attr,
         desired,
@@ -675,7 +638,6 @@ pub fn write_seccfg_v3_xml(
     if new_bytes.as_slice() == current.raw.as_slice() {
         return Ok(SeccfgV3WriteReport {
             already_in_state: true,
-            dry_run: false,
             algo: current.algo,
             previous_attr: current.attr,
             desired,
@@ -685,16 +647,6 @@ pub fn write_seccfg_v3_xml(
     session
         .write_partition(SECCFG_PARTITION_NAME, &new_bytes)
         .map_err(SeccfgV3Error::Channel)?;
-    if session.dry_run().is_enabled() {
-        return Ok(SeccfgV3WriteReport {
-            already_in_state: false,
-            dry_run: true,
-            algo: current.algo,
-            previous_attr: current.attr,
-            desired,
-            address,
-        });
-    }
     let back = match read_seccfg_v3_xml(session) {
         Ok(back) => back,
         Err(error) => {
@@ -724,7 +676,6 @@ pub fn write_seccfg_v3_xml(
     }
     Ok(SeccfgV3WriteReport {
         already_in_state: false,
-        dry_run: false,
         algo: current.algo,
         previous_attr: current.attr,
         desired,

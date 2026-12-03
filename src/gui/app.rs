@@ -7,7 +7,7 @@
 //   panels_portada:  show_portada (sin estado propio: usa
 //                   el de dispositivos y el resumen del
 //                   último trabajo de GuiApp).
-//   panels_devices: DevicesState, show_devices, show_info
+//   panels_devices: DevicesState, show_info, show_watch
 //   panels_adb:     AdbState, show_adb_reboot, show_fastboot_reboot,
 //   panels_samsung: SamsungState, show_mtp, show_odin_pit,
 //                   show_odin_lz4, show_odin_erase_userdata,
@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::adb::device_apps::DeviceApp;
+use crate::core::tested_devices::TestedDevice;
 use crate::core::usb_monitor::{DeviceIdentity, DeviceMode, SelectionMemory, UsbDevice};
+use crate::gui::models_column::{self, SelectedModel};
 use crate::gui::logos::{BRAND_BUTTON_SIZE, Brand};
 use crate::gui::panels_frp::FrpAtPhase;
 use crate::gui::panels_mtk::{SeccfgBackupRecord, SeccfgCurrentInfo};
@@ -56,6 +58,7 @@ use crate::gui::panels_mtk_seccfg::{SECCFG_BACKUP_SENTINEL, SECCFG_CURRENT_SENTI
 use crate::gui::settings::AppSettings;
 use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
 use crate::mtk::da_chain::MtkTableKind;
+use crate::mtk::devices::MtkDevice;
 use crate::samsung::PitEntry;
 use crate::gui::panels_adb::AdbState;
 use crate::gui::panels_apk_manager::ApkManagerState;
@@ -98,7 +101,6 @@ pub enum Panel {
     /// inicial al arrancar (tanda 5, lote 1).
     #[default]
     Portada,
-    Devices,
     TestedDevices,
     Info,
     AdbReboot,
@@ -136,7 +138,6 @@ pub enum Panel {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
-    XiaomiDisableUpdates,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -309,14 +310,13 @@ pub enum JobOutput {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
-    XiaomiDisableUpdates,
 }
 
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 40] = [
+    pub const ALL: [JobOutput; 39] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -356,7 +356,6 @@ impl JobOutput {
         JobOutput::XiaomiDeviceInfo,
         JobOutput::XiaomiAnti,
         JobOutput::XiaomiEdl,
-        JobOutput::XiaomiDisableUpdates,
     ];
 }
 
@@ -490,7 +489,7 @@ impl Panel {
     /// Samsung MTP.
     pub fn section(&self) -> Section {
         match self {
-            Panel::Portada | Panel::Devices | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
+            Panel::Portada | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
             Panel::AdbReboot
             | Panel::FastbootReboot
             | Panel::ApkManager
@@ -524,22 +523,20 @@ impl Panel {
             | Panel::MtkErase => Section::Mtk,
             Panel::XiaomiDeviceInfo
             | Panel::XiaomiAnti
-            | Panel::XiaomiEdl
-            | Panel::XiaomiDisableUpdates => Section::Xiaomi,
+            | Panel::XiaomiEdl => Section::Xiaomi,
         }
     }
 
-    /// Destino de navegación del panel (tanda 5, lote 2):
-    /// la barra lateral muestra destinos, no paneles.
-    /// General se parte en tres (Portada, Equipos y
-    /// Dispositivos probados); cada una de las demás
-    /// secciones es un destino, así que esos paneles se
-    /// resuelven por su sección. Función pura para poder
+    /// Destino de navegación del panel: la columna 1
+    /// muestra destinos, no paneles. General se parte en
+    /// dos (Portada, que agrupa Portada/Información/
+    /// Vigilar, y Dispositivos probados); cada una de las
+    /// demás secciones es un destino, así que esos paneles
+    /// se resuelven por su sección. Función pura para poder
     /// probarla sin hardware.
     pub fn destination(&self) -> NavDestination {
         match self {
-            Panel::Portada => NavDestination::Portada,
-            Panel::Devices | Panel::Info | Panel::Watch => NavDestination::Equipos,
+            Panel::Portada | Panel::Info | Panel::Watch => NavDestination::Portada,
             Panel::TestedDevices => NavDestination::TestedDevices,
             _ => match self.section() {
                 Section::AdbFastboot => NavDestination::AdbFastboot,
@@ -549,15 +546,15 @@ impl Panel {
                 Section::Mtk => NavDestination::Mtk,
                 Section::Xiaomi => NavDestination::Xiaomi,
                 // General no llega aquí: sus paneles están
-                // cubiertos arriba (Portada, Equipos y
-                // Dispositivos probados). Si un panel nuevo
-                // cae en General, destination() lo mandaría a
-                // Equipos en silencio: el test
+                // cubiertos arriba (Portada y Dispositivos
+                // probados). Si un panel nuevo cae en
+                // General, destination() lo mandaría a
+                // Portada en silencio: el test
                 // destination_matches_the_destination_listing
                 // _each_panel fija que cada panel va al
                 // destino que lo lista, así que ese descuido
                 // falla en tests, no en la GUI en ejecución.
-                Section::General => NavDestination::Equipos,
+                Section::General => NavDestination::Portada,
             },
         }
     }
@@ -566,7 +563,6 @@ impl Panel {
     pub fn title(&self) -> &'static str {
         match self {
             Panel::Portada => "Portada",
-            Panel::Devices => "Dispositivos USB",
             Panel::TestedDevices => "Tested Devices",
             Panel::Info => "Información del equipo",
             Panel::AdbReboot => "ADB: reboot e info",
@@ -574,7 +570,7 @@ impl Panel {
             Panel::ApkManager => "APK: instalar APK/XAPK",
             Panel::DeviceApps => "Apps del equipo: backup y desinstalación",
             Panel::Mtp => "MTP: almacenamientos",
-            Panel::OdinPit => "Download/Odin: PIT",
+            Panel::OdinPit => "Download Mode",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
             Panel::OdinTar => "Download/Odin: flashear firmware .tar",
             Panel::OdinErase => "Download/Odin: borrar datos de usuario",
@@ -604,7 +600,6 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
             Panel::XiaomiEdl => "Xiaomi: entrar a EDL",
-            Panel::XiaomiDisableUpdates => "Xiaomi: desactivar actualizaciones",
         }
     }
 
@@ -616,7 +611,6 @@ impl Panel {
     pub fn tab_title(&self) -> &'static str {
         match self {
             Panel::Portada => "Portada",
-            Panel::Devices => "Dispositivos",
             Panel::TestedDevices => "Probados",
             Panel::Info => "Información",
             Panel::AdbReboot => "ADB reboot",
@@ -624,7 +618,7 @@ impl Panel {
             Panel::ApkManager => "APK",
             Panel::DeviceApps => "Apps",
             Panel::Mtp => "MTP",
-            Panel::OdinPit => "PIT",
+            Panel::OdinPit => "Download Mode",
             Panel::OdinLz4 => ".lz4",
             Panel::OdinTar => "ODIN",
             Panel::OdinErase => "Borrar datos",
@@ -654,17 +648,18 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Bootloader",
             Panel::XiaomiAnti => "Anti-rollback",
             Panel::XiaomiEdl => "Entrar a EDL",
-            Panel::XiaomiDisableUpdates => "Sin actualizaciones",
         }
     }
 }
 
-/// Destino de la barra lateral (tanda 5, lote 2): un grupo
-/// de paneles que se muestra como una sola entrada. La barra
-/// tenía 37 entradas (una por panel, agrupadas por sección);
-/// ahora tiene 9 destinos y los paneles del destino activo
-/// se cambian con la tira de pestañas del panel central.
-/// General se parte en tres destinos (Portada, Equipos y
+/// Destino de la columna 1 de navegación: un grupo de
+/// paneles que se muestra como una sola entrada. Antes la
+/// barra lateral tenía 9 destinos y los paneles del
+/// destino activo se cambiaban con la tira de pestañas del
+/// panel central; ahora la columna 1 lista los destinos
+/// (y ADB, Fastboot y APK como paneles sueltos, siempre
+/// visibles) y la columna 3 lista las operaciones del
+/// destino. General se parte en dos destinos (Portada y
 /// Dispositivos probados); cada una de las demás secciones
 /// es un destino. La consola no cambia: sigue usando Section
 /// (navigation.rs).
@@ -672,8 +667,6 @@ impl Panel {
 pub enum NavDestination {
     /// Portada: resumen y accesos rápidos.
     Portada,
-    /// Dispositivos + Información + Vigilar.
-    Equipos,
     /// Catálogo de dispositivos probados.
     TestedDevices,
     /// ADB y Fastboot (platform-tools).
@@ -692,9 +685,8 @@ pub enum NavDestination {
 
 impl NavDestination {
     /// Todos los destinos, en el orden de la barra lateral.
-    pub const ALL: [NavDestination; 9] = [
+    pub const ALL: [NavDestination; 8] = [
         NavDestination::Portada,
-        NavDestination::Equipos,
         NavDestination::TestedDevices,
         NavDestination::AdbFastboot,
         NavDestination::Samsung,
@@ -708,7 +700,6 @@ impl NavDestination {
     pub fn label(&self) -> &'static str {
         match self {
             NavDestination::Portada => "Portada",
-            NavDestination::Equipos => "Equipos y diagnóstico",
             NavDestination::TestedDevices => "Dispositivos probados",
             NavDestination::AdbFastboot => "ADB / Fastboot",
             NavDestination::Samsung => "Samsung",
@@ -740,8 +731,7 @@ impl NavDestination {
     /// elegir el destino desde otro se abre ese panel.
     pub fn panels(&self) -> &'static [Panel] {
         match self {
-            NavDestination::Portada => &[Panel::Portada],
-            NavDestination::Equipos => &[Panel::Devices, Panel::Info, Panel::Watch],
+            NavDestination::Portada => &[Panel::Portada, Panel::Info, Panel::Watch],
             NavDestination::TestedDevices => &[Panel::TestedDevices],
             NavDestination::AdbFastboot => &[
                 Panel::AdbReboot,
@@ -788,7 +778,6 @@ impl NavDestination {
                 Panel::XiaomiDeviceInfo,
                 Panel::XiaomiAnti,
                 Panel::XiaomiEdl,
-                Panel::XiaomiDisableUpdates,
             ],
         }
     }
@@ -841,13 +830,24 @@ fn validate_port_selection(
 
 /// Estado de la aplicación GUI.
 pub struct GuiApp {
-    /// Con dry-run, las operaciones de escritura validan y
-    /// anotan el plan sin escribir en el equipo.
-    pub dry_run: bool,
     /// Etiqueta del trabajo en curso, si hay uno.
     pub busy: Option<String>,
-    /// Panel visible en la zona central.
+    /// Panel visible (su destino manda en las columnas 2
+    /// y 3; su operación se muestra en la columna 3).
     pub panel: Panel,
+    /// Modelo elegido en la columna 2 (código de
+    /// tested-devices.json o de mtk-devices.json). Solo
+    /// contexto: las operaciones son las del destino, no
+    /// dependen del modelo. Se limpia al cambiar de
+    /// destino (ver go_to_panel).
+    pub selected_model: Option<SelectedModel>,
+    /// Catálogo de probados (tested-devices.json
+    /// embebido): modelos de la columna 2 en Samsung y
+    /// en Dispositivos probados.
+    pub tested_catalog: Vec<TestedDevice>,
+    /// Catálogo MTK (mtk-devices.json embebido): modelos
+    /// de la columna 2 en MTK, Xiaomi y Samsung.
+    pub mtk_catalog: Vec<MtkDevice>,
     /// Tema de la interfaz (claro/oscuro). Se aplica al
     /// arrancar desde aleja-settings.json y se persiste al
     /// cambiarlo con el conmutador de la barra superior.
@@ -856,8 +856,8 @@ pub struct GuiApp {
     /// (ver gui::logos::GuiApp::brand_texture). Es pub(crate)
     /// porque la caché la gestiona logos.rs, módulo hermano.
     pub(crate) logos: HashMap<(Brand, Theme), Option<egui::TextureHandle>>,
-    /// Equipos USB conectados (se refresca desde el panel
-    /// de dispositivos).
+    /// Equipos USB conectados (se refresca cada 2 s desde
+    /// logic() y a mano con el botón de la columna 1).
     pub devices: Vec<UsbDevice>,
     /// Índice en `devices` del equipo elegido, si hay uno.
     pub selected: Option<usize>,
@@ -943,9 +943,12 @@ impl GuiApp {
     pub fn new() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
-            dry_run: false,
             busy: None,
             panel: Panel::default(),
+            selected_model: None,
+            tested_catalog: crate::core::tested_devices::load_embedded()
+                .unwrap_or_default(),
+            mtk_catalog: crate::mtk::devices::embedded_devices(),
             theme: Theme::default(),
             logos: HashMap::new(),
             devices: Vec::new(),
@@ -1198,7 +1201,6 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &mut self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &mut self.xiaomi_state.edl_output,
-            JobOutput::XiaomiDisableUpdates => &mut self.xiaomi_state.disable_updates_output,
         }
     }
 
@@ -1249,7 +1251,6 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &self.xiaomi_state.edl_output,
-            JobOutput::XiaomiDisableUpdates => &self.xiaomi_state.disable_updates_output,
         }
     }
 
@@ -1417,7 +1418,6 @@ impl GuiApp {
     fn show_current_panel(&mut self, ui: &mut egui::Ui) {
         match self.panel {
             Panel::Portada => panels_portada::show_portada(self, ui),
-            Panel::Devices => panels_devices::show_devices(self, ui),
             Panel::TestedDevices => panels_tested_devices::show_tested_devices(self, ui),
             Panel::Info => panels_devices::show_info(self, ui),
             Panel::AdbReboot => panels_adb::show_adb_reboot(self, ui),
@@ -1459,15 +1459,11 @@ impl GuiApp {
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
             Panel::XiaomiAnti => panels_xiaomi::show_xiaomi_anti(self, ui),
             Panel::XiaomiEdl => panels_xiaomi::show_xiaomi_edl(self, ui),
-            Panel::XiaomiDisableUpdates => {
-                panels_xiaomi::show_xiaomi_disable_updates(self, ui)
-            }
         }
     }
 
     /// Barra superior (tanda 5, lote 1): chip de contexto
-    /// (puerto + equipo seleccionado con modo y USB), badge
-    /// de dry-run visible solo cuando está activado, y
+    /// (puerto + equipo seleccionado con modo y USB), y
     /// trabajo en curso (busy + Spinner + Stop) o resumen
     /// breve del último trabajo terminado.
     ///
@@ -1560,14 +1556,14 @@ impl GuiApp {
                         ui.colored_label(
                             ui.visuals().warn_fg_color,
                             egui::RichText::new(format!(
-                                "{device_label}: conecta un equipo y elígelo en Dispositivos"
+                                "{device_label}: conecta un equipo y elígelo en la columna 1"
                             ))
                             .strong(),
                         );
                     }
                 });
             });
-            // Fila 2: dry-run + trabajo en curso / último
+            // Fila 2: tema + trabajo en curso / último
             // trabajo. El resumen se prepara antes: dentro
             // del layout de la derecha no se puede pedir
             // prestado `self.last_job_summary` mientras el
@@ -1582,34 +1578,22 @@ impl GuiApp {
                     )
                 });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.dry_run, "Dry-run");
-                // Badge visible SOLO cuando está activado:
-                // con dry-run apagado la barra no muestra
-                // nada más (antes la explicación salía
-                // siempre).
-                if self.dry_run {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        egui::RichText::new("DRY-RUN").strong(),
-                    );
-                    ui.label(
-                        "Las operaciones de escritura validan y anotan el plan sin tocar el equipo.",
-                    );
-                }
-                // Conmutador de tema (claro/oscuro): icono de
-                // sol/luna dibujado, cambia el tema al momento,
-                // sin reiniciar ni perder el estado de los
-                // paneles, y persiste la elección en
-                // aleja-settings.json.
-                if theme_toggle_button(ui, self.theme).clicked() {
-                    self.theme = self.theme.toggled();
-                    apply_theme(ui.ctx(), self.theme);
-                    AppSettings {
-                        theme: self.theme,
-                    }
-                    .save();
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Conmutador de tema (claro/oscuro): icono de
+                    // sol/luna dibujado, cambia el tema al momento,
+                    // sin reiniciar ni perder el estado de los
+                    // paneles, y persiste la elección en
+                    // aleja-settings.json. Es el primer elemento
+                    // del layout de derecha a izquierda, así que
+                    // queda en la esquina superior derecha.
+                    if theme_toggle_button(ui, self.theme).clicked() {
+                        self.theme = self.theme.toggled();
+                        apply_theme(ui.ctx(), self.theme);
+                        AppSettings {
+                            theme: self.theme,
+                        }
+                        .save();
+                    }
                     match busy {
                         Some(label) => {
                             if ui.button("Stop").clicked() {
@@ -1644,161 +1628,249 @@ impl GuiApp {
     /// que lleva al panel del método) y la tira de pestañas
     /// del destino.
     pub fn go_to_panel(&mut self, panel: Panel) {
+        // Al cambiar de destino la columna 2 cambia de
+        // modelos: la selección anterior ya no vale.
+        if self.panel.destination() != panel.destination() {
+            self.selected_model = None;
+        }
         self.panel = panel;
     }
 
     /// Cambia al destino dado: si el panel actual ya está en
     /// ese destino no hace nada (no saca al usuario del panel
     /// en el que está); si no, va al panel de entrada del
-    /// destino. Lo usa la barra lateral.
+    /// destino. Lo usa la columna 1 de navegación.
     pub fn go_to_destination(&mut self, destination: NavDestination) {
         if self.panel.destination() != destination {
             self.go_to_panel(destination.entry_panel());
         }
     }
 
-    /// Barra lateral con los destinos de navegación (tanda 5,
-    /// lote 2): 9 entradas en vez de 39 paneles. El destino
-    /// activo es el del panel actual; al elegir otro destino
-    /// se abre su panel de entrada, y los demás paneles del
-    /// destino se cambian con la tira de pestañas del panel
-    /// central (ver show_destination_tabs). Todo el
-    /// contenido va en un ScrollArea vertical para que ningún
-    /// destino quede fuera de alcance. Encima va el selector
-    /// de dispositivo, visible en cualquier destino.
-    fn show_side_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("side_panel")
-            .resizable(false)
-            .default_size(220.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.heading("ALEJA Tool");
-                        ui.separator();
-                        // Selector de dispositivo, visible en
-                        // cualquier sección: el mismo estado que
-                        // el panel de dispositivos (self.selected).
-                        // Sin esto había que cambiar de sección
-                        // para elegir el equipo antes de usar
-                        // los demás paneles.
-                        if self.devices.is_empty() {
-                            ui.label("Dispositivo: ninguno conectado");
-                        } else {
-                            // Las filas se preparan antes, como en
-                            // show_devices: mismo formato.
-                            let rows: Vec<String> = self
-                                .devices
-                                .iter()
-                                .map(|device| {
-                                    let serial = device
-                                        .serial_number
-                                        .clone()
-                                        .map(|serial| format!(" serie={serial}"))
-                                        .unwrap_or_default();
-                                    format!(
-                                        "{:04x}:{:04x}  {}  {}{}",
-                                        device.vendor_id,
-                                        device.product_id,
-                                        device.mode.label(),
-                                        device.display_name(),
-                                        serial
-                                    )
-                                })
-                                .collect();
-                            let selected_text = match self.selected.and_then(|index| rows.get(index))
-                            {
-                                Some(row) => row.clone(),
-                                None => "Elegir dispositivo…".to_string(),
-                            };
-                            egui::ComboBox::from_id_salt("device_selector")
-                                .selected_text(selected_text)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_value(&mut self.selected, None, "Ninguno")
-                                        .changed()
-                                    {
-                                        // Quitar la selección es explícito:
-                                        // olvidar la memoria para que el
-                                        // próximo refresco no la resucite.
-                                        self.selection_memory.forget();
-                                    }
-                                    for (index, row) in rows.iter().enumerate() {
-                                        if ui
-                                            .selectable_value(&mut self.selected, Some(index), row)
-                                            .changed()
-                                        {
-                                            // El clic es la selección explícita:
-                                            // se recuerda para sobrevivir al
-                                            // hueco del reinicio a Download.
-                                            if let Some(device) = self.devices.get(index) {
-                                                self.selection_memory.remember(device.identity());
-                                            }
-                                        }
-                                    }
-                                });
-                        }
-                        ui.separator();
-                        for destination in NavDestination::ALL {
-                            let active = self.panel.destination() == destination;
-                            let hover = if active {
-                                "Ya estás en este destino: se conserva la pestaña actual"
-                            } else {
-                                destination.entry_panel().title()
-                            };
-                            // Los destinos de marca son UN
-                            // BOTÓN que es el logo (sin
-                            // etiqueta al lado); los demás
-                            // siguen siendo etiqueta de texto.
-                            // En el sidebar el botón ocupa
-                            // todo el ancho disponible, para
-                            // que llegue al margen derecho
-                            // como la fila de Portada.
-                            let response = if let Some(brand) = destination.brand() {
-                                let size = egui::vec2(
-                                    ui.available_width(),
-                                    BRAND_BUTTON_SIZE.y,
-                                );
-                                self.brand_button(ui, brand, active, size)
-                                    .on_hover_text(hover)
-                            } else {
-                                ui.selectable_label(active, destination.label())
-                                    .on_hover_text(hover)
-                            };
-                            if response.clicked() {
-                                self.go_to_destination(destination);
+    /// Columna 1: navegación. Arriba, el selector de
+    /// dispositivo (el mismo estado que antes:
+    /// self.selected) con el refresco manual y el
+    /// auto-refresco (2 s) al lado; debajo, las entradas
+    /// uniformes de 40 px: los destinos (los de marca con
+    /// su logo, los demás con texto) y ADB, Fastboot y APK
+    /// como paneles sueltos, siempre visibles sin entrar
+    /// en Android.
+    fn show_nav_column(&mut self, ui: &mut egui::Ui) {
+        ui.heading("ALEJA Tool");
+        ui.separator();
+        // Selector de dispositivo, visible en cualquier
+        // destino: el mismo estado que la columna 2 de
+        // Portada (self.selected). Sin esto había que
+        // cambiar de pantalla para elegir el equipo antes
+        // de usar las demás operaciones.
+        if self.devices.is_empty() {
+            ui.label("Dispositivo: ninguno conectado");
+        } else {
+            // Las filas se preparan antes, como en la
+            // columna 2: mismo formato.
+            let rows: Vec<String> = self
+                .devices
+                .iter()
+                .map(|device| {
+                    let serial = device
+                        .serial_number
+                        .clone()
+                        .map(|serial| format!(" serie={serial}"))
+                        .unwrap_or_default();
+                    format!(
+                        "{:04x}:{:04x}  {}  {}{}",
+                        device.vendor_id,
+                        device.product_id,
+                        device.mode.label(),
+                        device.display_name(),
+                        serial
+                    )
+                })
+                .collect();
+            let selected_text = match self.selected.and_then(|index| rows.get(index)) {
+                Some(row) => row.clone(),
+                None => "Elegir dispositivo…".to_string(),
+            };
+            egui::ComboBox::from_id_salt("device_selector")
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut self.selected, None, "Ninguno")
+                        .changed()
+                    {
+                        // Quitar la selección es explícito:
+                        // olvidar la memoria para que el
+                        // próximo refresco no la resucite.
+                        self.selection_memory.forget();
+                    }
+                    for (index, row) in rows.iter().enumerate() {
+                        if ui
+                            .selectable_value(&mut self.selected, Some(index), row)
+                            .changed()
+                        {
+                            // El clic es la selección explícita:
+                            // se recuerda para sobrevivir al
+                            // hueco del reinicio a Download.
+                            if let Some(device) = self.devices.get(index) {
+                                self.selection_memory.remember(device.identity());
                             }
                         }
-                    });
-            });
+                    }
+                });
+        }
+        // Refresco de la lista: manual + auto-refresco (2 s).
+        // Antes vivía en el panel de Dispositivos; el tick
+        // global sigue en logic() y respeta este interruptor.
+        ui.horizontal(|ui| {
+            if ui.button("Refrescar").clicked() {
+                panels_devices::refresh_devices(self);
+                self.devices_state.last_refresh = Some(Instant::now());
+            }
+            ui.checkbox(&mut self.devices_state.auto_refresh, "Auto-refresco (2 s)");
+        });
+        ui.label(format!("{} dispositivos", self.devices.len()));
+        ui.separator();
+        // Entradas: destinos de texto, paneles sueltos y
+        // destinos de marca, todos a 40 px y ancho completo.
+        self.nav_destination_button(ui, NavDestination::Portada);
+        self.nav_destination_button(ui, NavDestination::TestedDevices);
+        self.nav_panel_button(ui, Panel::AdbReboot, "ADB");
+        self.nav_panel_button(ui, Panel::FastbootReboot, "Fastboot");
+        self.nav_panel_button(ui, Panel::ApkManager, "APK");
+        for destination in [
+            NavDestination::Samsung,
+            NavDestination::QualcommEdl,
+            NavDestination::Spreadtrum,
+            NavDestination::Mtk,
+            NavDestination::Xiaomi,
+        ] {
+            self.nav_destination_button(ui, destination);
+        }
     }
 
-    /// Tira de pestañas del destino activo (tanda 5, lote 2):
-    /// los paneles del destino, con su título corto; el
-    /// activo queda marcado. Solo se muestra si el destino
-    /// tiene más de un panel (Portada y Dispositivos probados
-    /// no tienen pestañas). El título largo sale en el hover.
-    /// Va encima del área de desplazamiento del panel, así
-    /// que queda siempre visible mientras el panel desplaza.
-    fn show_destination_tabs(&mut self, ui: &mut egui::Ui) {
-        let panels = self.panel.destination().panels();
-        if panels.len() <= 1 {
+    /// Un destino de la columna 1: botón con logo si es de
+    /// marca, botón de texto uniforme si no. El activo es
+    /// el del panel actual.
+    fn nav_destination_button(&mut self, ui: &mut egui::Ui, destination: NavDestination) {
+        let active = self.panel.destination() == destination;
+        let hover = if active {
+            "Ya estás en este destino: se conserva la operación actual"
+        } else {
+            destination.entry_panel().title()
+        };
+        let response = if let Some(brand) = destination.brand() {
+            let size = egui::vec2(ui.available_width(), BRAND_BUTTON_SIZE.y);
+            self.brand_button(ui, brand, active, size)
+                .on_hover_text(hover)
+        } else {
+            nav_text_button(ui, destination.label(), active, hover)
+        };
+        if response.clicked() {
+            self.go_to_destination(destination);
+        }
+    }
+
+    /// Un panel suelto de la columna 1 (ADB, Fastboot, APK):
+    /// botón de texto uniforme; abre el panel directamente.
+    fn nav_panel_button(&mut self, ui: &mut egui::Ui, panel: Panel, label: &str) {
+        let active = self.panel == panel;
+        if nav_text_button(ui, label, active, panel.title()).clicked() {
+            self.go_to_panel(panel);
+        }
+    }
+
+    /// Columna 3: operaciones del destino activo (botones
+    /// uniformes de 40 px, con el título corto y el largo
+    /// en el hover) y, debajo, el panel de la operación
+    /// elegida. La columna tiene su propio scroll, así que
+    /// los paneles largos se desplazan sin mover las demás
+    /// columnas.
+    fn show_operations_column(&mut self, ui: &mut egui::Ui) {
+        let destination = self.panel.destination();
+        ui.heading(destination.label());
+        if let Some(line) = self.selected_model_line() {
+            ui.label(line);
+        }
+        ui.separator();
+        for panel in destination.panels() {
+            let active = self.panel == *panel;
+            if nav_text_button(ui, panel.tab_title(), active, panel.title()).clicked() {
+                self.go_to_panel(*panel);
+            }
+        }
+        ui.separator();
+        self.show_current_panel(ui);
+    }
+
+    /// Línea de contexto del modelo elegido en la columna 2
+    /// ("Modelo: SM-A125F · Galaxy A12 · MTK6765"), o None
+    /// si no hay ninguno. Si el código ya no está en el
+    /// catálogo, solo sale el código.
+    fn selected_model_line(&self) -> Option<String> {
+        let selected = self.selected_model.as_ref()?;
+        let code = selected.code();
+        let detail = match selected {
+            SelectedModel::Tested(_) => self
+                .tested_catalog
+                .iter()
+                .find(|device| device.model_code.eq_ignore_ascii_case(code))
+                .map(|device| {
+                    format!("{} · {} · {}", device.model_code, device.model, device.chipset)
+                }),
+            SelectedModel::Mtk(_) => self
+                .mtk_catalog
+                .iter()
+                .find(|device| device.model_code.eq_ignore_ascii_case(code))
+                .map(|device| device.detail()),
+        };
+        Some(format!(
+            "Modelo: {}",
+            detail.unwrap_or_else(|| code.to_string())
+        ))
+    }
+
+    /// Columna 4: salida. Arriba, el resumen del último
+    /// trabajo; debajo, la cola en memoria del registro de
+    /// la sesión (últimas 300 líneas; el archivo completo
+    /// queda en el log). El ScrollArea se queda abajo
+    /// (stick_to_bottom) para seguir el trabajo en curso.
+    fn show_output_column(&self, ui: &mut egui::Ui) {
+        ui.heading("Salida");
+        if let Some(summary) = &self.last_job_summary {
+            ui.label(format!(
+                "Último: {} — {}",
+                summary.label,
+                summary.outcome.word()
+            ));
+        }
+        ui.label("Registro de la sesión (el archivo completo queda en el log).");
+        ui.separator();
+        let lines = crate::core::file_log::global_log_tail();
+        if lines.is_empty() {
+            ui.label("Sin salida todavía.");
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            for panel in panels {
-                if ui
-                    .selectable_label(self.panel == *panel, panel.tab_title())
-                    .on_hover_text(panel.title())
-                    .clicked()
-                {
-                    self.go_to_panel(*panel);
-                }
-            }
-        });
-        ui.separator();
+        for line in &lines {
+            ui.monospace(line);
+        }
     }
+}
 
+/// Botón de texto uniforme (40 px de alto, ancho completo,
+/// pegado al margen): entradas de la columna 1 sin logo y
+/// operaciones de la columna 3. El activo se marca con el
+/// color de selección; el título largo sale en el hover.
+fn nav_text_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) -> egui::Response {
+    let text = if active {
+        egui::RichText::new(label).strong()
+    } else {
+        egui::RichText::new(label)
+    };
+    let mut button = egui::Button::new(text);
+    if active {
+        button = button.fill(ui.visuals().selection.bg_fill);
+    }
+    ui.add_sized(egui::vec2(ui.available_width(), 40.0), button)
+        .on_hover_text(hover)
 }
 
 impl eframe::App for GuiApp {
@@ -1846,29 +1918,76 @@ impl eframe::App for GuiApp {
         crate::core::file_log::flush_global_file_log();
     }
 
-    /// Layout: barra superior, lateral y panel central según
-    /// `self.panel`. El cuerpo central va en un ScrollArea vertical: los paneles largos
-    /// (FRP 14/15, EDL, MTK, seccfg) se desplazan hasta
-    /// abajo. Cada panel tiene su propio Id de scroll, así
-    /// que cada uno recuerda su posición al volver a él.
+    /// Layout: barra superior encima y 4 columnas debajo,
+    /// cada una con su propio ScrollArea vertical:
+    /// 1) navegación (marcas/módulos + ADB/Fastboot/APK),
+    /// 2) modelos del destino (o equipos conectados en la
+    /// Portada), 3) operaciones del destino + el panel de
+    /// la operación elegida, 4) salida (registro). Cada
+    /// columna recuerda su posición al volver a ella; la
+    /// columna 3 además recuerda la posición por panel
+    /// (Id de scroll por panel).
     ///
     /// Los ScrollArea internos de algunos paneles (salida
-    /// de jobs con max_height 220, lista de dispositivos,
-    /// registro de Vigilar) siguen funcionando dentro del
-    /// scroll exterior: el contenido de un ScrollArea tiene
-    /// altura finita (la del viewport), así que el interno
-    /// toma como mucho esa altura y desplaza por su cuenta.
+    /// de jobs con max_height 220, registro de Vigilar)
+    /// siguen funcionando dentro del scroll de la columna:
+    /// el contenido de un ScrollArea tiene altura finita
+    /// (la del viewport), así que el interno toma como
+    /// mucho esa altura y desplaza por su cuenta.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show_top_bar(ui);
-        self.show_side_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| {
-            self.show_destination_tabs(ui);
-            egui::ScrollArea::vertical()
-                .id_salt(self.panel)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.show_current_panel(ui);
-                });
+            let available = ui.available_size();
+            let col1_w = 200.0;
+            let col2_w = 220.0;
+            let col4_w = 300.0;
+            let col3_w = (available.x - col1_w - col2_w - col4_w - 24.0).max(200.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col1_w, available.y),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("col_nav")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.show_nav_column(ui));
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col2_w, available.y),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("col_models")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| models_column::show_models_column(self, ui));
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col3_w, available.y),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(self.panel)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.show_operations_column(ui));
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col4_w, available.y),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("col_output")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| self.show_output_column(ui));
+                    },
+                );
+            });
         });
     }
 }
@@ -1898,13 +2017,149 @@ impl Drop for DoneGuard {
     }
 }
 
+/// Bytes del icono de la ventana (assets/aleja-icon.ico,
+/// el mismo que build.rs incrusta en el .exe con winres
+/// para el Explorador).
+const WINDOW_ICON_ICO: &[u8] = include_bytes!("../../assets/aleja-icon.ico");
+
+/// Icono de la ventana principal, o None si no se pudo
+/// cargar (fail-soft: la ventana abre igual, sin icono).
+/// El Explorador ve el icono porque build.rs lo incrusta
+/// en el .exe con winres, pero eframe no lo hereda: hay
+/// que pasarlo al viewport con with_icon (ver run_gui).
+///
+/// El .ico trae 4 entradas DIB de 32bpp (16/32/48/256);
+/// NINGUNA es PNG (la de 256 es BITMAPINFOHEADER + BGRA
+/// + máscara AND, no PNG): se toma la mayor y se
+/// decodifica como DIB a mano. Si una entrada futura
+/// fuera PNG, image::load_from_memory la resuelve antes.
+pub(crate) fn load_window_icon() -> Option<egui::IconData> {
+    match decode_ico_largest(WINDOW_ICON_ICO) {
+        Some(icon) => Some(icon),
+        None => {
+            let message =
+                "No se pudo cargar el icono de la ventana (aleja-icon.ico): se abre sin icono.";
+            crate::core::file_log::write_global_line(message);
+            eprintln!("{message}");
+            None
+        }
+    }
+}
+
+/// Decodifica la entrada mayor de un .ico a RGBA8: PNG
+/// (o WebP) con el crate image, o DIB de 32bpp a mano.
+/// None si la cabecera no es ICO, no hay entradas
+/// válidas o la mayor no es ni PNG ni DIB 32bpp.
+fn decode_ico_largest(ico: &[u8]) -> Option<egui::IconData> {
+    if ico.len() < 6
+        || ico[0] != 0
+        || ico[1] != 0
+        || u16::from_le_bytes([ico[2], ico[3]]) != 1
+    {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if count == 0 || ico.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(u32, u32, usize, usize)> = None;
+    for index in 0..count {
+        let entry = &ico[6 + index * 16..6 + (index + 1) * 16];
+        let width = if entry[0] == 0 { 256 } else { entry[0] as u32 };
+        let height = if entry[1] == 0 { 256 } else { entry[1] as u32 };
+        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        if offset.checked_add(size)? > ico.len() {
+            continue;
+        }
+        let area = width * height;
+        if best.map_or(true, |(best_w, best_h, _, _)| area > best_w * best_h) {
+            best = Some((width, height, size, offset));
+        }
+    }
+    let (width, height, size, offset) = best?;
+    let bytes = &ico[offset..offset + size];
+    // PNG (o WebP): lo decodifica el crate image.
+    if let Ok(image) = image::load_from_memory(bytes) {
+        let rgba = image.to_rgba8();
+        let (width, height) = (rgba.width(), rgba.height());
+        return Some(egui::IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
+        });
+    }
+    decode_ico_dib(bytes, width, height)
+}
+
+/// Decodifica una entrada DIB de 32bpp sin comprimir
+/// (BITMAPINFOHEADER + píxeles BGRA + máscara AND) a
+/// RGBA8. La altura del DIB es el doble (imagen XOR +
+/// máscara AND); las filas van de abajo arriba; la
+/// máscara AND se ignora porque el alfa ya viene en el
+/// BGRA. None si no es un DIB 32bpp válido.
+fn decode_ico_dib(bytes: &[u8], width: u32, height: u32) -> Option<egui::IconData> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let dib_width = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let dib_height = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let planes = u16::from_le_bytes(bytes[12..14].try_into().ok()?);
+    let bpp = u16::from_le_bytes(bytes[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    if header_size != 40
+        || dib_width <= 0
+        || dib_height <= 0
+        || planes != 1
+        || bpp != 32
+        || compression != 0
+        || dib_width as u32 != width
+        || dib_height / 2 != height as i32
+    {
+        return None;
+    }
+    let (width, height) = (width as usize, height as usize);
+    let pixels_len = width.checked_mul(height)?.checked_mul(4)?;
+    if bytes.len() < 40 + pixels_len {
+        return None;
+    }
+    let pixels = &bytes[40..40 + pixels_len];
+    let mut rgba = vec![0u8; pixels_len];
+    for y in 0..height {
+        let src_row = (height - 1 - y) * width * 4;
+        let dst_row = y * width * 4;
+        for x in 0..width {
+            let src = src_row + x * 4;
+            let dst = dst_row + x * 4;
+            rgba[dst] = pixels[src + 2];
+            rgba[dst + 1] = pixels[src + 1];
+            rgba[dst + 2] = pixels[src];
+            rgba[dst + 3] = pixels[src + 3];
+        }
+    }
+    Some(egui::IconData {
+        rgba,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
 /// Abre la ventana principal (1100x700, renderer glow) y no
 /// vuelve hasta que se cierra.
 pub fn run_gui() {
+    // El icono de la ventana NO viene del .exe (winres solo
+    // lo pone para el Explorador): se carga del .ico
+    // embebido y se pasa al viewport. Si falla, la ventana
+    // abre igual sin icono (ver load_window_icon).
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ALEJA Tool")
+        .with_inner_size([1100.0, 700.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ALEJA Tool")
-            .with_inner_size([1100.0, 700.0]),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -1961,15 +2216,15 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 5, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 4 = 40.
-        assert_eq!(panels_in(Section::General).len(), 5);
+        // General 4, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
+        assert_eq!(panels_in(Section::General).len(), 4);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 4);
         assert_eq!(panels_in(Section::Samsung).len(), 10);
         assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
-        assert_eq!(panels_in(Section::Xiaomi).len(), 4);
+        assert_eq!(panels_in(Section::Xiaomi).len(), 3);
     }
 
     #[test]
@@ -1990,9 +2245,8 @@ mod tests {
         // El panel Info queda en las secciones generales,
         // aunque por dentro lea por módem AT en Samsung MTP.
         assert_eq!(Panel::Info.section(), Section::General);
-        assert_eq!(panels_in(Section::General).len(), 5);
+        assert_eq!(panels_in(Section::General).len(), 4);
         assert!(panels_in(Section::General).contains(&Panel::Portada));
-        assert!(panels_in(Section::General).contains(&Panel::Devices));
         assert!(panels_in(Section::General).contains(&Panel::TestedDevices));
         assert!(panels_in(Section::General).contains(&Panel::Info));
         assert!(panels_in(Section::General).contains(&Panel::Watch));
@@ -2019,7 +2273,6 @@ mod tests {
                 Panel::XiaomiDeviceInfo,
                 Panel::XiaomiAnti,
                 Panel::XiaomiEdl,
-                Panel::XiaomiDisableUpdates,
             ]
         );
     }
@@ -2039,12 +2292,12 @@ mod tests {
         assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 9 destinos cubren los 39 paneles, cada uno en un
+    /// Los 8 destinos cubren los 38 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
     fn destinations_cover_every_panel_once() {
-        assert_eq!(super::NavDestination::ALL.len(), 9);
+        assert_eq!(super::NavDestination::ALL.len(), 8);
         let mut seen: HashSet<Panel> = HashSet::new();
         let mut total = 0;
         for destination in super::NavDestination::ALL {
@@ -2059,14 +2312,14 @@ mod tests {
             assert!(destination.panels().contains(&destination.entry_panel()));
             assert_eq!(destination.entry_panel().destination(), destination);
         }
-        assert_eq!(total, 40);
+        assert_eq!(total, 38);
     }
 
     /// El destino de cada panel es el destino que lo lista:
     /// si un panel nuevo cae en General sin actualizar
     /// destination(), este test lo caza (en vez de un
     /// unreachable!() en producción, que tiraría la GUI en
-    /// cada frame al pintar la barra lateral).
+    /// cada frame al pintar la columna 1).
     #[test]
     fn destination_matches_the_destination_listing_each_panel() {
         for destination in super::NavDestination::ALL {
@@ -2083,21 +2336,20 @@ mod tests {
         }
     }
 
-    /// Reparto de paneles por destino: Portada 1, Equipos 3,
+    /// Reparto de paneles por destino: Portada 3,
     /// Probados 1, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
-    /// Spreadtrum 6, MTK 6, Xiaomi 4 = 40.
+    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
-        assert_eq!(count(super::NavDestination::Portada), 1);
-        assert_eq!(count(super::NavDestination::Equipos), 3);
+        assert_eq!(count(super::NavDestination::Portada), 3);
         assert_eq!(count(super::NavDestination::TestedDevices), 1);
         assert_eq!(count(super::NavDestination::AdbFastboot), 4);
         assert_eq!(count(super::NavDestination::Samsung), 10);
         assert_eq!(count(super::NavDestination::QualcommEdl), 5);
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);
-        assert_eq!(count(super::NavDestination::Xiaomi), 4);
+        assert_eq!(count(super::NavDestination::Xiaomi), 3);
     }
 
     /// Las etiquetas de los destinos son únicas (la barra
@@ -2111,19 +2363,18 @@ mod tests {
         assert_eq!(labels.len(), super::NavDestination::ALL.len());
     }
 
-    /// Equipos y diagnóstico agrupa Dispositivos, Información
-    /// y Vigilar; el resto de General se parte en Portada y
-    /// Dispositivos probados. Los paneles de plataforma caen
-    /// en su destino por su sección.
+    /// Portada agrupa Portada, Información y Vigilar; el
+    /// resto de General se parte en Dispositivos probados.
+    /// Los paneles de plataforma caen en su destino por su
+    /// sección.
     #[test]
-    fn equipos_destination_groups_devices_info_and_watch() {
+    fn portada_destination_groups_info_and_watch() {
         assert_eq!(
-            super::NavDestination::Equipos.panels(),
-            &[Panel::Devices, Panel::Info, Panel::Watch]
+            super::NavDestination::Portada.panels(),
+            &[Panel::Portada, Panel::Info, Panel::Watch]
         );
-        assert_eq!(Panel::Devices.destination(), super::NavDestination::Equipos);
-        assert_eq!(Panel::Info.destination(), super::NavDestination::Equipos);
-        assert_eq!(Panel::Watch.destination(), super::NavDestination::Equipos);
+        assert_eq!(Panel::Info.destination(), super::NavDestination::Portada);
+        assert_eq!(Panel::Watch.destination(), super::NavDestination::Portada);
         assert_eq!(Panel::Portada.destination(), super::NavDestination::Portada);
         assert_eq!(
             Panel::TestedDevices.destination(),
@@ -2149,7 +2400,7 @@ mod tests {
     }
 
     /// Los títulos cortos son únicos dentro de cada destino
-    /// (la tira de pestañas no puede tener dos iguales).
+    /// (la columna de operaciones no puede tener dos iguales).
     #[test]
     fn tab_titles_are_unique_within_each_destination() {
         for destination in super::NavDestination::ALL {
@@ -2183,9 +2434,9 @@ mod tests {
         // A Samsung: entra por MTP.
         app.go_to_destination(super::NavDestination::Samsung);
         assert_eq!(app.panel, Panel::Mtp);
-        // A Equipos: entra por Dispositivos.
-        app.go_to_destination(super::NavDestination::Equipos);
-        assert_eq!(app.panel, Panel::Devices);
+        // A Portada: entra por Portada.
+        app.go_to_destination(super::NavDestination::Portada);
+        assert_eq!(app.panel, Panel::Portada);
     }
 
     /// Candidato sintético para probar la selección de puerto
@@ -2275,7 +2526,7 @@ mod tests {
         let unique: HashSet<super::JobOutput> =
             super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 40);
+        assert_eq!(super::JobOutput::ALL.len(), 39);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)
@@ -2664,5 +2915,26 @@ mod tests {
             flash_filename: String::new(),
             fota_filename: String::new(),
         }
+    }
+
+    #[test]
+    fn window_icon_decodes_to_256x256_rgba() {
+        // El .ico embebido trae 4 entradas DIB de 32bpp; la
+        // mayor (256x256) debe decodificar a RGBA8 256x256.
+        let icon = super::load_window_icon().expect("el icono embebido debe decodificar");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        // El icono tiene contenido (no es todo transparente).
+        assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
+    fn ico_decoder_rejects_garbage_and_prefers_png() {
+        // Ni ICO ni PNG ni DIB: nada que decodificar.
+        assert!(super::decode_ico_largest(&[]).is_none());
+        assert!(super::decode_ico_largest(b"not an icon").is_none());
+        // Cabecera ICO con 0 entradas.
+        assert!(super::decode_ico_largest(&[0, 0, 1, 0, 0, 0]).is_none());
     }
 }

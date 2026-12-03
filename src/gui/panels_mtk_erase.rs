@@ -16,9 +16,8 @@
 // en Samsung Download) y comprobación puntual tras el borrado (se
 // releen los primeros 4 KiB y se verifica que están a cero;
 // una relectura completa es inviable en particiones de
-// varios GB como userdata: solo spot-check). En dry-run no
-// se copia ni se borra nada: solo se valida y se anota el
-// plan. Todo el trabajo USB que bloquea va por
+// varios GB como userdata: solo spot-check). Todo el trabajo
+// USB que bloquea va por
 // GuiApp::spawn_job, nunca en el hilo de UI. JobEvent::Done lo
 // manda solo spawn_job al salir del hilo (DoneGuard en
 // app.rs): los jobs no lo mandan.
@@ -33,7 +32,7 @@ use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
-use super::theme::{error_text_color, ok_text_color, warning_text_color};
+use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::mtk::da::{
     default_backup_dir, erase_backup_plan, inspect_backup, restore_partition_backup,
@@ -45,7 +44,7 @@ use crate::mtk::procedures::{backup_partition_before_erase, erase_partition_any,
     MtkEraseMode, SpotCheck};
 use crate::mtk::{patch_misc_wipe_data, PatchMiscError, PatchMiscOptions};
 
-use super::panels_adb::{send_block, send_line};
+use super::panels_adb::send_line;
 use super::panels_devices::{
     selected_device_in_modes, selected_device_line, show_output,
 };
@@ -54,12 +53,11 @@ use super::panels_mtk::{
     MtkEraseModesRequest, MtkEraseRequest, MtkPatchMiscRequest, MtkRestoreRequest,
 };
 
-
 /// MTK: Partition manager — borra una partición por nombre
 /// o por modos (Wipe FRP / Wipe data / Wipe FRP and data),
 /// con copia de seguridad antes y comprobación puntual
-/// después. Sin dry-run pide confirmación en una ventana
-/// antes de borrar de verdad. La restauración desde copia
+/// después. Pide confirmación en una ventana antes de borrar
+/// de verdad. La restauración desde copia
 /// vive en la sección de abajo, en el mismo panel. El botón
 /// "Patch Misc (recovery wipe)" es otra acción del mismo
 /// panel: escribe el BCB boot-recovery --wipe_data en misc
@@ -70,17 +68,10 @@ use super::panels_mtk::{
 pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::MediaTek, "MTK: Partition manager — erase partition");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the erase is only validated and planned, nothing is erased and no backup is taken.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: erasing deletes the partition for real. A backup is taken first (userdata: only the sparse image if its option is on, otherwise no backup); confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Erasing deletes the partition for real. A backup is taken first (userdata: only the sparse image if its option is on, otherwise no backup); confirmation is required.",
+    );
     ui.label("DA file:");
     pickers::da_file_field(ui, &mut app.mtk_state.da_path);
     ui.label("Preloader file (optional, for the EMI blob if the DA needs DRAM config):");
@@ -169,17 +160,10 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
 fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
     ui.heading("MTK: restore partition from backup");
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the backup is only verified and planned, nothing is written to the device.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: restoring writes the backup into the partition for real. The backup is verified (structure + SHA-256) before anything is written, and each 16 MiB chunk is read back and compared.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Restoring writes the backup into the partition for real. The backup is verified (structure + SHA-256) before anything is written, and each 16 MiB chunk is read back and compared.",
+    );
     ui.label("Backup file (.bin, raw or sparse):");
     pickers::open_file_field(
         ui,
@@ -206,8 +190,7 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// (equipo en BROM/Preloader, fichero DA, copia .bin) e
 /// inspecciona la copia (sidecar + formato + tamaño +
 /// SHA-256, sin leerla entera) para la ventana de
-/// confirmación. Lanza el job (directo en dry-run, con
-/// confirmación si escribe de verdad).
+/// confirmación. Lanza el job con confirmación.
 fn mtk_restore_clicked(app: &mut GuiApp) {
     app.mtk_state.restore_error.clear();
     // Sin equipo seleccionado no se falla: el job espera a que
@@ -246,13 +229,9 @@ fn mtk_restore_clicked(app: &mut GuiApp) {
         partition_name,
     };
     app.mtk_state.restore_inspection = Some(inspection);
-    if app.dry_run {
-        launch_mtk_restore_job(app, device, request);
-    } else {
-        app.pin_confirm_device(device.as_ref());
-        app.mtk_state.restore_pending = Some(request);
-        app.mtk_state.confirm_mtk_restore = true;
-    }
+    app.pin_confirm_device(device.as_ref());
+    app.mtk_state.restore_pending = Some(request);
+    app.mtk_state.confirm_mtk_restore = true;
 }
 
 /// Ventana de confirmación de la restauración real. La
@@ -338,12 +317,11 @@ fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Lanza el job de restauración MTK (hilo de trabajo, nunca UI).
 fn launch_mtk_restore_job(app: &mut GuiApp, device: Option<UsbDevice>, request: MtkRestoreRequest) {
     app.mtk_state.restore_pending = None;
-    let dry_run = app.dry_run;
     app.spawn_job(
         "MTK restore partition",
         JobOutput::MtkRestore,
         move |tx| {
-            mtk_restore_job(&tx, device, request, dry_run);
+            mtk_restore_job(&tx, device, request);
         },
     );
 }
@@ -351,13 +329,11 @@ fn launch_mtk_restore_job(app: &mut GuiApp, device: Option<UsbDevice>, request: 
 /// Trabajo del job de restauración MTK (hilo de trabajo,
 /// nunca UI): cadena DA y restauración por
 /// restore_partition_backup (verificación previa en el host,
-/// escritura por tramos con readback por tramo). En dry-run
-/// solo se valida y se anota el plan: no se escribe nada.
+/// escritura por tramos con readback por tramo).
 fn mtk_restore_job(
     tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkRestoreRequest,
-    dry_run: bool,
 ) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
@@ -378,13 +354,6 @@ fn mtk_restore_job(
         finish_chain(tx, chain);
         return;
     };
-    legacy.set_dry_run(dry_run);
-    if dry_run {
-        send_line(
-            tx,
-            "DRY-RUN enabled: the backup is only verified and planned, nothing is written.",
-        );
-    }
     let name = if request.partition_name.trim().is_empty() {
         None
     } else {
@@ -396,14 +365,9 @@ fn mtk_restore_job(
         name,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
-        dry_run,
     ) {
         Ok(report) => {
-            if dry_run {
-                send_line(tx, &format!("Dry-run OK (nothing written): {}", report.display()));
-            } else {
-                send_line(tx, &report.display());
-            }
+            send_line(tx, &report.display());
         }
         Err(error) => {
             send_line(
@@ -420,8 +384,8 @@ fn mtk_restore_job(
 
 /// Valida en el hilo de UI la petición de borrado (equipo en
 /// BROM/Preloader, fichero DA, nombre no vacío) y lanza el
-/// job (directo en dry-run, con confirmación si borra de
-/// verdad). El nombre es el del campo del panel.
+/// job (con confirmación antes de borrar de verdad). El
+/// nombre es el del campo del panel.
 fn mtk_erase_clicked(app: &mut GuiApp) {
     app.mtk_state.erase_error.clear();
     let name = app.mtk_state.erase_partition_name.trim().to_string();
@@ -445,13 +409,9 @@ fn mtk_erase_clicked(app: &mut GuiApp) {
         partition_name: name,
         backup_userdata_sparse: app.mtk_state.erase_backup_userdata_sparse,
     };
-    if app.dry_run {
-        launch_mtk_erase_job(app, device, request);
-    } else {
-        app.pin_confirm_device(device.as_ref());
-        app.mtk_state.erase_pending = Some(request);
-        app.mtk_state.confirm_mtk_erase = true;
-    }
+    app.pin_confirm_device(device.as_ref());
+    app.mtk_state.erase_pending = Some(request);
+    app.mtk_state.confirm_mtk_erase = true;
 }
 
 /// Ventana de confirmación del borrado real. La decisión se
@@ -541,16 +501,15 @@ fn show_mtk_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Lanza el job de borrado MTK (hilo de trabajo, nunca UI).
 fn launch_mtk_erase_job(app: &mut GuiApp, device: Option<UsbDevice>, request: MtkEraseRequest) {
     app.mtk_state.erase_pending = None;
-    let dry_run = app.dry_run;
     app.spawn_job("MTK erase partition", JobOutput::MtkErase, move |tx| {
-        mtk_erase_job(&tx, device, request, dry_run);
+        mtk_erase_job(&tx, device, request);
     });
 }
 
 /// Valida en el hilo de UI la petición de Patch Misc
 /// (equipo en BROM/Preloader, fichero DA) y lanza el job
-/// (directo en dry-run, con confirmación si escribe de
-/// verdad). La partición es siempre `misc`: el job la
+/// (con confirmación antes de escribir de verdad). La
+/// partición es siempre `misc`: el job la
 /// resuelve en la GPT/PMT del equipo. Espejo de
 /// mtk_erase_clicked, mismo embudo.
 fn mtk_patch_misc_clicked(app: &mut GuiApp) {
@@ -569,13 +528,9 @@ fn mtk_patch_misc_clicked(app: &mut GuiApp) {
         auth_path: app.mtk_state.auth_path.trim().to_string(),
         sla_key_path: app.mtk_state.sla_key_path.trim().to_string(),
     };
-    if app.dry_run {
-        launch_mtk_patch_misc_job(app, device, request);
-    } else {
-        app.pin_confirm_device(device.as_ref());
-        app.mtk_state.patch_misc_pending = Some(request);
-        app.mtk_state.confirm_mtk_patch_misc = true;
-    }
+    app.pin_confirm_device(device.as_ref());
+    app.mtk_state.patch_misc_pending = Some(request);
+    app.mtk_state.confirm_mtk_patch_misc = true;
 }
 
 /// Ventana de confirmación de Patch Misc. La decisión se
@@ -660,27 +615,22 @@ fn launch_mtk_patch_misc_job(
     request: MtkPatchMiscRequest,
 ) {
     app.mtk_state.patch_misc_pending = None;
-    let dry_run = app.dry_run;
     app.spawn_job("MTK patch misc", JobOutput::MtkErase, move |tx| {
-        mtk_patch_misc_job(&tx, device, request, dry_run);
+        mtk_patch_misc_job(&tx, device, request);
     });
 }
 
 /// Trabajo del job de Patch Misc MTK (hilo de trabajo, nunca
 /// UI): cadena DA y flujo patch_misc_wipe_data (backup de
 /// `misc` → escribir el BCB de 1088 B en el offset 0 →
-/// readback → reinicio en modo Normal). En dry-run no se
-/// copia, no se escribe, no se relee ni se reinicia nada:
-/// solo se valida y se anota el plan.
+/// readback → reinicio en modo Normal).
 ///
 /// El flujo ya reinicia el teléfono por dentro cuando tiene
-/// éxito en vivo (session.finish() dentro de
+/// éxito (session.finish() dentro de
 /// patch_misc_wipe_data), así que en ese caso NO se llama a
 /// finish_chain: un segundo FINISH mandaría el comando a una
 /// sesión ya cerrada y ensuciaría la salida con un error
-/// falso. En dry-run sí se termina la cadena como los demás
-/// jobs (el finish en dry-run no escribe nada: solo cierra
-/// la sesión DA). Y en error se termina solo si el flujo
+/// falso. Y en error se termina solo si el flujo
 /// abortó antes de verificar nada (Aborted: nada escrito
 /// que restaurar, como el borrado al fallar); con
 /// ReadbackMismatch o RebootFailed NO se reinicia: el
@@ -691,7 +641,6 @@ fn mtk_patch_misc_job(
     tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkPatchMiscRequest,
-    dry_run: bool,
 ) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
@@ -700,27 +649,16 @@ fn mtk_patch_misc_job(
     else {
         return;
     };
-    if dry_run {
-        send_line(
-            tx,
-            "DRY-RUN enabled: nothing is written, read back or rebooted; no backup is taken.",
-        );
-    }
-    let backup_dir = if dry_run {
-        None
-    } else {
-        match default_backup_dir("partition-backups") {
-            Ok(dir) => Some(dir),
-            Err(error) => {
-                send_line(tx, &format!("Patch Misc aborted: cannot locate backup dir: {error}"));
-                finish_chain(tx, chain);
-                return;
-            }
+    let backup_dir = match default_backup_dir("partition-backups") {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            send_line(tx, &format!("Patch Misc aborted: cannot locate backup dir: {error}"));
+            finish_chain(tx, chain);
+            return;
         }
     };
     let options = PatchMiscOptions {
         backup_dir,
-        dry_run,
         hw_code: chain.hw_code,
     };
     match patch_misc_wipe_data(
@@ -733,14 +671,9 @@ fn mtk_patch_misc_job(
             for line in &outcome.log {
                 send_line(tx, line);
             }
-            if dry_run {
-                send_line(tx, "Dry-run plan:");
-                send_block(tx, &chain.session.dry_run_plan());
-                finish_chain(tx, chain);
-            }
-            // En vivo no hay finish_chain: el flujo ya
-            // reinició el teléfono (ver el comentario de
-            // arriba); la sesión se suelta sin más.
+            // No hay finish_chain: el flujo ya reinició el
+            // teléfono (ver el comentario de arriba); la
+            // sesión se suelta sin más.
         }
         Err(error) => {
             send_line(tx, &format!("Patch Misc failed: {error}"));
@@ -768,8 +701,8 @@ fn mtk_patch_misc_job(
 
 /// Valida en el hilo de UI la petición de borrado por modos
 /// (equipo en BROM/Preloader, fichero DA) y lanza el job
-/// (directo en dry-run, con confirmación si borra de
-/// verdad). El conjunto "Wipe data" es el del dispositivo
+/// (con confirmación antes de borrar de verdad). El
+/// conjunto "Wipe data" es el del dispositivo
 /// del catálogo elegido (None = valor por defecto, solo
 /// userdata); el plan exacto se resuelve en el job contra la
 /// tabla del equipo. pub(crate): la usa también el panel de
@@ -800,13 +733,9 @@ pub(crate) fn mtk_erase_modes_clicked(app: &mut GuiApp, mode: MtkEraseMode) {
             .unwrap_or_default(),
         backup_userdata_sparse: app.mtk_state.erase_backup_userdata_sparse,
     };
-    if app.dry_run {
-        launch_mtk_erase_modes_job(app, device, request);
-    } else {
-        app.pin_confirm_device(device.as_ref());
-        app.mtk_state.erase_modes_pending = Some(request);
-        app.mtk_state.confirm_mtk_erase_modes = true;
-    }
+    app.pin_confirm_device(device.as_ref());
+    app.mtk_state.erase_modes_pending = Some(request);
+    app.mtk_state.confirm_mtk_erase_modes = true;
 }
 
 /// Ventana de confirmación del borrado por modos. Muestra el
@@ -929,10 +858,9 @@ fn launch_mtk_erase_modes_job(
     request: MtkEraseModesRequest,
 ) {
     app.mtk_state.erase_modes_pending = None;
-    let dry_run = app.dry_run;
     let label = format!("MTK {}", request.mode.label());
     app.spawn_job(&label, JobOutput::MtkErase, move |tx| {
-        mtk_erase_modes_job(&tx, device, request, dry_run);
+        mtk_erase_modes_job(&tx, device, request);
     });
 }
 
@@ -950,12 +878,10 @@ fn finish_chain(tx: &Sender<JobEvent>, mut chain: DaChain) {
 /// Fase 1 del borrado en dos fases: copia de seguridad de
 /// una partición antes de borrarla. Envoltorio de
 /// procedures::backup_partition_before_erase, que hace el
-/// trabajo; aquí solo se anota el plan en inglés. Devuelve
-/// Ok(Some(resumen)) si se guardó copia, Ok(None) si no
-/// tocaba copia (userdata sin sparse) o si solo se anotó el
-/// plan (dry-run), y Err(motivo) si la copia falló: el
-/// llamador cancela el borrado. `dir` es None en dry-run
-/// (no se copia nada).
+/// trabajo; aquí solo se anota el resultado en inglés.
+/// Devuelve Ok(Some(resumen)) si se guardó copia, Ok(None)
+/// si no tocaba copia (userdata sin sparse), y Err(motivo)
+/// si la copia falló: el llamador cancela el borrado.
 fn backup_partition_for_erase(
     tx: &Sender<JobEvent>,
     session: &mut DaChainSession,
@@ -964,34 +890,15 @@ fn backup_partition_for_erase(
     name: &str,
     sparse_userdata: bool,
     dir: Option<&Path>,
-    dry_run: bool,
     hw_code: Option<u16>,
 ) -> Result<Option<String>, String> {
     match backup_partition_before_erase(
-        session, name, sparse_userdata, gpt, pmt, dir, dry_run, hw_code,
+        session, name, sparse_userdata, gpt, pmt, dir, hw_code,
     ) {
         Ok(BackupBeforeErase::Skipped) => {
-            if dry_run {
-                send_line(
-                    tx,
-                    "Backup plan: none for userdata (sparse backup not requested).",
-                );
-            } else {
-                send_line(
-                    tx,
-                    "userdata backup skipped (sparse backup not requested): erasing userdata without a backup.",
-                );
-            }
-            Ok(None)
-        }
-        Ok(BackupBeforeErase::RawPlanned) => {
-            send_line(tx, "Backup plan: full raw backup of the partition.");
-            Ok(None)
-        }
-        Ok(BackupBeforeErase::SparsePlanned) => {
             send_line(
                 tx,
-                "Backup plan: sparse image of userdata (only blocks with data).",
+                "userdata backup skipped (sparse backup not requested): erasing userdata without a backup.",
             );
             Ok(None)
         }
@@ -1001,14 +908,12 @@ fn backup_partition_for_erase(
     }
 }
 
-
 /// Fase 2 del borrado en dos fases: borra una partición por
 /// erase_partition_any (legacy o XFlash según la sesión
 /// activa) y hace la comprobación puntual (se releen los
 /// primeros 4 KiB y se verifica que están a cero; una
 /// relectura completa es inviable en particiones de varios
-/// GB como userdata). En dry-run solo la planea (sin
-/// spot-check). Err si el borrado falló; el spot-check
+/// GB como userdata). Err si el borrado falló; el spot-check
 /// fallido solo es un aviso en el log, no un error.
 fn erase_partition_with_spot_check(
     tx: &Sender<JobEvent>,
@@ -1017,12 +922,8 @@ fn erase_partition_with_spot_check(
     pmt: Option<&PmtTable>,
     name: &str,
     address: u64,
-    dry_run: bool,
 ) -> Result<(), String> {
     erase_partition_any(session, name, gpt, pmt).map_err(|error| error.to_string())?;
-    if dry_run {
-        return Ok(());
-    }
     send_line(tx, &format!("Partition {name} erased."));
     match spot_check_partition(session, address) {
         SpotCheck::Ok => {
@@ -1051,9 +952,8 @@ fn erase_partition_with_spot_check(
 /// UI): cadena DA, copia de seguridad de la partición en
 /// disco (raw; userdata en sparse si se pidió la opción y
 /// sin copia si no), borrado por erase_partition_any y
-/// comprobación puntual tras el borrado. En dry-run no se
-/// copia ni se borra nada: solo se valida y se anota el plan.
-fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkEraseRequest, dry_run: bool) {
+/// comprobación puntual tras el borrado.
+fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkEraseRequest) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
@@ -1061,13 +961,6 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
     else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(
-            tx,
-            "DRY-RUN enabled: nothing is erased and no backup is taken.",
-        );
-    }
     let name = request.partition_name.as_str();
     let Some((address, size)) = partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) else {
         send_line(
@@ -1084,16 +977,12 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
     // Copia de seguridad antes de borrar (en vivo): si
     // falla, el borrado se cancela. Userdata solo se
     // copia en sparse y solo si se pidió la opción.
-    let backup_dir = if dry_run {
-        None
-    } else {
-        match default_backup_dir("partition-backups") {
-            Ok(dir) => Some(dir),
-            Err(error) => {
-                send_line(tx, &format!("Erase aborted: cannot locate backup dir: {error}"));
-                finish_chain(tx, chain);
-                return;
-            }
+    let backup_dir = match default_backup_dir("partition-backups") {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            send_line(tx, &format!("Erase aborted: cannot locate backup dir: {error}"));
+            finish_chain(tx, chain);
+            return;
         }
     };
     match backup_partition_for_erase(
@@ -1104,7 +993,6 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
         name,
         request.backup_userdata_sparse,
         backup_dir.as_deref(),
-        dry_run,
         chain.hw_code,
     ) {
         Ok(Some(info)) => send_line(tx, &format!("Partition backup saved: {info}")),
@@ -1118,22 +1006,15 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
             return;
         }
     }
-    match erase_partition_with_spot_check(
+    if let Err(error) = erase_partition_with_spot_check(
         tx,
         &mut chain.session,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         name,
         address,
-        dry_run,
     ) {
-        Ok(()) => {
-            if dry_run {
-                send_line(tx, "Dry-run plan:");
-                send_block(tx, &chain.session.dry_run_plan());
-            }
-        }
-        Err(error) => send_line(tx, &format!("Could not erase partition {name}: {error}")),
+        send_line(tx, &format!("Could not erase partition {name}: {error}"));
     }
     finish_chain(tx, chain);
 }
@@ -1146,13 +1027,11 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
 /// falla, no se borra nada) y luego el borrado en orden (FRP
 /// primero, userdata la última), con spot-check por
 /// partición. Si un borrado falla, se para el resto del
-/// plan. En dry-run no se copia ni se borra nada: solo se
-/// valida y se anota el plan.
+/// plan.
 fn mtk_erase_modes_job(
     tx: &Sender<JobEvent>,
     selected: Option<UsbDevice>,
     request: MtkEraseModesRequest,
-    dry_run: bool,
 ) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
@@ -1161,13 +1040,6 @@ fn mtk_erase_modes_job(
     else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(
-            tx,
-            "DRY-RUN enabled: nothing is erased and no backup is taken.",
-        );
-    }
     // El plan: modo + conjunto del modelo, resuelto contra
     // la tabla leída del equipo (solo confirma existencia).
     let (to_erase, missing, confirmed) = request.mode.erase_list(
@@ -1214,16 +1086,12 @@ fn mtk_erase_modes_job(
         tx,
         &format!("Partitions to erase (in order): {}", to_erase.join(", ")),
     );
-    let backup_dir = if dry_run {
-        None
-    } else {
-        match default_backup_dir("partition-backups") {
-            Ok(dir) => Some(dir),
-            Err(error) => {
-                send_line(tx, &format!("Erase aborted: cannot locate backup dir: {error}"));
-                finish_chain(tx, chain);
-                return;
-            }
+    let backup_dir = match default_backup_dir("partition-backups") {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            send_line(tx, &format!("Erase aborted: cannot locate backup dir: {error}"));
+            finish_chain(tx, chain);
+            return;
         }
     };
     // Fase 1: copias de todas las particiones del plan. Si
@@ -1237,7 +1105,6 @@ fn mtk_erase_modes_job(
             name,
             request.backup_userdata_sparse,
             backup_dir.as_deref(),
-            dry_run,
             chain.hw_code,
         ) {
             Ok(Some(info)) => send_line(tx, &format!("Partition backup saved: {info}")),
@@ -1277,7 +1144,6 @@ fn mtk_erase_modes_job(
             chain.pmt.as_ref(),
             name,
             address,
-            dry_run,
         ) {
             send_line(
                 tx,
@@ -1286,10 +1152,6 @@ fn mtk_erase_modes_job(
             finish_chain(tx, chain);
             return;
         }
-    }
-    if dry_run {
-        send_line(tx, "Dry-run plan:");
-        send_block(tx, &chain.session.dry_run_plan());
     }
     finish_chain(tx, chain);
 }

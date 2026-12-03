@@ -71,12 +71,9 @@ impl PitAliasTarget {
 /// una sesión nueva y su resultado NO vive en este outcome.
 #[derive(Debug)]
 pub struct PitAliasOutcome {
-    /// Ruta del respaldo del PIT original (en vivo). En
-    /// dry-run es `None`: no se escribe ningún fichero.
+    /// Ruta del respaldo del PIT original.
     pub backup_path: Option<PathBuf>,
-    /// True si se envió el reinicio al sistema (solo en vivo
-    /// con éxito). En dry-run es false: el dry-run no cubre
-    /// el reinicio.
+    /// True si se envió el reinicio al sistema.
     pub reboot_sent: bool,
     /// Siempre `None` en el flujo (ver arriba).
     pub pit_intact_after_reboot: Option<bool>,
@@ -233,10 +230,10 @@ const ORIGINAL_PIT_FLOW: &str = "original PIT send";
 /// Envuelve el error de un paso con el flujo, su nombre y lo
 /// ya completado. Un `Cancelled` pasa tal cual: el Stop no es
 /// un fallo y el que llama lo distingue. Si `backup` es Some
-/// (el respaldo del PIT original ya existe, en vivo), el error
+/// (el respaldo del PIT original ya existe), el error
 /// añade la frase de recuperación: el PIT puede seguir
 /// aliasado y el respaldo dice dónde restaurarlo. En pasos
-/// previos al respaldo y en dry-run (sin fichero) es None y
+/// previos al respaldo es None y
 /// no hay frase.
 fn fail(
     flow: &str,
@@ -277,23 +274,18 @@ fn check_cancel() -> Result<(), ChannelError> {
 /// sin reinicios a Download en el medio y sin restaurar el
 /// PIT:
 ///
-/// 1. Lee el PIT (`dump_pit`, lectura real también en
-///    dry-run) y lo respalda (en vivo; en dry-run solo se
-///    registra que se respaldaría, sin escribir el fichero).
+/// 1. Lee el PIT (`dump_pit`) y lo respalda.
 /// 2. Por cada objetivo en `targets`, en orden: alias desde
 ///    el PIT ORIGINAL, intercalado SetPit, erase, SetPit,
 ///    erase, SetPit (3 SetPit, 2 erase).
-/// 3. Reinicio al sistema SOLO al final y SOLO en vivo
-///    (`finish(true)`).
+/// 3. Reinicio al sistema SOLO al final (`finish(true)`).
 ///
-/// En dry-run, `send_pit`/`erase_userdata` ya anotan el plan
-/// y no mandan nada: el flujo simplemente los llama. El flujo
-/// NO cierra la sesión en dry-run ni al fallar: eso lo hace
+/// El flujo NO cierra la sesión al fallar: eso lo hace
 /// el llamador (bandera `session_closed`, como el job de
-/// erase userdata). En vivo con éxito, `finish()` ya cerró
+/// erase userdata). Con éxito, `finish()` ya cerró
 /// la sesión.
 ///
-/// Al terminar (también en dry-run) registra en log la
+/// Al terminar registra en log la
 /// instrucción de verificación: tras el reinicio hay que
 /// volver a Download a mano y comparar el PIT con el
 /// respaldo; el flujo NO lo hace dentro (el equipo ya no
@@ -311,10 +303,9 @@ pub fn run_pit_alias_targets(
             "pit alias 7.6: no alias targets: nothing to run".to_string(),
         ));
     }
-    let dry_run = session.dry_run().is_enabled();
     let mut tracker = StepTracker::default();
 
-    // 1. Leer el PIT (lectura real también en dry-run).
+    // 1. Leer el PIT.
     check_cancel()?;
     let pit = session.dump_pit().map_err(|error| {
         fail(
@@ -334,21 +325,16 @@ pub fn run_pit_alias_targets(
     }
 
     // Respaldo del PIT original, antes de nada destructivo.
-    let backup_path = if dry_run {
-        log("dry-run: the PIT backup would be saved before any write (no file written in dry-run)");
-        None
-    } else {
-        match save_pit_backup(&pit) {
-            Ok(path) => {
-                log(&format!("PIT backup saved: {}", path.display()));
-                Some(path)
-            }
-            Err(error) => {
-                return Err(ChannelError::Protocol(format!(
-                    "{PIT_ALIAS_FLOW}: failed at PIT backup (completed so far: {}): {error}",
-                    tracker.summary(None)
-                )));
-            }
+    let backup_path = match save_pit_backup(&pit) {
+        Ok(path) => {
+            log(&format!("PIT backup saved: {}", path.display()));
+            Some(path)
+        }
+        Err(error) => {
+            return Err(ChannelError::Protocol(format!(
+                "{PIT_ALIAS_FLOW}: failed at PIT backup (completed so far: {}): {error}",
+                tracker.summary(None)
+            )));
         }
     };
 
@@ -411,25 +397,14 @@ pub fn run_pit_alias_targets(
 
     // 3. Instrucción de verificación (paso aparte, fuera del
     // flujo: el equipo ya no está en Download tras el reinicio).
-    match &backup_path {
-        Some(path) => log(&format!(
+    if let Some(path) = &backup_path {
+        log(&format!(
             "After the reboot, re-enter Download Mode by hand and verify the PIT is intact: read it again and compare it with the backup at {}. If it changed, report it clearly; restoring from the backup is a separate step.",
             path.display()
-        )),
-        None => log(
-            "Dry-run: after a real run and its reboot, re-enter Download Mode by hand and verify the PIT is intact by comparing it with the saved backup. This flow does not verify it inside (the phone is no longer in Download Mode).",
-        ),
+        ));
     }
 
-    // Reinicio SOLO al final y SOLO en vivo: el doc de
-    // finish() dice que el dry-run no cubre el reinicio.
-    if dry_run {
-        return Ok(PitAliasOutcome {
-            backup_path,
-            reboot_sent: false,
-            pit_intact_after_reboot: None,
-        });
-    }
+    // Reinicio SOLO al final.
     check_cancel()?;
     session.finish(true).map_err(|error| {
         fail(
@@ -455,17 +430,15 @@ pub fn run_pit_alias_targets(
 /// problema es el envío del PIT en este teléfono, no el alias;
 /// si lo contesta, el envío funciona y es el alias (o su
 /// validación) lo que el teléfono rechaza. El flujo NO
-/// cierra la sesión nunca: en vivo con éxito sigue abierta
-/// (no hay reinicio) y la cierra el llamador, como en
-/// dry-run o al fallar.
+/// cierra la sesión nunca: con éxito sigue abierta
+/// (no hay reinicio) y la cierra el llamador, como al fallar.
 pub fn send_original_pit(
     session: &mut OdinSession,
     log: &mut dyn FnMut(&str),
 ) -> Result<PitAliasOutcome, ChannelError> {
-    let dry_run = session.dry_run().is_enabled();
     let tracker = StepTracker::default();
 
-    // Leer el PIT (lectura real también en dry-run).
+    // Leer el PIT.
     check_cancel()?;
     let pit = session.dump_pit().map_err(|error| {
         fail(
@@ -485,21 +458,16 @@ pub fn send_original_pit(
     }
 
     // Respaldo del PIT original, antes de escribir nada.
-    let backup_path = if dry_run {
-        log("dry-run: the PIT backup would be saved before any write (no file written in dry-run)");
-        None
-    } else {
-        match save_pit_backup(&pit) {
-            Ok(path) => {
-                log(&format!("PIT backup saved: {}", path.display()));
-                Some(path)
-            }
-            Err(error) => {
-                return Err(ChannelError::Protocol(format!(
-                    "{ORIGINAL_PIT_FLOW}: failed at PIT backup (completed so far: {}): {error}",
-                    tracker.summary(None)
-                )));
-            }
+    let backup_path = match save_pit_backup(&pit) {
+        Ok(path) => {
+            log(&format!("PIT backup saved: {}", path.display()));
+            Some(path)
+        }
+        Err(error) => {
+            return Err(ChannelError::Protocol(format!(
+                "{ORIGINAL_PIT_FLOW}: failed at PIT backup (completed so far: {}): {error}",
+                tracker.summary(None)
+            )));
         }
     };
 
@@ -518,11 +486,7 @@ pub fn send_original_pit(
             error,
         )
     })?;
-    if dry_run {
-        log("Dry-run: the original PIT would be sent (1 SetPit, no erase, no reboot).");
-    } else {
-        log("Original PIT sent: the phone answered the PIT data ACK (no erase, no reboot; the phone stays in Download Mode).");
-    }
+    log("Original PIT sent: the phone answered the PIT data ACK (no erase, no reboot; the phone stays in Download Mode).");
     Ok(PitAliasOutcome {
         backup_path,
         reboot_sent: false,
@@ -861,47 +825,6 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_flow_plans_three_setpit_and_two_erase_per_target_without_reboot() {
-        crate::core::cancel::clear_cancel();
-        let pit = sample_pit();
-        let (mut session, _written) = fake_session_with_pit(&pit.raw);
-        session.set_dry_run(true);
-        let mut messages: Vec<String> = Vec::new();
-        let outcome = run_pit_alias_targets(
-            &mut session,
-            &mut |message: &str| {
-                messages.push(message.to_string());
-            },
-            &[PitAliasTarget::Persistent, PitAliasTarget::Frp],
-        )
-        .expect("dry-run flow must succeed");
-        crate::core::cancel::clear_cancel();
-        assert!(outcome.backup_path.is_none());
-        assert!(!outcome.reboot_sent);
-        assert!(outcome.pit_intact_after_reboot.is_none());
-        // 3 SetPit + 2 erase por objetivo: 6 y 4 en el plan.
-        let plan = session.dry_run_plan();
-        assert_eq!(
-            plan.matches("odin send_pit").count(),
-            6,
-            "plan must record 6 SetPit (3 per target): {plan}"
-        );
-        assert_eq!(
-            plan.matches("odin erase userdata").count(),
-            4,
-            "plan must record 4 erase (2 per target): {plan}"
-        );
-        // El log nombra los dos objetivos y la verificación.
-        let joined = messages.join("\n");
-        assert!(joined.contains("persistent"), "log must name persistent: {joined}");
-        assert!(joined.contains("frp"), "log must name frp: {joined}");
-        assert!(
-            joined.contains("Download Mode"),
-            "log must tell how to verify after the reboot: {joined}"
-        );
-    }
-
-    #[test]
     fn fail_includes_recovery_note_only_when_backup_exists() {
         let error = ChannelError::Protocol("boom".to_string());
         let with_backup = fail(
@@ -947,56 +870,12 @@ mod tests {
     }
 
     #[test]
-    fn flow_failure_names_step_and_what_was_done() {
-        crate::core::cancel::clear_cancel();
-        // PIT sin frp: el alias a persistent se completa y el
-        // de frp falla al construirse.
-        let pit = parse_pit(&pit_bytes(&[
-            ("userdata", 1, 1000, 5000),
-            ("persistent", 2, 2000, 128),
-            ("boot", 4, 4000, 64),
-        ]))
-        .expect("test PIT must parse");
-        let (mut session, _written) = fake_session_with_pit(&pit.raw);
-        session.set_dry_run(true);
-        let mut messages: Vec<String> = Vec::new();
-        let error = run_pit_alias_targets(
-            &mut session,
-            &mut |message: &str| {
-                messages.push(message.to_string());
-            },
-            &[PitAliasTarget::Persistent, PitAliasTarget::Frp],
-        )
-        .expect_err("flow without frp must fail");
-        crate::core::cancel::clear_cancel();
-        let text = error.to_string();
-        assert!(
-            text.contains("frp alias"),
-            "error must name the failing step, got: {text}"
-        );
-        assert!(
-            text.contains("persistent alias: 3 SetPit, 2 erase done"),
-            "error must name what was already done, got: {text}"
-        );
-        // En dry-run no hay respaldo: el error no lleva la
-        // frase de recuperación.
-        assert!(
-            !text.contains("PIT may still be aliased"),
-            "dry-run error must not name a recovery, got: {text}"
-        );
-        // El alias a persistent sí quedó anotado en el plan.
-        let plan = session.dry_run_plan();
-        assert_eq!(plan.matches("odin send_pit").count(), 3);
-        assert_eq!(plan.matches("odin erase userdata").count(), 2);
-    }
-
-    #[test]
     fn flow_respects_cancel_before_any_write() {
         crate::core::cancel::clear_cancel();
         let pit = sample_pit();
-        let (mut session, _written) = fake_session_with_pit(&pit.raw);
-        session.set_dry_run(true);
+        let (mut session, written) = fake_session_with_pit(&pit.raw);
         crate::core::cancel::request_cancel();
+        let written_before = written.lock().unwrap().len();
         let mut messages: Vec<String> = Vec::new();
         let result = run_pit_alias_targets(
             &mut session,
@@ -1012,46 +891,10 @@ mod tests {
             matches!(result, Err(ChannelError::Cancelled)),
             "expected Cancelled, got {result:?}"
         );
-        assert!(
-            session.dry_run_plan().contains("no actions planned"),
-            "nothing must be planned after cancel"
-        );
-    }
-
-    #[test]
-    fn single_target_flow_plans_only_that_target() {
-        crate::core::cancel::clear_cancel();
-        let pit = sample_pit();
-        let (mut session, _written) = fake_session_with_pit(&pit.raw);
-        session.set_dry_run(true);
-        let mut messages: Vec<String> = Vec::new();
-        let outcome = run_pit_alias_targets(
-            &mut session,
-            &mut |message: &str| {
-                messages.push(message.to_string());
-            },
-            &[PitAliasTarget::Persistent],
-        )
-        .expect("single-target dry-run flow must succeed");
-        crate::core::cancel::clear_cancel();
-        assert!(outcome.backup_path.is_none());
-        assert!(!outcome.reboot_sent);
-        let plan = session.dry_run_plan();
         assert_eq!(
-            plan.matches("odin send_pit").count(),
-            3,
-            "plan must record 3 SetPit for one target: {plan}"
-        );
-        assert_eq!(
-            plan.matches("odin erase userdata").count(),
-            2,
-            "plan must record 2 erase for one target: {plan}"
-        );
-        let joined = messages.join("\n");
-        assert!(joined.contains("persistent"), "log must name persistent: {joined}");
-        assert!(
-            !joined.contains("frp"),
-            "log must not mention frp for a persistent-only run: {joined}"
+            written.lock().unwrap().len(),
+            written_before,
+            "nothing must be written after cancel"
         );
     }
 
@@ -1059,8 +902,8 @@ mod tests {
     fn empty_targets_rejected_before_touching_the_device() {
         crate::core::cancel::clear_cancel();
         let pit = sample_pit();
-        let (mut session, _written) = fake_session_with_pit(&pit.raw);
-        session.set_dry_run(true);
+        let (mut session, written) = fake_session_with_pit(&pit.raw);
+        let written_before = written.lock().unwrap().len();
         let mut messages: Vec<String> = Vec::new();
         let error = run_pit_alias_targets(
             &mut session,
@@ -1075,41 +918,10 @@ mod tests {
             error.to_string().contains("no alias targets"),
             "error must name the empty targets, got: {error}"
         );
-        assert!(
-            session.dry_run_plan().contains("no actions planned"),
-            "nothing must be planned after empty targets"
-        );
-    }
-
-    #[test]
-    fn original_pit_send_dry_run_plans_one_setpit_no_erase_no_reboot() {
-        crate::core::cancel::clear_cancel();
-        let pit = sample_pit();
-        let (mut session, _written) = fake_session_with_pit(&pit.raw);
-        session.set_dry_run(true);
-        let mut messages: Vec<String> = Vec::new();
-        let outcome = send_original_pit(&mut session, &mut |message: &str| {
-            messages.push(message.to_string());
-        })
-        .expect("original PIT dry-run must succeed");
-        crate::core::cancel::clear_cancel();
-        assert!(outcome.backup_path.is_none());
-        assert!(!outcome.reboot_sent);
-        let plan = session.dry_run_plan();
         assert_eq!(
-            plan.matches("odin send_pit").count(),
-            1,
-            "plan must record exactly 1 SetPit: {plan}"
-        );
-        assert_eq!(
-            plan.matches("odin erase userdata").count(),
-            0,
-            "plan must record no erase: {plan}"
-        );
-        let joined = messages.join("\n");
-        assert!(
-            joined.contains("original PIT"),
-            "log must name the original PIT: {joined}"
+            written.lock().unwrap().len(),
+            written_before,
+            "nothing must be written after empty targets"
         );
     }
 
@@ -1117,9 +929,9 @@ mod tests {
     fn original_pit_send_respects_cancel_before_any_write() {
         crate::core::cancel::clear_cancel();
         let pit = sample_pit();
-        let (mut session, _written) = fake_session_with_pit(&pit.raw);
-        session.set_dry_run(true);
+        let (mut session, written) = fake_session_with_pit(&pit.raw);
         crate::core::cancel::request_cancel();
+        let written_before = written.lock().unwrap().len();
         let mut messages: Vec<String> = Vec::new();
         let result = send_original_pit(&mut session, &mut |message: &str| {
             messages.push(message.to_string());
@@ -1131,9 +943,10 @@ mod tests {
             matches!(result, Err(ChannelError::Cancelled)),
             "expected Cancelled, got {result:?}"
         );
-        assert!(
-            session.dry_run_plan().contains("no actions planned"),
-            "nothing must be planned after cancel"
+        assert_eq!(
+            written.lock().unwrap().len(),
+            written_before,
+            "nothing must be written after cancel"
         );
     }
 

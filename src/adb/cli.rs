@@ -413,6 +413,24 @@ pub fn start_server(adb: &Path) -> Result<(), ChannelError> {
     Ok(())
 }
 
+/// `adb reconnect offline`: pide al servidor que reconecte los
+/// equipos en estado offline (también los unauthorized), sin
+/// reiniciar el servidor. Más ligero que kill-server +
+/// start-server; el primer intento cuando un equipo aparece
+/// como offline en `adb devices` (descubrimiento de Lachi,
+/// 2026-12-02).
+pub fn reconnect_offline(adb: &Path) -> Result<(), ChannelError> {
+    run(adb, &["reconnect", "offline"], Duration::from_secs(30))?;
+    Ok(())
+}
+
+/// ¿Lista `adb devices` algún equipo en estado offline?
+pub fn has_offline_device(devices: &[CliDevice]) -> bool {
+    devices
+        .iter()
+        .any(|device| device.state == CliDeviceState::Offline)
+}
+
 /// `adb -s <serial> push <local> <remote>`.
 pub fn push(adb: &Path, serial: &str, local: &Path, remote: &str) -> Result<(), ChannelError> {
     run(
@@ -925,6 +943,16 @@ mod tests {
             devices[2].state,
             CliDeviceState::Other("sideload".to_string())
         );
+    }
+
+    #[test]
+    fn has_offline_device_detects_offline_state() {
+        let devices =
+            parse_devices_output("List of devices attached\nAAA device\nBBB offline\n");
+        assert!(has_offline_device(&devices));
+        let devices = parse_devices_output("List of devices attached\nAAA device\n");
+        assert!(!has_offline_device(&devices));
+        assert!(!has_offline_device(&[]));
     }
 
     #[test]

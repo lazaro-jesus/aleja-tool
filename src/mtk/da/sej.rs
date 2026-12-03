@@ -56,14 +56,10 @@
 //     resultado dudoso no puede verificar un hash.
 //   - Si cualquier paso falla a mitad de secuencia, se intenta
 //     `terminate()` (limpiar claves) antes de devolver el error.
-//   - Las escrituras de registros usan `write_reg32_live` (sin
-//     guarda de dry-run): son operaciones volátiles del motor
-//     (tras `terminate()` no queda ningún estado persistente),
-//     no escrituras de flash. El dry-run sigue significando "no
-//     se escribe flash": la verificación SEJ corre en vivo
-//     incluso en dry-run, para que el plan se valide de verdad
-//     antes de la escritura real. Véase `write_reg32_live` en
-//     legacy.rs.
+//   - Las escrituras de registros usan `write_reg32_live`:
+//     son operaciones volátiles del motor (tras `terminate()`
+//     no queda ningún estado persistente), no escrituras de
+//     flash. Véase `write_reg32_live` en legacy.rs.
 //   - Los datos son siempre bloques de 32 bytes (el hash del
 //     seccfg): ni un byte más ni uno menos; la longitud se
 //     comprueba con tipos (`[u8; 32]`), no en tiempo de
@@ -360,9 +356,8 @@ impl Sej {
 
     /// Escribe un registro HACC. Es `write_reg32_live`: las
     /// escrituras del motor son volátiles (tras terminate no
-    /// queda estado persistente) y tienen que llegar aunque
-    /// el dry-run esté activo, para que la verificación HW
-    /// se pueda hacer de verdad antes de la escritura real.
+    /// queda estado persistente) y la verificación HW se hace
+    /// de verdad antes de la escritura real.
     fn write_reg(&self, session: &mut DaSession, offset: u32, value: u32) -> Result<(), SejError> {
         Ok(session.write_reg32_live(self.addr(offset), value)?)
     }

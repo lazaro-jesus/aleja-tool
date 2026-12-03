@@ -28,9 +28,8 @@ use crate::fastboot::FastbootCli;
 use crate::gui::app::{GuiApp, JobEvent, JobOutput};
 use super::logos::Brand;
 use crate::xiaomi::{
-    anti_rollback, device_info as xiaomi_device_info,
-    disable_xiaomi_system_updates, enter_edl_via_adb, enter_edl_via_fastboot,
-    is_xiaomi_device, restore_xiaomi_system_updates,
+    anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb,
+    enter_edl_via_fastboot, is_xiaomi_device,
 };
 
 use super::panels_adb::{open_adb_shell_for, send_line};
@@ -45,9 +44,6 @@ pub struct XiaomiState {
     pub anti_output: Vec<String>,
     /// Salida propia del último job de entrada a EDL.
     pub edl_output: Vec<String>,
-    /// Salida propia del último job de quitar/restaurar
-    /// actualizaciones del sistema.
-    pub disable_updates_output: Vec<String>,
 }
 
 impl Default for XiaomiState {
@@ -56,7 +52,6 @@ impl Default for XiaomiState {
             device_info_output: Vec::new(),
             anti_output: Vec::new(),
             edl_output: Vec::new(),
-            disable_updates_output: Vec::new(),
         }
     }
 }
@@ -247,85 +242,10 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !matches!(selected_device_in_mode(app, DeviceMode::Adb), Ok(_))
         && !matches!(selected_device_in_mode(app, DeviceMode::Fastboot), Ok(_))
     {
-        ui.label("Selecciona un equipo en modo ADB o Fastboot en el panel de dispositivos.");
+        ui.label("Selecciona un equipo en modo ADB o Fastboot en la columna 1.");
     }
     if app.is_busy() {
         ui.label("Enviando…");
     }
     show_output(ui, &app.xiaomi_state.edl_output, app.is_busy());
-}
-
-/// Xiaomi: quitar las actualizaciones del sistema por ADB.
-///
-/// Suspende el actualizador (`com.android.updater`) con
-/// `cmd package suspend`, le niega WRITE_SETTINGS con `cmd
-/// appops set` y lo para con `am force-stop`: sin root, sin
-/// borrar datos, y reversible con el botón de restaurar
-/// (unsuspend + appops allow). El equipo tiene que estar en
-/// modo ADB y autorizado. Método traído por Lachi
-/// (2026-12-02), sin probar aún en un Xiaomi real: en
-/// algunas builds de HyperOS el suspend puede fallar y se
-/// informa por comando sin parar los demás.
-pub fn show_xiaomi_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Xiaomi, "Xiaomi: desactivar actualizaciones del sistema");
-    ui.label(selected_device_line(app));
-    xiaomi_warning(app, ui);
-    ui.label("Quita las actualizaciones del sistema (OTA) suspendiendo el actualizador com.android.updater, negándole WRITE_SETTINGS y parándolo. Sin root y reversible: el botón de restaurar quita la suspensión y vuelve a permitir WRITE_SETTINGS.");
-    let busy = app.is_busy();
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Desactivar actualizaciones"))
-            .clicked()
-        {
-            match selected_device_in_mode(app, DeviceMode::Adb) {
-                Ok(device) => {
-                    app.spawn_job(
-                        "Xiaomi disable updates",
-                        JobOutput::XiaomiDisableUpdates,
-                        move |tx| {
-                            xiaomi_disable_updates_job(&tx, device, false);
-                        },
-                    );
-                }
-                Err(message) => app.log_line(message),
-            }
-        }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Restaurar actualizaciones"))
-            .clicked()
-        {
-            match selected_device_in_mode(app, DeviceMode::Adb) {
-                Ok(device) => {
-                    app.spawn_job(
-                        "Xiaomi restore updates",
-                        JobOutput::XiaomiDisableUpdates,
-                        move |tx| {
-                            xiaomi_disable_updates_job(&tx, device, true);
-                        },
-                    );
-                }
-                Err(message) => app.log_line(message),
-            }
-        }
-    });
-    show_output(ui, &app.xiaomi_state.disable_updates_output, app.is_busy());
-}
-
-/// Trabajo del job de quitar/restaurar actualizaciones (hilo de
-/// trabajo, nunca UI): abre la shell ADB del equipo elegido y
-/// corre la función compartida con la consola.
-fn xiaomi_disable_updates_job(tx: &Sender<JobEvent>, device: UsbDevice, restore: bool) {
-    let mut opened = match open_adb_shell_for(&device, tx) {
-        Ok(opened) => opened,
-        Err(error) => {
-            send_line(tx, &format!("No se pudo conectar por ADB: {error}"));
-            return;
-        }
-    };
-    let mut log = |line: &str| send_line(tx, line);
-    if restore {
-        restore_xiaomi_system_updates(&mut opened.shell, &mut log);
-    } else {
-        disable_xiaomi_system_updates(&mut opened.shell, &mut log);
-    }
 }

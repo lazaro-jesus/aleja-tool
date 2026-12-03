@@ -1309,7 +1309,7 @@ atada a nuestro código real y a sus TODOs.
   (GPT/PMT); las escrituras de preloader deben ir por el camino de
   partición con comprobación de cabecera.
 
-### 13.4 Dry-run y confirmación
+### 13.4 Confirmación (el dry-run se eliminó 2026-12-02)
 
 - **Penumbra, extensiones:** tolerantes a fallos — cualquier error →
   aviso + Ok(false), "continuing without extensions" (degradarse con
@@ -1319,11 +1319,12 @@ atada a nuestro código real y a sus TODOs.
   (el equipo queda en un estado conocido).
 - **da-boot, `crash_to_brom`:** verifica el crash (error de Read32 =
   éxito, si no aborta "Device didn't crash").
-- → Cada operación destructiva nuestra debería tener un modo dry-run
-  (parsear + validar todo, no escribir nada) y exigir una confirmación
-  explícita del llamador; ante un fallo a mitad de flujo, dejar el
-  equipo en un estado conocido (reboot normal / finish) en vez de
-  abandonarlo a mitad de escritura.
+- → Cada operación destructiva nuestra debe validar todo antes de
+  escribir y exigir una confirmación explícita del llamador; ante un
+  fallo a mitad de flujo, dejar el equipo en un estado conocido
+  (reboot normal / finish) en vez de abandonarlo a mitad de
+  escritura. (El modo dry-run existió hasta 2026-12-02 y se eliminó
+  por orden del usuario: nunca lo usó ni lo usará.)
 
 ### 13.5 Timeouts y manejo de errores
 
@@ -1453,6 +1454,9 @@ hardware):
    mandar nada que escriba; los canales genéricos `send_xml()` y
    `command()` no tienen guarda (también sirven para lecturas) y
    mandarles un comando destructivo a mano se la salta.
+   (Nota 2026-12-02: el modo dry-run descrito en este ítem se eliminó
+   por completo del proyecto por orden del usuario; el resto del ítem
+   queda como registro histórico.)
 10. **Escritor de seccfg (hecho, 2026-11-17, `src/mediatek/da/seccfg.rs`):**
     guarda de no-op (bytes idénticos → no se escribe nada) + verificación
     de hash con dos algoritmos del host antes de escribir, como Penumbra
@@ -1807,7 +1811,7 @@ directo con nuestra regla de no brickear y con la §13:
   recuperación (safe-mode fallbacks): el PRD clasifica el brick
   como probabilidad baja e impacto alto, y lo mitiga con avisos
   de backup y marcha atrás. Es la misma idea que nuestra §13.4
-  (dry-run y confirmación) y §13.2 (leer de vuelta).
+  (confirmación, §13.4) y §13.2 (leer de vuelta).
 - **Límite de intentos por equipo** (3 al día en el PRD): en un
   laboratorio con equipos escasos, un tope de reintentos por
   equipo evita insistir sobre un equipo que ya falló y acabar

@@ -240,18 +240,14 @@ pub fn backup_plan(apk_paths: &[String], dest_dir: &Path) -> Vec<BackupFile> {
 
 /// Backup de una app: resuelve sus APK con `pm path`
 /// (base + splits) y baja cada uno con `adb pull` a la
-/// carpeta de destino. En dry-run solo registra el plan
-/// (qué bajaría y adónde), sin copiar nada ni crear la
-/// carpeta. Devuelve cuántos APK bajó (o bajaría).
-/// `adb` es None solo en dry-run (sin dry-run hace falta
-/// adb.exe para el pull).
+/// carpeta de destino. Devuelve cuántos APK bajó.
+/// `adb` hace falta para el pull.
 pub fn backup_app(
     adb: Option<&Path>,
     shell: &mut impl AdbShell,
     serial: &str,
     app: &DeviceApp,
     dest_dir: &Path,
-    dry_run: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<usize, ChannelError> {
     let paths = app_apk_paths(shell, &app.package)?;
@@ -261,18 +257,6 @@ pub fn backup_app(
             "sin APK que bajar para {}",
             app.package
         )));
-    }
-    if dry_run {
-        log(&format!(
-            "dry-run: backup de {} ({} APK) a {}:",
-            app.package,
-            plan.len(),
-            dest_dir.display()
-        ));
-        for file in &plan {
-            log(&format!("  {} -> {}", file.remote, file.local.display()));
-        }
-        return Ok(plan.len());
     }
     let Some(adb) = adb else {
         return Err(ChannelError::NotFound(
@@ -315,17 +299,14 @@ fn pm_uninstall_succeeded(output: &str) -> bool {
 /// Desinstala una app. Terceros: `adb uninstall [-k]
 /// <paquete>`; sistema: `pm uninstall [-k] --user 0
 /// <paquete>` por shell (solo para el usuario 0, la app
-/// sigue en el firmware). En dry-run solo registra el
-/// comando que se ejecutaría, sin tocar el equipo.
-/// `adb` es None solo en dry-run (sin dry-run hace falta
-/// adb.exe para el uninstall de terceros).
+/// sigue en el firmware). `adb` hace falta para el
+/// uninstall de terceros.
 pub fn uninstall_app(
     adb: Option<&Path>,
     shell: &mut impl AdbShell,
     serial: &str,
     app: &DeviceApp,
     keep_data: bool,
-    dry_run: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), ChannelError> {
     if !is_valid_package_name(&app.package) {
@@ -337,11 +318,6 @@ pub fn uninstall_app(
     let keep = if keep_data { " -k" } else { "" };
     if app.system {
         let command = format!("pm uninstall{keep} --user 0 {}", app.package);
-        if dry_run {
-            log(&format!("dry-run: adb -s {serial} shell {command}"));
-            log("dry-run: la app del sistema solo se quitaría para el usuario 0.");
-            return Ok(());
-        }
         log(&format!(
             "Desinstalando {} para el usuario 0 (app del sistema, sigue en el firmware)...",
             app.package
@@ -358,13 +334,6 @@ pub fn uninstall_app(
             )))
         }
     } else {
-        if dry_run {
-            log(&format!(
-                "dry-run: adb -s {serial} uninstall{keep} {}",
-                app.package
-            ));
-            return Ok(());
-        }
         let Some(adb) = adb else {
             return Err(ChannelError::NotFound(
                 "desinstalar sin adb.exe: no hay adb incluido ni instalado".to_string(),
@@ -612,40 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn backup_app_dry_run_only_logs_the_plan() {
-        let mut shell = FixedShell::new(
-            "",
-            "package:/data/app/com.example.app-1/base.apk\n\
-             package:/data/app/com.example.app-1/split_config.xxhdpi.apk\n",
-        );
-        let app = DeviceApp {
-            package: "com.example.app".to_string(),
-            apk_paths: vec!["/data/app/com.example.app-1/base.apk".to_string()],
-            system: false,
-        };
-        let mut lines = Vec::new();
-        let dest = Path::new("app-backups/R28/com.example.app");
-        let pulled = backup_app(
-            None,
-            &mut shell,
-            "R28",
-            &app,
-            dest,
-            true,
-            &mut |line| lines.push(line.to_string()),
-        )
-        .expect("dry-run no debería fallar");
-        assert_eq!(pulled, 2);
-        assert!(lines.iter().any(|line| line.contains("dry-run: backup de com.example.app")));
-        assert!(lines.iter().any(|line| line.contains("base.apk")));
-        assert!(lines
-            .iter()
-            .any(|line| line.contains("split_config.xxhdpi.apk")));
-        // En dry-run no se crea la carpeta.
-        assert!(!dest.exists());
-    }
-
-    #[test]
     fn uninstall_system_app_uses_pm_user0_with_keep_data() {
         let mut shell = FixedShell::new("", "");
         let app = DeviceApp {
@@ -660,7 +595,6 @@ mod tests {
             "R28",
             &app,
             true,
-            false,
             &mut |line| lines.push(line.to_string()),
         )
         .expect("desinstalar por usuario 0 no debería fallar");
@@ -688,7 +622,6 @@ mod tests {
             "R28",
             &app,
             false,
-            false,
             &mut |line| lines.push(line.to_string()),
         )
         .expect("desinstalar por usuario 0 no debería fallar");
@@ -696,50 +629,6 @@ mod tests {
             shell.commands(),
             vec!["pm uninstall --user 0 com.sec.android.soagent".to_string()]
         );
-    }
-
-    #[test]
-    fn uninstall_dry_run_only_logs_the_command() {
-        let mut shell = FixedShell::new("", "");
-        let third_party = DeviceApp {
-            package: "com.example.app".to_string(),
-            apk_paths: vec!["/data/app/com.example.app-1/base.apk".to_string()],
-            system: false,
-        };
-        let mut lines = Vec::new();
-        uninstall_app(
-            None,
-            &mut shell,
-            "R28",
-            &third_party,
-            true,
-            true,
-            &mut |line| lines.push(line.to_string()),
-        )
-        .expect("dry-run no debería fallar");
-        assert!(shell.commands().is_empty());
-        assert!(lines
-            .iter()
-            .any(|line| line.contains("dry-run: adb -s R28 uninstall -k com.example.app")));
-        let system = DeviceApp {
-            package: "com.sec.android.soagent".to_string(),
-            apk_paths: vec!["/system/app/SoAgent/SoAgent.apk".to_string()],
-            system: true,
-        };
-        let mut lines = Vec::new();
-        uninstall_app(
-            None,
-            &mut shell,
-            "R28",
-            &system,
-            false,
-            true,
-            &mut |line| lines.push(line.to_string()),
-        )
-        .expect("dry-run no debería fallar");
-        assert!(shell.commands().is_empty());
-        assert!(lines.iter().any(|line| line
-            .contains("dry-run: adb -s R28 shell pm uninstall --user 0 com.sec.android.soagent")));
     }
 
     #[test]
@@ -751,7 +640,7 @@ mod tests {
             system: false,
         };
         let mut lines = Vec::new();
-        assert!(uninstall_app(None, &mut shell, "R28", &app, false, false, &mut |line| {
+        assert!(uninstall_app(None, &mut shell, "R28", &app, false, &mut |line| {
             lines.push(line.to_string())
         })
         .is_err());

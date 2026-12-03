@@ -1126,21 +1126,6 @@ fn begin_with_transport_handshake_stops_on_cancel() {
 }
 
 #[test]
-fn erase_and_reboot_dry_run_writes_nothing() {
-    // En dry-run no se borra ni se reinicia: el helper
-    // anota el plan y no manda ni la caja 0x64/0x07 ni
-    // el cierre ni el reinicio.
-    let (mut session, written) = fake_session_with_replies(vec![]);
-    session.set_dry_run(true);
-    let before = written_bytes(&written).len();
-    let outcome = session.erase_userdata_and_reboot().unwrap();
-    assert_eq!(outcome.sectors, 0);
-    assert!(!outcome.reboot_sent);
-    assert_eq!(written_bytes(&written).len(), before);
-    assert!(session.dry_run_plan().contains("odin erase userdata"));
-}
-
-#[test]
 fn erase_and_reboot_real_sends_reboot() {
     // Borrado real: caja 0x64/0x07, cierre 0x67/0x00 y
     // reinicio 0x67/0x01, en ese orden; el tamaño de
@@ -1613,37 +1598,6 @@ fn zero_overwrite_rejects_unknown_size_oversize_userdata_and_critical() {
         .overwrite_partitions_with_zeros_and_reboot(&[])
         .is_err());
     assert_eq!(written_bytes(&written).len(), before);
-}
-
-#[test]
-fn zero_overwrite_dry_run_records_plan_and_sends_nothing() {
-    // En dry-run se valida y se anota el plan (partición
-    // + tamaño de ceros), sin enviar nada ni reiniciar.
-    let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
-    let frp = parsed.find_entry("frp").unwrap().clone();
-    let persistent = parsed.find_entry("persistent").unwrap().clone();
-    let (mut session, written) = fake_session_with_replies(vec![]);
-    session.set_dry_run(true);
-    let before = written_bytes(&written).len();
-    let outcome = session
-        .overwrite_partitions_with_zeros_and_reboot(&[frp, persistent])
-        .unwrap();
-    assert_eq!(
-        outcome.overwritten,
-        vec![
-            ("frp".to_string(), 1_048_576),
-            ("persistent".to_string(), 524_288),
-        ]
-    );
-    assert!(!outcome.reboot_sent);
-    assert_eq!(written_bytes(&written).len(), before);
-    let plan = session.dry_run_plan();
-    assert!(plan.contains("overwrite partition with zeros"));
-    assert!(plan.contains("frp"));
-    assert!(plan.contains("1048576"));
-    assert!(plan.contains("persistent"));
-    assert!(plan.contains("524288"));
-    assert!(plan.contains("NOT a real erase"));
 }
 
 #[test]
@@ -2375,34 +2329,6 @@ fn lz4_lying_header_decode_error_names_partial_write() {
     assert!(
         text.contains("reflash required"),
         "error must say a reflash is required, got: {text}"
-    );
-}
-
-#[test]
-fn lz4_lying_header_decode_error_dry_run_has_no_partial_write_note() {
-    // El mismo frame mentiroso en dry-run: el error llega
-    // igual, pero sin la nota de escritura parcial (en
-    // dry-run no se escribió nada).
-    let data = pseudo_random_bytes(1000, 12);
-    let frame = frame_with_lying_content_size(&data, 500);
-    let (mut session, _written) = fake_session_with_replies(vec![]);
-    session.set_dry_run(true);
-    let error = session
-        .flash_lz4_from_reader(
-            &mmc_entry(100),
-            &mut std::io::Cursor::new(frame.as_slice()),
-            frame.len() as u64,
-            None,
-        )
-        .expect_err("lying header must fail in dry-run too");
-    let text = error.to_string();
-    assert!(
-        text.contains("LZ4 frame decode failed"),
-        "error must name the decode failure, got: {text}"
-    );
-    assert!(
-        !text.contains("may be partially written"),
-        "dry-run must not warn about a partial write, got: {text}"
     );
 }
 
@@ -3141,43 +3067,6 @@ fn flash_lz4_from_reader_streams_31_mib_in_two_slices() {
     assert!(old_bytes[chunk2..chunk2 + mib]
         .iter()
         .all(|byte| *byte == 0));
-}
-
-#[test]
-fn flash_lz4_from_reader_dry_run_validates_without_usb() {
-    // En dry-run se decodifica por bloques para validar el
-    // frame, sin tráfico USB y sin acumular la imagen: con
-    // solo el handshake enlatado basta (sin respuestas para
-    // set_total ni trozos).
-    let data = b"ALEJA Tool: dry-run LZ4 sin acumular la imagen.";
-    let frame = encode_lz4_frame(data, Some(data.len() as u64));
-    let (mut session, _written) = fake_session_with_replies(vec![]);
-    session.set_dry_run(true);
-    session
-        .flash_lz4_from_reader(
-            &super_entry(),
-            &mut std::io::Cursor::new(frame.as_slice()),
-            frame.len() as u64,
-            None,
-        )
-        .expect("dry-run streaming flash_lz4 must succeed");
-    let plan = session.dry_run_plan();
-    assert!(plan.contains("odin flash (lz4)"), "plan: {plan}");
-    assert!(plan.contains("bytes decompressed from"), "plan: {plan}");
-    // Un frame corrupto en dry-run sigue dando error: la
-    // validación es real, no solo una anotación.
-    let mut bad = frame.clone();
-    bad.truncate(bad.len() - 4);
-    let (mut session, _written) = fake_session_with_replies(vec![]);
-    session.set_dry_run(true);
-    assert!(session
-        .flash_lz4_from_reader(
-            &super_entry(),
-            &mut std::io::Cursor::new(bad.as_slice()),
-            bad.len() as u64,
-            None,
-        )
-        .is_err());
 }
 
 #[test]

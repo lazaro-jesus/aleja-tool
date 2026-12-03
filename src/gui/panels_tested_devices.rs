@@ -180,7 +180,9 @@ fn method_panel(method: &TestMethod) -> Option<Panel> {
         TestMethod::OdinEraseUserdata => Panel::OdinErase,
         TestMethod::OdinZeroFillPartitions => Panel::OdinZeroPartitions,
         TestMethod::AdbReadInfo => Panel::Info,
-        TestMethod::AdbTest => Panel::Devices,
+        // "Test ADB" vivía en el panel de Dispositivos;
+        // ahora el panel ADB es "ADB: reboot e info".
+        TestMethod::AdbTest => Panel::AdbReboot,
         TestMethod::Other(_) => return None,
     })
 }
@@ -241,7 +243,7 @@ mod tests {
             Some(Panel::OdinZeroPartitions)
         );
         assert_eq!(method_panel(&TestMethod::AdbReadInfo), Some(Panel::Info));
-        assert_eq!(method_panel(&TestMethod::AdbTest), Some(Panel::Devices));
+        assert_eq!(method_panel(&TestMethod::AdbTest), Some(Panel::AdbReboot));
         assert_eq!(
             method_panel(&TestMethod::Other("algo nuevo".to_string())),
             None

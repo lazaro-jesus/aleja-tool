@@ -465,24 +465,6 @@ pub(crate) enum DaChainSession {
 }
 
 impl DaChainSession {
-    /// Activa o desactiva el dry-run en la sesión activa
-    /// (las dos lo soportan: validar y anotar el plan sin
-    /// mandar nada al equipo).
-    pub(crate) fn set_dry_run(&mut self, enabled: bool) {
-        match self {
-            DaChainSession::Legacy(session) => session.set_dry_run(enabled),
-            DaChainSession::XFlash(session) => session.set_dry_run(enabled),
-        }
-    }
-
-    /// El plan de dry-run de la sesión activa, en texto.
-    pub(crate) fn dry_run_plan(&self) -> String {
-        match self {
-            DaChainSession::Legacy(session) => session.dry_run_plan(),
-            DaChainSession::XFlash(session) => session.dry_run_plan(),
-        }
-    }
-
     /// Termina la sesión DA2 en marcha: legacy con finish(),
     /// XFlash con shutdown() (apaga la DA al terminar la
     /// sesión; en la cadena, los fallos apagan la DA con

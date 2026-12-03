@@ -8,7 +8,9 @@
 //
 // Estructura:
 //   app.rs             GuiApp, Panel, run_gui y el layout
-//                      (barra superior, lateral, central).
+//                      (barra superior + 4 columnas:
+//                      navegación, modelos, operaciones
+//                      y salida, cada una con su scroll).
 //   theme.rs           Tema oscuro (GitHub) y claro (Fluent)
 //                      + conmutador claro/oscuro.
 //   settings.rs        Ajustes persistentes (aleja-settings.json
@@ -19,7 +21,9 @@
 //   logos_data.rs      (generado) bytes PNG de los logos.
 //   panels_portada.rs   Portada: vista inicial (resumen y
 //                      accesos rápidos, tanda 5 lote 1).
-//   panels_devices.rs  (workers B/C) lista de equipos e info.
+//   panels_devices.rs  (workers B/C) info del equipo y
+//                      vigilancia (la lista de equipos vive
+//                      en la columna 2 de Portada).
 //   panels_adb.rs      reboot e info por ADB y Fastboot.
 //   panels_apk_manager.rs APK manager: listados de APK/XAPK
 //                      e instalación por ADB.
@@ -41,9 +45,11 @@
 //   panels_frp.rs      (workers B/C) FRP por AT, FRP 14/15 y
 //                      vigilancia.
 //   panels_xiaomi.rs   Xiaomi: estado del bootloader,
-//                      anti-rollback, entrada a EDL y
-//                      desactivar/restaurar actualizaciones.
+//                      anti-rollback y entrada a EDL.
 //   panels_tested_devices.rs catálogo local persistente de equipos probados.
+//   models_column.rs   Columna 2: modelos del destino
+//                      (tested-devices.json, mtk-devices.json
+//                      y equipos conectados en Portada).
 //   pickers.rs         campo de ruta + botón "Browse…" con el
 //                      diálogo nativo (rfd) y "Reset to
 //                      embedded DA" para el campo DA.
@@ -62,6 +68,7 @@
 
 pub mod app;
 pub mod logos;
+pub mod models_column;
 pub mod panels_adb;
 pub mod panels_apk_manager;
 pub mod panels_device_apps;

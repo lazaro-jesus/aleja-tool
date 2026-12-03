@@ -123,8 +123,8 @@ impl MtkProcedure {
     }
 
     /// True si el procedimiento escribe o borra en el equipo
-    /// (pide confirmación y respeta el dry-run).
-// True si el procedimiento escribe o borra: se conserva para la confirmación y el dry-run.
+    /// (pide confirmación).
+// True si el procedimiento escribe o borra: se conserva para la confirmación.
 #[allow(dead_code)]
     pub fn is_destructive(&self) -> bool {
         matches!(
@@ -536,7 +536,7 @@ pub fn erase_partition_any(
 /// el guard de cabecera de preloader solo aplica si el
 /// nombre es `preloader`) y XFlash por
 /// XFlashSession::write_partition (escribe exactamente
-/// data.len(), sin relleno a 512, con dry-run). No hay tercer
+/// data.len(), sin relleno a 512). No hay tercer
 /// tipo de sesión que cubrir: DaChainSession solo tiene
 /// Legacy/XFlash; XmlSession (xml.rs) no es una variante de
 /// la cadena — la rama DaMode::Xml de da_chain.rs solo hace
@@ -573,7 +573,7 @@ pub enum SpotCheck {
 
 /// Relee los primeros bytes de una partición y verifica que
 /// están a cero. No escribe nada; el borrado lo hace el
-/// llamador antes (en dry-run no se llama). La usan la
+/// llamador antes. La usan la
 /// consola (antes menu.rs::console_spot_check) y el panel de
 /// borrado (antes gui::panels_mtk_erase::erase_partition_with_spot_check).
 /// La sesión decide cómo se lee: legacy por read_flash y
@@ -621,10 +621,6 @@ pub fn spot_check_partition(session: &mut DaChainSession, address: u64) -> SpotC
 pub enum BackupBeforeErase {
     /// Plan Skip: userdata sin sparse (se borra sin copia).
     Skipped,
-    /// Dry-run, plan Raw: copia raw completa.
-    RawPlanned,
-    /// Dry-run, plan Sparse: imagen sparse de userdata.
-    SparsePlanned,
     /// Copia guardada en disco.
     Saved(String),
 }
@@ -632,7 +628,7 @@ pub enum BackupBeforeErase {
 /// Por qué falló la fase 1: el llamador lo anota en su
 /// idioma (con el nombre de la partición, si lo tiene).
 pub enum BackupBeforeEraseError {
-    /// No hay directorio de backup (solo sin dry-run).
+    /// No hay directorio de backup.
     NoDir,
     /// La copia falló: el motivo del helper de backup.
     Failed(String),
@@ -640,9 +636,8 @@ pub enum BackupBeforeEraseError {
 
 /// Copia de seguridad de una partición antes de borrarla
 /// (fase 1 del borrado en dos fases). Devuelve el resultado
-/// para que el llamador lo anote; `dir` es None en dry-run
-/// (no se copia nada). Si la copia falla, el llamador
-/// cancela el borrado. La usan la consola (antes
+/// para que el llamador lo anote. Si la copia falla, el
+/// llamador cancela el borrado. La usan la consola (antes
 /// menu.rs::console_backup_partition) y el panel de borrado
 /// (antes gui::panels_mtk_erase::backup_partition_for_erase).
 /// La sesión decide cómo se lee: legacy por
@@ -659,19 +654,11 @@ pub fn backup_partition_before_erase(
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
     dir: Option<&Path>,
-    dry_run: bool,
     hw_code: Option<u16>,
 ) -> Result<BackupBeforeErase, BackupBeforeEraseError> {
     let plan = erase_backup_plan(name, sparse_userdata);
     if matches!(plan, EraseBackupPlan::Skip) {
         return Ok(BackupBeforeErase::Skipped);
-    }
-    if dry_run {
-        return Ok(match plan {
-            EraseBackupPlan::Raw => BackupBeforeErase::RawPlanned,
-            EraseBackupPlan::Sparse => BackupBeforeErase::SparsePlanned,
-            EraseBackupPlan::Skip => BackupBeforeErase::Skipped,
-        });
     }
     let Some(dir) = dir else {
         return Err(BackupBeforeEraseError::NoDir);

@@ -62,7 +62,11 @@ use crate::mtk::{
 };
 use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang, DaChain};
 use crate::navigation::Section;
-use crate::qualcomm::SaharaSession;
+use crate::qualcomm::{
+    dump_memory_to_dir, edl_critical_reason, is_critical_edl_partition_name, loaders_for_soc,
+    parse_image_map, resolve_loader, socs, FirehoseConfig, FirehoseSession, SaharaMode,
+    SaharaSession, VipTables,
+};
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::samsung::scatter::{
     default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,
@@ -88,12 +92,6 @@ use crate::xiaomi::{
 
 /// Bucle principal del menú.
 pub fn run() {
-    // El dry-run se activa desde el menú principal y se pasa
-    // a las operaciones de escritura que lo soportan (hoy, el
-    // flasheo Odin y el borrado Spreadtrum): con dry-run, la
-    // operación valida y anota el plan sin escribir nada en
-    // el equipo. Nace desactivado.
-    let mut dry_run = false;
     // Intentos FRP 14/15 de hoy (máximo 3 por equipo y día,
     // práctica del PRD de frp-freedom): vive en el bucle del
     // menú para que no se reinicie en cada uso.
@@ -101,8 +99,7 @@ pub fn run() {
     loop {
         clog!();
         clog!("================ ALEJA Tool ================");
-        // Menú principal: las secciones, el toggle de dry-run
-        // (global, no de ninguna sección), la GUI y Salir.
+        // Menú principal: las secciones, la GUI y Salir.
         let mut items: Vec<String> = Section::ALL
             .iter()
             .map(|section| {
@@ -113,10 +110,6 @@ pub fn run() {
                 )
             })
             .collect();
-        items.push(format!(
-            "Modo dry-run: {}",
-            if dry_run { "ACTIVADO" } else { "desactivado" }
-        ));
         items.push("Abrir interfaz gráfica (GUI)".to_string());
         items.push("Salir".to_string());
         let selection = Select::new()
@@ -142,21 +135,11 @@ pub fn run() {
         if index < section_count {
             // Submenú de la sección; al volver se sigue en el
             // principal, y solo se sale si no hay terminal.
-            if run_section(Section::ALL[index], &mut dry_run, &mut frp14_attempts) {
+            if run_section(Section::ALL[index], &mut frp14_attempts) {
                 clog!("Sin terminal interactiva, saliendo.");
                 return;
             }
         } else if index == section_count {
-            dry_run = !dry_run;
-            clog!(
-                "Modo dry-run {}.",
-                if dry_run {
-                    "ACTIVADO: las operaciones de escritura validan y anotan el plan sin tocar el equipo"
-                } else {
-                    "desactivado: las operaciones de escritura escriben de verdad"
-                }
-            );
-        } else if index == section_count + 1 {
             // La GUI vuelve al menú al cerrar su ventana.
             crate::gui::run_gui();
         } else {
@@ -169,7 +152,7 @@ pub fn run() {
 /// Lo que devuelve un submenú de sección: false = volver al
 /// menú principal, true = salir del programa (sin terminal
 /// interactiva: no tiene sentido volver a preguntar).
-fn run_section(section: Section, dry_run: &mut bool, frp14_attempts: &mut Frp14AttemptLog) -> bool {
+fn run_section(section: Section, frp14_attempts: &mut Frp14AttemptLog) -> bool {
     loop {
         clog!();
         clog!("--- {} ---", section.label());
@@ -194,7 +177,7 @@ fn run_section(section: Section, dry_run: &mut bool, frp14_attempts: &mut Frp14A
         if index == items.len() - 1 {
             return false;
         }
-        run_section_action(section, index, *dry_run, frp14_attempts);
+        run_section_action(section, index, frp14_attempts);
     }
 }
 
@@ -205,7 +188,6 @@ fn run_section(section: Section, dry_run: &mut bool, frp14_attempts: &mut Frp14A
 fn run_section_action(
     section: Section,
     index: usize,
-    dry_run: bool,
     frp14_attempts: &mut Frp14AttemptLog,
 ) {
     match (section, index) {
@@ -215,48 +197,53 @@ fn run_section_action(
         (Section::General, 2) => crate::watch_mode(),
         (Section::AdbFastboot, 0) => adb_reboot(),
         (Section::AdbFastboot, 1) => adb_read_info(),
-        (Section::AdbFastboot, 2) => apk_install(dry_run),
+        (Section::AdbFastboot, 2) => apk_install(),
         (Section::AdbFastboot, 3) => apk_manage_lists(),
         (Section::AdbFastboot, 4) => device_apps_list(),
-        (Section::AdbFastboot, 5) => device_app_backup(dry_run),
-        (Section::AdbFastboot, 6) => device_app_uninstall(dry_run),
+        (Section::AdbFastboot, 5) => device_app_backup(),
+        (Section::AdbFastboot, 6) => device_app_uninstall(),
         (Section::Samsung, 0) => odin_backup_pit(),
-        (Section::Samsung, 1) => odin_flash_lz4(dry_run),
-        (Section::Samsung, 2) => odin_erase_userdata(dry_run),
-        (Section::Samsung, 3) => odin_zero_partitions(dry_run),
+        (Section::Samsung, 1) => odin_flash_lz4(),
+        (Section::Samsung, 2) => odin_erase_userdata(),
+        (Section::Samsung, 3) => odin_zero_partitions(),
         (Section::Samsung, 4) => crate::probe_samsung_frp(),
         (Section::Samsung, 5) => frp14_guide(frp14_attempts),
         (Section::Samsung, 6) => samsung_reboot_download_suddlemod(),
-        (Section::Samsung, 7) => odin_flash_firmware(dry_run),
+        (Section::Samsung, 7) => odin_flash_firmware(),
         (Section::Samsung, 8) => odin_reboot_to_download(),
         (Section::Samsung, 9) => samsung_disable_updates(),
         (Section::Samsung, 10) => samsung_restore_updates(),
         (Section::Samsung, 11) => odin_export_scatter(),
-        (Section::Samsung, 12) => odin_pit_alias_76(dry_run),
+        (Section::Samsung, 12) => odin_pit_alias_76(),
         (Section::Samsung, 13) => odin_pit_alias_verify(),
-        (Section::Samsung, 14) => odin_send_original_pit(dry_run),
+        (Section::Samsung, 14) => odin_send_original_pit(),
         (Section::Samsung, 15) => {
-            odin_pit_alias_run(dry_run, &[PitAliasTarget::Persistent])
+            odin_pit_alias_run(&[PitAliasTarget::Persistent])
         }
-        (Section::Samsung, 16) => odin_pit_alias_run(dry_run, &[PitAliasTarget::Frp]),
+        (Section::Samsung, 16) => odin_pit_alias_run(&[PitAliasTarget::Frp]),
         (Section::Samsung, 17) => samsung_at_manual(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
+        (Section::QualcommEdl, 1) => edl_read_info(),
+        (Section::QualcommEdl, 2) => edl_read_gpt(),
+        (Section::QualcommEdl, 3) => edl_read_partition(),
+        (Section::QualcommEdl, 4) => edl_program_partition(),
+        (Section::QualcommEdl, 5) => edl_wipe_frp(),
+        (Section::QualcommEdl, 6) => edl_wipe_data(),
+        (Section::QualcommEdl, 7) => edl_ramdump(),
         (Section::Spreadtrum, 0) => spd_version(),
         (Section::Spreadtrum, 1) => spd_partitions(),
-        (Section::Spreadtrum, 2) => spd_erase(dry_run),
-        (Section::Spreadtrum, 3) => spd_write(dry_run),
+        (Section::Spreadtrum, 2) => spd_erase(),
+        (Section::Spreadtrum, 3) => spd_write(),
         (Section::Mtk, 0) => mtk_brom_info(),
         (Section::Mtk, 1) => mtk_list_partitions(),
-        (Section::Mtk, 2) => mtk_partition_manager(dry_run),
+        (Section::Mtk, 2) => mtk_partition_manager(),
         (Section::Mtk, 3) => mtk_read_seccfg(),
-        (Section::Mtk, 4) => mtk_write_seccfg(dry_run),
+        (Section::Mtk, 4) => mtk_write_seccfg(),
         (Section::Mtk, 5) => mtk_brom_serial_info(),
         (Section::Mtk, 6) => mtk_verify_assets(),
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
-        (Section::Xiaomi, 3) => xiaomi_disable_updates_action(),
-        (Section::Xiaomi, 4) => xiaomi_restore_updates_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -556,10 +543,9 @@ fn adb_read_info() {
 }
 
 /// APK: instalar APK/XAPK de un listado en el equipo en modo
-/// ADB. Con dry-run solo se valida el fichero y se muestra
-/// el plan (los comandos adb que se ejecutarían), sin
-/// instalar nada.
-fn apk_install(dry_run: bool) {
+/// ADB. Valida el fichero y ejecuta los comandos adb para
+/// instalarlo.
+fn apk_install() {
     let Some(device) = pick_device_by_mode(DeviceMode::Adb) else {
         return;
     };
@@ -613,23 +599,19 @@ fn apk_install(dry_run: bool) {
         // construido con estas mismas entradas.
         None => return,
     };
-    // En dry-run no hace falta adb.exe.
-    let adb_path = if dry_run {
-        None
-    } else {
-        match cli::find_adb() {
-            Some(location) => Some(location.adb),
-            None => {
-                clog!("No hay adb.exe (ni incluido ni instalado).");
-                return;
-            }
+    // Sin adb.exe no se puede instalar nada.
+    let adb_path = match cli::find_adb() {
+        Some(location) => Some(location.adb),
+        None => {
+            clog!("No hay adb.exe (ni incluido ni instalado).");
+            return;
         }
-    };
+    }
+;
     let (ok, failed) = apk_manager::install_list(
         adb_path.as_deref(),
         &serial,
         &entries,
-        dry_run,
         &mut |line| clog!("{line}"),
     );
     clog!("Instalación terminada: {ok} ok, {failed} fallidas.");
@@ -891,9 +873,8 @@ fn pick_device_app() -> Option<(OpenedAdbShell, DeviceApp)> {
 /// Apps: backup de los APK de una app (base + splits, con
 /// `adb pull`): nunca baja los datos de usuario. La carpeta
 /// es la que se pida (por defecto, app-backups/<serie/
-/// <paquete>/ junto al .exe). Con dry-run solo se muestra
-/// el plan, sin copiar nada.
-fn device_app_backup(dry_run: bool) {
+/// <paquete>/ junto al .exe).
+fn device_app_backup() {
     let Some((mut opened, app)) = pick_device_app() else {
         return;
     };
@@ -908,43 +889,35 @@ fn device_app_backup(dry_run: bool) {
         // Esc: volver sin bajar nada.
         None => return,
     };
-    // En dry-run no hace falta adb.exe; sin dry-run, si no
-    // hay adb no se baja nada (el pull lo necesita).
-    let adb_path = if dry_run {
-        None
-    } else {
-        match cli::find_adb() {
-            Some(location) => Some(location.adb),
-            None => {
-                clog!("No hay adb.exe (ni incluido ni instalado).");
-                return;
-            }
+    // Sin adb no se baja nada (el pull lo necesita).
+    let adb_path = match cli::find_adb() {
+        Some(location) => Some(location.adb),
+        None => {
+            clog!("No hay adb.exe (ni incluido ni instalado).");
+            return;
         }
-    };
+    }
+;
     match device_apps::backup_app(
         adb_path.as_deref(),
         &mut opened.shell,
         &serial,
         &app,
         &dest,
-        dry_run,
         &mut |line| clog!("{line}"),
     ) {
         Ok(count) => {
-            if !dry_run {
-                clog!("Backup de {} terminado: {count} APK en {}.", app.package, dest.display());
-            }
+            clog!("Backup de {} terminado: {count} APK en {}.", app.package, dest.display());
         }
         Err(error) => clog!("Backup falló: {error}"),
     }
 }
 
 /// Apps: desinstala UNA app, con confirmación explícita
-/// (pregunta sí/no, y en dry-run solo se muestra el
-/// comando). Terceros: `adb uninstall [-k]`; sistema:
+/// (pregunta sí/no). Terceros: `adb uninstall [-k]`; sistema:
 /// `pm uninstall [-k] --user 0` (solo para el usuario 0,
 /// la app sigue en el firmware). No hay "desinstalar todas".
-fn device_app_uninstall(dry_run: bool) {
+fn device_app_uninstall() {
     let Some((mut opened, app)) = pick_device_app() else {
         return;
     };
@@ -955,41 +928,31 @@ fn device_app_uninstall(dry_run: bool) {
         app.kind_label(),
         app.uninstall_method_label()
     );
-    if dry_run {
-        clog!("DRY-RUN activado: solo se mostrará el comando, sin desinstalar.");
-    }
     let keep_data = crate::ask_yes_no("¿Conservar los datos de la app (-k)?");
     if !crate::ask_yes_no(&format!("¿Desinstalar {}?", app.package)) {
         clog!("Cancelado.");
         return;
     }
-    // En dry-run no hace falta adb.exe; sin dry-run, si no
-    // hay adb no se desinstala nada (el uninstall de
+    // Sin adb no se desinstala nada (el uninstall de
     // terceros lo necesita).
-    let adb_path = if dry_run {
-        None
-    } else {
-        match cli::find_adb() {
-            Some(location) => Some(location.adb),
-            None => {
-                clog!("No hay adb.exe (ni incluido ni instalado).");
-                return;
-            }
+    let adb_path = match cli::find_adb() {
+        Some(location) => Some(location.adb),
+        None => {
+            clog!("No hay adb.exe (ni incluido ni instalado).");
+            return;
         }
-    };
+    }
+;
     match device_apps::uninstall_app(
         adb_path.as_deref(),
         &mut opened.shell,
         &serial,
         &app,
         keep_data,
-        dry_run,
         &mut |line| clog!("{line}"),
     ) {
         Ok(()) => {
-            if !dry_run {
-                clog!("{} desinstalada.", app.package);
-            }
+            clog!("{} desinstalada.", app.package);
         }
         Err(error) => clog!("Desinstalación falló: {error}"),
     }
@@ -1199,11 +1162,9 @@ fn odin_reboot_to_download() {
 /// se conoce; solo hace falta en el camino de descompresión en
 /// el host). Si el equipo anuncia LZ4 y el frame cumple el
 /// sobre, se manda comprimido y LOKE descomprime en el equipo;
-/// si no, se descomprime en el host como antes. Con dry-run
-/// activado solo valida y anota el plan, sin escribir en el
-/// equipo. No reinicia el equipo: tras un flasheo real hay que
-/// reiniciarlo a mano.
-fn odin_flash_lz4(dry_run: bool) {
+/// si no, se descomprime en el host como antes. No reinicia
+/// el equipo: tras el flasheo hay que reiniciarlo a mano.
+fn odin_flash_lz4() {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -1219,10 +1180,6 @@ fn odin_flash_lz4(dry_run: bool) {
         session.protocol_version,
         session.transport_description()
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
-    }
     let pit = match session.dump_pit() {
         Ok(pit) => pit,
         Err(error) => {
@@ -1299,11 +1256,7 @@ fn odin_flash_lz4(dry_run: bool) {
     }
     clog!(
         "  {}",
-        if dry_run {
-            "dry-run: solo se valida y se anota el plan"
-        } else {
-            "ATENCIÓN: se flashea de verdad"
-        }
+        "ATENCIÓN: se flashea de verdad"
     );
     let answer = ask("¿Flashear? (s para sí): ");
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
@@ -1318,23 +1271,17 @@ fn odin_flash_lz4(dry_run: bool) {
     };
     match result {
         Ok(()) => {
-            if dry_run {
-                clog!("Dry-run OK (nada escrito):");
-                clog!("{}", session.dry_run_plan());
-                let _ = session.end_session();
-            } else {
-                // Una sola partición flasheada: éxito con
-                // trabajo, sin dry-run. Cerrar (0x67/0x00) y
-                // pedir el reinicio (0x67/0x01); el Ok solo
-                // dice que la orden se envió, no que el
-                // teléfono reinició.
-                match session.finish(true) {
-                    Ok(()) => {
-                        clog!("Flasheo OK. Orden de reinicio enviada al teléfono.")
-                    }
-                    Err(error) => {
-                        clog!("Flasheo OK, pero falló la orden de reinicio: {error}")
-                    }
+            // Una sola partición flasheada: éxito con
+            // trabajo. Cerrar (0x67/0x00) y
+            // pedir el reinicio (0x67/0x01); el Ok solo
+            // dice que la orden se envió, no que el
+            // teléfono reinició.
+            match session.finish(true) {
+                Ok(()) => {
+                    clog!("Flasheo OK. Orden de reinicio enviada al teléfono.")
+                }
+                Err(error) => {
+                    clog!("Flasheo OK, pero falló la orden de reinicio: {error}")
                 }
             }
         }
@@ -1363,13 +1310,12 @@ fn odin_flash_lz4(dry_run: bool) {
 /// el .pit es otra pregunta aparte (por defecto NO): con ella
 /// encendida, el .pit se envía por 0x65 antes que las particiones
 /// (como samloader-rs); apagada, el .pit se omite y se flashea con
-/// la tabla PIT actual del teléfono (como HOME_CSC). Con dry-run
-/// activado solo valida y anota el plan, sin escribir en el equipo.
-/// Tras un flasheo real con trabajo, se envía la orden de reinicio
+/// la tabla PIT actual del teléfono (como HOME_CSC).
+/// Tras un flasheo con trabajo, se envía la orden de reinicio
 /// al teléfono. El flujo (abrir → PIT → plan → avisos → flashear
 /// → colas) es el núcleo compartido firmware_tar::run_tar_flash
 /// (P1-1); aquí solo quedan las preguntas y la interfaz de consola.
-fn odin_flash_firmware(dry_run: bool) {
+fn odin_flash_firmware() {
     // 1. Rutas de los 5 slots (vacío = ese slot no se flashea).
     let mut slots: Vec<(FirmwareSlot, PathBuf)> = Vec::new();
     for slot in FirmwareSlot::ALL {
@@ -1445,7 +1391,7 @@ fn odin_flash_firmware(dry_run: bool) {
     // un solo intento, sin reintentos ni puerto; la selección
     // por números, las confirmaciones y el progreso los pone
     // la interfaz de consola.
-    let mut ui = ConsoleTarFlashUi { dry_run };
+    let mut ui = ConsoleTarFlashUi {};
     run_tar_flash(
         TarFlashInput {
             opener: OdinOpener::new().by_id(device.id),
@@ -1454,7 +1400,6 @@ fn odin_flash_firmware(dry_run: bool) {
             erase,
             repartition,
             md5_verified: false,
-            dry_run,
         },
         TarFlashLang::Spanish,
         &mut ui,
@@ -1469,7 +1414,6 @@ fn odin_flash_firmware(dry_run: bool) {
 /// con trabajo siempre se envía (la consola no tiene
 /// casilla Reboot).
 struct ConsoleTarFlashUi {
-    dry_run: bool,
 }
 
 impl TarFlashUi for ConsoleTarFlashUi {
@@ -1561,11 +1505,7 @@ impl TarFlashUi for ConsoleTarFlashUi {
         // antes de la pregunta final, como antes.
         clog!(
             "  {}",
-            if self.dry_run {
-                "dry-run: solo se valida y se anota el plan"
-            } else {
-                "ATENCIÓN: se flashea de verdad"
-            }
+            "ATENCIÓN: se flashea de verdad"
         );
         let answer = ask("¿Flashear todo lo listado? (s para sí): ");
         matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí")
@@ -1598,11 +1538,10 @@ impl TarFlashUi for ConsoleTarFlashUi {
 /// 7c. Download/Odin: borra TODOS los datos de usuario
 /// (factory reset, 0x64/0x07). DESTRUCTIVO e irreversible:
 /// pide confirmación explícita (por defecto NO) antes de
-/// borrar de verdad; en dry-run solo valida y anota el plan,
-/// sin enviar nada. Tras un borrado real el equipo se
+/// borrar de verdad. Tras el borrado el equipo se
 /// reinicia solo al sistema; si el borrado falla, no se
 /// reinicia.
-fn odin_erase_userdata(dry_run: bool) {
+fn odin_erase_userdata() {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -1618,33 +1557,24 @@ fn odin_erase_userdata(dry_run: bool) {
         session.protocol_version,
         session.transport_description()
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se borra nada en el equipo.");
-    }
     clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No hay vuelta atrás: haz copia de lo importante antes. Tras el borrado, el equipo se reinicia solo al sistema.");
     if !crate::ask_yes_no("¿Borrar TODOS los datos de usuario?") {
         clog!("Cancelado.");
         let _ = session.end_session();
         return;
     }
-    // El helper ya cierra la sesión tras un borrado real
-    // (antes de reiniciar); en dry-run o si el borrado falla
-    // la sesión sigue abierta y se cierra aquí.
+    // El helper ya cierra la sesión tras un borrado
+    // (antes de reiniciar); si el borrado falla la sesión
+    // sigue abierta y se cierra aquí.
     let mut session_closed = false;
     match session.erase_userdata_and_reboot() {
         Ok(outcome) => {
-            if dry_run {
-                clog!("Dry-run OK (nada borrado):");
-                clog!("{}", session.dry_run_plan());
+            session_closed = true;
+            clog!("Borrado OK (tamaño de sector de borrado del equipo: {}). El equipo quedó restablecido de fábrica.", outcome.sectors);
+            if outcome.reboot_sent {
+                clog!("Reinicio enviado: el teléfono arranca al sistema.");
             } else {
-                session_closed = true;
-                clog!("Borrado OK (tamaño de sector de borrado del equipo: {}). El equipo quedó restablecido de fábrica.", outcome.sectors);
-                if outcome.reboot_sent {
-                    clog!("Reinicio enviado: el teléfono arranca al sistema.");
-                } else {
-                    clog!("No se pudo mandar el reinicio; el borrado ya se hizo, reinicia el teléfono a mano.");
-                }
+                clog!("No se pudo mandar el reinicio; el borrado ya se hizo, reinicia el teléfono a mano.");
             }
         }
         Err(error) => clog!("Borrado falló: {error}"),
@@ -1664,13 +1594,12 @@ fn odin_erase_userdata(dry_run: bool) {
 /// hay respaldo posible por Odin (Odin no lee contenido),
 /// solo del PIT, que el flujo respalda antes. Pide
 /// confirmación explícita (por defecto NO) antes de borrar
-/// de verdad; en dry-run solo valida y anota el plan, sin
-/// enviar nada. Tras un flujo real el equipo se reinicia
+/// de verdad. Tras el flujo el equipo se reinicia
 /// solo al sistema: hay que restablecerlo a mano y
 /// confirmar que el FRP desapareció (si el objetivo frp
 /// está entre los objetivos), y luego verificar que el PIT
 /// sigue intacto con la entrada siguiente.
-fn odin_pit_alias_run(dry_run: bool, targets: &[PitAliasTarget]) {
+fn odin_pit_alias_run(targets: &[PitAliasTarget]) {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -1686,10 +1615,6 @@ fn odin_pit_alias_run(dry_run: bool, targets: &[PitAliasTarget]) {
         session.protocol_version,
         session.transport_description()
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se borra ni se escribe nada en el equipo.");
-    }
     let names: Vec<&str> = targets.iter().map(|target| target.name()).collect();
     let joined = names.join(" y ");
     clog!("ATENCIÓN: esto borra {joined} del equipo (sin respaldo posible de esas particiones por Odin; el PIT sí se respalda antes). Tras el flujo, el equipo se reinicia solo al sistema: hay que restablecerlo a mano y confirmar que el FRP desapareció.");
@@ -1698,31 +1623,26 @@ fn odin_pit_alias_run(dry_run: bool, targets: &[PitAliasTarget]) {
         let _ = session.end_session();
         return;
     }
-    // El flujo ya cierra la sesión tras un flujo real (antes
-    // de reiniciar); en dry-run o si el flujo falla la sesión
-    // sigue abierta y se cierra aquí.
+    // El flujo ya cierra la sesión tras un flujo (antes
+    // de reiniciar); si el flujo falla la sesión sigue
+    // abierta y se cierra aquí.
     let mut session_closed = false;
     match run_pit_alias_targets(&mut session, &mut |line| clog!("{line}"), targets) {
         Ok(outcome) => {
-            if dry_run {
-                clog!("Dry-run OK (nada borrado ni escrito):");
-                clog!("{}", session.dry_run_plan());
+            session_closed = true;
+            match &outcome.backup_path {
+                Some(path) => clog!("Respaldo del PIT guardado: {}", path.display()),
+                None => clog!("El flujo no devolvió ruta de respaldo del PIT."),
+            }
+            if outcome.reboot_sent {
+                clog!("Reinicio enviado: el teléfono arranca al sistema.");
             } else {
-                session_closed = true;
-                match &outcome.backup_path {
-                    Some(path) => clog!("Respaldo del PIT guardado: {}", path.display()),
-                    None => clog!("El flujo no devolvió ruta de respaldo del PIT."),
-                }
-                if outcome.reboot_sent {
-                    clog!("Reinicio enviado: el teléfono arranca al sistema.");
-                } else {
-                    clog!("No se pudo mandar el reinicio; reinicia el teléfono a mano.");
-                }
-                if targets.contains(&PitAliasTarget::Frp) {
-                    clog!("Después: restablece el teléfono a mano y confirma que el FRP desapareció. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
-                } else {
-                    clog!("Después: la partición persistent quedó borrada; el FRP no lo toca esta variante. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
-                }
+                clog!("No se pudo mandar el reinicio; reinicia el teléfono a mano.");
+            }
+            if targets.contains(&PitAliasTarget::Frp) {
+                clog!("Después: restablece el teléfono a mano y confirma que el FRP desapareció. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
+            } else {
+                clog!("Después: la partición persistent quedó borrada; el FRP no lo toca esta variante. Luego vuelve a ponerlo en Download y usa la entrada \"verificar PIT contra respaldo\" para comprobar que el PIT sigue intacto.");
             }
         }
         Err(error) => clog!("PIT alias FRP falló: {error}"),
@@ -1734,8 +1654,8 @@ fn odin_pit_alias_run(dry_run: bool, targets: &[PitAliasTarget]) {
 
 /// Flujo 7.6 completo: los dos objetivos, en orden
 /// persistent y luego frp.
-fn odin_pit_alias_76(dry_run: bool) {
-    odin_pit_alias_run(dry_run, &[PitAliasTarget::Persistent, PitAliasTarget::Frp]);
+fn odin_pit_alias_76() {
+    odin_pit_alias_run(&[PitAliasTarget::Persistent, PitAliasTarget::Frp]);
 }
 
 /// 7g. Download/Odin: diagnóstico de envío del PIT
@@ -1746,7 +1666,7 @@ fn odin_pit_alias_76(dry_run: bool) {
 /// este envío, el problema es el envío del PIT en este
 /// teléfono, no el alias; si lo contesta, es el alias (o su
 /// validación) lo que el teléfono rechaza.
-fn odin_send_original_pit(dry_run: bool) {
+fn odin_send_original_pit() {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -1762,10 +1682,6 @@ fn odin_send_original_pit(dry_run: bool) {
         session.protocol_version,
         session.transport_description()
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se borra ni se escribe nada en el equipo.");
-    }
     clog!("Diagnóstico: esto manda el PIT original del teléfono sin modificar (1 SetPit). No se borra nada y el teléfono no se reinicia.");
     if !crate::ask_yes_no("¿Enviar el PIT original sin modificar?") {
         clog!("Cancelado.");
@@ -1774,16 +1690,11 @@ fn odin_send_original_pit(dry_run: bool) {
     }
     match send_original_pit(&mut session, &mut |line| clog!("{line}")) {
         Ok(outcome) => {
-            if dry_run {
-                clog!("Dry-run OK (nada borrado ni escrito):");
-                clog!("{}", session.dry_run_plan());
-            } else {
-                match &outcome.backup_path {
-                    Some(path) => clog!("Respaldo del PIT guardado: {}", path.display()),
-                    None => clog!("El flujo no devolvió ruta de respaldo del PIT."),
-                }
-                clog!("Diagnóstico: el teléfono contestó el envío del PIT. Si el alias falla en este teléfono, es el alias (o su validación) lo que rechaza, no el envío.");
+            match &outcome.backup_path {
+                Some(path) => clog!("Respaldo del PIT guardado: {}", path.display()),
+                None => clog!("El flujo no devolvió ruta de respaldo del PIT."),
             }
+            clog!("Diagnóstico: el teléfono contestó el envío del PIT. Si el alias falla en este teléfono, es el alias (o su validación) lo que rechaza, no el envío.");
         }
         Err(error) => clog!("Enviar el PIT original falló: {error}"),
     }
@@ -1886,8 +1797,7 @@ fn odin_pit_alias_verify() {
 ///      verificado para borrar una partición arbitraria, y
 ///      Odin no puede leer el contenido original antes, así
 ///      que NO hay backup del contenido — solo del PIT.
-///      En dry-run valida y muestra el plan, sin enviar nada.
-fn odin_zero_partitions(dry_run: bool) {
+fn odin_zero_partitions() {
     let Some(device) = pick_device_by_mode(DeviceMode::DownloadMode) else {
         return;
     };
@@ -1954,10 +1864,6 @@ fn odin_zero_partitions(dry_run: bool) {
         session.protocol_version,
         session.transport_description()
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se envía nada al equipo.");
-    }
     // Lista numerada del PIT leído: userdata marcada como no
     // seleccionable (su borrado es el NandErase de su botón
     // propio). La selección se valida contra este PIT.
@@ -2002,34 +1908,25 @@ fn odin_zero_partitions(dry_run: bool) {
         return;
     }
     // El helper ya cierra la sesión y reinicia al sistema
-    // tras una escritura real; en dry-run o si la escritura
-    // falla la sesión sigue abierta y se cierra aquí.
+    // tras una escritura; si la escritura falla la sesión
+    // sigue abierta y se cierra aquí.
     let mut session_closed = false;
     match session.overwrite_partitions_with_zeros_and_reboot(&selected) {
         Ok(outcome) => {
-            if dry_run {
-                clog!("Dry-run OK (nada escrito):");
-                clog!("{}", session.dry_run_plan());
+            session_closed = true;
+            for (name, size) in &outcome.overwritten {
+                clog!("{name}: {size} bytes de ceros escritos.");
+            }
+            if outcome.port_reopened {
+                clog!("Puerto serie reabierto antes de la primera escritura (sesión guardada).");
+            }
+            if outcome.reboot_sent {
+                clog!("Reinicio enviado: el teléfono arranca al sistema; la limpieza solo tiene efecto en el arranque normal.");
             } else {
-                session_closed = true;
-                for (name, size) in &outcome.overwritten {
-                    clog!("{name}: {size} bytes de ceros escritos.");
-                }
-                if outcome.port_reopened {
-                    clog!("Puerto serie reabierto antes de la primera escritura (sesión guardada).");
-                }
-                if outcome.reboot_sent {
-                    clog!("Reinicio enviado: el teléfono arranca al sistema; la limpieza solo tiene efecto en el arranque normal.");
-                } else {
-                    clog!("No se pudo mandar el reinicio; la escritura ya se hizo, reinicia el teléfono a mano.");
-                }
+                clog!("No se pudo mandar el reinicio; la escritura ya se hizo, reinicia el teléfono a mano.");
             }
         }
         Err(error) => {
-            if dry_run {
-                clog!("Dry-run (nada enviado):");
-                clog!("{}", session.dry_run_plan());
-            }
             clog!("Limpieza con ceros falló: {error}");
             clog!("No se reinició el equipo.");
         }
@@ -2137,6 +2034,495 @@ fn edl_sahara_hello() {
     }
 }
 
+/// EDL: leer información del equipo (HELLO de Sahara +
+/// chip id si el equipo está en modo Command). Espejo en
+/// consola de panels_edl::show_edl_sahara; la lectura
+/// genérica de "Información del equipo" usa el mismo lector
+/// (read_edl_info).
+fn edl_read_info() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Edl) else {
+        return;
+    };
+    let mut session = match SaharaSession::open_by_id(device.id) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir EDL: {error}");
+            return;
+        }
+    };
+    match read_edl_info(&mut session) {
+        Ok(info) => {
+            clog!("{}", info.display());
+            // El HELLO no trae chip id: solo se lee en modo
+            // Command, y el modo viene en los detalles.
+            let command_mode = info
+                .extra
+                .iter()
+                .any(|(key, value)| key == "sahara mode" && value == "Command");
+            if command_mode {
+                match session.chip_id() {
+                    Ok(chip) => clog!(
+                        "  chip id: msm 0x{:08x}, oem 0x{:08x}, model 0x{:08x}",
+                        chip.msm_id, chip.oem_id, chip.model_id
+                    ),
+                    Err(error) => clog!("  chip id falló: {error}"),
+                }
+            }
+        }
+        Err(error) => clog!("No se pudo leer la información: {error}"),
+    }
+}
+
+/// Ofrece un loader incluido por SoC (assets/qualcomm-firehose/):
+/// primero el SoC, luego el fichero; devuelve la ruta verificada
+/// en disco, o None si el usuario prefiere escribir la ruta a
+/// mano (o cancela). Espejo en consola del selector de la GUI.
+fn pick_bundled_loader() -> Option<String> {
+    let all_socs = socs();
+    if all_socs.is_empty() {
+        return None;
+    }
+    let mut soc_items: Vec<String> = vec!["Escribir la ruta a mano".to_string()];
+    soc_items.extend(all_socs.iter().map(|soc| soc.to_string()));
+    let picked = Select::new()
+        .with_prompt("Loader incluido: SoC (o escribir la ruta a mano)")
+        .items(&soc_items)
+        .default(0)
+        .interact_opt()
+        .ok()??;
+    if picked == 0 {
+        return None;
+    }
+    let soc = &soc_items[picked];
+    let loaders = loaders_for_soc(soc);
+    let mut file_items: Vec<String> = vec!["Atrás".to_string()];
+    file_items.extend(
+        loaders
+            .iter()
+            .map(|loader| format!("{} ({} bytes)", loader.file, loader.size)),
+    );
+    let file_picked = Select::new()
+        .with_prompt(format!("Loader incluido para {soc}"))
+        .items(&file_items)
+        .default(0)
+        .interact_opt()
+        .ok()??;
+    if file_picked == 0 {
+        return None;
+    }
+    let loader = loaders[file_picked - 1];
+    match resolve_loader(loader.file) {
+        Ok(path) => Some(path.to_string_lossy().into_owned()),
+        Err(error) => {
+            clog!("Loader incluido no verificado en disco: {error}");
+            None
+        }
+    }
+}
+
+/// Abre una sesión Firehose en consola (espejo de
+/// panels_edl::open_firehose): pregunta el loader, el tipo
+/// de memoria y si el programmer ya corre; si no, handshake
+/// Sahara + subida del loader + arranque. Devuelve None si
+/// algo falla (el motivo ya se imprimió).
+fn open_console_firehose(device: &UsbDevice) -> Option<FirehoseSession> {
+    let already_running = crate::ask_yes_no(
+        "¿El programmer Firehose ya está corriendo (saltar Sahara y la subida)?",
+    );
+    let loader_path = if already_running {
+        String::new()
+    } else if let Some(bundled) = pick_bundled_loader() {
+        clog!("Loader incluido: {bundled}");
+        bundled
+    } else {
+        ask("Ruta del loader (programmer Firehose .mbn/.elf, específico del SoC): ")
+    };
+    if !already_running && loader_path.is_empty() {
+        clog!("Ruta del loader vacía.");
+        return None;
+    }
+    let memory_name =
+        ask_or_cancel("Tipo de memoria para <configure> (emmc, ufs...): ", "emmc")?;
+    let vip_tables_dir = ask(
+        "Directorio con las tablas de digests VIP (DigestsToSign.bin.mbn + ChainedTableOfDigests<N>.bin; vacío = sin VIP): ",
+    );
+    let vip_tables = if vip_tables_dir.trim().is_empty() {
+        None
+    } else {
+        match VipTables::load(std::path::Path::new(vip_tables_dir.trim())) {
+            Ok(tables) => Some(tables),
+            Err(error) => {
+                clog!("Tablas de digests VIP: {error}");
+                return None;
+            }
+        }
+    };
+    let config = FirehoseConfig {
+        memory_name,
+        vip_tables,
+        ..Default::default()
+    };
+    if already_running {
+        let Some(info) = find_device_info(device.id) else {
+            clog!("El dispositivo se desconectó.");
+            return None;
+        };
+        return match FirehoseSession::start_on_device(&info, config) {
+            Ok(session) => {
+                if let Some(warning) = &session.vip_warning {
+                    clog!("VIP: {warning}");
+                }
+                clog!(
+                    "Firehose arrancado (memoria {}, sector {} bytes).",
+                    session.memory_name,
+                    session.sector_size
+                );
+                Some(session)
+            }
+            Err(error) => {
+                clog!("No se pudo arrancar Firehose: {error}");
+                None
+            }
+        };
+    }
+    let mut sahara = match SaharaSession::open_by_id(device.id) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir EDL: {error}");
+            return None;
+        }
+    };
+    match sahara.hello_handshake() {
+        Ok(hello) => clog!(
+            "Sahara HELLO: versión {}, compatible {}, paquete máximo {}, modo {:?}",
+            hello.version,
+            hello.compatible,
+            hello.max_length,
+            hello.mode
+        ),
+        Err(error) => {
+            clog!("Handshake Sahara falló: {error}");
+            clog!(
+                "Si el equipo ya corre un programmer Firehose, elige que ya está corriendo y reintenta."
+            );
+            return None;
+        }
+    }
+    let loader = match std::fs::read(&loader_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            clog!("No se pudo leer {loader_path}: {error}");
+            return None;
+        }
+    };
+    let extras_text = ask(
+        "Imágenes Sahara extra (id:ruta, separadas por comas; vacío = solo el loader): ",
+    );
+    let extras = match parse_image_map(&extras_text) {
+        Ok(pairs) => pairs,
+        Err(error) => {
+            clog!("Imágenes extra: {error}");
+            return None;
+        }
+    };
+    let mut extra_bytes: Vec<(u32, Vec<u8>)> = Vec::with_capacity(extras.len());
+    for (id, path) in &extras {
+        match std::fs::read(path) {
+            Ok(bytes) => extra_bytes.push((*id, bytes)),
+            Err(error) => {
+                clog!("No se pudo leer la imagen extra {path}: {error}");
+                return None;
+            }
+        }
+    }
+    if extra_bytes.is_empty() {
+        clog!("Subiendo loader ({} bytes)...", loader.len());
+        if let Err(error) = sahara.upload_loader(&loader) {
+            clog!("La subida del loader falló: {error}");
+            return None;
+        }
+    } else {
+        clog!(
+            "Subiendo loader ({} bytes) + {} imagen(es) extra...",
+            loader.len(),
+            extra_bytes.len()
+        );
+        let extra_refs: Vec<(u32, &[u8])> = extra_bytes
+            .iter()
+            .map(|(id, bytes)| (*id, bytes.as_slice()))
+            .collect();
+        if let Err(error) = sahara.upload_loader_with_extras(&loader, &extra_refs) {
+            clog!("La subida del loader falló: {error}");
+            return None;
+        }
+    }
+    clog!("Loader subido.");
+    match FirehoseSession::start(sahara.into_transport(), config) {
+        Ok(session) => {
+            if let Some(warning) = &session.vip_warning {
+                clog!("VIP: {warning}");
+            }
+            clog!(
+                "Firehose arrancado (memoria {}, sector {} bytes).",
+                session.memory_name,
+                session.sector_size
+            );
+            Some(session)
+        }
+        Err(error) => {
+            clog!("No se pudo arrancar Firehose: {error}");
+            clog!(
+                "El equipo puede haber re-enumerado tras subir el loader: elige que ya está corriendo y reintenta."
+            );
+            None
+        }
+    }
+}
+
+/// EDL: leer el GPT de un LUN con Firehose (las particiones
+/// del equipo). Espejo en consola de panels_edl::show_edl_gpt.
+fn edl_read_gpt() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Edl) else {
+        return;
+    };
+    let Some(mut session) = open_console_firehose(&device) else {
+        return;
+    };
+    let Some(lun_text) = ask_or_cancel("LUN del que leer el GPT: ", "0") else {
+        return;
+    };
+    let Some(lun) = parse_u32(lun_text.trim()) else {
+        clog!("LUN no es un número: {}", lun_text.trim());
+        return;
+    };
+    match session.read_gpt(lun) {
+        Ok(partitions) => {
+            clog!("GPT LUN {lun} ({} particiones):", partitions.len());
+            for part in &partitions {
+                clog!(
+                    "  {} (LUN {}, sector inicial {}, {} sectores, {} bytes)",
+                    part.label,
+                    part.physical_partition_number,
+                    part.start_sector,
+                    part.num_sectors,
+                    part.size_bytes(session.sector_size)
+                );
+            }
+        }
+        Err(error) => clog!("No se pudo leer el GPT: {error}"),
+    }
+}
+
+/// EDL: leer una partición entera por su etiqueta del GPT y
+/// guardarla en un fichero. La partición entera queda en RAM:
+/// por encima de 512 MiB se niega igual que el panel (misma
+/// regla que panels_edl_firehose).
+fn edl_read_partition() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Edl) else {
+        return;
+    };
+    let Some(mut session) = open_console_firehose(&device) else {
+        return;
+    };
+    let partition = ask("Partición (etiqueta del GPT, p. ej. boot): ");
+    if partition.is_empty() {
+        clog!("Nombre de partición vacío.");
+        return;
+    }
+    let size = match session.find_partition(&partition) {
+        Ok(part) => part.size_bytes(session.sector_size),
+        Err(error) => {
+            clog!("Partición \"{partition}\" no encontrada: {error}");
+            return;
+        }
+    };
+    const MAX_READ_PARTITION_BYTES: u64 = 512 * 1024 * 1024;
+    if size > MAX_READ_PARTITION_BYTES {
+        clog!(
+            "La partición \"{partition}\" tiene {size} bytes (más del límite de {MAX_READ_PARTITION_BYTES} para leerla entera); léela por trozos con read_raw_sectors."
+        );
+        return;
+    }
+    let out_path = ask("Guardar en fichero: ");
+    if out_path.is_empty() {
+        clog!("Fichero de salida vacío.");
+        return;
+    }
+    match session.read_partition(&partition) {
+        Ok(bytes) => match std::fs::write(&out_path, &bytes) {
+            Ok(()) => clog!(
+                "Partición \"{partition}\" leída ({} bytes) y guardada en {out_path}.",
+                bytes.len()
+            ),
+            Err(error) => clog!("No se pudo guardar {out_path}: {error}"),
+        },
+        Err(error) => clog!("No se pudo leer la partición: {error}"),
+    }
+}
+
+/// EDL: programar una partición desde un fichero (flash por
+/// Firehose). Pide confirmación explícita (por defecto NO).
+/// Antes de escribir, la sesión toma una copia de seguridad
+/// exacta de la partición y aborta si la copia falla; tras
+/// programar, relee y compara SHA-256.
+fn edl_program_partition() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Edl) else {
+        return;
+    };
+    let Some(mut session) = open_console_firehose(&device) else {
+        return;
+    };
+    let partition = ask("Partición (etiqueta del GPT, p. ej. boot): ");
+    if partition.is_empty() {
+        clog!("Nombre de partición vacío.");
+        return;
+    }
+    let path = ask("Fichero con la imagen: ");
+    if path.is_empty() {
+        clog!("Fichero con la imagen vacío.");
+        return;
+    }
+    let data = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            clog!("No se pudo leer {path}: {error}");
+            return;
+        }
+    };
+    if let Some(reason) = edl_critical_reason(partition.trim()) {
+        clog!("ATENCIÓN: partición CRÍTICA: {reason}");
+    }
+    clog!(
+        "ATENCIÓN: esto escribe en la partición \"{partition}\" del equipo de verdad ({} bytes). Se toma copia de seguridad antes de escribir.",
+        data.len()
+    );
+    if !crate::ask_yes_no(&format!("¿Programar la partición \"{partition}\" con {path}?")) {
+        clog!("Cancelado.");
+        return;
+    }
+    let filename = std::path::Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| partition.clone());
+    let critical = is_critical_edl_partition_name(&partition);
+    let result = if critical {
+        session.program_critical(&partition, &filename, &data)
+    } else {
+        session.program(&partition, &filename, &data)
+    };
+    match result {
+        Ok(()) => {
+            edl_console_backup_line(&session);
+            clog!("Partición \"{partition}\" programada OK.");
+        }
+        Err(error) => clog!("El programado falló: {error}"),
+    }
+}
+
+/// Enseña en consola la copia de seguridad que la sesión tomó
+/// antes de escribir/borrar (o que no tocaba copia, en
+/// userdata). Espejo de panels_edl_firehose::send_backup_line.
+fn edl_console_backup_line(session: &FirehoseSession) {
+    match session.last_backup() {
+        Some(backup) => clog!(
+            "Copia de seguridad antes de escribir: {} ({} bytes, sha256 {}).",
+            backup.path.display(),
+            backup.size,
+            backup.sha256
+        ),
+        None => clog!("No se tomó copia (userdata está excluido de las copias automáticas)."),
+    }
+}
+
+/// EDL: borrar una partición por nombre, con confirmación
+/// explícita (por defecto NO). `what` describe la operación
+/// en los mensajes.
+fn edl_erase_named(partition: &str, what: &str) {
+    let Some(device) = pick_device_by_mode(DeviceMode::Edl) else {
+        return;
+    };
+    let Some(mut session) = open_console_firehose(&device) else {
+        return;
+    };
+    if partition == "userdata" {
+        clog!("ATENCIÓN: esto borra TODOS los datos de usuario del equipo (factory reset). No se toma copia de userdata (regla del proyecto).");
+    } else {
+        clog!(
+            "ATENCIÓN: esto borra la partición \"{partition}\" ({what}) del equipo de verdad. Se toma copia de seguridad antes de borrar."
+        );
+    }
+    if !crate::ask_yes_no(&format!("¿Borrar {what}?")) {
+        clog!("Cancelado.");
+        return;
+    }
+    let critical = is_critical_edl_partition_name(partition);
+    let result = if critical {
+        session.erase_critical(partition)
+    } else {
+        session.erase(partition)
+    };
+    match result {
+        Ok(()) => {
+            edl_console_backup_line(&session);
+            clog!("Partición \"{partition}\" borrada OK. El equipo sigue en EDL: reinícialo a mano.");
+        }
+        Err(error) => clog!("El borrado falló: {error}"),
+    }
+}
+
+/// EDL: borrar la partición frp por nombre (wipe frp).
+fn edl_wipe_frp() {
+    edl_erase_named("frp", "la partición frp (FRP)");
+}
+
+/// EDL: borrar userdata (wipe data / factory reset).
+fn edl_wipe_data() {
+    edl_erase_named("userdata", "todos los datos de usuario (factory reset)");
+}
+
+/// EDL: leer el ramdump del equipo en modo Memory Debug (0x900e)
+/// y guardar cada región en un fichero del directorio pedido
+/// (nombre de fichero de la tabla del equipo).
+fn edl_ramdump() {
+    let Some(device) = pick_device_by_mode(DeviceMode::Edl) else {
+        return;
+    };
+    let mut session = match SaharaSession::open_by_id(device.id) {
+        Ok(session) => session,
+        Err(error) => {
+            clog!("No se pudo abrir EDL: {error}");
+            return;
+        }
+    };
+    let hello = match session.hello_handshake() {
+        Ok(hello) => hello,
+        Err(error) => {
+            clog!("Handshake Sahara falló: {error}");
+            return;
+        }
+    };
+    if hello.mode != SaharaMode::MemoryDebug {
+        clog!(
+            "El equipo no está en modo Memory Debug (0x900e): el modo es {:?}. El ramdump necesita un equipo que enumere como 05c6:900e.",
+            hello.mode
+        );
+        return;
+    }
+    let Some(dir) = ask_or_cancel("Directorio de salida del ramdump: ", "ramdump") else {
+        return;
+    };
+    let dir = dir.trim().to_string();
+    match dump_memory_to_dir(&mut session, &dir) {
+        Ok(regions) => {
+            clog!("Ramdump OK: {} regiones en {dir}:", regions.len());
+            for (region, size) in &regions {
+                clog!("  {} ({}): {} bytes", region.region, region.filename, size);
+            }
+        }
+        Err(error) => clog!("El ramdump falló: {error}"),
+    }
+}
+
 /// 9. Spreadtrum: conecta y pide la versión del BootROM/FDL.
 fn spd_version() {
     let Some(device) = pick_device_by_mode(DeviceMode::Spreadtrum) else {
@@ -2182,14 +2568,13 @@ fn spd_partitions() {
 }
 
 /// 12. Spreadtrum: borra una zona de flash por dirección y
-/// tamaño. Pide confirmación; con dry-run solo valida y anota
-/// el plan. No borra por nombre. Antes de borrar valida el rango
+/// tamaño. Pide confirmación. No borra por nombre. Antes de borrar valida el rango
 /// contra la tabla de particiones (rechaza el bootloader
 /// splloader/uboot y los rangos fuera de tabla) y guarda un backup
 /// de la zona en spd_erase_0x{address:08x}_{size}.bak; si el
 /// backup falla, no se borra nada. Tras borrar relee la zona y
 /// exige que esté a cero.
-fn spd_erase(dry_run: bool) {
+fn spd_erase() {
     let Some(device) = pick_device_by_mode(DeviceMode::Spreadtrum) else {
         return;
     };
@@ -2204,10 +2589,6 @@ fn spd_erase(dry_run: bool) {
             return;
         }
     };
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
-    }
     let address_text = ask("Dirección (hex 0x... o decimal): ");
     if address_text.is_empty() {
         return;
@@ -2234,7 +2615,7 @@ fn spd_erase(dry_run: bool) {
     clog!(
         "  borrar 0x{address:08x} (+{size} bytes) (backup en {}) {}",
         backup_path.display(),
-        if dry_run { "(dry-run)" } else { "DE VERDAD" }
+        "DE VERDAD"
     );
     let answer = ask("¿Borrar? (s para sí): ");
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
@@ -2243,19 +2624,14 @@ fn spd_erase(dry_run: bool) {
     }
     match session.erase_guarded(address, size, &backup_path) {
         Ok(backup_bytes) => {
-            if dry_run {
-                clog!("Dry-run OK (nada escrito):");
-                clog!("{}", session.dry_run_plan());
-            } else {
-                clog!(
-                    "Backup de 0x{address:08x} ({backup_bytes} bytes) guardado en {}.",
-                    backup_path.display()
-                );
-                clog!(
-                    "Borrado OK ({} bytes en 0x{address:08x}), readback a cero verificado.",
-                    size
-                );
-            }
+            clog!(
+                "Backup de 0x{address:08x} ({backup_bytes} bytes) guardado en {}.",
+                backup_path.display()
+            );
+            clog!(
+                "Borrado OK ({} bytes en 0x{address:08x}), readback a cero verificado.",
+                size
+            );
         }
         Err(error) => clog!("Borrado falló: {error}"),
     }
@@ -2265,9 +2641,8 @@ fn spd_erase(dry_run: bool) {
 /// Necesita FDL1 o FDL2 corriendo. Antes de escribir lee la zona
 /// y la guarda como backup (<fichero>.bak): si la lectura del
 /// backup falla, no se escribe nada. Tras escribir lee la zona
-/// de vuelta y la compara con lo escrito. Con dry-run solo
-/// valida y anota el plan.
-fn spd_write(dry_run: bool) {
+/// de vuelta y la compara con lo escrito.
+fn spd_write() {
     let Some(device) = pick_device_by_mode(DeviceMode::Spreadtrum) else {
         return;
     };
@@ -2282,10 +2657,6 @@ fn spd_write(dry_run: bool) {
             return;
         }
     };
-    session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se escribe nada en el equipo.");
-    }
     let path = ask("Fichero a escribir: ");
     if path.is_empty() {
         return;
@@ -2322,7 +2693,7 @@ fn spd_write(dry_run: bool) {
     clog!(
         "  escribir {} bytes en 0x{address:08x} (backup en {path}.bak) {}",
         data.len(),
-        if dry_run { "(dry-run)" } else { "DE VERDAD" }
+        "DE VERDAD"
     );
     let answer = ask("¿Escribir? (s para sí): ");
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
@@ -2330,50 +2701,43 @@ fn spd_write(dry_run: bool) {
         return;
     }
     session.set_ignore_flash_cfg_error(feature_phone);
-    if !dry_run {
-        let backup_path = format!("{path}.bak");
-        match session.read_flash(address, 0, data.len()) {
-            Ok(backup) => match std::fs::write(&backup_path, &backup) {
-                Ok(()) => clog!(
-                    "Backup de 0x{address:08x} ({} bytes) guardado en {backup_path}.",
-                    backup.len()
-                ),
-                Err(error) => {
-                    clog!("No se pudo guardar el backup {backup_path}: {error}");
-                    return;
-                }
-            },
+    let backup_path = format!("{path}.bak");
+    match session.read_flash(address, 0, data.len()) {
+        Ok(backup) => match std::fs::write(&backup_path, &backup) {
+            Ok(()) => clog!(
+                "Backup de 0x{address:08x} ({} bytes) guardado en {backup_path}.",
+                backup.len()
+            ),
             Err(error) => {
-                clog!("La lectura del backup falló, no se escribe nada: {error}");
+                clog!("No se pudo guardar el backup {backup_path}: {error}");
                 return;
             }
+        },
+        Err(error) => {
+            clog!("La lectura del backup falló, no se escribe nada: {error}");
+            return;
         }
     }
     match session.write_flash(address, &data) {
         Ok(()) => {
-            if dry_run {
-                clog!("Dry-run OK (nada escrito):");
-                clog!("{}", session.dry_run_plan());
-            } else {
-                match session.read_flash(address, 0, data.len()) {
-                    Ok(back) => {
-                        if back == data {
-                            clog!(
-                                "Escritura OK ({} bytes en 0x{address:08x}), readback coincide.",
-                                data.len()
-                            );
-                        } else {
-                            clog!(
-                                "Escritura hecha ({} bytes en 0x{address:08x}) pero el readback DIFIERE: no reinicies, restaura el backup.",
-                                data.len()
-                            );
-                        }
+            match session.read_flash(address, 0, data.len()) {
+                Ok(back) => {
+                    if back == data {
+                        clog!(
+                            "Escritura OK ({} bytes en 0x{address:08x}), readback coincide.",
+                            data.len()
+                        );
+                    } else {
+                        clog!(
+                            "Escritura hecha ({} bytes en 0x{address:08x}) pero el readback DIFIERE: no reinicies, restaura el backup.",
+                            data.len()
+                        );
                     }
-                    Err(error) => clog!(
-                        "Escritura OK ({} bytes en 0x{address:08x}), pero el readback falló: {error}",
-                        data.len()
-                    ),
                 }
+                Err(error) => clog!(
+                    "Escritura OK ({} bytes en 0x{address:08x}), pero el readback falló: {error}",
+                    data.len()
+                ),
             }
         }
         Err(error) => clog!("La escritura falló: {error}"),
@@ -2647,7 +3011,7 @@ fn mtk_list_partitions() {
 /// borrar una partición por nombre y restaurar una copia.
 /// Cada acción abre su propia cadena DA (con su dispositivo
 /// del catálogo).
-fn mtk_partition_manager(dry_run: bool) {
+fn mtk_partition_manager() {
     loop {
         clog!();
         clog!("--- MTK: Partition manager ---");
@@ -2673,10 +3037,10 @@ fn mtk_partition_manager(dry_run: bool) {
         };
         match index {
             0 => mtk_list_partitions(),
-            1 => mtk_wipe_mode(MtkEraseMode::Frp, dry_run),
-            2 => mtk_wipe_mode(MtkEraseMode::Userdata, dry_run),
-            3 => mtk_wipe_mode(MtkEraseMode::FrpAndUserdata, dry_run),
-            4 => mtk_patch_misc(dry_run),
+            1 => mtk_wipe_mode(MtkEraseMode::Frp),
+            2 => mtk_wipe_mode(MtkEraseMode::Userdata),
+            3 => mtk_wipe_mode(MtkEraseMode::FrpAndUserdata),
+            4 => mtk_patch_misc(),
             5 => {
                 let Some(name) = ask_or_cancel("Partición a borrar", "frp") else {
                     continue;
@@ -2686,9 +3050,9 @@ fn mtk_partition_manager(dry_run: bool) {
                     clog!("Cancelado: nombre vacío.");
                     continue;
                 }
-                mtk_erase_partition(&name, dry_run);
+                mtk_erase_partition(&name);
             }
-            6 => mtk_restore_partition_backup(dry_run),
+            6 => mtk_restore_partition_backup(),
             _ => return,
         }
     }
@@ -2699,16 +3063,14 @@ fn mtk_partition_manager(dry_run: bool) {
 /// procedures::backup_partition_before_erase, que hace el
 /// trabajo; aquí solo se anota el plan en español. Devuelve
 /// Ok(Some(resumen)) si se guardó copia, Ok(None) si no
-/// tocaba copia (userdata sin sparse) o si solo se anotó el
-/// plan (dry-run), y Err(motivo) si la copia falló: el
-/// llamador cancela el borrado. `dir` es None en dry-run
-/// (no se copia nada).
+/// tocaba copia (userdata sin sparse), y Err(motivo) si la
+/// copia falló: el llamador cancela el borrado. `dir` es
+/// None cuando no se copia nada.
 fn console_backup_partition(
     chain: &mut DaChain,
     name: &str,
     sparse_userdata: bool,
     dir: Option<&Path>,
-    dry_run: bool,
 ) -> Result<Option<String>, String> {
     match backup_partition_before_erase(
         &mut chain.session,
@@ -2717,23 +3079,10 @@ fn console_backup_partition(
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         dir,
-        dry_run,
         chain.hw_code,
     ) {
         Ok(BackupBeforeErase::Skipped) => {
-            if dry_run {
-                clog!("Plan de backup: sin copia de userdata (sparse no pedido).");
-            } else {
-                clog!("Copia de userdata omitida (sparse no pedido): se borra userdata sin copia.");
-            }
-            Ok(None)
-        }
-        Ok(BackupBeforeErase::RawPlanned) => {
-            clog!("Plan de backup: copia raw completa de la partición.");
-            Ok(None)
-        }
-        Ok(BackupBeforeErase::SparsePlanned) => {
-            clog!("Plan de backup: imagen sparse de userdata (solo bloques con datos).");
+            clog!("Copia de userdata omitida (sparse no pedido): se borra userdata sin copia.");
             Ok(None)
         }
         Ok(BackupBeforeErase::Saved(info)) => Ok(Some(info)),
@@ -2782,16 +3131,11 @@ fn console_spot_check(chain: &mut DaChain, name: &str) {
 /// la última), con spot-check por partición. Si un borrado
 /// falla, se para el resto del plan. El plan sale del modo +
 /// el conjunto del modelo del catálogo (procedures.rs); la
-/// tabla leída del equipo solo confirma que existen. En
-/// dry-run solo valida y anota el plan.
-fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
+/// tabla leída del equipo solo confirma que existen.
+fn mtk_wipe_mode(mode: MtkEraseMode) {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se borra nada en el equipo ni se copia nada a disco.");
-    }
     let catalog_set = chain
         .device
         .as_ref()
@@ -2843,25 +3187,21 @@ fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
     };
     // Fase 1: copias de todas las particiones del plan. Si
     // una falla, no se borra nada.
-    let backup_dir = if dry_run {
-        None
-    } else {
-        match default_backup_dir("partition-backups") {
-            Ok(dir) => Some(dir),
-            Err(error) => {
-                clog!("Borrado cancelado: no se pudo localizar el directorio de backup: {error}");
-                let _ = chain.session.finish();
-                return;
-            }
+    let backup_dir = match default_backup_dir("partition-backups") {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            clog!("Borrado cancelado: no se pudo localizar el directorio de backup: {error}");
+            let _ = chain.session.finish();
+            return;
         }
-    };
+    }
+;
     for name in &to_erase {
         match console_backup_partition(
             &mut chain,
             name,
             sparse_userdata,
             backup_dir.as_deref(),
-            dry_run,
         ) {
             Ok(Some(info)) => clog!("Copia guardada: {info}"),
             Ok(None) => {}
@@ -2882,12 +3222,8 @@ fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
             chain.pmt.as_ref(),
         ) {
             Ok(()) => {
-                if dry_run {
-                    clog!("Dry-run OK (nada borrado): {name} planeado.");
-                } else {
-                    clog!("Partición {name} borrada.");
-                    console_spot_check(&mut chain, name);
-                }
+                clog!("Partición {name} borrada.");
+                console_spot_check(&mut chain, name);
             }
             Err(error) => {
                 clog!("Borrado falló en {name}: {error}. Se para el resto del plan.");
@@ -2895,10 +3231,6 @@ fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
                 return;
             }
         }
-    }
-    if dry_run {
-        clog!("Dry-run OK (nada borrado):");
-        clog!("{}", chain.session.dry_run_plan());
     }
     match chain.session.finish() {
         Ok(()) => clog!("DA finished"),
@@ -2914,18 +3246,13 @@ fn mtk_wipe_mode(mode: MtkEraseMode, dry_run: bool) {
 /// borra sin copia. Tras el borrado se releen los primeros
 /// 4 KiB y se verifica que están a cero (spot-check: una
 /// relectura completa de userdata, de varios GB, no es
-/// viable). En dry-run solo valida y anota el plan, sin
-/// copiar ni borrar nada. El borrado es crudo por rango
+/// viable). El borrado es crudo por rango
 /// (FORMAT_CMD 0xD4), NO el NandErase dedicado de Odin (que
 /// solo existe para userdata en Samsung Download).
-fn mtk_erase_partition(name: &str, dry_run: bool) {
+fn mtk_erase_partition(name: &str) {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se borra nada en el equipo ni se copia nada a disco.");
-    }
     // Qué se va a borrar, antes de pedir confirmación: offset
     // y tamaño de la tabla (GPT o PMT). Si la partición no
     // está en ninguna tabla, se sigue: el backup y el borrado
@@ -2963,24 +3290,20 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
     } else {
         false
     };
-    let backup_dir = if dry_run {
-        None
-    } else {
-        match default_backup_dir("partition-backups") {
-            Ok(dir) => Some(dir),
-            Err(error) => {
-                clog!("Borrado cancelado: no se pudo localizar el directorio de backup: {error}");
-                let _ = chain.session.finish();
-                return;
-            }
+    let backup_dir = match default_backup_dir("partition-backups") {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            clog!("Borrado cancelado: no se pudo localizar el directorio de backup: {error}");
+            let _ = chain.session.finish();
+            return;
         }
-    };
+    }
+;
     match console_backup_partition(
         &mut chain,
         name,
         sparse_userdata,
         backup_dir.as_deref(),
-        dry_run,
     ) {
         Ok(Some(info)) => clog!("Copia guardada: {info}"),
         Ok(None) => {}
@@ -2997,14 +3320,9 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
         chain.pmt.as_ref(),
     ) {
         Ok(()) => {
-            if dry_run {
-                clog!("Dry-run OK (nada borrado):");
-                clog!("{}", chain.session.dry_run_plan());
-            } else {
-                clog!("Partición {name} borrada.");
-                // Comprobación puntual: primeros 4 KiB a cero.
-                console_spot_check(&mut chain, name);
-            }
+            clog!("Partición {name} borrada.");
+            // Comprobación puntual: primeros 4 KiB a cero.
+            console_spot_check(&mut chain, name);
         }
         Err(error) => clog!("Borrado falló: {error}"),
     }
@@ -3025,8 +3343,7 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
 /// antes de pedir confirmación y se imprime el resultado
 /// del flujo (incluidos sus errores, que llevan cada uno su
 /// instrucción: restaurar el backup y no reiniciar, o
-/// reiniciar a mano). En dry-run solo valida y anota el
-/// plan, sin escribir, leer ni reiniciar nada.
+/// reiniciar a mano).
 ///
 /// OJO con el finish: el flujo ya reinicia el teléfono por
 /// dentro al terminar bien (no hay que llamar a finish
@@ -3038,14 +3355,10 @@ fn mtk_erase_partition(name: &str, dry_run: bool) {
 /// imposible, cancelación del usuario, sin directorio de
 /// backup) sí se hace finish, como en el borrado: ahí no se
 /// ha tocado nada.
-fn mtk_patch_misc(dry_run: bool) {
+fn mtk_patch_misc() {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
-    chain.session.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: no se escribe nada en el equipo ni se copia nada a disco.");
-    }
     // Qué se va a tocar, antes de pedir confirmación: `misc`
     // tiene que existir y medir al menos 1088 B (el BCB). Si
     // el plan falla, no se ha tocado nada: finish y vuelta.
@@ -3068,43 +3381,27 @@ fn mtk_patch_misc(dry_run: bool) {
         let _ = chain.session.finish();
         return;
     }
-    let backup_dir = if dry_run {
-        None
-    } else {
-        match default_backup_dir("partition-backups") {
-            Ok(dir) => Some(dir),
-            Err(error) => {
-                clog!("Patch Misc cancelado: no se pudo localizar el directorio de backup: {error}");
-                let _ = chain.session.finish();
-                return;
-            }
+    let backup_dir = match default_backup_dir("partition-backups") {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            clog!("Patch Misc cancelado: no se pudo localizar el directorio de backup: {error}");
+            let _ = chain.session.finish();
+            return;
         }
-    };
+    }
+;
     match patch_misc_wipe_data(
         &mut chain.session,
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
         &PatchMiscOptions {
             backup_dir,
-            dry_run,
             hw_code: chain.hw_code,
         },
     ) {
         Ok(outcome) => {
             for line in &outcome.log {
                 clog!("{line}");
-            }
-            if outcome.dry_run {
-                // En dry-run el flujo no reinicia: se cierra
-                // la sesión como en el borrado (finish
-                // reinicia en modo Normal, sin haber escrito
-                // nada).
-                clog!("Dry-run OK (nada escrito):");
-                clog!("{}", chain.session.dry_run_plan());
-                match chain.session.finish() {
-                    Ok(()) => clog!("DA finished"),
-                    Err(error) => clog!("DA finish falló: {error}"),
-                }
             }
             // Si se reinició, el flujo ya hizo finish por
             // dentro: no se llama otra vez.
@@ -3122,7 +3419,7 @@ fn mtk_patch_misc(dry_run: bool) {
 /// no trae partición en el sidecar, pide el nombre. La
 /// copia se verifica entera antes de escribir nada; el
 /// tamaño tiene que ser exactamente el de la partición.
-fn mtk_restore_partition_backup(dry_run: bool) {
+fn mtk_restore_partition_backup() {
     let Some(path) = ask_or_cancel("Ruta de la copia (.bin)", "") else {
         return;
     };
@@ -3161,10 +3458,6 @@ fn mtk_restore_partition_backup(dry_run: bool) {
         let _ = chain.session.finish();
         return;
     };
-    legacy.set_dry_run(dry_run);
-    if dry_run {
-        clog!("DRY-RUN activado: la copia solo se verifica y se planea, no se escribe nada en el equipo.");
-    }
     clog!("ATENCIÓN: esto escribe la copia en la partición {partition_name} del equipo. No hay vuelta atrás.");
     if !crate::ask_yes_no(&format!(
         "¿Restaurar la copia en la partición {partition_name}?"
@@ -3179,14 +3472,9 @@ fn mtk_restore_partition_backup(dry_run: bool) {
         Some(partition_name.as_str()),
         chain.gpt.as_ref(),
         chain.pmt.as_ref(),
-        dry_run,
     ) {
         Ok(report) => {
-            if dry_run {
-                clog!("Dry-run OK (nada escrito): {}", report.display());
-            } else {
-                clog!("{}", report.display());
-            }
+            clog!("{}", report.display());
         }
         Err(error) => clog!("Restauración falló: {error}. No se escribió nada."),
     }
@@ -3270,14 +3558,13 @@ fn mtk_read_seccfg() {
 }
 
 /// MTK: escribir el seccfg (bloquear/desbloquear) con sus
-/// guardas (verificar antes, no-op, dry-run, readback +
+/// guardas (verificar antes, no-op, readback +
 /// restauración). Muestra el estado actual junto al objetivo
 /// antes de confirmar. DESTRUCTIVO: primero se toma una
 /// copia de seguridad en disco; si la copia falla, solo se
 /// escribe con una segunda confirmación explícita (por
-/// defecto NO). En dry-run solo se valida y se anota el plan,
-/// sin copiar ni escribir nada.
-fn mtk_write_seccfg(dry_run: bool) {
+/// defecto NO).
+fn mtk_write_seccfg() {
     let Some(mut chain) = mtk_da_chain() else {
         return;
     };
@@ -3288,12 +3575,8 @@ fn mtk_write_seccfg(dry_run: bool) {
         let _ = chain.session.finish();
         return;
     };
-    legacy.set_dry_run(dry_run);
     let mut emit = |line: String| clog!("{line}");
     let mut out = SeccfgOut::new(&mut emit, ChainLang::Spanish);
-    if dry_run {
-        out.say(SeccfgMsg::DryRunEnabled);
-    }
     let format = match detect_seccfg(
         &mut out,
         legacy,
@@ -3348,8 +3631,7 @@ fn mtk_write_seccfg(dry_run: bool) {
         let _ = chain.session.finish();
         return;
     }
-    if !dry_run
-        && !console_backup_seccfg(legacy, chain.gpt.as_ref(), chain.pmt.as_ref(), format)
+    if !console_backup_seccfg(legacy, chain.gpt.as_ref(), chain.pmt.as_ref(), format)
     {
         // Sin copia: solo con anulación explícita (segunda
         // confirmación, por defecto NO).
@@ -3369,7 +3651,6 @@ fn mtk_write_seccfg(dry_run: bool) {
         format,
         desired,
         critical,
-        dry_run,
     );
     out.finish_session(legacy);
 }
@@ -3483,41 +3764,3 @@ fn xiaomi_enter_edl_action() {
     }
 }
 
-/// Xiaomi: quita las actualizaciones del sistema por ADB.
-///
-/// Suspende el actualizador (`com.android.updater`) con
-/// `cmd package suspend`, le niega WRITE_SETTINGS con `cmd
-/// appops set` y lo para con `am force-stop`: sin root, sin
-/// borrar datos, y reversible con la acción de restaurar
-/// (unsuspend + appops allow). El método lo trajo Lachi
-/// (2026-12-02); sin probar aún en un Xiaomi real: en
-/// algunas builds de HyperOS el suspend puede fallar y se
-/// informa por comando sin parar los demás.
-fn xiaomi_disable_updates_action() {
-    let Some(device) = pick_xiaomi_device(DeviceMode::Adb) else {
-        return;
-    };
-    match open_adb_shell_console(&device) {
-        Ok(mut opened) => {
-            let mut log = |line: &str| clog!("{line}");
-            crate::xiaomi::disable_xiaomi_system_updates(&mut opened.shell, &mut log);
-        }
-        Err(error) => clog!("No se pudo conectar por ADB: {error}"),
-    }
-}
-
-/// Xiaomi: restaura las actualizaciones del sistema por ADB
-/// (unsuspend + appops allow). Es el deshacer de
-/// xiaomi_disable_updates_action.
-fn xiaomi_restore_updates_action() {
-    let Some(device) = pick_xiaomi_device(DeviceMode::Adb) else {
-        return;
-    };
-    match open_adb_shell_console(&device) {
-        Ok(mut opened) => {
-            let mut log = |line: &str| clog!("{line}");
-            crate::xiaomi::restore_xiaomi_system_updates(&mut opened.shell, &mut log);
-        }
-        Err(error) => clog!("No se pudo conectar por ADB: {error}"),
-    }
-}

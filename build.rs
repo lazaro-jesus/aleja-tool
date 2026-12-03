@@ -69,6 +69,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/platform-tools");
     println!("cargo:rerun-if-changed=assets/mtk-da");
+    println!("cargo:rerun-if-changed=assets/qualcomm-firehose");
     println!("cargo:rerun-if-changed=assets/aleja-icon.ico");
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo provides CARGO_CFG_TARGET_OS");
@@ -103,6 +104,19 @@ fn main() {
             "build.rs: no se pudo preparar los assets MTK: {error}\n\
              Descarga los ficheros a mano desde {MTK_ASSETS_BASE_URL} y ponlos en {}",
             mtk_dir.display(),
+        );
+    }
+
+    // Loaders Qualcomm: opcionales (el tool funciona con un
+    // loader elegido a mano) y el repo de alojamiento aún no
+    // existe, así que un fallo NO rompe la compilación: solo
+    // avisa. Cuando el repo exista, la descarga verificada
+    // funciona igual que la de MTK.
+    let qcom_dir = manifest_dir.join("assets").join("qualcomm-firehose");
+    if let Err(error) = ensure_qualcomm_loaders(&qcom_dir) {
+        println!(
+            "cargo:warning=build.rs: loaders Qualcomm no preparados: {error} (súbelos al repo qualcomm-loaders o ponlos en {} y recompila)",
+            qcom_dir.display(),
         );
     }
 }
@@ -698,6 +712,156 @@ fn ensure_mtk_assets(dir: &Path) -> Result<(), String> {
     // assets/mtk-da/ dispararía el build.rs en cada compilación.
     if changed || !marker.is_file() {
         fs::write(&marker, format!("{MTK_ASSETS_BASE_URL}\n"))
+            .map_err(|error| format!("escribir marcador {marker:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Base del repo público con los programmers Firehose
+/// (pendiente de crear por el usuario: el conector de GitHub no
+/// acepta binarios y los 84 ficheros hay que subirlos a mano).
+/// Hasta que el repo exista, la descarga falla y build.rs solo
+/// avisa: el tool compila igual y funciona con un loader
+/// elegido a mano (la GUI y la consola lo piden por ruta).
+const QUALCOMM_LOADERS_BASE_URL: &str =
+    "https://raw.githubusercontent.com/lazaro-jesus/qualcomm-loaders/main/";
+
+/// (ruta relativa en qualcomm-firehose/, tamaño en bytes,
+/// SHA-256 en minúsculas). Los hashes son los verificados en
+/// 2026-12-02 (los mismos de src/qualcomm/loaders.rs): si un
+/// fichero cambia, hay que actualizar su hash aquí y en
+/// loaders.rs; si no, la verificación lo rechaza.
+const QUALCOMM_LOADERS: &[(&str, u64, &str)] = &[
+    ("0000000000000000_9fa110bffe90e4e9_fhprg_peek.bin", 283552, "bd2a76412dd2d7e9f24a1b1df358497695c3291fcf2d7820c717b6ecbabb17bb"),
+    ("0000000000000000_3d988ce2e52b1213_fhprg_peek.bin", 283910, "bd43ff02e7c3b47da1baab3e566078d452a18c212c60b9515ae293680747c005"),
+    ("000520e100000000_cc3153a80293939b_fhprg_peek.bin", 153728, "417ed617d6cdb1be7b2d1321287acc5397ba578d4ac861b35321e909c7936f1e"),
+    ("000550e100000000_92242cf8f6fad111_fhprg_peek.bin", 380636, "4cdcac4d42dd1060c7a7d2801a896b39b77b1e69be992de6c0bd2ae837dbdff1"),
+    ("000480e100000000_cc3153a80293939b_enprg_peek.bin", 97176, "8cd89982f77721021572d05aad0d9b1c5e822e8c8f4828abc5aaeb23fa4f5fcd"),
+    ("001070e100000000_d40eee56f3194665_prog_firehose_nand_mdm9x05.elf", 454688, "dc0dac535eccd14c9fcd29e92a3c95e268d36e79271e99efb255044d3f870bc2"),
+    ("prog_firehose_nand_SARA-R422.elf", 446976, "ca72406ff497f274745f15bbce9ffcb8689957b6eed121c9713824e033263166"),
+    ("prog_nand_firehose_9x06_LARA-R6001.mbn", 143860, "b5ecb447a5a560aec233037a798ba097f4c1fc9d2596976eb2d4073f1e9d943c"),
+    ("000480e100000000_cc3153a80293939b_fhprg_9x07.mbn", 132016, "5bfdaffeac9d308f02da146cf04e671e157ccfaf20875d4b702697cc0a3b3a31"),
+    ("NPRG9x07.mbn", 96372, "2b1e6c7733ce7a2af46ba7884d6b550ea5bfcda7b9a42b51c46b2f4a47b5cae5"),
+    ("000320e100000000_cc3153a80293939b_fhprg_nand_sim7080.elf", 456816, "5dbdf1e73c7bd5874d0ce7366e604d3dfd893e3d341edabc597a761c0248405e"),
+    ("0007f0e100000000_cc3153a80293939b_fhprg_9x65_sdx20_quectel_em12_peek.bin", 123484, "a114ef6477fd3a580769dde069b210a827d569598614933408ff44b80848afa4"),
+    ("009600e100000000_3767512bcb320b2b_fhprg_peek.bin", 283368, "2dd6d53709f433b79f82a7fd97f0804595668d40f57c240414bf9024c4383c6e"),
+    ("007050e100000000_394a2e47cf830150_fhprg_peek.bin", 97972, "53f193500c03248f0d671ab57bfe9ca8a42967e97f28403294b4b3f854075aca"),
+    ("prog_emmc_firehose_8916_gucci_peek.mbn", 89028, "081b5fa07a28fd9702a54980a149fd4430e3686eb82e530181571c3f73bc0771"),
+    ("000560e100000000_49d087ca08c6e2ca_fhprg_peek.bin", 219032, "d7e761dd8f9f0c3bfe9af79f64fb9014e42ca3f5e64e3b737e57acb01397f309"),
+    ("0091b0e100000000_b4d82bcacd882b72_fhprg_peek.bin", 100840, "aec0073835361a9d2891a7159882b1652ff17a3641acd6b6cd2ce5eafb4da2c6"),
+    ("0004f0e100000000_49d087ca08c6e2ca_fhprg_peek.bin", 220604, "6ad34b5a64fffe86917aba0afe15a311e38577913549ccf2d561f49edcae4cd8"),
+    ("0004f0e100000000_57158eaf1814d78f_fhprg_peek.bin", 411692, "cb8272685fe7efd54af8752b0617cbeb63bafe8a90ab9f92558b1334545fabf5"),
+    ("0090b0e100000000_33a5b123f8ee0a74_fhprg_peek.bin", 101592, "72f674c5b607509f8b0a0e8d21b8ffe180b1d66540d3924877eaafc26e71d04d"),
+    ("0006b0e100007705_adcb7c0b68663755_fhprg_peek.bin", 410980, "1aa02757af4c4cceaf01d133aba4bb1eb206c005cf6e3d3c42a336ff47dce856"),
+    ("0006b0e100150062_6bc369511da9cadb_fhprg_peek.bin", 196680, "194b89c8f94b0821783493b0a0d5444f55e60dc84989f24f1bc24cea26a34fd9"),
+    ("000460e100000000_60be3e96593bd105_fhprg_peek.bin", 360840, "ece0d5f3fa6e0228890af653ba62494ec77735fe3dea63943c83222a0966c34d"),
+    ("daisy_prog_emmc_firehose_8953_ddr.mbn", 375912, "a64276cf84375aa0fecd91adf27eb291da80693772e78ee8bf34f85bdf0bc85b"),
+    ("rosy_prog_emmc_firehose_8953_ddr.mbn", 381672, "1358dd6a3b2e22a37563b957474a7486c8b728730a826c8ad78a7bbc9eff2d44"),
+    ("009900e100000000_cc3153a80293939b_fhprg_bqx5_peek.bin", 357176, "94d089780408ad70fd7cfa0076333b76cbeac1f09c657ebb30978ed7d507631c"),
+    ("009470e100000021_c3251d67b89a7c3a_fhprg_peek.bin", 489040, "4067730708b9db7828fcda5873af63799dcfbe5013c08e5b2edb8ce344c92b14"),
+    ("0005f0e100000000_b155b8bf19297f47_fhprg_peek.bin", 453540, "c4bd40edddb9568574619210990119dcbf344413ca8b636dfe2774cff3b9e414"),
+    ("0005e0e100010000_a7b8b82545a98eca_fhprg_peek.bin", 597616, "347ac636ef3e81bf39c41d45bbacb3eb9f28aee15d63ad71fae74e4f9437bd2d"),
+    ("0005e0e100010000_d6ab87bc95c89389_fhprg.bin", 597168, "749f41caff3405f4d3aa8e7cf31099a184bf7e49cb7ae85efabf00344c8dfcf9"),
+    ("0005e0e12a7041db_de7a7d5af049e2a6_fhprg_peek_op5.bin", 600192, "02ffdaa49cf25f7ff287cab82da0e4f943cabf6e6a4bfe31c3198d1c2cfa1185"),
+    ("3002000000010000_e1ee7e62029e7837_fhprg_peek.bin", 599136, "3f8fb7a2c7a924b385e58239fa73713e73a5e8c83121ccab3021398ed1947cf1"),
+    ("prog_spinor_firehose_qca4020_lite_m4_threadx.mbn", 121020, "15f7c87e34b9375418107cb4f7dc3ce1f26270585ee178bbcc9d75036434fb0f"),
+    ("001860e100000000_d9357db88795b5a8_Qcm2290_ddr_fhprg.elf", 603348, "31bfaa2f66db4b722f50c412023d14c603886a0edee3768fe9ae428d5fa9cc5c"),
+    ("001750e100000000_d40eee56f3194665574109a39267724ae7944134cd53cb767e293d3c40497955bc8a4519ff992b031fadc6355015ac87.bin", 602588, "2a2123157b81d78701a54822305749d751d789e1cd83c15cea5bf891efab30e0"),
+    ("000b80e100000000_d40eee56f3194665_FHPRG.bin", 705080, "d6bb8b4fa548dd65865c228aac12e41b29b353f4982c43ccea7e874f9d05e993"),
+    ("0008e0e100000000_afca69d4235117e5_fhprg.bin", 683636, "90ebb0851cad183e867fa56108757681d47f00f199faacfa1180cc434e7cea60"),
+    ("000ac0e100000000_7be49b72f9e43372_fhprg_asus_peek.bin", 634384, "b3e409558677f9b280fed7851e8cc66f0079ad78ef0b07519a3a98d86c14d41b"),
+    ("3006000000010000_54736aebeaaf4167_fhprg.bin", 629216, "b6323ea4532996d82251bec9d3a71f86af444861bbc200bc48fc2eb387401aea"),
+    ("jasmine_prog_emmc_firehose_Sdm660_ddr.elf", 629136, "ab5e4cf367f9d64bb9f7d70dac8803915cf8706f21c969b4aed90e9889c259e4"),
+    ("jasmine_prog_emmc_firehose_Sdm660_lite.elf", 628848, "ac209a1656cfccb347c7ee13587ed278ae6b6752df7fbc8b9408ac8ef7da1d2c"),
+    ("0014d0e100000000_d40eee56f3194665_FHPRG.bin", 672124, "ebe49143d97005bbc0e1d47560a461a8f6692367493084cfb378cdaa43094217"),
+    ("6004000000010000_f8ab20526358c4fa_fhprg.bin", 717460, "0cf0a2bd1f4fba5581e44bc485e0e48d665187939da5e09f53438ccee6a7304d"),
+    ("0008b0e100310000_1030cd12ce708f29_fhprg.bin", 666737, "82808c5e09cd6a0743e8bde37d72177fa4fdd6612af4637191f264667ee1da13"),
+    ("0008b0e10051459b_dd7c5f2e53176bee_fhprg_op6t.bin", 680769, "fbaa5b48e29b232fd7d4bb8e4ff64933efbbd8d3be67e084cb14611cae519043"),
+    ("0008b0e100720000_c924a35f39ce1cdd_fhprg_edlauth_poco_f1.bin", 719652, "81d83dfbb6264c84c717c1b17ed087f5198140c775b4d6a5b313cce044e962c0"),
+    ("0007f0e100000000_d9357db88795b5a8_fhprg_sdx20_mdm9x65.bin", 278016, "e4296bb5ee5a775239c7e16e8fccc60dbafa2c5690a897dd46fb4bf3bdbbe562"),
+    ("prog_firehose_sdx24_poorwills_em120r.mbn", 278400, "4c07a2b5f315e6f2ac270c06b82f6b84bedc868a067874a19aebbab3d03c2eec"),
+    ("000970e100000000_3e84b8be95bb4d18_fhprg.bin", 278400, "a8559f8f77f9ad1c311c0a085da3f61519c3b9d0bd589b5d3950bb625f051e0c"),
+    ("prog_firehose_sdx35_rg255c.elf", 1386920, "23918be9425a0d957a563378e4529d664cf944762e3169df70732f639c81e9ee"),
+    ("000CF0E100000000_d9357db88795b5a8_fhprg.bin", 274304, "4819b3419dbc0beebfcb8965fa866ec6faa85869c7aefba60140bb05fe68141d"),
+    ("prog_firehose_lite_olympicle_rm520fg.elf", 684032, "8e784adff4f481768da5fbf65477b5603b0a19aed9248ef9b7d6122bad291691"),
+    ("prog_firehose_sdx7x_pinnaclesle_rm551eg_rm550v.elf", 2015016, "96d65a2f4d8c2efcc2a6254ab9a41cce37e7a8784bb8b72f2e3b7422ba6675e8"),
+    ("0016F0E100000000_d9357db88795b5a8_fhprg.bin", 698440, "0cb39acb5655224368bd56f221da139cc3a89c296d9fc7f670a6504e0848b14c"),
+    ("mannar_prog_firehose_lite.elf", 698312, "1f36fc8d9e6ce81539954f361855c112885b89ee2d9255b46864c55121e84306"),
+    ("prog_firehose_life_ddr_patched_Kamorta.elf", 668796, "2012d145fcdc863b9cdd7eeecf81543cf66a2a8302f39898561fccd92368edc6"),
+    ("prog_ufs_firehose_sm6250_ddr.elf", 683644, "8049a15991cb8a07f7a056dbdf67d1d8190a8df6fd822505d2d3f0f06517db67"),
+    ("0000000000510000_22f415bec935e3cb_fhprg_rmx3471_695_SM6375.bin", 710044, "bd2efc763b080df767fa3b61a9a7d94ecd989dbc1a4d99617ea1442b5f866763"),
+    ("000e60e100720000_1bebe3863a6781db_fhprg_edlauth.bin", 672252, "ef74d89bebebbd256f302bbcf665ff89bdca012715459ae2da46f41159c0de7a"),
+    ("000e60e102e80000_0910896970477138_fhprg.bin", 680316, "7dab284c8c72d048022070839d871d7b6e417958754b7f90d1be3c217d047282"),
+    ("a525f_bitc.elf", 691820, "e13978a7011e5d2471ca1750c5ae046b628b71e66055d81c1c4861d20aae984e"),
+    ("0000000000720000_1bebe3863a6781db_fhprg.bin", 685368, "a54ba76fd0b2daab425037d1bc94e5eb0f1452e09edab80e947f675bb1dc6005"),
+    ("0011e0e100515141_e5d0b832cebbf1c6_fhprg_opnord.bin", 700416, "e18ea7d86d69b82fb6330aa2747074ef17ffbd31671ed0114c2de786f9119903"),
+    ("000a50e100290025_7e5acfff90370967_fhprg_zs660kl.bin", 716392, "6353db47ba9ef8bd46516a9bd501cbbf9be9718fe55569e751401a16561be022"),
+    ("000a50e10029003c_ec70ff124179a138_fhprg.bin", 692944, "c4bec8f29e36d11ca134780c9c9adb850f72c81e123029f56fea8333fdcd0b3a"),
+    ("000a50e100514985_2acf3a85fde334e2_fhprg_op7t.bin", 740576, "a8b335c049523b0d10d2f91c05c802d7a2b4859386bc93745abd06940060ac78"),
+    ("000a50e100720000_1bebe3863a6781db_fhprg_sdm855_edlauth_xiaomi.bin", 744768, "61aab8f2ee515624203abefd3ac0834af9d8a61d1792e308cb841af4866dbde6"),
+    ("0000000000200000_18f91cb107db16e7_fhprg.bin", 737056, "6c0f373c0be9bf5bb54c10953dfce69a575dc92501365b1cbc625b5ef575d74d"),
+    ("000c30e100310000_e746e34f737403f4_fhprg.bin", 1048576, "9393b1c0f190d5e96f562676db26e31782d130780cc5ef1326d032b0e846e84e"),
+    ("000c30e100514d6d_7c15a98db4e70963_fhprg_op8_op8tmo_op8t_op8ttmo.bin", 715264, "549073e67f582c1b2ba502ba94525efd8cdf0f148d9c7eb8997b9c0fd85f09e2"),
+    ("0000000000200000_57221a57066a14e0_fhprg.bin", 980616, "ff74536ddbb124fe8d5b086a393e2b6398a4a6b9c9149f69ec0da7b233a26550"),
+    ("0000000000200000_585960a380533c2c_fhprg.bin", 984720, "0240c3f69656f3b05fa0de3aab776d7100c2a16ecbb9fe2f9f2e9782bccc4d68"),
+    ("001350e100514d67_a26bc25799770106_fhprg_op9.bin", 976504, "3c2cf2433413f4dde81c641c142739c7839d6bb06927d993c4f09bb9a90288fc"),
+    ("001350e102e80000_61a5edda27fb2850_fhprg.bin", 923360, "7445eb694086bf17ae0c94ab040aad0a9da7a87be019d73023e163323c19e3d2"),
+    ("firehoseRM6R.elf", 956040, "a144ddc47efcefaaf12ab1da7a146659f22c78dd441dadf3f25ce038ecc0b22a"),
+    ("prog_firehose_ddr.elf", 947952, "15f67c8c89471ba07301723ff89e578fc2441bf8c1156ec7f926c7692087682b"),
+    ("0000000000020000_467f3020c4cc788d_fhprg_op10pro.bin", 1546780, "507c587588580fc24827b19a1d474434ab796bc0d6464387dc9b5e2295fb5fde"),
+    ("0000000000020000_467f3020c4cc788d_fhprg.bin", 1715044, "772fd7db7ae6ae8173cfa15981b32f585a1a5ce33e8408a192e6e8d861dfd718"),
+    ("0000000000030000_467f3020c4cc788d_fhprg_8E_noauth.bin", 1697740, "95bd33db724706db5da03882c65783d01338df6159ce563be0ce1b963d83668d"),
+    ("000b80e100200000_bd0eb2e36a4b2881_fhprg_sc8180xp.bin", 711396, "2dc17257688b8a7d43efcca5eaa6e84129820ccf2973cd01088e1c9aa6c87530"),
+    ("001920E100200000_4A14C27B518909E1_fhprg.elf", 1011056, "50a072d990e7087e74d75d33afc60942c00e8d5065aa929b984c3777ea673953"),
+    ("001A90E100000000_d9357db88795b5a8_fhprg.bin", 704012, "77ce896ffc1d2bd178cb45e3e4b00051a2b77e434f8df96ef387752f8ebc73d7"),
+    ("strait_prog_firehose_lite.elf", 703948, "168b3566edb3b373c0a6a83a548598d2adf82e4f0f7838629418bd5e2450d70a"),
+    ("0000000000000000_0adf1fda0f90b53a_fhprg_peek.bin", 100896, "0573edb45ce1a0d9994b3f26cd7769a916476b0cfb143ec9a50a4813e9650385"),
+];
+
+
+/// Descarga (solo los que falten o no coincidan) y verifica
+/// los 84 loaders Qualcomm en `assets/qualcomm-firehose/`. No
+/// toca la red si todos están ya con su tamaño y SHA-256
+/// correctos. A diferencia de MTK, un fallo NO rompe la
+/// compilación: en el primer fichero que no se pueda descargar
+/// o verificar se avisa una sola vez y se dejan los demás para
+/// la próxima compilación (los loaders son opcionales: el tool
+/// funciona con un loader elegido a mano).
+fn ensure_qualcomm_loaders(dir: &Path) -> Result<(), String> {
+    let marker = dir.join(".ok");
+    let mut changed = false;
+    for (rel, size, sha256) in QUALCOMM_LOADERS {
+        let dest = dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("crear {parent:?}: {error}"))?;
+        }
+        if file_verified(&dest, *size, sha256) {
+            continue;
+        }
+        changed = true;
+        let url = format!("{QUALCOMM_LOADERS_BASE_URL}{rel}");
+        let tmp = PathBuf::from(format!("{}.download", dest.display()));
+        if let Err(error) = download(&url, &tmp) {
+            println!(
+                "cargo:warning=build.rs: no se pudo descargar {rel}: {error} (repo qualcomm-loaders aún sin crear o sin red; los loaders que falten se descargan en la próxima compilación)"
+            );
+            return Ok(());
+        }
+        if !file_verified(&tmp, *size, sha256) {
+            let _ = fs::remove_file(&tmp);
+            println!(
+                "cargo:warning=build.rs: {rel}: el fichero descargado no coincide (tamaño o SHA-256); revisa el repo o actualiza el hash en build.rs"
+            );
+            return Ok(());
+        }
+        fs::rename(&tmp, &dest)
+            .map_err(|error| format!("mover {tmp:?} a {dest:?}: {error}"))?;
+    }
+    // El marcador solo se escribe si todo está verificado:
+    // si faltó algo, la próxima compilación lo reintenta.
+    if changed || !marker.is_file() {
+        fs::write(&marker, format!("{QUALCOMM_LOADERS_BASE_URL}\n"))
             .map_err(|error| format!("escribir marcador {marker:?}: {error}"))?;
     }
     Ok(())

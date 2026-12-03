@@ -40,8 +40,7 @@
 //   flash_firmware_slots_with_plans con el plan que ya
 //   inspeccionó para mostrarlo (la GUI ya hacía esto).
 //   Con los ficheros sin cambiar, el plan es el mismo.
-// - La línea "dry-run: solo se valida..." / "ATENCIÓN: se
-//   flashea de verdad" solo la tenía la consola: la emite
+// - La línea "ATENCIÓN: se flashea de verdad" solo la tenía la consola: la emite
 //   la implementación de consola de confirm_flash, justo
 //   antes de la pregunta final, en la misma posición.
 // - El aviso de USERDATA del plan se decide por la imagen
@@ -53,7 +52,7 @@
 //   real coinciden, y la imagen es lo que se flashea.
 // - El núcleo no toca bytes de protocolo Odin, ni el
 //   NandErase de finish_nand_erase, ni las garantías de
-//   dry-run/backup: todo eso sigue en flash.rs / odin/.
+//   backup: todo eso sigue en flash.rs / odin/.
 
 use std::path::PathBuf;
 
@@ -84,7 +83,6 @@ pub(crate) enum TarFlashLang {
 #[derive(Debug)]
 pub(crate) enum TarFlashMsg {
     OpenFailed(String),
-    DryRunEnabled,
     PitDumpFailed(String),
     WrongModelAbort(String),
     /// Aviso porque una o más imágenes no tienen partición
@@ -107,7 +105,6 @@ pub(crate) enum TarFlashMsg {
     UserdataWarning,
     EraseWarning,
     CancelledTail,
-    DryRunOk,
     RebootSent,
     RebootFailed(String),
     ManualReboot,
@@ -121,9 +118,6 @@ impl TarFlashMsg {
         match lang {
             TarFlashLang::English => match self {
                 OpenFailed(error) => format!("Could not open Download/Odin: {error}"),
-                DryRunEnabled => {
-                    "DRY-RUN enabled: nothing is written to the device.".to_string()
-                }
                 PitDumpFailed(error) => format!("Could not back up PIT file: {error}"),
                 WrongModelAbort(reason) => format!(
                     "ABORTED: refusing to repartition: {reason} — flash the firmware for this phone model instead."
@@ -168,7 +162,6 @@ impl TarFlashMsg {
                 }
                 EraseWarning => "  WARNING: with erase ON, NandErase runs at the end of the flash (wipes all user data), even if neither CSC nor USERDATA is flashed.".to_string(),
                 CancelledTail => "Stopped by user: the flash was interrupted. The partitions listed above as flashed are already written; run the flash again for the rest (the partition selector lets you skip the ones already done).".to_string(),
-                DryRunOk => "Dry-run OK (nothing written):".to_string(),
                 RebootSent => "Flash OK. Reboot order sent to the phone.".to_string(),
                 RebootFailed(error) => {
                     format!("Flash OK, but the reboot order failed: {error}")
@@ -182,9 +175,6 @@ impl TarFlashMsg {
             },
             TarFlashLang::Spanish => match self {
                 OpenFailed(error) => format!("No se pudo abrir Download/Odin: {error}"),
-                DryRunEnabled => {
-                    "DRY-RUN activado: no se escribe nada en el equipo.".to_string()
-                }
                 PitDumpFailed(error) => {
                     format!("No se pudo respaldar el archivo PIT: {error}")
                 }
@@ -223,7 +213,6 @@ impl TarFlashMsg {
                 UserdataWarning => "  ATENCIÓN: flashear USERDATA borra todos los datos del usuario (imagen de fábrica).".to_string(),
                 EraseWarning => "  ATENCIÓN: con el borrado activado se ejecutará NandErase al final del flasheo (borra todos los datos), aunque no se flasheen CSC ni USERDATA.".to_string(),
                 CancelledTail => "Stopped by user: el flasheo se interrumpió. Las particiones listadas arriba como flasheadas ya están escritas; vuelve a flashear para el resto (el selector de particiones permite saltar las ya hechas).".to_string(),
-                DryRunOk => "Dry-run OK (nada escrito):".to_string(),
                 RebootSent => "Flasheo OK. Orden de reinicio enviada al teléfono.".to_string(),
                 RebootFailed(error) => {
                     format!("Flasheo OK, pero falló la orden de reinicio: {error}")
@@ -272,8 +261,6 @@ pub(crate) struct TarFlashInput {
     /// True si los .tar.md5 ya se verificaron antes de
     /// abrir la sesión (solo la GUI, con Check MD5).
     pub md5_verified: bool,
-    /// Dry-run: validar y anotar el plan, sin escribir.
-    pub dry_run: bool,
 }
 
 /// Interfaz mínima de UI del flasheo tar: sumideros de
@@ -283,8 +270,7 @@ pub(crate) struct TarFlashInput {
 pub(crate) trait TarFlashUi {
     /// Una línea de log.
     fn log(&mut self, line: &str);
-    /// Un bloque de texto (informe, diff del PIT, plan
-    /// dry-run): la GUI lo manda línea a línea por el canal
+    /// Un bloque de texto (informe, diff del PIT): la GUI lo manda línea a línea por el canal
     /// del job; la consola lo vuelca tal cual.
     fn log_block(&mut self, block: &str);
     /// El PIT leído, para mostrarlo: la consola lo vuelca;
@@ -312,8 +298,7 @@ pub(crate) trait TarFlashUi {
     /// Confirmación final de todo lo listado. La consola
     /// pregunta; la GUI ya la dio en la ventana (true).
     fn confirm_flash(&mut self) -> bool;
-    /// Instalar el callback de progreso de la sesión (solo
-    /// flasheo real, no dry-run): cada UI construye el suyo
+    /// Instalar el callback de progreso de la sesión: cada UI construye el suyo
     /// (GUI cada 5% con total general y estado compartido;
     /// consola cada 10% por partición).
     fn setup_progress(
@@ -331,7 +316,7 @@ pub(crate) trait TarFlashUi {
 /// consola: abrir → PIT → backup → resolve_mapping_pit →
 /// mostrar el plan → check vacío → selección → avisos →
 /// confirmación → flash_firmware_slots_with_plans → colas
-/// (cancelado / dry-run / éxito con o sin reinicio / fallo).
+/// (cancelado / éxito con o sin reinicio / fallo).
 /// En cada punto de salida la sesión se cierra sin
 /// reiniciar, salvo el éxito con trabajo y reinicio
 /// permitido (finish(true)). No devuelve nada: todo el
@@ -353,10 +338,6 @@ pub(crate) fn run_tar_flash(
         session.protocol_version,
         session.transport_description()
     ));
-    session.set_dry_run(input.dry_run);
-    if input.dry_run {
-        ui.log(&TarFlashMsg::DryRunEnabled.render(lang));
-    }
     let pit = match session.dump_pit() {
         Ok(pit) => pit,
         Err(error) => {
@@ -406,7 +387,7 @@ pub(crate) fn run_tar_flash(
             let _ = session.end_session();
             return;
         }
-        if !diff.is_empty() && !input.dry_run && !ui.confirm_pit_resize() {
+        if !diff.is_empty() && !ui.confirm_pit_resize() {
             ui.log(&TarFlashMsg::Cancelled.render(lang));
             let _ = session.end_session();
             return;
@@ -526,9 +507,7 @@ pub(crate) fn run_tar_flash(
         return;
     }
     // Flasheo en una sola sesión, en orden de slot.
-    if !input.dry_run {
-        ui.setup_progress(&mut session, total_bytes, total_mapped);
-    }
+    ui.setup_progress(&mut session, total_bytes, total_mapped);
     let mut report = flash_firmware_slots_with_plans(
         &mut session,
         &mapping,
@@ -556,14 +535,9 @@ pub(crate) fn run_tar_flash(
         let _ = session.end_session();
     } else {
         ui.log_block(&report.display());
-        if input.dry_run {
-            ui.log(&TarFlashMsg::DryRunOk.render(lang));
-            ui.log_block(&session.dry_run_plan());
-            let _ = session.end_session();
-        } else if report.is_success() {
+        if report.is_success() {
             if should_reboot_after_flash(
                 &report,
-                input.dry_run,
                 crate::core::cancel::cancel_requested(),
             ) {
                 // Éxito con trabajo: cerrar (0x67/0x00) y pedir

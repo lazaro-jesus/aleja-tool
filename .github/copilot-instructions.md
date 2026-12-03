@@ -3,7 +3,7 @@
 ## Project and platform
 
 - This is a Windows-only Rust mobile device tool. Keep Windows behavior correct; Linux builds may be used for compilation but must not become the default runtime path.
-- The binary entry point is `src/main.rs`. Modules are organized by protocol under `src/<protocol>/`; shared USB, partition, device, and dry-run helpers belong in `src/core/`.
+- The binary entry point is `src/main.rs`. Modules are organized by protocol under `src/<protocol>/`; shared USB, partition, and device helpers belong in `src/core/`.
 - Preserve both entry modes: the console menu and direct flags (`--frp`, `--watch`, `--gui`) as well as the Windows GUI/subsystem behavior.
 - Code identifiers and protocol names use English. User-facing text and inline comments commonly use Spanish. Match the surrounding file's language and existing terminology.
 
@@ -14,14 +14,13 @@
   - `samsung/frp/` owns FRP workflows; `samsung/mtp.rs` and `samsung/odin.rs` own Samsung MTP/Download.
   - `adb/`, `fastboot/`, `qualcomm/`, `spreadtrum/`, `mtk/`, and `xiaomi/` own their respective protocols.
   - `core/bulk_channel.rs` owns bulk USB transport shared by protocols.
-  - `core/dry_run.rs` is the shared model for planned destructive actions.
 - Before adding a protocol value or sequence, search for an existing constant or implementation and update all matching call sites, documentation, and tests.
 
 ## Safety and destructive operations
 
 - Never introduce an operation that writes flash, erases storage, changes seccfg, unlocks/locks a bootloader, or bypasses device protections unless the request explicitly requires it and the user confirms the authorization and target.
 - Keep read-only operations free of write guards or state changes.
-- Destructive protocol methods must retain the project's dry-run pattern: validate and record a complete plan, perform no I/O writes or destructive commands while enabled, and require an explicit dry-run disable before real execution.
+- Destructive protocol methods must validate everything before writing and require explicit confirmation (GUI confirmation window or console yes/no) before real execution. There is no dry-run mode in the project (removed 2026-12-02: the user never used it).
 - Preserve explicit confirmation, affected-device/partition checks, bounds checks, `checked_*` arithmetic, and readback/restoration behavior where they already exist.
 - Do not add third-party FRP APK download links or recommend a bypass source. Document uncertain hardware/Android compatibility honestly; manual FRP steps belong outside automated device writes.
 

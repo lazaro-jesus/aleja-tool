@@ -10,7 +10,6 @@ use nusb::DeviceInfo;
 use sha2::{Digest, Sha256};
 
 use crate::core::bulk_channel::ChannelError;
-use crate::core::dry_run::DryRun;
 use crate::core::gpt::parse_gpt_lenient;
 use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
 use crate::mtk::da::{
@@ -19,6 +18,7 @@ use crate::mtk::da::{
 };
 
 use super::transport::{EdlChannel, EdlTransport};
+use super::vip::{VipSession, VipState, VipTables, VIP_STARTUP_DRAIN_TIMEOUT};
 
 const FIREHOSE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FIREHOSE_GREETING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -283,7 +283,17 @@ pub struct FirehoseConfig {
     pub skip_storage_init: bool,
     /// Tamaño de sector en bytes. 0 = auto-detectar por GPT (512, y si
     /// no cuadra, 4096); si sabes que tu UFS es de 4096, ponlo directo.
+    /// Con VIP activo no hay auto-detección (el sondeo no está en
+    /// la tabla de digests): pon aquí el valor de generación.
     pub sector_size: usize,
+    /// Tablas de digests VIP (vip.rs): carpeta con
+    /// DigestsToSign.bin.mbn + ChainedTableOfDigests<N>.bin,
+    /// firmadas por el OEM para este plan exacto. None = sin VIP.
+    /// Solo se usan si el programmer anuncia VIP en sus logs de
+    /// arranque; si se dan y el programmer no lo anuncia, se
+    /// ignoran con un aviso (ver FirehoseSession::vip_warning).
+    /// Carga la carpeta con VipTables::load(dir) y ponla aquí.
+    pub vip_tables: Option<VipTables>,
 }
 
 impl Default for FirehoseConfig {
@@ -293,6 +303,7 @@ impl Default for FirehoseConfig {
             max_payload_size: 1024 * 1024,
             skip_storage_init: false,
             sector_size: 0,
+            vip_tables: None,
         }
     }
 }
@@ -362,19 +373,20 @@ pub struct FirehoseSession {
     pub max_payload_size: usize,
     /// Tamaño de sector en bytes (512 o 4096).
     pub sector_size: usize,
-    /// Guardia de dry-run (§13.6 punto 9): con el dry-run activo,
-    /// program/erase/patch/set_bootable/power_reset validan todo y
-    /// anotan la acción en el plan, sin mandar nada que escriba al
-    /// equipo. Nace desactivada: solo escribe de verdad cuando el
-    /// que llama pone set_dry_run(false) a conciencia.
-    dry_run: DryRun,
     /// El saludo inicial del programmer (texto XML con sus logs).
     pub greeting: String,
     /// Copia de seguridad tomada por el último program()/erase()
-    /// (None si no tocaba copia — userdata — o si la operación
-    /// fue un dry-run). El job la enseña en la salida para que
-    /// se sepa desde dónde restaurar.
+    /// (None si no tocaba copia — userdata —). El job la enseña
+    /// en la salida para que se sepa desde dónde restaurar.
     last_backup: Option<EdlBackupInfo>,
+    /// Sesión VIP (vip.rs): tablas cargadas, anuncio del
+    /// programmer y cuenta de frames consumidos.
+    vip: VipSession,
+    /// Aviso VIP del arranque (Some cuando se dieron tablas pero
+    /// el programmer no anunció VIP y se siguió sin ellas, como
+    /// qdl: "--vip-table-path was provided but programmer did
+    /// not announce VIP; continuing without it").
+    pub vip_warning: Option<String>,
 }
 
 // Sesión Firehose: métodos de arranque y transporte que se conservan a propósito.
@@ -392,18 +404,30 @@ impl FirehoseSession {
             skip_storage_init: false,
             max_payload_size: 1024 * 1024,
             sector_size: 512,
-            dry_run: DryRun::new(),
             greeting: String::new(),
             last_backup: None,
+            vip: VipSession::new(None),
+            vip_warning: None,
         }
     }
 
     /// Arranca Firehose sobre este transporte: lee el saludo del
-    /// programmer (5 s), envía <configure> con negociación de tamaño
-    /// de payload, y detecta el tamaño de sector por GPT si la
-    /// configuración no lo fija. Si el equipo re-enumeró tras subir el
-    /// loader, el saludo no llega y hay que reabrir el equipo por
-    /// VID/PID y llamar a start() de nuevo.
+    /// programmer (5 s), drena sus logs de arranque (5 s, para
+    /// detectar el anuncio VIP antes de enviar nada), aplica la
+    /// tabla de decisión VIP de qdl (firehose_detect_and_configure),
+    /// envía <configure> con negociación de tamaño de payload, y
+    /// detecta el tamaño de sector por GPT si la configuración no
+    /// lo fija (salvo con VIP activo, que lo prohíbe). Si el equipo
+    /// re-enumeró tras subir el loader, el saludo no llega y hay
+    /// que reabrir el equipo por VID/PID y llamar a start() de nuevo.
+    ///
+    /// Decisión VIP (qdl firehose_detect_and_configure):
+    /// - programmer anuncia VIP y no hay tablas -> error ANTES de
+    ///   cualquier <configure>.
+    /// - tablas y el programmer no anuncia VIP -> aviso en
+    ///   vip_warning, VIP desactivado, se sigue sin tablas.
+    /// - tablas + anuncio -> la tabla firmada va en crudo antes
+    ///   del primer <configure> (VipSession::send_signed_table).
     pub fn start(transport: Box<dyn EdlChannel>, config: FirehoseConfig) -> Result<Self, ChannelError> {
         let mut session = Self {
             transport,
@@ -411,9 +435,10 @@ impl FirehoseSession {
             skip_storage_init: config.skip_storage_init,
             max_payload_size: config.max_payload_size,
             sector_size: config.sector_size,
-            dry_run: DryRun::new(),
             greeting: String::new(),
             last_backup: None,
+            vip: VipSession::new(config.vip_tables),
+            vip_warning: None,
         };
         session.greeting = session.read_xml_text(FIREHOSE_GREETING_TIMEOUT)?;
         if session.greeting.trim().is_empty() {
@@ -421,9 +446,35 @@ impl FirehoseSession {
                 "no Firehose greeting from device; it may have re-enumerated after the loader started, reopen it and retry".to_string(),
             ));
         }
+        for log in extract_logs(&session.greeting) {
+            session.vip.note_log(&log);
+        }
+        session.drain_startup_logs()?;
+        if session.vip.programmer_requires_vip && !session.vip.has_tables() {
+            return Err(ChannelError::Protocol(
+                "programmer requires VIP, but no VIP digest tables were provided".to_string(),
+            ));
+        }
+        if session.vip.has_tables() && !session.vip.programmer_requires_vip {
+            session.vip.demote();
+            session.vip_warning = Some(
+                "VIP digest tables were provided but the programmer did not announce VIP; continuing without them".to_string(),
+            );
+        }
+        if session.vip.state == VipState::TablesProvided {
+            session.vip.send_signed_table(session.transport.as_mut())?;
+        }
         session.configure()?;
-        if session.sector_size == 0 {
-            session.sector_size = session.probe_sector_size();
+        // Si el anuncio de VIP llegó tarde (en la respuesta del
+        // configure) y no hay tablas, abortar como qdl: sin la
+        // tabla firmada la sesión no puede seguir.
+        if session.vip.programmer_requires_vip && !session.vip.has_tables() {
+            return Err(ChannelError::Protocol(
+                "programmer requires VIP, but no VIP digest tables were provided".to_string(),
+            ));
+        }
+        if session.sector_size == 0 && !session.vip.is_active() {
+            session.sector_size = session.probe_sector_size()?;
         }
         Ok(session)
     }
@@ -444,31 +495,57 @@ impl FirehoseSession {
         self.transport
     }
 
-    /// Activa o desactiva el dry-run (§13.6 punto 9): con el
-    /// dry-run activo, program/erase/patch/set_bootable/power_reset
-    /// validan todo y anotan la acción en el plan, sin mandar nada
-    /// que escriba al equipo. Desactivarlo es la confirmación
-    /// explícita del que llama para escribir de verdad (§13.4).
-    pub fn set_dry_run(&mut self, enabled: bool) {
-        self.dry_run.set_enabled(enabled);
-    }
-
-    /// La guardia de dry-run: su plan es lo que se habría
-    /// escrito/borrado, en orden, sin haber tocado el equipo.
-    pub fn dry_run(&self) -> &DryRun {
-        &self.dry_run
-    }
-
-    /// El plan de dry-run en texto, una acción por línea.
-    pub fn dry_run_plan(&self) -> String {
-        self.dry_run.display()
-    }
-
     /// Copia de seguridad tomada por el último program() /
-    /// erase() de esta sesión (None si no tocaba copia o si
-    /// fue un dry-run).
+    /// erase() de esta sesión (None si no tocaba copia).
     pub fn last_backup(&self) -> Option<&EdlBackupInfo> {
         self.last_backup.as_ref()
+    }
+
+    /// Estado VIP de la sesión (tablas, anuncio del programmer,
+    /// frames consumidos).
+    pub fn vip(&self) -> &VipSession {
+        &self.vip
+    }
+
+    /// Drena los logs de arranque del programmer hasta
+    /// VIP_STARTUP_DRAIN_TIMEOUT (qdl firehose_detect_and_configure
+    /// drena 5 s cuando hay tablas, antes de configure: la tabla
+    /// VIP solo se puede enviar una vez por sesión y un envío
+    /// prematuro la dejaría consumida antes de que el programmer
+    /// la pida). ALEJA drena siempre, para que el error de "el
+    /// programmer exige VIP pero no hay tablas" salga ANTES de
+    /// cualquier <configure> aunque el marcador llegue en un log
+    /// posterior al saludo. Cada log pasa por vip.note_log(); un
+    /// paquete con <response> se devuelve al transporte con
+    /// unread() y corta el drenaje: las respuestas no son logs de
+    /// arranque y las leerá quien las espera.
+    fn drain_startup_logs(&mut self) -> Result<(), ChannelError> {
+        let deadline = Instant::now() + VIP_STARTUP_DRAIN_TIMEOUT;
+        loop {
+            match self.transport.try_read_packet(FIREHOSE_POLL_INTERVAL)? {
+                Some(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if text.contains("<response") {
+                        self.transport.unread(bytes);
+                        return Ok(());
+                    }
+                    for log in extract_logs(&text) {
+                        self.vip.note_log(&log);
+                    }
+                    if !text.is_empty() {
+                        self.greeting.push_str(&text);
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                }
+                None => {
+                    if Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     /// Texto para los errores de verificación: desde dónde
@@ -498,6 +575,16 @@ impl FirehoseSession {
         &mut self,
         part: &Partition,
     ) -> Result<Option<EdlBackupInfo>, ChannelError> {
+        // Con VIP activo, prohibido: la lectura de backup no está
+        // en la tabla de digests y desincronizaría la sesión (qdl
+        // firehose.c: los reads fuera del plan no están en la
+        // tabla). program_inner()/erase_inner() no la llaman con
+        // VIP activo; este guarda cubre cualquier otro camino.
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot take a backup read while VIP is active: backup reads are not part of the VIP digest table".to_string(),
+            ));
+        }
         let size = part.size_bytes(self.sector_size);
         let address = part.start_sector.checked_mul(self.sector_size as u64).ok_or_else(|| {
             ChannelError::Protocol(format!(
@@ -565,6 +652,16 @@ impl FirehoseSession {
         expected_sha256: &str,
         num_sectors: u64,
     ) -> Result<(), ChannelError> {
+        // Con VIP activo, prohibido: la relectura de verificación
+        // no está en la tabla de digests y desincronizaría la
+        // sesión (mismo motivo que el backup). program_inner()
+        // no la llama con VIP activo; este guarda cubre
+        // cualquier otro camino.
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot verify by readback while VIP is active: verification reads are not part of the VIP digest table".to_string(),
+            ));
+        }
         let backup_hint = self.backup_hint();
         let expected_len = num_sectors as usize * self.sector_size;
         let mut hasher = Sha256::new();
@@ -607,6 +704,14 @@ impl FirehoseSession {
     /// la copia: el borrado ya se mandó, pero no se da por
     /// bueno sin confirmar.
     fn verify_erased(&mut self, part: &Partition) -> Result<(), ChannelError> {
+        // Con VIP activo, prohibido por el mismo motivo que
+        // verify_programmed: la relectura no está en la tabla de
+        // digests. erase_inner() no la llama con VIP activo.
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot verify erase by readback while VIP is active: verification reads are not part of the VIP digest table".to_string(),
+            ));
+        }
         let size = part.size_bytes(self.sector_size);
         if size == 0 {
             return Ok(());
@@ -675,6 +780,13 @@ impl FirehoseSession {
             match self.transport.try_read_packet(FIREHOSE_POLL_INTERVAL)? {
                 Some(bytes) => {
                     text.push_str(&String::from_utf8_lossy(&bytes));
+                    // El marcador VIP se busca en cada <log> que se
+                    // lee, como qdl firehose_read(): el anuncio
+                    // puede llegar en cualquier respuesta, no solo
+                    // en el saludo.
+                    for log in extract_logs(&text) {
+                        self.vip.note_log(&log);
+                    }
                     if let Some(value) = response_value(&text) {
                         if value == "ACK" {
                             return Ok(text);
@@ -709,21 +821,27 @@ impl FirehoseSession {
     /// con NAK devuelve error con los logs del equipo.
     ///
     /// Ojo: este es el canal genérico (también sirve para lecturas
-    /// como get_storage_info) y NO tiene guarda de dry-run: la
-    /// guarda vive en las operaciones destructivas con nombre
-    /// (program/erase/patch/set_bootable/power_reset). Mandar un
-    /// <program> o <erase> a mano con send_xml() se salta la guarda.
+    /// como get_storage_info). Mandar un <program> o <erase> a
+    /// mano con send_xml() se salta las guardas de las
+    /// operaciones destructivas con nombre
+    /// (program/erase/patch/set_bootable/power_reset).
     pub fn send_xml(&mut self, xml: &str) -> Result<String, ChannelError> {
         self.send_xml_timeout(xml, FIREHOSE_SHORT_TIMEOUT)
     }
 
-    /// Como send_xml(), con un timeout propio.
+    /// Como send_xml(), con un timeout propio. Cada escritura va
+    /// envuelta en vip.before_packet()/after_packet(): con VIP
+    /// activo cada paquete consume un digest y, al llegar a 53 /
+    /// 53+255k, before_packet() envía antes la siguiente tabla
+    /// encadenada.
     pub fn send_xml_timeout(
         &mut self,
         xml: &str,
         timeout: Duration,
     ) -> Result<String, ChannelError> {
+        self.vip.before_packet(self.transport.as_mut())?;
         self.transport.write(wrap_xml(xml).as_bytes())?;
+        self.vip.after_packet();
         self.read_xml_response(timeout)
     }
 
@@ -737,8 +855,13 @@ impl FirehoseSession {
     /// propone otro MaxPayloadSizeToTargetInBytesSupported, se reenvía
     /// una vez con ese tamaño (qdl firehose.c). Si rechaza el
     /// MemoryName con "Not support configure MemoryName", se reintenta
-    /// una vez con el otro de emmc/ufs (bkerler).
+    /// una vez con el otro de emmc/ufs (bkerler). Con VIP activo, en
+    /// cambio, va por configure_once(): EXACTAMENTE un envío, sin
+    /// reintento por renegociación ni fallback de MemoryName.
     pub fn configure(&mut self) -> Result<(), ChannelError> {
+        if self.vip.is_active() {
+            return self.configure_once();
+        }
         let mut memory = self.memory_name.clone();
         let mut offered = self.max_payload_size;
         let mut sends = 0;
@@ -781,6 +904,28 @@ impl FirehoseSession {
         }
     }
 
+    /// Envía <configure> EXACTAMENTE una vez (VIP activo): sin
+    /// reintento por renegociación de payload ni fallback de
+    /// MemoryName (qdl docs/vip.md: el tamaño de payload de
+    /// generación debe ser el de ejecución; un segundo configure
+    /// consumiría otro digest y desincronizaría la tabla). El
+    /// tamaño que propone el equipo se guarda como negociado,
+    /// pero NO se reenvía.
+    fn configure_once(&mut self) -> Result<(), ChannelError> {
+        let xml = format!(
+            "<configure MemoryName=\"{}\" MaxPayloadSizeToTargetInBytes=\"{}\" Verbose=\"0\" ZlpAwareHost=\"1\" SkipStorageInit=\"{}\" />",
+            escape_xml_attr(&self.memory_name),
+            self.max_payload_size,
+            if self.skip_storage_init { 1 } else { 0 }
+        );
+        self.vip.before_packet(self.transport.as_mut())?;
+        self.transport.write(wrap_xml(&xml).as_bytes())?;
+        self.vip.after_packet();
+        let negotiated = self.read_configure_response(FIREHOSE_SHORT_TIMEOUT)?;
+        self.max_payload_size = negotiated;
+        Ok(())
+    }
+
     /// Lee la respuesta de un configure: exige ACK y devuelve el
     /// tamaño de payload que dice el equipo (Supported si lo da, si no
     /// el MaxPayloadSizeToTargetInBytes de la respuesta).
@@ -803,19 +948,26 @@ impl FirehoseSession {
 
     /// Detecta el tamaño de sector leyendo el sector 1 (cabecera GPT,
     /// "EFI PART") con 512 y, si no cuadra, con 4096. Si ninguno
-    /// cuadra, devuelve 512 (el valor habitual en eMMC).
-    pub fn probe_sector_size(&mut self) -> usize {
+    /// cuadra, devuelve 512 (el valor habitual en eMMC). Con VIP
+    /// activo, prohibido: esos reads no están en la tabla de
+    /// digests (qdl firehose_try_configure los salta con VIP).
+    pub fn probe_sector_size(&mut self) -> Result<usize, ChannelError> {
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot probe the sector size while VIP is active: probe reads are not part of the VIP digest table (set FirehoseConfig.sector_size to the generation-time value)".to_string(),
+            ));
+        }
         for size in [512usize, 4096usize] {
             match self.read_raw_sectors(0, 1, 1, size) {
                 Ok(data) => {
                     if data.starts_with(b"EFI PART") {
-                        return size;
+                        return Ok(size);
                     }
                 }
                 Err(_) => continue,
             }
         }
-        512
+        Ok(512)
     }
 
     /// Lee sectores crudos del almacenamiento: envía <read>, espera
@@ -833,7 +985,9 @@ impl FirehoseSession {
             "<read SECTOR_SIZE_IN_BYTES=\"{}\" num_partition_sectors=\"{}\" physical_partition_number=\"{}\" start_sector=\"{}\" />",
             sector_size, num_sectors, physical_partition_number, start_sector
         );
+        self.vip.before_packet(self.transport.as_mut())?;
         self.transport.write(wrap_xml(&xml).as_bytes())?;
+        self.vip.after_packet();
         self.read_xml_response(FIREHOSE_SETUP_TIMEOUT)?;
         let total = num_sectors as usize * sector_size;
         let mut out = Vec::with_capacity(total);
@@ -861,6 +1015,15 @@ impl FirehoseSession {
         &mut self,
         physical_partition_number: u32,
     ) -> Result<Vec<Partition>, ChannelError> {
+        // Con VIP activo, prohibido en v1: las lecturas del GPT
+        // no forman parte del plan generado (y por tanto no están
+        // en la tabla de digests); la resolución de particiones
+        // debe venir del plan generado (pendiente).
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot read the GPT while VIP is active: GPT reads are not part of the VIP digest table in v1 (resolve partitions from the generated plan instead)".to_string(),
+            ));
+        }
         let data = self.read_raw_sectors(physical_partition_number, 0, 34, self.sector_size)?;
         let table = parse_gpt_lenient(&data, self.sector_size)
             .map_err(|error| ChannelError::Protocol(error.to_string()))?;
@@ -905,10 +1068,9 @@ impl FirehoseSession {
     /// espera ACK (10 s), envía los datos en chunks de como máximo el
     /// payload negociado (el último sector se rellena con ceros) y
     /// espera el ACK final (30 s, como qdl). Falla si los datos no
-    /// caben en la partición. En dry-run solo se valida y se anota
-    /// la acción, sin mandar nada que escriba al equipo (la
-    /// partición se resuelve leyendo el GPT, solo lectura, para
-    /// poder validar que los datos caben).
+    /// caben en la partición (la partición se resuelve leyendo
+    /// el GPT, solo lectura, para poder validar que los datos
+    /// caben).
     ///
     /// Antes de escribir, toma una copia de seguridad exacta de
     /// la partición (misma convención que MTK) y aborta si la
@@ -953,6 +1115,16 @@ impl FirehoseSession {
         critical_confirmed: bool,
     ) -> Result<(), ChannelError> {
         self.last_backup = None;
+        // Con VIP activo, programar por etiqueta no funciona en
+        // v1: resolver la partición exige leer el GPT y esas
+        // lecturas no están en la tabla de digests (ver
+        // read_gpt). La vía futura es resolver la partición
+        // desde el plan generado, sin leer el GPT en la sesión.
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot program by partition label while VIP is active: partition resolution needs GPT reads, which are not part of the VIP digest table in v1 (resolve the partition from the generated plan instead)".to_string(),
+            ));
+        }
         let part = self.find_partition(partition_label)?;
         let sector_size = self.sector_size;
         let num_sectors = data.len().div_ceil(sector_size) as u64;
@@ -964,22 +1136,6 @@ impl FirehoseSession {
         }
         // Datos con relleno de ceros hasta un número entero de sectores.
         let total = num_sectors as usize * sector_size;
-        // Dry-run (§13.6 punto 9): la partición ya se resolvió y
-        // los límites ya se validaron; se anota lo que se habría
-        // escrito y se vuelve sin mandar <program> ni los datos.
-        // El dry-run no escribe nada, así que no toma copia ni
-        // aplica la guarda de críticas.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "firehose program",
-                format!(
-                    "partition \"{partition_label}\" (LUN {}, start_sector {}, {num_sectors} sectors)",
-                    part.physical_partition_number, part.start_sector
-                ),
-                total as u64,
-            );
-            return Ok(());
-        }
         if !critical_confirmed && is_critical_edl_partition_name(&part.label) {
             let reason = edl_critical_reason(&part.label)
                 .unwrap_or("critical partition");
@@ -989,8 +1145,14 @@ impl FirehoseSession {
             )));
         }
         // Copia de seguridad antes de escribir: si falla, se
-        // aborta sin mandar nada al equipo.
-        self.last_backup = self.backup_partition_before_write(&part)?;
+        // aborta sin mandar nada al equipo. Con VIP activo no se
+        // hace (prohibida: la lectura no está en la tabla de
+        // digests; en v1 program_inner() ya rechazó arriba, este
+        // guarda cubre el día en que la resolución venga del
+        // plan generado).
+        if !self.vip.is_active() {
+            self.last_backup = self.backup_partition_before_write(&part)?;
+        }
         let xml = format!(
             "<program SECTOR_SIZE_IN_BYTES=\"{}\" file_sector_offset=\"0\" filename=\"{}\" label=\"{}\" num_partition_sectors=\"{}\" physical_partition_number=\"{}\" start_sector=\"{}\" />",
             sector_size,
@@ -1000,7 +1162,9 @@ impl FirehoseSession {
             part.physical_partition_number,
             part.start_sector
         );
+        self.vip.before_packet(self.transport.as_mut())?;
         self.transport.write(wrap_xml(&xml).as_bytes())?;
+        self.vip.after_packet();
         self.read_xml_response(FIREHOSE_SETUP_TIMEOUT)?;
         let mut padded = data.to_vec();
         padded.resize(total, 0);
@@ -1010,13 +1174,18 @@ impl FirehoseSession {
         while offset < total {
             let take = ((total - offset) / sector_size).min(chunk_sectors);
             let chunk = take * sector_size;
+            self.vip.before_packet(self.transport.as_mut())?;
             self.transport.write(&padded[offset..offset + chunk])?;
+            self.vip.after_packet();
             offset += chunk;
         }
         self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
         // Verificación: releer y comparar SHA-256/longitud con
-        // la imagen programada (con su relleno a sector).
-        self.verify_programmed(&part, &expected_sha256, num_sectors)?;
+        // la imagen programada (con su relleno a sector). Con VIP
+        // activo no se hace (prohibida, mismo motivo que la copia).
+        if !self.vip.is_active() {
+            self.verify_programmed(&part, &expected_sha256, num_sectors)?;
+        }
         Ok(())
     }
 
@@ -1037,9 +1206,8 @@ impl FirehoseSession {
     /// Borra una partición (por etiqueta): envía <erase> y espera ACK
     /// (30 s). qdl no manda physical_partition_number en erase; aquí
     /// sí se manda (el programmer lo ignora si no lo usa) porque en
-    /// UFS el LUN importa. En dry-run solo se valida y se anota la
-    /// acción, sin mandar nada que escriba al equipo (la partición
-    /// se resuelve leyendo el GPT, solo lectura).
+    /// UFS el LUN importa (la partición se resuelve leyendo el
+    /// GPT, solo lectura).
     ///
     /// Antes de borrar, toma una copia de seguridad exacta de
     /// la partición (misma convención que MTK) y aborta si la
@@ -1070,22 +1238,15 @@ impl FirehoseSession {
         critical_confirmed: bool,
     ) -> Result<(), ChannelError> {
         self.last_backup = None;
-        let part = self.find_partition(partition_label)?;
-        // Dry-run (§13.6 punto 9): la partición ya se resolvió; se
-        // anota lo que se habría borrado y se vuelve sin mandar
-        // <erase> al equipo. El dry-run no escribe nada, así que
-        // no toma copia ni aplica la guarda de críticas.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "firehose erase",
-                format!(
-                    "partition \"{partition_label}\" (LUN {}, start_sector {}, {} sectors)",
-                    part.physical_partition_number, part.start_sector, part.num_sectors
-                ),
-                part.size_bytes(self.sector_size),
-            );
-            return Ok(());
+        // Con VIP activo, borrar por etiqueta no funciona en v1,
+        // por el mismo motivo que program_inner(): resolver la
+        // partición exige leer el GPT.
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot erase by partition label while VIP is active: partition resolution needs GPT reads, which are not part of the VIP digest table in v1 (resolve the partition from the generated plan instead)".to_string(),
+            ));
         }
+        let part = self.find_partition(partition_label)?;
         if !critical_confirmed && is_critical_edl_partition_name(&part.label) {
             let reason = edl_critical_reason(&part.label)
                 .unwrap_or("critical partition");
@@ -1095,8 +1256,11 @@ impl FirehoseSession {
             )));
         }
         // Copia de seguridad antes de borrar: si falla, se
-        // aborta sin mandar nada al equipo.
-        self.last_backup = self.backup_partition_before_write(&part)?;
+        // aborta sin mandar nada al equipo. Con VIP activo no se
+        // hace (prohibida, mismo motivo que en program_inner()).
+        if !self.vip.is_active() {
+            self.last_backup = self.backup_partition_before_write(&part)?;
+        }
         let xml = format!(
             "<erase PAGES_PER_BLOCK=\"0\" SECTOR_SIZE_IN_BYTES=\"{}\" num_partition_sectors=\"{}\" physical_partition_number=\"{}\" start_sector=\"{}\" />",
             self.sector_size,
@@ -1104,11 +1268,16 @@ impl FirehoseSession {
             part.physical_partition_number,
             part.start_sector
         );
+        self.vip.before_packet(self.transport.as_mut())?;
         self.transport.write(wrap_xml(&xml).as_bytes())?;
+        self.vip.after_packet();
         self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
         // Comprobación puntual: los primeros 4 KiB deben estar
-        // a cero tras el borrado.
-        self.verify_erased(&part)?;
+        // a cero tras el borrado. Con VIP activo no se hace
+        // (prohibida, mismo motivo que la copia).
+        if !self.vip.is_active() {
+            self.verify_erased(&part)?;
+        }
         Ok(())
     }
 
@@ -1117,9 +1286,8 @@ impl FirehoseSession {
     /// filename es siempre "DISK" (qdl firehose.c). El parche tiene
     /// que caber en un solo sector: byte_offset + size_in_bytes no
     /// puede pasar del tamaño de sector, y size_in_bytes no puede
-    /// ser 0. En dry-run solo se valida y se anota la acción, sin
-    /// mandar nada que escriba al equipo (la partición se resuelve
-    /// leyendo el GPT, solo lectura).
+    /// ser 0 (la partición se resuelve leyendo el GPT, solo
+    /// lectura).
     pub fn patch(
         &mut self,
         partition_label: &str,
@@ -1127,6 +1295,14 @@ impl FirehoseSession {
         size_in_bytes: u32,
         value: &str,
     ) -> Result<(), ChannelError> {
+        // Con VIP activo, el parche por etiqueta no funciona en
+        // v1, por el mismo motivo que program_inner(): resolver
+        // la partición exige leer el GPT.
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot patch by partition label while VIP is active: partition resolution needs GPT reads, which are not part of the VIP digest table in v1 (resolve the partition from the generated plan instead)".to_string(),
+            ));
+        }
         let part = self.find_partition(partition_label)?;
         if size_in_bytes == 0 {
             return Err(ChannelError::Protocol(
@@ -1138,20 +1314,6 @@ impl FirehoseSession {
                 "patch (byte_offset {byte_offset} + {size_in_bytes} bytes) exceeds one sector ({} bytes)",
                 self.sector_size
             )));
-        }
-        // Dry-run (§13.6 punto 9): la partición ya se resolvió y
-        // los límites ya se validaron; se anota lo que se habría
-        // parcheado y se vuelve sin mandar <patch> al equipo.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "firehose patch",
-                format!(
-                    "partition \"{partition_label}\" (LUN {}, start_sector {}, byte_offset {byte_offset})",
-                    part.physical_partition_number, part.start_sector
-                ),
-                size_in_bytes as u64,
-            );
-            return Ok(());
         }
         let xml = format!(
             "<patch SECTOR_SIZE_IN_BYTES=\"{}\" byte_offset=\"{}\" filename=\"DISK\" physical_partition_number=\"{}\" size_in_bytes=\"{}\" start_sector=\"{}\" value=\"{}\" />",
@@ -1173,6 +1335,14 @@ impl FirehoseSession {
         &mut self,
         physical_partition_number: u32,
     ) -> Result<String, ChannelError> {
+        // Con VIP activo, prohibido en v1: <getstorageinfo> no
+        // forma parte del plan generado (y por tanto no está en
+        // la tabla de digests).
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot request storage info while VIP is active: getstorageinfo is not part of the VIP digest table in v1".to_string(),
+            ));
+        }
         let xml = format!(
             "<getstorageinfo physical_partition_number=\"{}\" />",
             physical_partition_number
@@ -1181,19 +1351,8 @@ impl FirehoseSession {
     }
 
     /// Marca un LUN como arrancable (<setbootablestoragedrive>).
-    /// Cambia configuración persistente del equipo, así que en
-    /// dry-run solo se anota la acción, sin mandar nada.
+    /// Cambia configuración persistente del equipo.
     pub fn set_bootable(&mut self, physical_partition_number: u32) -> Result<(), ChannelError> {
-        // Dry-run (§13.6 punto 9): se anota el LUN que se habría
-        // marcado como arrancable y se vuelve sin mandar nada.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "firehose set_bootable",
-                format!("LUN {physical_partition_number}"),
-                0,
-            );
-            return Ok(());
-        }
         let xml = format!(
             "<setbootablestoragedrive value=\"{}\" />",
             physical_partition_number
@@ -1204,16 +1363,8 @@ impl FirehoseSession {
 
     /// Reinicia el equipo (<power value="reset" />) y vacía los logs
     /// que queden (1 s). Después de esto, la sesión ya no sirve.
-    /// No escribe flash, pero reinicia el equipo: en dry-run solo
-    /// se anota la acción, sin mandar nada.
+    /// No escribe flash, pero reinicia el equipo.
     pub fn power_reset(&mut self) -> Result<(), ChannelError> {
-        // Dry-run (§13.6 punto 9): se anota el reinicio que se
-        // habría pedido y se vuelve sin mandar nada al equipo.
-        if self.dry_run.is_enabled() {
-            self.dry_run
-                .record("firehose power_reset", "reset".to_string(), 0);
-            return Ok(());
-        }
         self.send_xml_timeout(
             "<power value=\"reset\" DelayInSeconds=\"10\" />",
             FIREHOSE_SHORT_TIMEOUT,
@@ -1746,7 +1897,7 @@ mod tests {
         sector[..8].copy_from_slice(b"EFI PART");
         let script = Script::new().raw_read(&sector);
         let (mut session, _) = session_from_script(script);
-        assert_eq!(session.probe_sector_size(), 512);
+        assert_eq!(session.probe_sector_size().expect("probe 512"), 512);
     }
 
     #[test]
@@ -1756,7 +1907,7 @@ mod tests {
         sector[..8].copy_from_slice(b"EFI PART");
         let script = Script::new().raw_read(&junk).raw_read(&sector);
         let (mut session, _) = session_from_script(script);
-        assert_eq!(session.probe_sector_size(), 4096);
+        assert_eq!(session.probe_sector_size().expect("probe 4096"), 4096);
     }
 
     #[test]
@@ -1854,29 +2005,6 @@ mod tests {
     }
 
     #[test]
-    fn program_dry_run_records_plan_without_writes_or_backup() {
-        // program() y erase() resuelven la partición por GPT
-        // cada uno: dos lecturas enlatadas.
-        let script = Script::new()
-            .gpt_read(&[("xbl", 10, 4), ("system", 100, 8)])
-            .gpt_read(&[("xbl", 10, 4), ("system", 100, 8)]);
-        let (mut session, written) = session_from_script(script);
-        session.set_dry_run(true);
-        // En dry-run ni la guarda de críticas se aplica: solo se
-        // valida y se anota (el plan es lo que se habría hecho).
-        session
-            .program("xbl", "xbl.img", &[1, 2, 3])
-            .expect("dry-run program");
-        session.erase("xbl").expect("dry-run erase");
-        let plan = session.dry_run_plan();
-        assert!(plan.contains("firehose program"), "{plan}");
-        assert!(plan.contains("firehose erase"), "{plan}");
-        assert!(session.last_backup().is_none());
-        assert!(!written_text(&written).contains("<program"));
-        assert!(!written_text(&written).contains("<erase"));
-    }
-
-    #[test]
     fn erase_rejects_critical_partition() {
         let script = Script::new().gpt_read(&[("modem", 50, 8)]);
         let (mut session, written) = session_from_script(script);
@@ -1971,5 +2099,184 @@ mod tests {
         assert!(text.contains("<patch"));
         assert!(text.contains("value=\"ABCD\""));
         assert!(text.contains("filename=\"DISK\""));
+    }
+
+    // --- VIP (vip.rs) ---
+
+    fn vip_greeting_packet() -> Vec<u8> {
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><log value=\"INFO: VIP is enabled, receiving the signed table of size 8192\" /></data>"
+            .to_vec()
+    }
+
+    fn vip_tables() -> VipTables {
+        VipTables {
+            signed: vec![0xAAu8; 64],
+            chained: vec![vec![0xBBu8; 255 * 32 + 1]],
+        }
+    }
+
+    fn vip_config() -> FirehoseConfig {
+        FirehoseConfig {
+            sector_size: 512,
+            vip_tables: Some(vip_tables()),
+            ..FirehoseConfig::default()
+        }
+    }
+
+    #[test]
+    fn vip_start_sends_signed_table_before_first_configure() {
+        let script = Script::new()
+            .packet(vip_greeting_packet())
+            .packet(ack_packet())
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let session =
+            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        assert!(session.vip.programmer_requires_vip);
+        assert!(session.vip.is_active());
+        assert_eq!(session.vip.frames_sent(), 1);
+        assert!(session.vip_warning.is_none());
+        let raw: Vec<u8> = written.lock().expect("written").clone();
+        // La tabla firmada va en crudo ANTES del primer <configure>:
+        // los primeros bytes del cable son la tabla, y el
+        // "<configure" (dentro de su sobre <?xml...><data>) viene
+        // después.
+        let configure_pos = raw
+            .windows(b"<configure".len())
+            .position(|w| w == b"<configure")
+            .expect("configure must be written");
+        assert_eq!(&raw[..64], vec![0xAAu8; 64].as_slice());
+        assert!(configure_pos > 64);
+        assert!(written_text(&written).contains("<configure"));
+    }
+
+    #[test]
+    fn vip_start_sends_configure_exactly_once_despite_renegotiation() {
+        // La respuesta propone otro payload (512 KiB): sin VIP el
+        // configure se reenviaría; con VIP va EXACTAMENTE una vez.
+        let script = Script::new()
+            .packet(vip_greeting_packet())
+            .packet(ack_packet())
+            .packet(ack_with_payload_size(512 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let session =
+            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        assert_eq!(session.max_payload_size, 512 * 1024);
+        assert_eq!(written_text(&written).matches("<configure").count(), 1);
+        assert!(written_text(&written).contains("MaxPayloadSizeToTargetInBytes=\"1048576\""));
+    }
+
+    #[test]
+    fn vip_start_fails_before_configure_when_no_tables() {
+        // El saludo anuncia VIP pero no hay tablas: error antes
+        // de escribir ningún <configure>. Este test tarda ~5 s
+        // (el drenaje de logs de arranque agota su timeout).
+        let script = Script::new().packet(vip_greeting_packet());
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let error = FirehoseSession::start(Box::new(fake), FirehoseConfig::default())
+            .err()
+            .expect("VIP without tables must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("programmer requires VIP, but no VIP digest tables were provided"),
+            "{error}"
+        );
+        assert!(!written_text(&written).contains("<configure"));
+    }
+
+    #[test]
+    fn vip_tables_without_announcement_warn_and_continue_without_vip() {
+        // Tablas dadas pero el programmer no anuncia VIP: aviso,
+        // VIP desactivado y configure normal (con renegociación).
+        // El drenaje corta en cuanto ve la respuesta del
+        // configure (la devuelve con unread), así que no tarda
+        // los 5 s.
+        let script = Script::new()
+            .packet(greeting_packet())
+            .packet(ack_with_payload_size(512 * 1024))
+            .packet(ack_with_payload_size(512 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let session =
+            FirehoseSession::start(Box::new(fake), vip_config()).expect("start");
+        assert!(!session.vip.programmer_requires_vip);
+        assert!(!session.vip.is_active());
+        assert_eq!(session.vip.state, VipState::Disabled);
+        assert_eq!(session.max_payload_size, 512 * 1024);
+        assert_eq!(written_text(&written).matches("<configure").count(), 2);
+        let warning = session
+            .vip_warning
+            .as_ref()
+            .expect("a warning must be recorded");
+        assert!(warning.contains("did not announce VIP"), "{warning}");
+        // La tabla firmada nunca fue por el cable.
+        assert!(!written
+            .lock()
+            .expect("written")
+            .windows(64)
+            .any(|w| w == vec![0xAAu8; 64].as_slice()));
+    }
+
+    #[test]
+    fn vip_active_forbids_gpt_storage_info_and_probe() {
+        let script = Script::new()
+            .packet(vip_greeting_packet())
+            .packet(ack_packet())
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let mut session =
+            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        assert!(session.vip.is_active());
+        let error = session
+            .read_gpt(0)
+            .expect_err("GPT reads are forbidden under VIP");
+        assert!(error.to_string().contains("GPT"), "{error}");
+        let error = session
+            .get_storage_info(0)
+            .expect_err("getstorageinfo is forbidden under VIP");
+        assert!(error.to_string().contains("getstorageinfo"), "{error}");
+        let error = session
+            .probe_sector_size()
+            .expect_err("sector probe is forbidden under VIP");
+        assert!(error.to_string().contains("sector size"), "{error}");
+    }
+
+    #[test]
+    fn vip_active_forbids_program_by_label() {
+        // program_inner() necesita el GPT para resolver la
+        // etiqueta: con VIP activo rechaza antes de mandar nada.
+        let script = Script::new()
+            .packet(vip_greeting_packet())
+            .packet(ack_packet())
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let mut session =
+            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        let error = session
+            .program("system", "system.img", &[1, 2, 3])
+            .expect_err("program by label is forbidden under VIP in v1");
+        assert!(error.to_string().contains("VIP"), "{error}");
+        assert!(!written_text(&written).contains("<program"));
+    }
+
+    #[test]
+    fn vip_active_counts_frames_on_send_xml() {
+        let script = Script::new()
+            .packet(vip_greeting_packet())
+            .packet(ack_packet())
+            .packet(ack_with_payload_size(1024 * 1024))
+            .packet(ack_packet());
+        let fake = script.fake();
+        let mut session =
+            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        // configure consumió el frame 1; <nop> consume el 2.
+        assert_eq!(session.vip.frames_sent(), 1);
+        session.nop().expect("nop");
+        assert_eq!(session.vip.frames_sent(), 2);
     }
 }

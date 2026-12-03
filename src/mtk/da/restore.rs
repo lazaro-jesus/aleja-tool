@@ -535,8 +535,7 @@ pub(crate) fn verify_backup_contents(path: &Path) -> Result<VerifiedBackup, Back
     })
 }
 
-/// Informe de una restauración ya hecha (o planeada en
-/// dry-run: en ese caso solo se validó, no se escribió nada).
+/// Informe de una restauración ya hecha.
 #[derive(Clone, Debug)]
 pub struct RestoreReport {
     pub partition: String,
@@ -572,15 +571,12 @@ impl RestoreReport {
 /// 3. Se escribe por tramos de 16 MiB con write_flash, que
 ///    relee cada tramo y lo compara (readback por tramo):
 ///    no hace falta otro pase de lectura al final.
-/// En dry-run solo se valida (pasos 1-2) y se devuelve el
-/// informe: no se escribe nada en el equipo.
 pub fn restore_partition_backup(
     session: &mut DaSession,
     backup_path: &Path,
     partition_name: Option<&str>,
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
-    dry_run: bool,
 ) -> Result<RestoreReport, BackupError> {
     let verified = verify_backup_contents(backup_path)?;
     let name = partition_name
@@ -609,16 +605,6 @@ pub fn restore_partition_backup(
     // entero se direcciona sin techo en 4 GiB; un desborde
     // u64 es error claro, nunca se envuelve en silencio.
     let address = offset;
-    if dry_run {
-        // Solo validación (pasos 1-2): nada se escribe.
-        return Ok(RestoreReport {
-            partition: name,
-            format: verified.format,
-            size: verified.size,
-            sha256: verified.sha256,
-            path: backup_path.to_path_buf(),
-        });
-    }
     // Escritura por tramos: se vuelve a abrir la copia y se
     // decodifica de nuevo; cada tramo se escribe con
     // write_flash (readback por tramo incluido).

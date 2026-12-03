@@ -33,9 +33,8 @@
 //                   BROM por serie, verificar assets DA)
 //   Xiaomi:         device-info, anti-rollback, entrar a EDL
 //
-// El toggle de dry-run y la entrada a la GUI no son acciones
-// de ninguna sección: viven en el menú principal de consola
-// y en la barra superior de la GUI.
+// La entrada a la GUI no es una acción de ninguna sección:
+// vive en el menú principal de consola.
 
 /// Una sección de navegación: un módulo (o grupo de módulos)
 /// con sus acciones dentro.
@@ -123,7 +122,16 @@ impl Section {
                 "Download/Odin: PIT alias solo a frp (7.6)",
                 "AT: enviar comando manual por módem",
             ],
-            Section::QualcommEdl => &["EDL: handshake Sahara"],
+            Section::QualcommEdl => &[
+                "EDL: handshake Sahara",
+                "EDL: leer información del equipo",
+                "EDL: leer GPT / particiones",
+                "EDL: leer partición a fichero",
+                "EDL: programar partición (flash)",
+                "EDL: borrar frp (wipe frp)",
+                "EDL: borrar userdata (wipe data)",
+                "EDL: leer ramdump (0x900e)",
+            ],
             Section::Spreadtrum => &[
                 "Spreadtrum: pedir versión",
                 "Spreadtrum: listar particiones",
@@ -143,8 +151,6 @@ impl Section {
                 "Xiaomi: estado del bootloader (oem device-info)",
                 "Xiaomi: anti-rollback (getvar anti)",
                 "Xiaomi: entrar a EDL",
-                "Xiaomi: desactivar actualizaciones del sistema",
-                "Xiaomi: restaurar actualizaciones del sistema",
             ],
         }
     }
@@ -167,14 +173,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_45() {
+    fn console_action_count_is_50() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 7 ADB/Fastboot + 18 Samsung + 1 EDL +
-        // 4 Spreadtrum + 7 MTK + 5 Xiaomi = 45.
-        assert_eq!(total, 45);
+        // 3 general + 7 ADB/Fastboot + 18 Samsung + 8 EDL +
+        // 4 Spreadtrum + 7 MTK + 3 Xiaomi = 50.
+        assert_eq!(total, 50);
     }
 
     #[test]
@@ -270,7 +276,7 @@ mod tests {
         // submenú Partition manager, no como acción nueva
         // de la sección. La verificación de assets DA sí es
         // acción propia: MTK tiene 7 acciones y el conteo
-        // total es 45.
+        // total es 43.
         let items = Section::Mtk.console_items();
         assert_eq!(items.len(), 7);
         assert!(items.contains(&"MTK: Partition manager"));
@@ -284,18 +290,12 @@ mod tests {
     }
 
     #[test]
-    fn xiaomi_holds_device_info_anti_edl_and_updates() {
+    fn xiaomi_holds_device_info_anti_and_edl() {
         let items = Section::Xiaomi.console_items();
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 3);
         assert!(items.iter().any(|item| item.contains("device-info")));
         assert!(items.iter().any(|item| item.contains("anti-rollback")));
         assert!(items.iter().any(|item| item.contains("entrar a EDL")));
-        assert!(items
-            .iter()
-            .any(|item| item.contains("desactivar actualizaciones")));
-        assert!(items
-            .iter()
-            .any(|item| item.contains("restaurar actualizaciones")));
     }
 
     #[test]

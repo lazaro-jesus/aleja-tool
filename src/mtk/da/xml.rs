@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use crate::core::bulk_channel::ChannelError;
 use crate::mtk::MtkChannel;
-use crate::core::dry_run::DryRun;
 
 use super::extensions::{DaExtError, XmlExtension};
 use super::flash_info::{FlashInfo, FlashKind};
@@ -250,10 +249,6 @@ pub struct XmlSession {
     /// se conoce: ninguna escritura puede pasar del tamaño
     /// total conocido.
     pub storage_info: Option<FlashInfo>,
-    /// Guardia de dry-run (§13.6 punto 9): write_partition
-    /// valida todo y anota la acción en el plan, sin mandar
-    /// nada al equipo.
-    dry_run: DryRun,
     /// La DA2 con extensiones está arrancada (una DA2
     /// parcheada con los payloads de extensión, p. ej.
     /// `da_xml.bin`). Sin ella no existe ninguna extensión:
@@ -292,7 +287,6 @@ impl XmlSession {
             channel,
             pending_header: None,
             storage_info: None,
-            dry_run: DryRun::new(),
             extensions_booted: false,
         }
     }
@@ -300,26 +294,6 @@ impl XmlSession {
     /// Devuelve el canal bulk, para seguir con otra sesión.
     pub fn into_channel(self) -> MtkChannel {
         self.channel
-    }
-
-    /// Activa o desactiva el dry-run (§13.6 punto 9), listo
-    /// para el primer camino de escritura XML: con el dry-run
-    /// activo, ese método validará todo y anotará la acción
-    /// en el plan, sin mandar nada al equipo. Desactivarlo es
-    /// la confirmación explícita del que llama (§13.4).
-    pub fn set_dry_run(&mut self, enabled: bool) {
-        self.dry_run.set_enabled(enabled);
-    }
-
-    /// La guardia de dry-run: su plan es lo que se habría
-    /// escrito/borrado, en orden, sin haber tocado el equipo.
-    pub fn dry_run(&self) -> &DryRun {
-        &self.dry_run
-    }
-
-    /// El plan de dry-run en texto, una acción por línea.
-    pub fn dry_run_plan(&self) -> String {
-        self.dry_run.display()
     }
 
     /// Manda un paquete XML: cabecera de 12 bytes + el XML.
@@ -983,8 +957,7 @@ impl XmlSession {
     /// con `<message>`), CMD:PROGRESS-REPORT y ACKs sueltos
     /// (se confirman), CMD:FILE-SYS-OPERATION (se contesta
     /// `OK@<default>`) y CMD:DOWNLOAD-FILE (se mandan los
-    /// datos con `ext_download`). Dry-run: valida y anota,
-    /// sin mandar nada al equipo.
+    /// datos con `ext_download`).
     pub fn write_partition(&mut self, name: &str, data: &[u8]) -> Result<(), ChannelError> {
         if name.is_empty() || name.len() > XF_MAX_PARTITION_NAME || !name.is_ascii() {
             return Err(ChannelError::Protocol(format!(
@@ -1000,8 +973,7 @@ impl XmlSession {
         // storage_info): ninguna escritura puede pasar del
         // tamaño total del disco. Solo cuando get_hw_info()
         // ya se llamó con éxito; si el total no se conoce,
-        // la DA resuelve el nombre y decide. Va antes del
-        // dry-run para que el dry-run también lo valide.
+        // la DA resuelve el nombre y decide.
         check_within_known_total(
             self.storage_info
                 .as_ref()
@@ -1009,11 +981,6 @@ impl XmlSession {
             name,
             data.len() as u64,
         )?;
-        if self.dry_run.is_enabled() {
-            self.dry_run
-                .record("xml write_partition", name.to_string(), data.len() as u64);
-            return Ok(());
-        }
         let xml = xml_document(
             "1.0",
             XML_CMD_WRITE_PARTITION,

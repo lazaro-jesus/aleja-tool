@@ -90,9 +90,8 @@ pub(crate) fn tar_flash_stage(
     finished: bool,
 ) -> (usize, bool) {
     if finished || running || plan_ready {
-        // En dry-run no hay ventana de confirmación: el
-        // FLASH lanza directo, así que "corriendo" también
-        // deja las etapas 2 y 3 superadas.
+        // En curso la confirmación ya pasó, así que
+        // "corriendo" también deja las etapas 2 y 3 superadas.
         return (3, finished);
     }
     if partitions_resolved {
@@ -232,8 +231,8 @@ mod tests {
         assert_eq!(tar_flash_stage(true, true, false, false, false), (2, false));
         // Petición validada: etapa Confirmar.
         assert_eq!(tar_flash_stage(true, true, true, false, false), (3, false));
-        // En curso (dry-run lanza directo, sin ventana):
-        // también etapa Confirmar, sin terminar.
+        // En curso (la confirmación ya pasó): también etapa
+        // Confirmar, sin terminar.
         assert_eq!(tar_flash_stage(true, true, false, true, false), (3, false));
         // Terminado: todo hecho.
         assert_eq!(tar_flash_stage(true, true, false, false, true), (3, true));

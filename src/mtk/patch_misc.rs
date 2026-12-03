@@ -63,20 +63,15 @@ use super::procedures::{
 /// Opciones del flujo Patch Misc.
 #[derive(Debug, Clone)]
 pub struct PatchMiscOptions {
-    /// Directorio donde guardar el backup de `misc` (None en
-    /// dry-run: no se copia nada). Sin directorio no hay
-    /// escritura: el backup es obligatorio.
+    /// Directorio donde guardar el backup de `misc`. Sin
+    /// directorio no hay escritura: el backup es obligatorio.
     pub backup_dir: Option<PathBuf>,
-    /// Dry-run: registra el plan completo sin escribir, leer
-    /// ni reiniciar nada.
-    pub dry_run: bool,
     /// hw_code del equipo, para el sidecar del backup.
     pub hw_code: Option<u16>,
 }
 
 /// El plan de Patch Misc, resuelto contra las tablas del
-/// equipo (función pura, sin sesión: se prueba sin
-/// hardware). Es lo que el dry-run registra.
+/// equipo (función pura, sin sesión: se prueba sin hardware).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchMiscPlan {
     /// Nombre de la partición tal cual está en la tabla del
@@ -91,19 +86,16 @@ pub struct PatchMiscPlan {
     pub backup_plan: EraseBackupPlan,
 }
 
-/// Resultado de patch_misc_wipe_data: lo que se hizo (o se
-/// planeó, en dry-run) y las líneas de log en inglés para
-/// que la UI las muestre.
+/// Resultado de patch_misc_wipe_data: lo que se hizo y las
+/// líneas de log en inglés para que la UI las muestre.
 //
 // Lo lee la GUI y la consola (ítems 2 y 3 del brief), que
 // aún no están cableadas.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct PatchMiscOutcome {
-    /// Resumen del backup guardado (None en dry-run).
+    /// Resumen del backup guardado.
     pub backup_summary: Option<String>,
-    /// True si fue dry-run (nada escrito ni reiniciado).
-    pub dry_run: bool,
     /// True si el teléfono se reinició en modo Normal.
     pub rebooted: bool,
     /// Líneas de log (en inglés) del flujo.
@@ -150,8 +142,7 @@ impl From<ChannelError> for PatchMiscError {
 
 /// Resuelve el plan de Patch Misc contra las tablas del
 /// equipo: `misc` tiene que existir en GPT o PMT y medir al
-/// menos 1088 B (el BCB). Función pura: el dry-run la usa
-/// para registrar el plan sin tocar el equipo.
+/// menos 1088 B (el BCB). Función pura (se prueba sin hardware).
 pub fn plan_patch_misc(
     gpt: Option<&GptTable>,
     pmt: Option<&PmtTable>,
@@ -267,13 +258,6 @@ fn readback_misc(
 /// → reiniciar en modo Normal. El llamador ya pidió la
 /// confirmación; aquí no se pregunta nada.
 ///
-/// En dry-run registra el plan completo (backup → escribir
-/// el BCB → readback → reiniciar en Normal → el recovery
-/// formatea) sin escribir, leer ni reiniciar nada: la
-/// escritura se anota en el plan de dry-run de la sesión
-/// (write_partition_any valida y registra) y el readback y
-/// el reinicio se saltan.
-///
 /// El resultado NO afirma que el formateo ocurrió: tras el
 /// reinicio el teléfono sale del modo DA y el formateo pasa
 /// en recovery sin que la herramienta lo vea. El log dice
@@ -288,10 +272,6 @@ pub fn patch_misc_wipe_data(
     pmt: Option<&PmtTable>,
     options: &PatchMiscOptions,
 ) -> Result<PatchMiscOutcome, PatchMiscError> {
-    // El flag de dry-run de la sesión lo pone el flujo
-    // mismo (no se fía de que el llamador lo haya puesto):
-    // en dry-run write_partition_any solo valida y registra.
-    session.set_dry_run(options.dry_run);
     let plan = plan_patch_misc(gpt, pmt)?;
     let mut log = Vec::new();
     log.push(format!(
@@ -311,18 +291,13 @@ pub fn patch_misc_wipe_data(
         gpt,
         pmt,
         options.backup_dir.as_deref(),
-        options.dry_run,
         options.hw_code,
     ) {
         Ok(BackupBeforeErase::Saved(summary)) => {
             log.push(format!("Backup of misc saved: {summary}."));
             Some(summary)
         }
-        Ok(BackupBeforeErase::RawPlanned) => {
-            log.push("Backup plan: raw backup of misc (full partition).".to_string());
-            None
-        }
-        Ok(BackupBeforeErase::Skipped) | Ok(BackupBeforeErase::SparsePlanned) => {
+        Ok(BackupBeforeErase::Skipped) => {
             return Err(PatchMiscError::Aborted(format!(
                 "unexpected backup plan for {MISC_PARTITION_NAME} (expected Raw): refusing to write without a raw backup"
             )));
@@ -347,20 +322,6 @@ pub fn patch_misc_wipe_data(
         ))
     })?;
 
-    if options.dry_run {
-        log.push(format!(
-            "Dry-run plan: write the {BCB_LEN}-byte BCB (boot-recovery --wipe_data) at offset 0 of misc."
-        ));
-        log.push("Dry-run plan: verify by readback (first 1088 bytes of misc, byte for byte).".to_string());
-        log.push("Dry-run plan: reboot in Normal mode; the phone should enter recovery and wipe userdata.".to_string());
-        log.push("Dry-run: nothing was written, read back or rebooted.".to_string());
-        return Ok(PatchMiscOutcome {
-            backup_summary,
-            dry_run: true,
-            rebooted: false,
-            log,
-        });
-    }
     log.push(format!(
         "BCB ({BCB_LEN} bytes, boot-recovery --wipe_data) written at offset 0 of misc."
     ));
@@ -385,7 +346,6 @@ pub fn patch_misc_wipe_data(
     log.push("The wipe itself was NOT confirmed by this tool: the phone leaves DA mode on reboot and the format happens in recovery, unseen. Check that the phone enters recovery and formats userdata (first boot after a wipe takes a while). If it boots normally instead, restore the misc backup.".to_string());
     Ok(PatchMiscOutcome {
         backup_summary,
-        dry_run: false,
         rebooted: true,
         log,
     })

@@ -930,7 +930,7 @@ fn reboot_decision_empty_report_is_false() {
     // pero no hubo trabajo: no reinicia.
     let report = FirmwareFlashReport::default();
     assert!(report.is_success());
-    assert!(!should_reboot_after_flash(&report, false, false));
+    assert!(!should_reboot_after_flash(&report, false));
 }
 
 #[test]
@@ -939,7 +939,7 @@ fn reboot_decision_success_with_partitions_is_true() {
         flashed: vec![flashed_entry()],
         ..Default::default()
     };
-    assert!(should_reboot_after_flash(&report, false, false));
+    assert!(should_reboot_after_flash(&report, false));
 }
 
 #[test]
@@ -948,7 +948,7 @@ fn reboot_decision_success_with_pit_only_is_true() {
         pit_flashed: Some("[CSC] A125U1.pit".to_string()),
         ..Default::default()
     };
-    assert!(should_reboot_after_flash(&report, false, false));
+    assert!(should_reboot_after_flash(&report, false));
 }
 
 #[test]
@@ -959,7 +959,7 @@ fn reboot_decision_success_with_erase_only_is_true() {
         userdata_erased: true,
         ..Default::default()
     };
-    assert!(should_reboot_after_flash(&report, false, false));
+    assert!(should_reboot_after_flash(&report, false));
 }
 
 #[test]
@@ -969,16 +969,7 @@ fn reboot_decision_failed_report_is_false() {
         failed: Some("flash failed".to_string()),
         ..Default::default()
     };
-    assert!(!should_reboot_after_flash(&report, false, false));
-}
-
-#[test]
-fn reboot_decision_dry_run_is_false() {
-    let report = FirmwareFlashReport {
-        flashed: vec![flashed_entry()],
-        ..Default::default()
-    };
-    assert!(!should_reboot_after_flash(&report, true, false));
+    assert!(!should_reboot_after_flash(&report, false));
 }
 
 #[test]
@@ -987,7 +978,7 @@ fn reboot_decision_cancelled_is_false() {
         flashed: vec![flashed_entry()],
         ..Default::default()
     };
-    assert!(!should_reboot_after_flash(&report, false, true));
+    assert!(!should_reboot_after_flash(&report, true));
 }
 
 #[test]
@@ -1477,46 +1468,6 @@ fn flash_failed_mid_partition_reports_partial_write() {
 }
 
 #[test]
-fn flash_failed_in_dry_run_has_no_partial_write_note() {
-    // Misma entrada que el test anterior, pero en dry-run:
-    // nada se escribe, así que el error NO lleva la nota de
-    // escritura parcial (aunque el fallo sea el mismo).
-    let frame = lz4_passthrough_frame_with_trailing_bytes();
-    let tar = ustar_archive(&[("boot.img.lz4", &frame)]);
-    let path = temp_file("s4a-dry", "AP.tar.md5", &tar);
-    let plan = inspect_firmware_file(FirmwareSlot::Ap, &path).expect("plan must inspect");
-    let device_pit = pit_data(vec![pit_entry_sized("BOOT", 1, 100)]);
-    let mapping = MappingPit {
-        pit: device_pit,
-        pit_bytes: None,
-        pit_source: None,
-    };
-    let (mut session, _written, _dropped, _controls) =
-        crate::samsung::odin::fake_transport::session_with_controls(
-            vec![b"LOKE".to_vec()],
-            passthrough_flash_replies(),
-        );
-    session.set_dry_run(true);
-    let plans = vec![(FirmwareSlot::Ap, path.clone(), Ok(plan))];
-    let report = flash_firmware_slots_with_plans(
-        &mut session,
-        &mapping,
-        &plans,
-        false,
-        false,
-        &FlashSelection::default(),
-        &mut |_| {},
-    );
-    let failed = report.failed.expect("dry-run flash must fail on trailing bytes");
-    assert!(failed.contains("trailing bytes"), "got: {failed}");
-    assert!(
-        !failed.contains("partially written") && !failed.contains("partial write"),
-        "dry-run must not warn about a partial write, got: {failed}"
-    );
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
 fn read_firmware_entry_bytes_roundtrip() {
     let tar = ustar_archive(&[
         ("boot.img.lz4", b"fake-lz4-data"),
@@ -1598,14 +1549,6 @@ fn tar_flash_messages_render_both_languages() {
     assert_eq!(
         TarFlashMsg::OpenFailed("boom".to_string()).render(Spanish),
         "No se pudo abrir Download/Odin: boom"
-    );
-    assert_eq!(
-        TarFlashMsg::DryRunEnabled.render(English),
-        "DRY-RUN enabled: nothing is written to the device."
-    );
-    assert_eq!(
-        TarFlashMsg::DryRunEnabled.render(Spanish),
-        "DRY-RUN activado: no se escribe nada en el equipo."
     );
     assert_eq!(
         TarFlashMsg::PitDumpFailed("boom".to_string()).render(English),
@@ -1708,10 +1651,6 @@ fn tar_flash_messages_render_both_languages() {
     assert_eq!(
         TarFlashMsg::CancelledTail.render(English),
         "Stopped by user: the flash was interrupted. The partitions listed above as flashed are already written; run the flash again for the rest (the partition selector lets you skip the ones already done)."
-    );
-    assert_eq!(
-        TarFlashMsg::DryRunOk.render(Spanish),
-        "Dry-run OK (nada escrito):"
     );
     assert_eq!(
         TarFlashMsg::RebootSent.render(English),

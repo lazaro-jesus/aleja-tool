@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use crate::core::bulk_channel::ChannelError;
 use crate::mtk::MtkChannel;
-use crate::core::dry_run::DryRun;
 use crate::core::gpt::{resolve_partition, GptTable};
 use crate::core::pmt::{parse_pmt, resolve_pmt_partition, PmtTable};
 use crate::mtk::{RSP_ACK, RSP_CONT, RSP_NACK};
@@ -380,10 +379,6 @@ pub struct DaSession {
     /// pruebas). write_flash_in y erase la usan como límite:
     /// ninguna escritura puede pasar del tamaño conocido.
     pub flash_info: Option<FlashInfo>,
-    /// Guardia de dry-run (§13.6 punto 9): si está activada,
-    /// write_reg32 / write_flash / erase validan todo y anotan
-    /// la acción en el plan, sin mandar nada al equipo.
-    dry_run: DryRun,
     /// Opt-in explícito para escrituras/borrados por dirección
     /// cruda sin tamaño de flash conocido (ver
     /// check_write_bounds): false por defecto; solo lo pone a
@@ -674,7 +669,6 @@ impl DaSession {
             last_read_checksum: None,
             hw_code: None,
             flash_info: None,
-            dry_run: DryRun::new(),
             allow_unbounded: false,
         };
         // Paso 1: la DA manda 0xC0 al arrancar (verificado en
@@ -857,26 +851,6 @@ impl DaSession {
     /// partición no lo necesitan (la partición ya limita).
     pub fn set_allow_unbounded(&mut self, allow: bool) {
         self.allow_unbounded = allow;
-    }
-
-    /// Activa o desactiva el dry-run (§13.6 punto 9): con el
-    /// dry-run activo, write_reg32 / write_flash / erase
-    /// validan todo y anotan la acción en el plan, sin mandar
-    /// nada al equipo. Desactivarlo es la confirmación
-    /// explícita del que llama para escribir de verdad (§13.4).
-    pub fn set_dry_run(&mut self, enabled: bool) {
-        self.dry_run.set_enabled(enabled);
-    }
-
-    /// La guardia de dry-run: su plan es lo que se habría
-    /// escrito/borrado, en orden, sin haber tocado el equipo.
-    pub fn dry_run(&self) -> &DryRun {
-        &self.dry_run
-    }
-
-    /// El plan de dry-run en texto, una acción por línea.
-    pub fn dry_run_plan(&self) -> String {
-        self.dry_run.display()
     }
 
     /// Lee un byte de respuesta y exige que sea ACK (0x5A).
@@ -1272,32 +1246,20 @@ impl DaSession {
 
     /// Escribe un u32 en una dirección de memoria (WRITE_REG32
     /// 0x7B): opcode, dirección BE, dato BE, y se espera el
-    /// ACK 0x5A (flujo verificado en da-boot). En dry-run solo
-    /// se anota la acción, sin mandar nada al equipo.
+    /// ACK 0x5A (flujo verificado en da-boot).
     pub fn write_reg32(&mut self, address: u32, value: u32) -> Result<(), ChannelError> {
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "legacy write_reg32",
-                format!("0x{address:08x} = 0x{value:08x}"),
-                4,
-            );
-            return Ok(());
-        }
         self.write_reg32_live(address, value)
     }
 
     /// Escribe un u32 en una dirección de memoria (WRITE_REG32
-    /// 0x7B) SIN pasar por la guarda de dry-run: manda el
-    /// comando siempre y espera el ACK 0x5A.
+    /// 0x7B): manda el comando y espera el ACK 0x5A.
     ///
     /// Solo para registros VOLÁTILES del motor de cripto
     /// (SEJ/HACC, `mtk::da::sej`): programar el motor,
     /// correr una operación y limpiarlo con terminate() no
-    /// deja ningún estado persistente ni toca la flash, y la
-    /// verificación HW tiene que correr en vivo incluso en
-    /// dry-run para que el plan se valide de verdad. NO usar
+    /// deja ningún estado persistente ni toca la flash. NO usar
     /// para nada que pueda persistir o alterar flash: para
-    /// eso está `write_reg32`, con su guarda.
+    /// eso está `write_reg32`.
     pub fn write_reg32_live(&mut self, address: u32, value: u32) -> Result<(), ChannelError> {
         self.channel.write(&[LEGACY_WRITE_REG32_CMD])?;
         self.channel.write(&address.to_be_bytes())?;
@@ -1502,18 +1464,6 @@ impl DaSession {
                 self.check_partition_bounds(part, address, padded_len as u64)?
             }
         }
-        // Dry-run (punto 9): la validación ya pasó (tamaño,
-        // límites); se anota lo que se habría escrito y se
-        // vuelve sin mandar nada al equipo (tampoco el
-        // readback: leer de vuelta también es tráfico USB).
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "legacy write_flash",
-                format!("0x{address:08x} (storage 0x{storage:02x}, part 0x{part:02x})"),
-                padded_len as u64,
-            );
-            return Ok(());
-        }
         self.channel.write(&[LEGACY_WRITE_DATA_CMD])?;
         let mut params = Vec::with_capacity(18);
         params.push(storage);
@@ -1615,17 +1565,6 @@ impl DaSession {
             BoundsMode::PartitionResolved => {
                 self.check_partition_bounds(self.part, address, size)?
             }
-        }
-        // Dry-run (punto 9): la validación ya pasó; se anota
-        // lo que se habría borrado y se vuelve sin mandar nada
-        // al equipo (ni siquiera el check_status previo).
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "legacy erase",
-                format!("0x{address:08x} (part 0x{:02x})", self.part),
-                size,
-            );
-            return Ok(());
         }
         // mtkclient formatflash llama antes a check_usb_cmd.
         let _speed = self.check_status()?;
@@ -2140,8 +2079,6 @@ impl DaSession {
     /// la GPT (FORMAT_CMD 0xD4, como erase): el rango es el de
     /// la partición entera, con las mismas comprobaciones que
     /// resolve_erase_range (nombre, tamaño 0, total conocido).
-    /// En dry-run valida y anota el plan, sin mandar nada al
-    /// equipo.
     pub fn erase_partition(
         &mut self,
         name: &str,

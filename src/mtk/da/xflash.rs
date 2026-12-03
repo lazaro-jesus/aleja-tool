@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use crate::core::bulk_channel::ChannelError;
 use crate::mtk::MtkChannel;
-use crate::core::dry_run::DryRun;
 
 use super::exploit::{get_carbonara_payload, CarbonaraPayload};
 use super::extensions::{DaExtError, XFlashExtension};
@@ -547,10 +546,6 @@ pub struct XFlashSession {
     /// Las vías por nombre de partición (write_partition) no
     /// lo necesitan: la DA resuelve el nombre por su cuenta.
     allow_unbounded: bool,
-    /// Guardia de dry-run (§13.6 punto 9): si está activada,
-    /// write_data / format validan todo y anotan la acción
-    /// en el plan, sin mandar nada al equipo.
-    dry_run: DryRun,
     /// La DA2 con extensiones está arrancada (una DA2
     /// parcheada con los payloads de extensión, p. ej.
     /// `da_x.bin`). Sin ella no existe ninguna extensión:
@@ -574,7 +569,6 @@ impl XFlashSession {
             single_write_ack: false,
             storage_info: None,
             allow_unbounded: false,
-            dry_run: DryRun::new(),
             extensions_booted: false,
         }
     }
@@ -615,15 +609,6 @@ impl XFlashSession {
         self.extensions_booted
     }
 
-    /// Activa o desactiva el dry-run (§13.6 punto 9): con el
-    /// dry-run activo, write_data / format validan todo y
-    /// anotan la acción en el plan, sin mandar nada al equipo.
-    /// Desactivarlo es la confirmación explícita del que llama
-    /// para escribir de verdad (§13.4).
-    pub fn set_dry_run(&mut self, enabled: bool) {
-        self.dry_run.set_enabled(enabled);
-    }
-
     /// Opt-in explícito para escrituras/borrados por dirección
     /// cruda sin tamaño de flash conocido. Por defecto false:
     /// sin get_storage_info() no se escribe ni se borra por
@@ -633,17 +618,6 @@ impl XFlashSession {
     /// necesitan (la DA resuelve el nombre por su cuenta).
     pub fn set_allow_unbounded(&mut self, allow: bool) {
         self.allow_unbounded = allow;
-    }
-
-    /// La guardia de dry-run: su plan es lo que se habría
-    /// escrito/borrado, en orden, sin haber tocado el equipo.
-    pub fn dry_run(&self) -> &DryRun {
-        &self.dry_run
-    }
-
-    /// El plan de dry-run en texto, una acción por línea.
-    pub fn dry_run_plan(&self) -> String {
-        self.dry_run.display()
     }
 
     /// Manda un paquete XFlash: cabecera de 12 bytes + payload,
@@ -1185,21 +1159,12 @@ impl XFlashSession {
     /// `ext_download` y DeviceCtrl + EndDlInfo + status.
     /// SIN relleno a 512 (diferencia con `write_data`, que sí
     /// rellena): se escribe exactamente `data.len()`.
-    /// Dry-run: valida y anota, sin mandar nada al equipo.
     pub fn write_partition(&mut self, name: &str, data: &[u8]) -> Result<(), ChannelError> {
         Self::check_partition_name(name)?;
         if data.is_empty() {
             return Err(ChannelError::Protocol(
                 "XFlash write partition: empty data".to_string(),
             ));
-        }
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "xflash write_partition",
-                name.to_string(),
-                data.len() as u64,
-            );
-            return Ok(());
         }
         self.send_packet(XF_TYPE_PROTOCOL_FLOW, &XF_DEVICE_CTRL.to_le_bytes())?;
         self.send_packet(XF_TYPE_PROTOCOL_FLOW, &XF_START_DL_INFO.to_le_bytes())?;
@@ -1600,17 +1565,6 @@ impl XFlashSession {
         // Límite de tamaño conocido (punto 7): se comprueba
         // antes de mandar nada al equipo.
         self.check_write_bounds(address, padded_len as u64)?;
-        // Dry-run (punto 9): la validación ya pasó; se anota
-        // lo que se habría escrito y se vuelve sin mandar nada
-        // al equipo.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "xflash write_data",
-                format!("0x{address:x} (storage {storage}, parttype {parttype})"),
-                padded_len as u64,
-            );
-            return Ok(());
-        }
         self.begin_command(XF_WRITE_DATA)?;
         let params = pack_read_write_params(storage, parttype, address, padded_len as u64);
         self.send_params(&params)?;
@@ -1676,8 +1630,7 @@ impl XFlashSession {
     /// equipo. NO hay format_partition(name) aquí: XFlash no
     /// tiene lector de GPT, así que el llamador resuelve la
     /// dirección y el tamaño desde la GPT del host primero y
-    /// los pasa aquí. En dry-run valida y anota el plan, sin
-    /// mandar nada al equipo.
+    /// los pasa aquí.
     pub fn format_user_area(
         &mut self,
         address: u64,
@@ -1709,17 +1662,6 @@ impl XFlashSession {
         // Límite de tamaño conocido (punto 7): se comprueba
         // antes de mandar nada al equipo.
         self.check_write_bounds(address, size)?;
-        // Dry-run (punto 9): la validación ya pasó; se anota
-        // lo que se habría borrado y se vuelve sin mandar nada
-        // al equipo.
-        if self.dry_run.is_enabled() {
-            self.dry_run.record(
-                "xflash format",
-                format!("0x{address:x} (storage {storage}, parttype {parttype})"),
-                size,
-            );
-            return Ok(());
-        }
         self.begin_command(XF_FORMAT)?;
         let params = pack_read_write_params(storage, parttype, address, size);
         self.send_params(&params)?;

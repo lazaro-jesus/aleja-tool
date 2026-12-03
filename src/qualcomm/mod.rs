@@ -22,9 +22,18 @@
 //
 // Límites conocidos:
 // - El loader (.mbn/.elf) es específico del SoC y a menudo va firmado
-//   (secure boot): este módulo lo sube, no lo consigue ni lo firma.
-// - No hay soporte de VIP (digest tables firmadas) ni de autenticación
-//   del programmer: algunos loaders lo exigen y fallan sin él.
+//   por el OEM: este módulo lo sube, no lo firma. Desde 2026-12-02
+//   incluye 84 loaders públicos (bkerler/Loaders, GPLv3) en
+//   assets/qualcomm-firehose/ con tabla en loaders.rs y descarga
+//   verificada en build.rs; el SoC no basta: el programmer también
+//   tiene que coincidir con el pkhash del equipo.
+// - VIP (digest tables firmadas, vip.rs + firehose.rs): si el
+//   programmer anuncia VIP en sus logs, se envía la tabla firmada
+//   (DigestsToSign.bin.mbn, firmada por el OEM) antes del primer
+//   paquete Firehose y las encadenadas cada 53/255 frames; sin
+//   tablas, error antes de cualquier <configure>. La
+//   autenticación de servidor OEM (Xiaomi EDL Auth, OPPO) NO es
+//   implementable: no hay protocolo público.
 // - Sin modo Memory Debug / ramdump (0x900e): no se implementa.
 // - Sin multi-imagen Sahara: upload_loader() sube un solo loader.
 // - El paquete ZLP de escritura (vacío) tras un chunk múltiplo del
@@ -42,9 +51,18 @@
 //   let boot = firehose.read_partition("boot")?;
 
 pub mod firehose;
+pub mod loaders;
+pub mod ramdump;
 pub mod sahara;
+pub mod vip;
 mod transport;
 
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::vip::{
+    VipSession, VipState, VipTables, VIP_CHAINED_TABLE_FRAMES, VIP_FIRST_TABLE_FRAMES,
+    VIP_MAX_CHAINED_TABLES, VIP_PROGRAMMER_MARKER,
+};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::firehose::{
@@ -53,7 +71,18 @@ pub use self::firehose::{
 };
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
-pub use self::sahara::{ChipId, SaharaHello, SaharaMode, SaharaSession};
+pub use self::sahara::{
+    parse_image_map, ChipId, SaharaDebugRegion, SaharaHello, SaharaMode, SaharaSession,
+    SAHARA_ID_FIREHOSE_PROGRAMMER,
+};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::ramdump::dump_memory_to_dir;
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::loaders::{
+    loaders_for_soc, resolve_loader, socs, verify_all_loaders, LoaderAsset, LOADERS,
+};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::transport::{EdlChannel, EdlTransport};

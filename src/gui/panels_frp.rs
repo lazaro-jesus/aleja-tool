@@ -33,8 +33,8 @@
 // el puerto se cierra; el bypass va por ADB, no por el módem.
 // Un reintento vuelve a pulsar el botón, no reusa nada.
 //
-// Visibilidad ADB: la lista de la app (app.devices) solo se
-// refresca en el panel de dispositivos y en la vigilancia, así
+// Visibilidad ADB: la lista de la app (app.devices) se
+// refresca cada 2 s desde GuiApp::logic y en la vigilancia, así
 // que estando en este panel estaría obsoleta — este panel
 // escanea en vivo cada 2 s con find_devices_with_adb_interface
 // (frp/mod.rs) y refresca app.devices con la misma enumeración.

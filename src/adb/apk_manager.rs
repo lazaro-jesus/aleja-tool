@@ -718,15 +718,12 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Instala una entrada. Con dry_run=true solo se valida el
-/// fichero y se registra el plan (los comandos adb que se
-/// ejecutarían); no se toca el equipo ni se extrae nada. Sin
-/// dry-run, adb debe venir resuelto (None → error).
+/// Instala una entrada. `adb` debe venir resuelto
+/// (None → error).
 pub fn install_entry(
     adb: Option<&Path>,
     serial: &str,
     entry: &ApkEntry,
-    dry_run: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     if serial.is_empty() {
@@ -737,8 +734,8 @@ pub fn install_entry(
     // en el tipo guardado (la ruta pudo cambiar de extensión
     // desde que se agregó al listado).
     match ApkKind::from_path(path) {
-        Some(ApkKind::Apk) => install_apk(adb, serial, path, dry_run, log),
-        Some(ApkKind::Xapk) => install_xapk(adb, serial, path, dry_run, log),
+        Some(ApkKind::Apk) => install_apk(adb, serial, path, log),
+        Some(ApkKind::Xapk) => install_xapk(adb, serial, path, log),
         None => Err(format!("solo se pueden instalar .apk y .xapk: {}", entry.path)),
     }
 }
@@ -763,7 +760,6 @@ pub fn install_list(
     adb: Option<&Path>,
     serial: &str,
     entries: &[ApkEntry],
-    dry_run: bool,
     log: &mut dyn FnMut(&str),
 ) -> (usize, usize) {
     let mut ok_count = 0;
@@ -776,7 +772,7 @@ pub fn install_list(
             entry.display_name(),
             entry.kind.label()
         ));
-        match install_entry(adb, serial, entry, dry_run, log) {
+        match install_entry(adb, serial, entry, log) {
             Ok(()) => ok_count += 1,
             Err(error) => {
                 failed_count += 1;
@@ -791,15 +787,10 @@ fn install_apk(
     adb: Option<&Path>,
     serial: &str,
     apk: &Path,
-    dry_run: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     if !apk.is_file() {
         return Err(format!("no existe el fichero {}", apk.display()));
-    }
-    if dry_run {
-        log(&format!("dry-run: adb -s {serial} install -r {}", apk.display()));
-        return Ok(());
     }
     let Some(adb) = adb else {
         return Err("no hay adb.exe (ni incluido ni instalado)".to_string());
@@ -813,15 +804,12 @@ fn install_xapk(
     adb: Option<&Path>,
     serial: &str,
     xapk: &Path,
-    dry_run: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     if !xapk.is_file() {
         return Err(format!("no existe el fichero {}", xapk.display()));
     }
-    // El parseo valida el XAPK antes de tocar el equipo
-    // (también en dry-run: el plan solo tiene sentido si el
-    // XAPK es válido).
+    // El parseo valida el XAPK antes de tocar el equipo.
     let info = parse_xapk(xapk)?;
     let version = info
         .version_name
@@ -835,24 +823,6 @@ fn install_xapk(
         info.split_apks.len(),
         info.obbs.len()
     ));
-    if dry_run {
-        let mut plan = format!(
-            "dry-run: adb -s {serial} install-multiple -r {}",
-            info.base_apk
-        );
-        for split in &info.split_apks {
-            plan.push(' ');
-            plan.push_str(split);
-        }
-        log(&plan);
-        for obb in &info.obbs {
-            log(&format!(
-                "dry-run: adb -s {serial} push {obb} /sdcard/Android/obb/{}/",
-                info.package_name
-            ));
-        }
-        return Ok(());
-    }
     let Some(adb) = adb else {
         return Err("no hay adb.exe (ni incluido ni instalado)".to_string());
     };
@@ -1317,33 +1287,13 @@ mod tests {
     }
 
     #[test]
-    fn install_entry_dry_run_logs_the_plan_without_running() {
-        let dir = test_dir();
-        let apk = dir.join("app.apk");
-        std::fs::write(&apk, b"fake apk").unwrap();
-        let entry = ApkEntry {
-            path: apk.to_string_lossy().into_owned(),
-            kind: ApkKind::Apk,
-        };
-        let mut lines: Vec<String> = Vec::new();
-        // Sin adb y sin serie vacía: el dry-run no necesita
-        // ni adb.exe ni equipo real.
-        let result = install_entry(None, "emulator-5554", &entry, true, &mut |line| {
-            lines.push(line.to_string());
-        });
-        assert!(result.is_ok());
-        assert!(lines.iter().any(|line| line.contains("install -r")));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn install_entry_rejects_empty_serial_even_in_dry_run() {
+    fn install_entry_rejects_empty_serial() {
         let entry = ApkEntry {
             path: "C:\\apks\\app.apk".to_string(),
             kind: ApkKind::Apk,
         };
         let mut lines: Vec<String> = Vec::new();
-        let result = install_entry(None, "", &entry, true, &mut |line| {
+        let result = install_entry(None, "", &entry, &mut |line| {
             lines.push(line.to_string());
         });
         assert!(result.is_err());
@@ -1400,7 +1350,8 @@ mod tests {
     fn install_list_single_entry_installs_only_that_one() {
         // El camino que recorren el botón "Instalar" por
         // fila de la GUI y el modo individual de la consola:
-        // install_list con un solo elemento, en dry-run.
+        // install_list con un solo elemento. Sin adb.exe la
+        // instalación falla, pero se intenta una sola vez.
         let dir = test_dir();
         let apk = dir.join("solo.apk");
         std::fs::write(&apk, b"fake apk").unwrap();
@@ -1409,10 +1360,10 @@ mod tests {
             kind: ApkKind::Apk,
         };
         let mut lines: Vec<String> = Vec::new();
-        let (ok, failed) = install_list(None, "emulator-5554", &[entry], true, &mut |line| {
+        let (ok, failed) = install_list(None, "emulator-5554", &[entry], &mut |line| {
             lines.push(line.to_string());
         });
-        assert_eq!((ok, failed), (1, 0));
+        assert_eq!((ok, failed), (0, 1));
         assert!(lines.iter().any(|line| line.contains("solo.apk")));
         let _ = std::fs::remove_dir_all(&dir);
     }

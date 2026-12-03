@@ -92,8 +92,7 @@ pub struct SamsungState {
     /// posterior compara el PIT del teléfono con este
     /// fichero. La rellena el job con el evento
     /// JobEvent::PitAliasBackup. Vacía hasta que un flujo
-    /// en vivo guarde un respaldo (en dry-run no se
-    /// respalda nada y no se guarda ruta).
+    /// guarde un respaldo.
     pub pit_alias_backup: Option<PathBuf>,
     /// Salida propia del último flujo de limpieza con ceros
     /// por partición.
@@ -137,8 +136,7 @@ pub struct SamsungState {
     /// True mientras la ventana de confirmación de borrado de
     /// userdata está abierta.
     pub confirm_erase: bool,
-    /// Petición de flasheo ya validada, esperando confirmación
-    /// (o lista para lanzar en dry-run).
+    /// Petición de flasheo ya validada, esperando confirmación.
     pub lz4_pending: Option<Lz4FlashRequest>,
     /// Salida propia del último flasheo de firmware .tar/.tar.md5.
     pub tar_output: Vec<String>,
@@ -186,7 +184,7 @@ pub struct SamsungState {
     /// firmware está abierta.
     pub confirm_tar_flash: bool,
     /// Petición de flasheo de firmware ya validada, esperando
-    /// confirmación (o lista para lanzar en dry-run).
+    /// confirmación.
     pub tar_pending: Option<TarFlashRequest>,
     /// Casilla "NAND erase" del panel de firmware: cubre la
     /// imagen USERDATA del firmware y el NandErase garantizado
@@ -695,10 +693,8 @@ fn odin_dump_pit_job(tx: &Sender<JobEvent>, device: UsbDevice, port: Option<Stri
 
 /// Download/Odin: borra TODOS los datos de usuario del equipo
 /// (factory reset, 0x64/0x07), como menu.rs::odin_erase_userdata.
-/// DESTRUCTIVO e irreversible: sin dry-run, pide confirmación
-/// en una ventana antes de borrar de verdad. Con dry-run solo
-/// valida y anota el plan (también pasa por la ventana, para
-/// que el aviso se vea siempre). Tras un borrado real, el
+/// DESTRUCTIVO e irreversible: pide confirmación
+/// en una ventana antes de borrar de verdad. Tras un borrado real, el
 /// equipo se reinicia solo al sistema.
 pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Samsung, "Download / Odin: erase userdata");
@@ -707,17 +703,10 @@ pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
         error_text_color(ui.visuals().dark_mode),
         "WARNING: this erases ALL user data on the device (factory reset). There is no undo: back up anything important first. After the erase the phone restarts to the system on its own.",
     );
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the erase is only validated and planned, nothing is erased.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: this erases the device for real. Confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "This erases the device for real. Confirmation is required.",
+    );
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Erase userdata"))
@@ -742,7 +731,6 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !app.samsung_state.confirm_erase {
         return;
     }
-    let dry_run = app.dry_run;
     let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
@@ -761,18 +749,9 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 "This erases ALL user data on the device (factory reset). There is no undo.",
             );
             ui.label("Back up anything important before erasing.");
-            if dry_run {
-                ui.label("DRY-RUN is on: confirming only plans the erase, nothing is erased.");
-            } else {
-                ui.label("After the erase, the phone restarts to the system on its own.");
-            }
+            ui.label("After the erase, the phone restarts to the system on its own.");
             ui.horizontal(|ui| {
-                let label = if dry_run {
-                    "Plan erase (dry-run)"
-                } else {
-                    "Erase for real"
-                };
-                if ui.button(label).clicked() {
+                if ui.button("Erase for real").clicked() {
                     confirmed = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -792,7 +771,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             Ok(device) => {
                 let port = app.selected_samsung_port();
                 app.spawn_job("Odin erase userdata", JobOutput::OdinErase, move |tx| {
-                    odin_erase_userdata_job(&tx, device, dry_run, port);
+                    odin_erase_userdata_job(&tx, device, port);
                 });
             }
             Err(message) => {
@@ -808,13 +787,12 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Trabajo del job de borrado de userdata (hilo de trabajo,
 /// nunca UI). Espejo de menu.rs::odin_erase_userdata: abre la
-/// sesión Odin, borra (o anota el plan en dry-run), cierra la
+/// sesión Odin, borra, cierra la
 /// sesión y reinicia el equipo al sistema si el borrado fue
 /// real. Si el borrado falla, no se reinicia.
 fn odin_erase_userdata_job(
     tx: &Sender<JobEvent>,
     device: UsbDevice,
-    dry_run: bool,
     port: Option<String>,
 ) {
     send_line(
@@ -836,30 +814,21 @@ fn odin_erase_userdata_job(
             session.transport_description()
         ),
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is erased.");
-    }
     // El helper ya cierra la sesión tras un borrado real
-    // (antes de reiniciar); en dry-run o si el borrado falla
+    // (antes de reiniciar); si el borrado falla
     // la sesión sigue abierta y se cierra aquí.
     let mut session_closed = false;
     match session.erase_userdata_and_reboot() {
         Ok(outcome) => {
-            if dry_run {
-                send_line(tx, "Dry-run OK (nothing erased):");
-                send_block(tx, &session.dry_run_plan());
+            session_closed = true;
+            send_line(
+                tx,
+                &format!("Erase OK (device erase sector size: {}).", outcome.sectors),
+            );
+            if outcome.reboot_sent {
+                send_line(tx, "Reboot sent: the phone restarts to the system.");
             } else {
-                session_closed = true;
-                send_line(
-                    tx,
-                    &format!("Erase OK (device erase sector size: {}).", outcome.sectors),
-                );
-                if outcome.reboot_sent {
-                    send_line(tx, "Reboot sent: the phone restarts to the system.");
-                } else {
-                    send_line(tx, "The reboot command could not be sent; the erase already succeeded, reboot the phone by hand.");
-                }
+                send_line(tx, "The reboot command could not be sent; the erase already succeeded, reboot the phone by hand.");
             }
         }
         Err(error) => send_line(tx, &format!("Erase failed: {error}")),
@@ -952,10 +921,7 @@ impl PitAliasJobKind {
     }
 
     /// Etiqueta del botón de confirmar de la ventana.
-    fn confirm_button(&self, dry_run: bool) -> &'static str {
-        if dry_run {
-            return "Plan flow (dry-run)";
-        }
+    fn confirm_button(&self) -> &'static str {
         match self {
             PitAliasJobKind::Full => "Erase frp and persistent for real",
             PitAliasJobKind::PersistentOnly => "Erase persistent for real",
@@ -983,10 +949,8 @@ impl PitAliasJobKind {
 /// `userdata` y borre `persistent` y `frp` en su lugar; de
 /// esas dos particiones NO hay respaldo posible por Odin
 /// (Odin no lee contenido), solo del PIT, que se respalda
-/// antes del flujo. Sin dry-run, pide confirmación en una
-/// ventana antes de borrar de verdad. Con dry-run solo
-/// valida y anota el plan (también pasa por la ventana, para
-/// que el aviso se vea siempre). Tras un flujo real, el
+/// antes del flujo. Pide confirmación en una
+/// ventana antes de borrar de verdad. Tras un flujo real, el
 /// equipo se reinicia solo al sistema: hay que
 /// restablecerlo a mano y confirmar que el FRP desapareció,
 /// y luego verificar que el PIT sigue intacto con el botón
@@ -998,17 +962,10 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
         error_text_color(ui.visuals().dark_mode),
         "WARNING: this erases the frp and persistent partitions (FRP bypass, MTK 2026 method). There is no undo and no backup of those partitions is possible over Odin; only the PIT is backed up first. After the flow the phone restarts to the system on its own: reset it by hand and confirm FRP is gone.",
     );
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the flow is only validated and planned, nothing is erased or written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: this erases frp and persistent for real. Confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "This erases frp and persistent for real. Confirmation is required.",
+    );
     let busy = app.is_busy();
     if ui
         .add_enabled(!busy, egui::Button::new("Run PIT alias FRP (7.6)"))
@@ -1071,7 +1028,7 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label("Put the phone back in Download Mode first, then verify: the phone PIT is dumped again and compared byte for byte with the backup.");
         }
         None => {
-            ui.label("No PIT backup from a PIT alias flow yet: run the flow live first (dry-run saves no backup).");
+            ui.label("No PIT backup from a PIT alias flow yet: run the flow first.");
         }
     }
     let busy = app.is_busy();
@@ -1108,7 +1065,6 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !app.samsung_state.confirm_pit_alias {
         return;
     }
-    let dry_run = app.dry_run;
     let kind = app.samsung_state.confirm_pit_alias_kind;
     let device_line = app.confirm_device_label();
     let mut confirmed = false;
@@ -1128,13 +1084,9 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 kind.confirm_warning(),
             );
             ui.label(kind.confirm_aftermath());
-            if dry_run {
-                ui.label("DRY-RUN is on: confirming only plans the flow, nothing is erased or written.");
-            } else {
-                ui.label(kind.confirm_verify_line());
-            }
+            ui.label(kind.confirm_verify_line());
             ui.horizontal(|ui| {
-                let label = kind.confirm_button(dry_run);
+                let label = kind.confirm_button();
                 if ui.button(label).clicked() {
                     confirmed = true;
                 }
@@ -1156,7 +1108,7 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                 let port = app.selected_samsung_port();
                 let job_label = kind.job_label();
                 app.spawn_job(job_label, JobOutput::OdinPitAlias, move |tx| {
-                    odin_pit_alias_job(&tx, device, dry_run, port, kind);
+                    odin_pit_alias_job(&tx, device, port, kind);
                 });
             }
             Err(message) => {
@@ -1176,16 +1128,14 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// alias a `persistent` y/o a `frp` con SetPit/NandErase
 /// intercalados, reinicio al sistema) o, en la variante de
 /// diagnóstico, manda el PIT original sin modificar (sin
-/// borrados ni reinicio). El flujo NO cierra la sesión en
-/// dry-run ni al fallar; en vivo con éxito el flujo de alias
+/// borrados ni reinicio). El flujo NO cierra la sesión
+/// al fallar; con éxito el flujo de alias
 /// ya la cerró con finish(true), así que aquí solo se cierra
 /// si sigue abierta. La ruta del respaldo llega al estado
-/// del panel con el evento JobEvent::PitAliasBackup (solo
-/// en vivo: en dry-run no se respalda nada).
+/// del panel con el evento JobEvent::PitAliasBackup.
 fn odin_pit_alias_job(
     tx: &Sender<JobEvent>,
     device: UsbDevice,
-    dry_run: bool,
     port: Option<String>,
     kind: PitAliasJobKind,
 ) {
@@ -1208,33 +1158,24 @@ fn odin_pit_alias_job(
             session.transport_description()
         ),
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is erased or written.");
-    }
-    // En vivo con éxito el flujo de alias ya cerró la sesión
+    // Con éxito el flujo de alias ya cerró la sesión
     // con finish(true); el diagnóstico nunca la cierra (no
-    // hay reinicio); en dry-run o si el flujo falla la sesión
+    // hay reinicio); si el flujo falla la sesión
     // sigue abierta y se cierra aquí.
     let mut session_closed = false;
     if kind == PitAliasJobKind::OriginalPit {
         match send_original_pit(&mut session, &mut |line| send_line(tx, line)) {
             Ok(outcome) => {
-                if dry_run {
-                    send_line(tx, "Dry-run OK (nothing erased or written):");
-                    send_block(tx, &session.dry_run_plan());
-                } else {
-                    match &outcome.backup_path {
-                        Some(path) => {
-                            send_event(tx, JobEvent::PitAliasBackup(path.clone()));
-                        }
-                        None => send_line(
-                            tx,
-                            "No PIT backup path was returned by the flow.",
-                        ),
+                match &outcome.backup_path {
+                    Some(path) => {
+                        send_event(tx, JobEvent::PitAliasBackup(path.clone()));
                     }
-                    send_line(tx, kind.next_steps_line());
+                    None => send_line(
+                        tx,
+                        "No PIT backup path was returned by the flow.",
+                    ),
                 }
+                send_line(tx, kind.next_steps_line());
             }
             Err(error) => send_line(tx, &format!("Send original PIT failed: {error}")),
         }
@@ -1242,30 +1183,25 @@ fn odin_pit_alias_job(
         match run_pit_alias_targets(&mut session, &mut |line| send_line(tx, line), kind.targets())
         {
             Ok(outcome) => {
-                if dry_run {
-                    send_line(tx, "Dry-run OK (nothing erased or written):");
-                    send_block(tx, &session.dry_run_plan());
-                } else {
-                    session_closed = true;
-                    match &outcome.backup_path {
-                        Some(path) => {
-                            send_event(tx, JobEvent::PitAliasBackup(path.clone()));
-                        }
-                        None => send_line(
-                            tx,
-                            "No PIT backup path was returned by the flow.",
-                        ),
+                session_closed = true;
+                match &outcome.backup_path {
+                    Some(path) => {
+                        send_event(tx, JobEvent::PitAliasBackup(path.clone()));
                     }
-                    if outcome.reboot_sent {
-                        send_line(tx, "Reboot sent: the phone restarts to the system.");
-                    } else {
-                        send_line(
-                            tx,
-                            "The reboot command could not be sent; reboot the phone by hand.",
-                        );
-                    }
-                    send_line(tx, kind.next_steps_line());
+                    None => send_line(
+                        tx,
+                        "No PIT backup path was returned by the flow.",
+                    ),
                 }
+                if outcome.reboot_sent {
+                    send_line(tx, "Reboot sent: the phone restarts to the system.");
+                } else {
+                    send_line(
+                        tx,
+                        "The reboot command could not be sent; reboot the phone by hand.",
+                    );
+                }
+                send_line(tx, kind.next_steps_line());
             }
             Err(error) => send_line(tx, &format!("PIT alias FRP failed: {error}")),
         }
@@ -1368,24 +1304,16 @@ fn odin_pit_alias_verify_job(
 /// Download/Odin: flashea una partición desde un fichero .lz4,
 /// como menu.rs::odin_flash_lz4. Si el equipo anuncia LZ4 y el
 /// frame cumple el sobre, se manda comprimido (LOKE descomprime
-/// en el equipo); si no, se descomprime en el host. Con dry-run
-/// solo valida y anota el plan. Sin dry-run, pide confirmación
+/// en el equipo); si no, se descomprime en el host. Pide confirmación
 /// en una ventana antes de flashear de verdad: nunca se escribe
 /// en el equipo sin confirmar.
 pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Samsung, "Download / Odin: flash .lz4");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the flash is only validated and planned, nothing is written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: flashing writes to the device for real. Confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Flashing writes to the device for real. Confirmation is required.",
+    );
     ui.label("Partition (PIT name, e.g. BOOT):");
     ui.text_edit_singleline(&mut app.samsung_state.lz4_partition);
     ui.label("File (.lz4):");
@@ -1447,18 +1375,12 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
             path,
             expected_size,
         };
-        if app.dry_run {
-            // En dry-run no se escribe nada: no hace falta
-            // confirmar, se lanza directo.
-            launch_lz4_job(app, device, request);
-        } else {
-            // Flasheo real: se guarda la petición validada y se
-            // abre la ventana de confirmación, con el equipo
-            // destino fijado (revisión profunda, ítem 4).
-            app.pin_confirm_device(Some(&device));
-            app.samsung_state.lz4_pending = Some(request);
-            app.samsung_state.confirm_flash = true;
-        }
+        // Se guarda la petición validada y se abre la ventana
+        // de confirmación, con el equipo destino fijado
+        // (revisión profunda, ítem 4).
+        app.pin_confirm_device(Some(&device));
+        app.samsung_state.lz4_pending = Some(request);
+        app.samsung_state.confirm_flash = true;
     }
     show_lz4_confirm_window(app, ui);
     show_output(ui, &app.samsung_state.lz4_output, app.is_busy());
@@ -1532,22 +1454,20 @@ fn show_lz4_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Lanza el job de flasheo LZ4 (hilo de trabajo, nunca UI).
 fn launch_lz4_job(app: &mut GuiApp, device: UsbDevice, request: Lz4FlashRequest) {
     app.samsung_state.lz4_pending = None;
-    let dry_run = app.dry_run;
     let port = app.selected_samsung_port();
     app.spawn_job("Odin flash .lz4", JobOutput::OdinLz4, move |tx| {
-        odin_flash_lz4_job(&tx, device, request, dry_run, port);
+        odin_flash_lz4_job(&tx, device, request, port);
     });
 }
 
 /// Trabajo del job de flasheo LZ4 (hilo de trabajo, nunca UI).
 /// Espejo de menu.rs::odin_flash_lz4: vuelca el PIT, busca la
 /// partición, decide passthrough o descompresión en el host, y
-/// flashea (o anota el plan en dry-run). No reinicia el equipo.
+/// flashea. No reinicia el equipo.
 fn odin_flash_lz4_job(
     tx: &Sender<JobEvent>,
     device: UsbDevice,
     request: Lz4FlashRequest,
-    dry_run: bool,
     port: Option<String>,
 ) {
     send_line(
@@ -1576,10 +1496,6 @@ fn odin_flash_lz4_job(
             session.transport_description()
         ),
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is written to the device.");
-    }
     let pit = match session.dump_pit() {
         Ok(pit) => pit,
         Err(error) => {
@@ -1635,23 +1551,17 @@ fn odin_flash_lz4_job(
     };
     match result {
         Ok(()) => {
-            if dry_run {
-                send_line(tx, "Dry-run OK (nothing written):");
-                send_block(tx, &session.dry_run_plan());
-                let _ = session.end_session();
-            } else {
-                // Una sola partición flasheada: éxito con
-                // trabajo, sin dry-run. Cerrar (0x67/0x00) y
-                // pedir el reinicio (0x67/0x01); el Ok solo
-                // dice que la orden se envió, no que el
-                // teléfono reinició.
-                match session.finish(true) {
-                    Ok(()) => send_line(tx, "Flash OK. Reboot order sent to the phone."),
-                    Err(error) => send_line(
-                        tx,
-                        &format!("Flash OK, but the reboot order failed: {error}"),
-                    ),
-                }
+            // Una sola partición flasheada: éxito con
+            // trabajo. Cerrar (0x67/0x00) y
+            // pedir el reinicio (0x67/0x01); el Ok solo
+            // dice que la orden se envió, no que el
+            // teléfono reinició.
+            match session.finish(true) {
+                Ok(()) => send_line(tx, "Flash OK. Reboot order sent to the phone."),
+                Err(error) => send_line(
+                    tx,
+                    &format!("Flash OK, but the reboot order failed: {error}"),
+                ),
             }
         }
         Err(error) => {
@@ -1668,8 +1578,7 @@ fn odin_flash_lz4_job(
 /// menu.rs::odin_flash_firmware. Un campo por archivo, como los
 /// slots de Odin 3: si solo se da uno, flashea solo ese. CSC
 /// puede venir como CSC o HOME_CSC: se flashea lo que traiga el
-/// archivo. Con dry-run solo valida y anota el plan. Sin dry-run,
-/// pide confirmación en una ventana (ficheros por slot, borrado
+/// archivo. Pide confirmación en una ventana (ficheros por slot, borrado
 /// y avisos; sin la lista de particiones, que ya está en el
 /// panel bajo cada selector) antes de flashear de verdad: nunca
 /// se escribe en el equipo sin confirmar. El borrado es opcional (casilla por
@@ -2043,17 +1952,10 @@ const ZERO_WRITE_JOB_LABEL: &str = "Odin overwrite partitions with zeros";
 pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Samsung, "Download / Odin: flash firmware .tar/.tar.md5");
     ui.label(selected_device_line(app));
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the flash is only validated and planned, nothing is written.",
-        );
-    } else {
-        ui.colored_label(
-            warning_text_color(ui.visuals().dark_mode),
-            "Dry-run is OFF: flashing writes to the device for real. Confirmation is required.",
-        );
-    }
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Flashing writes to the device for real. Confirmation is required.",
+    );
     if app.samsung_state.tar_check_md5 {
         ui.label("Odin cannot read partition contents back, so there is no backup of the original content — only the PIT is backed up. Check MD5 is ON: every .tar.md5 is verified before flashing (slow on big AP files).");
     } else {
@@ -2353,18 +2255,12 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             // confirmación).
             selection: app.samsung_state.tar_deselected.clone(),
         };
-        if app.dry_run {
-            // En dry-run no se escribe nada: no hace falta
-            // confirmar, se lanza directo.
-            launch_tar_job(app, device, request);
-        } else {
-            // Flasheo real: se guarda la petición validada y se
-            // abre la ventana de confirmación, con el equipo
-            // destino fijado (revisión profunda, ítem 4).
-            app.pin_confirm_device(Some(&device));
-            app.samsung_state.tar_pending = Some(request);
-            app.samsung_state.confirm_tar_flash = true;
-        }
+        // Se guarda la petición validada y se abre la ventana
+        // de confirmación, con el equipo destino fijado
+        // (revisión profunda, ítem 4).
+        app.pin_confirm_device(Some(&device));
+        app.samsung_state.tar_pending = Some(request);
+        app.samsung_state.confirm_tar_flash = true;
     }
     if scatter_clicked {
         // Solo lee ficheros del disco (cabeceras de los tars
@@ -2674,7 +2570,6 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Lanza el job de flasheo de firmware (hilo de trabajo, nunca UI).
 fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest) {
     app.samsung_state.tar_pending = None;
-    let dry_run = app.dry_run;
     let port = app.selected_samsung_port();
     // Barra de progreso: el estado lo crea el hilo de UI y el
     // job lo actualiza por el callback de la sesión; el panel
@@ -2682,7 +2577,7 @@ fn launch_tar_job(app: &mut GuiApp, device: UsbDevice, request: TarFlashRequest)
     let progress = Arc::new(Mutex::new(FlashProgress::default()));
     app.samsung_state.tar_flash_progress = Some(Arc::clone(&progress));
     app.spawn_job(TAR_FLASH_JOB_LABEL, JobOutput::OdinTar, move |tx| {
-        odin_flash_firmware_tar_job(&tx, device, request, dry_run, port, progress);
+        odin_flash_firmware_tar_job(&tx, device, request, port, progress);
     });
 }
 
@@ -2785,7 +2680,6 @@ fn odin_flash_firmware_tar_job(
     tx: &Sender<JobEvent>,
     device: UsbDevice,
     mut request: TarFlashRequest,
-    dry_run: bool,
     port: Option<String>,
     progress: Arc<Mutex<FlashProgress>>,
 ) {
@@ -2906,7 +2800,6 @@ fn odin_flash_firmware_tar_job(
             erase: request.erase,
             repartition: request.repartition,
             md5_verified: request.check_md5,
-            dry_run,
         },
         TarFlashLang::English,
         &mut ui,
@@ -2966,8 +2859,7 @@ impl TarFlashUi for GuiTarFlashUi {
         total_bytes: u64,
         total_mapped: usize,
     ) {
-        // Barra de progreso (solo flasheo real, no dry-run): el
-        // callback actualiza el estado compartido que lee el panel
+        // Barra de progreso: el callback actualiza el estado compartido que lee el panel
         // y escribe una línea de progreso cada 5% del total. Sin
         // esto, un super de 2,5 GB no muestra nada durante minutos
         // y parece trabado (log 2026-11-23 13:15 UTC).
@@ -3023,14 +2915,7 @@ impl TarFlashUi for GuiTarFlashUi {
 ///      ZERO_OVERWRITE_NOT_AN_ERASE), y no hay backup del
 ///      contenido original, solo del PIT. userdata sale en la
 ///      lista con el checkbox deshabilitado: solo se borra
-///      con su botón propio (NandErase 0x64/0x07). Con
-///      dry-run se valida y se muestra el plan, sin enviar nada.
-///
-/// El reinicio a Download de la fase 1 corre también con
-/// dry-run: es el paso del flujo en sí (como el panel de
-/// respaldo del PIT, que también devuelve el equipo a
-/// Download), no una escritura en flash; lo que el dry-run
-/// protege es la sobrescritura con ceros.
+///      con su botón propio (NandErase 0x64/0x07).
 pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.brand_header(ui, Brand::Samsung, "Download / Odin: overwrite partitions with zeros");
     ui.label(selected_device_line(app));
@@ -3043,12 +2928,6 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         "This is NOT a real erase: no verified Odin command erases an arbitrary partition. Each selected partition is overwritten with a zero image of its PIT size (normal 0x66 flash path). Odin cannot read the original content back, so there is no backup of it — only the PIT was backed up.",
     );
     ui.label("userdata is listed but cannot be selected here: erase it only with its own button (\"Download/Odin: erase userdata\").");
-    if app.dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN enabled: the zero-overwrite is only validated and planned, nothing is sent.",
-        );
-    }
     let busy = app.is_busy();
     // Stepper (tanda 5, lote 3): PIT leído y respaldado,
     // particiones elegidas, confirmación y escritura. La
@@ -3181,7 +3060,6 @@ fn show_zero_partitions_confirm_window(
     if !app.samsung_state.confirm_zero_partitions {
         return;
     }
-    let dry_run = app.dry_run;
     let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
@@ -3210,16 +3088,8 @@ fn show_zero_partitions_confirm_window(
                 error_text_color(ui.visuals().dark_mode),
                 "There is no backup of the original content: only the PIT was backed up.",
             );
-            if dry_run {
-                ui.label("DRY-RUN is on: confirming only validates and plans, nothing is sent.");
-            }
             ui.horizontal(|ui| {
-                let label = if dry_run {
-                    "Overwrite with zeros (dry-run)"
-                } else {
-                    "Overwrite with zeros"
-                };
-                if ui.button(label).clicked() {
+                if ui.button("Overwrite with zeros").clicked() {
                     confirmed = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -3243,7 +3113,7 @@ fn show_zero_partitions_confirm_window(
                     ZERO_WRITE_JOB_LABEL,
                     JobOutput::OdinZeroPartitions,
                     move |tx| {
-                        odin_zero_partitions_job(&tx, device, selected, dry_run, slot, port);
+                        odin_zero_partitions_job(&tx, device, selected, slot, port);
                     },
                 );
             }
@@ -3391,12 +3261,10 @@ fn odin_zero_partitions_read_job(
 /// y llama al núcleo con ella. Solo si no hay ninguna
 /// guardada se abre una nueva con reintentos, y se dice
 /// claro en el log: escribir sin sesión no es una opción.
-/// En dry-run se muestra además el plan validado.
 fn odin_zero_partitions_job(
     tx: &Sender<JobEvent>,
     device: UsbDevice,
     selected: Vec<PitEntry>,
-    dry_run: bool,
     slot: Arc<OdinSessionSlot>,
     port: Option<String>,
 ) {
@@ -3433,7 +3301,7 @@ fn odin_zero_partitions_job(
             "No kept Odin session (lost or already used): opened a new one with retries.",
         );
     }
-    run_zero_overwrite_with_session(tx, selected, dry_run, session);
+    run_zero_overwrite_with_session(tx, selected, session);
 }
 
 /// Núcleo del job de limpieza con ceros con una sesión ya
@@ -3441,7 +3309,7 @@ fn odin_zero_partitions_job(
 /// overwrite_partitions_with_zeros_and_reboot(), que flashea
 /// ceros en cada partición elegida y reinicia al sistema. La
 /// sesión se cierra SIEMPRE al salir (escritura real,
-/// dry-run, error o selección vacía): quien la toma es quien
+/// error o selección vacía): quien la toma es quien
 /// la cierra, y el hueco ya quedó vacío al tomarla.
 /// Separado del job para poder probarlo sin USB: el job
 /// necesita un UsbDevice (no fabricable en un test) y este
@@ -3449,7 +3317,6 @@ fn odin_zero_partitions_job(
 fn run_zero_overwrite_with_session(
     tx: &Sender<JobEvent>,
     selected: Vec<PitEntry>,
-    dry_run: bool,
     mut session: OdinSession,
 ) {
     if selected.is_empty() {
@@ -3471,48 +3338,35 @@ fn run_zero_overwrite_with_session(
             session.transport_description()
         ),
     );
-    session.set_dry_run(dry_run);
-    if dry_run {
-        send_line(tx, "DRY-RUN enabled: nothing is sent to the device.");
-    }
     // El helper ya cierra la sesión y reinicia al sistema
-    // tras una escritura real; en dry-run o si la escritura
+    // tras una escritura real; si la escritura
     // falla la sesión sigue abierta y se cierra aquí.
     let mut session_closed = false;
     match session.overwrite_partitions_with_zeros_and_reboot(&selected) {
         Ok(outcome) => {
-            if dry_run {
-                send_line(tx, "Dry-run OK (nothing written):");
-                send_block(tx, &session.dry_run_plan());
+            session_closed = true;
+            for (name, size) in &outcome.overwritten {
+                send_line(tx, &format!("{name}: {size} zero bytes written."));
+            }
+            if outcome.port_reopened {
+                send_line(
+                    tx,
+                    "Serial port reopened before the first write (kept session).",
+                );
+            }
+            if outcome.reboot_sent {
+                send_line(
+                    tx,
+                    "Reboot sent: the phone boots to the system; the wipe only takes effect on a normal boot.",
+                );
             } else {
-                session_closed = true;
-                for (name, size) in &outcome.overwritten {
-                    send_line(tx, &format!("{name}: {size} zero bytes written."));
-                }
-                if outcome.port_reopened {
-                    send_line(
-                        tx,
-                        "Serial port reopened before the first write (kept session).",
-                    );
-                }
-                if outcome.reboot_sent {
-                    send_line(
-                        tx,
-                        "Reboot sent: the phone boots to the system; the wipe only takes effect on a normal boot.",
-                    );
-                } else {
-                    send_line(
-                        tx,
-                        "Could not send the reboot; the write already happened, reboot the phone by hand.",
-                    );
-                }
+                send_line(
+                    tx,
+                    "Could not send the reboot; the write already happened, reboot the phone by hand.",
+                );
             }
         }
         Err(error) => {
-            if dry_run {
-                send_line(tx, "Dry-run (nothing sent):");
-                send_block(tx, &session.dry_run_plan());
-            }
             send_line(tx, &format!("Zero-overwrite failed: {error}"));
             send_line(tx, "The device was not rebooted.");
         }
@@ -3783,31 +3637,13 @@ mod tests {
     }
 
     #[test]
-    fn zero_overwrite_dry_run_reuses_session_and_closes_it() {
-        // El núcleo con la sesión guardada: dry-run OK, UN
-        // solo handshake (no se abre otra sesión) y la sesión
-        // se cierra al salir (caja 0x67/0x00 en lo escrito).
-        let (session, written) = fake_session();
-        let (tx, rx) = mpsc::channel();
-        run_zero_overwrite_with_session(&tx, vec![pit_entry("frp", 24, 2048)], true, session);
-        let lines = drain_lines(&rx);
-        assert!(
-            lines.iter().any(|line| line.contains("Dry-run OK")),
-            "expected Dry-run OK, got: {lines:?}"
-        );
-        let bytes = written_bytes(&written);
-        assert_eq!(odin_handshakes(&bytes), 1);
-        assert!(has_close_box(&bytes));
-    }
-
-    #[test]
     fn zero_overwrite_empty_selection_closes_kept_session() {
         // Sin selección no hay nada que escribir, pero la
         // sesión tomada se cierra igual: el puerto no queda
         // abierto hasta la próxima lectura.
         let (session, written) = fake_session();
         let (tx, rx) = mpsc::channel();
-        run_zero_overwrite_with_session(&tx, vec![], true, session);
+        run_zero_overwrite_with_session(&tx, vec![], session);
         let lines = drain_lines(&rx);
         assert!(
             lines
@@ -3827,7 +3663,6 @@ mod tests {
         run_zero_overwrite_with_session(
             &tx,
             vec![pit_entry("userdata", 50, 0)],
-            true,
             session,
         );
         let lines = drain_lines(&rx);

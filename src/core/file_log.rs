@@ -25,6 +25,7 @@
 //     gets exactly the lines shown on screen (plus the single
 //     session header written at init).
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -272,12 +273,43 @@ pub fn init_global_file_log() {
 
 /// Write one line to the global file log (no-op if it was
 /// never initialized or is disabled). Never panics: a
-/// poisoned mutex just drops the line.
+/// poisoned mutex just drops the line. La línea también
+/// queda en la cola en memoria (ver global_log_tail): la
+/// columna de Salida de la GUI la lee de ahí, sin tocar el
+/// archivo.
 pub fn write_global_line(line: &str) {
     if let Some(lock) = FILE_LOG.get() {
         if let Ok(mut log) = lock.lock() {
             log.write_line(line);
         }
+    }
+    let tail = LOG_TAIL.get_or_init(|| Mutex::new(VecDeque::new()));
+    if let Ok(mut tail) = tail.lock() {
+        tail.push_back(line.to_string());
+        while tail.len() > LOG_TAIL_CAP {
+            tail.pop_front();
+        }
+    }
+}
+
+/// Cola en memoria de las últimas líneas del registro
+/// (capada): la columna de Salida de la GUI muestra esto,
+/// no el archivo. Vive aparte del FileLog porque el
+/// registro en disco no se puede releer con el mismo
+/// coste en cada frame.
+const LOG_TAIL_CAP: usize = 300;
+static LOG_TAIL: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+/// Copia de las últimas líneas del registro (hasta
+/// LOG_TAIL_CAP), en orden. Vacía si aún no se registró
+/// nada en esta sesión.
+pub fn global_log_tail() -> Vec<String> {
+    match LOG_TAIL.get() {
+        Some(lock) => match lock.lock() {
+            Ok(tail) => tail.iter().cloned().collect(),
+            Err(_) => Vec::new(),
+        },
+        None => Vec::new(),
     }
 }
 

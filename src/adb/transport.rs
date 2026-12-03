@@ -33,6 +33,47 @@ pub fn open_adb_shell(
     let location = cli::find_adb().ok_or_else(|| {
         ChannelError::NotFound("no hay adb.exe incluido ni instalado".to_string())
     })?;
+    // Un equipo en estado offline se recupera con
+    // `adb reconnect offline`, sin reiniciar el servidor
+    // (descubrimiento de Lachi, 2026-12-02). Solo se intenta
+    // si `adb devices` lista algún equipo offline; a veces
+    // hace falta más de una vez, así que se reintenta hasta
+    // 5 veces y solo entonces se pasa a kill-server +
+    // start-server.
+    if let Ok(devices) = cli::devices(&location.adb) {
+        if cli::has_offline_device(&devices) {
+            log("ADB: hay equipo(s) offline, probando adb reconnect offline (hasta 5 intentos)...");
+            for attempt in 1..=5 {
+                if let Err(error) = cli::reconnect_offline(&location.adb) {
+                    log(&format!("adb reconnect offline falló: {error}"));
+                    break;
+                }
+                // El equipo tarda un momento en re-enumerar.
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                // ¿Sigue offline el equipo que buscamos?
+                let still_offline = cli::devices(&location.adb)
+                    .map(|listed| {
+                        listed.iter().any(|device| {
+                            device.state == cli::CliDeviceState::Offline
+                                && (serial_hint.is_empty() || device.serial == serial_hint)
+                        })
+                    })
+                    .unwrap_or(true);
+                if !still_offline {
+                    if let Ok(opened) = try_cli(serial_hint, log) {
+                        return Ok(opened);
+                    }
+                    break;
+                }
+                if attempt < 5 {
+                    log(&format!(
+                        "ADB: el equipo sigue offline tras el intento {attempt}/5, reintentando..."
+                    ));
+                }
+            }
+            log("ADB: el equipo sigue offline tras 5 intentos, pasando a kill-server...");
+        }
+    }
     log("recuperación automática de ADB: adb kill-server + start-server y reintento...");
     if let Err(error) = cli::kill_server(&location.adb) {
         log(&format!("adb kill-server falló: {error}"));

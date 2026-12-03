@@ -130,7 +130,7 @@ pub struct MappedPlan {
     pub pit: Option<PlannedEntry>,
 }
 
-/// Una partición flasheada (o anotada en el plan, en dry-run).
+/// Una partición flasheada.
 #[derive(Debug, Clone)]
 pub struct FlashedEntry {
     pub slot: FirmwareSlot,
@@ -154,9 +154,7 @@ pub struct FirmwareFlashReport {
     /// El .pit flasheado (repartición), si lo hubo: "[SLOT] nombre".
     pub pit_flashed: Option<String>,
     /// El borrado garantizado se ejecutó de verdad (NandErase
-    /// 0x64/0x07 al final del flasheo). En dry-run queda false:
-    /// ahí el borrado solo se planifica (lo anota el plan
-    /// dry-run de la sesión, "odin erase userdata").
+    /// 0x64/0x07 al final del flasheo).
     pub userdata_erased: bool,
     /// Primer error: el flasheo se detiene ahí, no se sigue
     /// escribiendo tras un fallo.
@@ -165,8 +163,7 @@ pub struct FirmwareFlashReport {
 
 impl FirmwareFlashReport {
     /// True si no hubo fallos: se flasheó al menos una
-    /// partición, el PIT, o se ejecutó el borrado garantizado
-    /// (o todo en dry-run, sin escribir nada).
+    /// partición, el PIT, o se ejecutó el borrado garantizado.
     pub fn is_success(&self) -> bool {
         self.failed.is_none()
     }
@@ -214,16 +211,15 @@ impl FirmwareFlashReport {
 
 /// ¿Debe reiniciar el equipo tras el flasheo? Una sola decisión
 /// para la GUI y la consola (bases sólidas): solo tras un éxito
-/// real con trabajo, sin dry-run ni cancelación. Un informe
+/// real con trabajo, sin cancelación. Un informe
 /// vacío (todo saltado) es "éxito" según is_success(), pero no
 /// cambió nada: no reinicia. Un NandErase garantizado ejecutado
 /// SÍ es trabajo: el teléfono cambió y debe reiniciar.
 pub fn should_reboot_after_flash(
     report: &FirmwareFlashReport,
-    dry_run: bool,
     cancelled: bool,
 ) -> bool {
-    if dry_run || cancelled || report.failed.is_some() {
+    if cancelled || report.failed.is_some() {
         return false;
     }
     !report.flashed.is_empty() || report.pit_flashed.is_some() || report.userdata_erased

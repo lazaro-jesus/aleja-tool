@@ -24,7 +24,7 @@ use super::app::{GuiApp, JobEvent, JobOutput};
 use super::panels_adb::{send_event, send_line};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use super::pickers::pick_folder;
-use super::theme::{error_text_color, ok_text_color};
+use super::theme::error_text_color;
 
 /// Filtro del listado de apps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,14 +112,7 @@ pub fn show_device_apps(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
 
     let device = selected_device_in_mode(app, DeviceMode::Adb);
-    let dry_run = app.dry_run;
     let busy = app.is_busy();
-    if dry_run {
-        ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "DRY-RUN activado: el backup solo mostrará el plan y la desinstalación solo el comando, sin tocar el equipo.",
-        );
-    }
     if let Err(message) = &device {
         ui.label(message);
         ui.label("El listado de apps necesita un equipo en modo ADB.");
@@ -286,7 +279,6 @@ fn show_uninstall_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     };
     let device_line = app.confirm_device_label();
     let keep_data = app.device_apps_state.keep_data;
-    let dry_run = app.dry_run;
     let mut confirmed = false;
     let mut cancelled = false;
     let response = egui::Modal::new(egui::Id::unique("confirm-device-app-uninstall")).show(
@@ -303,9 +295,6 @@ fn show_uninstall_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.label(format!("Método: {}", request.uninstall_method_label()));
             if keep_data {
                 ui.label("Se conservan los datos de la app (-k).");
-            }
-            if dry_run {
-                ui.label("DRY-RUN activado: solo se registrará el comando, sin desinstalar.");
             }
             ui.horizontal(|ui| {
                 if ui.button("Desinstalar").clicked() {
@@ -365,21 +354,15 @@ fn launch_list_job(app: &mut GuiApp, device: UsbDevice) {
 /// de por defecto para esa serie y ese paquete.
 fn launch_backup_job(app: &mut GuiApp, device: UsbDevice, entry: DeviceApp) {
     let serial = device.serial_number.clone().unwrap_or_default();
-    let dry_run = app.dry_run;
     let dest_dir = if app.device_apps_state.backup_dir.trim().is_empty() {
         device_apps::default_backup_dir(&serial, &entry.package)
     } else {
         PathBuf::from(app.device_apps_state.backup_dir.trim())
             .join(&entry.package)
     };
-    // La shell necesita adb.exe en ambos modos: el plan se
-    // construye con `pm path` (solo lectura, base + splits).
-    // El pull, en cambio, solo corre sin dry-run: en dry-run
-    // `backup_app` recibe None, como en la consola. (Quitar
-    // el find_adb en dry-run rompería el plan: la shell de
-    // la GUI se construye con esa ruta, y sin adb no hay
-    // `pm path`; la consola se lo puede permitir porque su
-    // shell ya está abierta al elegir la app.)
+    // La shell necesita adb.exe: el plan se construye con
+    // `pm path` (solo lectura, base + splits) y el pull corre
+    // con adb.
     let adb_path = match cli::find_adb() {
         Some(location) => location.adb,
         None => {
@@ -393,12 +376,11 @@ fn launch_backup_job(app: &mut GuiApp, device: UsbDevice, entry: DeviceApp) {
     app.spawn_job(&label, JobOutput::DeviceApps, move |tx| {
         let mut shell = CliShell::new(adb_path.clone(), serial.clone());
         match device_apps::backup_app(
-            if dry_run { None } else { Some(&adb_path) },
+            Some(&adb_path),
             &mut shell,
             &serial,
             &entry,
             &dest_dir,
-            dry_run,
             &mut |line| send_line(&tx, line),
         ) {
             Ok(count) => send_line(&tx, &format!("Backup terminado: {count} APK.")),
@@ -412,38 +394,26 @@ fn launch_backup_job(app: &mut GuiApp, device: UsbDevice, entry: DeviceApp) {
 fn launch_uninstall_job(app: &mut GuiApp, device: UsbDevice, entry: DeviceApp) {
     app.device_apps_state.pending_uninstall = None;
     let serial = device.serial_number.clone().unwrap_or_default();
-    let dry_run = app.dry_run;
     let keep_data = app.device_apps_state.keep_data;
-    // En dry-run no hace falta adb.exe; sin dry-run, si no
-    // hay adb no se lanza el trabajo.
-    let adb_path = if dry_run {
-        None
-    } else {
-        match cli::find_adb() {
-            Some(location) => Some(location.adb),
-            None => {
-                app.device_apps_state
-                    .output
-                    .push("No hay adb.exe (ni incluido ni instalado).".to_string());
-                return;
-            }
+    // Sin adb no se lanza el trabajo.
+    let adb_path = match cli::find_adb() {
+        Some(location) => location.adb,
+        None => {
+            app.device_apps_state
+                .output
+                .push("No hay adb.exe (ni incluido ni instalado).".to_string());
+            return;
         }
     };
     let label = format!("Apps: desinstalar {}", entry.package);
     app.spawn_job(&label, JobOutput::DeviceApps, move |tx| {
-        // En dry-run la shell no se usa (uninstall_app solo
-        // registra el comando); sin dry-run siempre hay adb.
-        let mut shell = CliShell::new(
-            adb_path.clone().unwrap_or_default(),
-            serial.clone(),
-        );
+        let mut shell = CliShell::new(adb_path.clone(), serial.clone());
         match device_apps::uninstall_app(
-            adb_path.as_deref(),
+            Some(&adb_path),
             &mut shell,
             &serial,
             &entry,
             keep_data,
-            dry_run,
             &mut |line| send_line(&tx, line),
         ) {
             Ok(()) => send_line(&tx, "Desinstalación terminada."),

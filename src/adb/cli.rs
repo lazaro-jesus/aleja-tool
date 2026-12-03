@@ -758,11 +758,11 @@ pub fn parse_fastboot_command_output(text: &str) -> Result<(), ChannelError> {
                 message.push_str(full);
             }
             // Lección del Motorola kansas (MT6835): un init_boot
-            // parcheado con Magisk 28.1+ lo rechaza el bootloader
-            // con `Preflash validation failed`; el mismo init_boot
-            // parcheado con Magisk 27.0 flashea bien.
+            // parcheado con Magisk lo rechaza el bootloader
+            // con `Preflash validation failed`; en ese teléfono
+            // fallaron el 27.0 y el 31.1, y funcionó KernelSU Next.
             if text.contains("Preflash validation failed") {
-                message.push_str("\nPista: en Motorola esto suele ser un init_boot parcheado con Magisk 28.1+ (el bootloader lo rechaza). Re-parchea el init_boot stock con Magisk 27.0 o prueba KernelSU.");
+                message.push_str("\nPista: en Motorola esto suele ser un init_boot parcheado con Magisk (en el kansas fallan el 27.0 y el 31.1). Re-parchea el init_boot stock con KernelSU Next.");
             }
             return Err(ChannelError::Usb(message));
         }
@@ -1445,7 +1445,8 @@ mod tests {
     #[test]
     fn parse_fastboot_command_output_preflash_validation_hint() {
         // Salida realista del fallo del Motorola kansas con un
-        // init_boot parcheado con Magisk 28.1+ (probado 31.1).
+        // init_boot parcheado con Magisk (fallaron el 27.0 y el
+        // 31.1; funcionó KernelSU Next).
         let error = parse_fastboot_command_output(
             "(bootloader) Preflash validation failed\n\
              Sending 'init_boot' (8192 KB)                  OKAY [  0.123s]\n\
@@ -1455,15 +1456,15 @@ mod tests {
         .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("Preflash validation failed"), "{message}");
-        assert!(message.contains("Magisk 27.0"), "{message}");
         assert!(message.contains("KernelSU"), "{message}");
+        assert!(!message.contains("Magisk 27.0"), "{message}");
         // Sin ese texto no hay pista.
         let error = parse_fastboot_command_output(
             "Writing 'boot'                                 FAILED (remote: 'partition not found')\n",
         )
         .unwrap_err();
         let message = error.to_string();
-        assert!(!message.contains("Magisk 27.0"), "{message}");
+        assert!(!message.contains("KernelSU"), "{message}");
     }
 
     #[test]

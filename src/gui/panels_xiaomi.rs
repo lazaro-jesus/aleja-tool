@@ -229,7 +229,7 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
     if !matches!(selected_device_in_mode(app, DeviceMode::Adb), Ok(_))
         && !matches!(selected_device_in_mode(app, DeviceMode::Fastboot), Ok(_))
     {
-        ui.label("Selecciona un equipo en modo ADB o Fastboot en la columna 1.");
+        ui.label("Selecciona un equipo en modo ADB o Fastboot en el selector de arriba.");
     }
     if app.is_busy() {
         ui.label("Enviando…");

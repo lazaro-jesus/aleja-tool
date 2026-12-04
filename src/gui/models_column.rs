@@ -1,5 +1,5 @@
 // models_column.rs — Columna 2 de la pantalla principal:
-// modelos del destino seleccionado (columna 1).
+// modelos del destino seleccionado (fila superior).
 //
 // Los modelos salen SOLO de los datos que ya existen en el
 // tool, sin inventar ninguno:
@@ -14,10 +14,9 @@
 // cual, sin rellenar con modelos supuestos.
 //
 // Elegir un modelo solo fija el contexto (se muestra su
-// detalle bajo la lista y en la cabecera de la columna 3):
-// las operaciones son las del destino, no dependen del
-// modelo. Al cambiar de destino la selección se limpia
-// (ver GuiApp::go_to_panel).
+// detalle en la cabecera de la columna 3): las operaciones
+// son las del destino, no dependen del modelo. Al cambiar
+// de destino la selección se limpia (ver GuiApp::go_to_panel).
 
 use eframe::egui;
 
@@ -140,8 +139,11 @@ fn mtk_row(device: &MtkDevice) -> ModelRow {
 }
 
 /// Texto honesto cuando el destino no tiene modelos que
-/// listar (ni de catálogo ni en vivo).
-fn empty_models_note(destination: NavDestination) -> &'static str {
+/// listar (ni de catálogo ni en vivo). Lo usa el hover del
+/// interruptor «Modelos» de la cabecera de operaciones
+/// cuando el destino no tiene catálogo (la columna 2 está
+/// oculta ahí y no puede mostrarlo).
+pub(crate) fn empty_models_note(destination: NavDestination) -> &'static str {
     match destination {
         NavDestination::QualcommEdl => {
             "Sin catálogo de modelos todavía. El loader Firehose (.mbn/.elf) se elige por fichero, no por modelo."
@@ -156,8 +158,11 @@ fn empty_models_note(destination: NavDestination) -> &'static str {
 
 /// Columna 2: modelos del destino activo, o equipos
 /// conectados en vivo si es la Portada. Cada fila se
-/// puede elegir (clic); el detalle del modelo elegido
-/// sale bajo la lista.
+/// puede elegir (clic); el detalle del modelo elegido sale
+/// solo en la cabecera de la columna 3 (no se repite bajo
+/// la lista). Las filas probadas y las del catálogo MTK se
+/// distinguen por grupo cuando el destino mezcla ambas
+/// (Samsung).
 pub fn show_models_column(app: &mut GuiApp, ui: &mut egui::Ui) {
     let destination = app.panel.destination();
     if destination == NavDestination::Portada {
@@ -167,15 +172,48 @@ pub fn show_models_column(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Modelos");
     ui.label(destination.label());
     ui.separator();
-    // Las filas se calculan antes: al hacer clic se
-    // escribe en app.selected_model sin pelear con el
-    // préstamo de los catálogos.
-    let rows = models_for_destination(destination, &app.tested_catalog, &app.mtk_catalog);
+    // Filtro rápido de texto (MTK trae 40 equipos): filtra
+    // por código, título o detalle, sin distinguir
+    // mayúsculas. Las filas se calculan antes: al hacer
+    // clic se escribe en app.selected_model sin pelear con
+    // el préstamo de los catálogos.
+    ui.text_edit_singleline(&mut app.models_filter)
+        .on_hover_text("Filtrar modelos por código, nombre o chipset");
+    let query = app.models_filter.trim().to_lowercase();
+    let rows: Vec<ModelRow> = models_for_destination(destination, &app.tested_catalog, &app.mtk_catalog)
+        .into_iter()
+        .filter(|row| {
+            query.is_empty()
+                || row.code.to_lowercase().contains(&query)
+                || row.title.to_lowercase().contains(&query)
+                || row.detail.to_lowercase().contains(&query)
+        })
+        .collect();
     if rows.is_empty() {
         ui.label(empty_models_note(destination));
         return;
     }
-    for row in &rows {
+    // Probados y catálogo MTK en grupos separados cuando
+    // el destino mezcla ambos (Samsung); si solo hay de un
+    // tipo, la lista va sin encabezados.
+    let (tested, mtk): (Vec<&ModelRow>, Vec<&ModelRow>) =
+        rows.iter().partition(|row| row.kind == ModelKind::Tested);
+    if !tested.is_empty() && !mtk.is_empty() {
+        ui.label(egui::RichText::new("Probados").strong());
+        show_model_rows(app, ui, &tested);
+        ui.separator();
+        ui.label(egui::RichText::new("Catálogo MTK").strong());
+        show_model_rows(app, ui, &mtk);
+    } else {
+        let all: Vec<&ModelRow> = rows.iter().collect();
+        show_model_rows(app, ui, &all);
+    }
+}
+
+/// Filas de modelos de un grupo: cada una se puede elegir
+/// (clic); el clic en la ya elegida la quita.
+fn show_model_rows(app: &mut GuiApp, ui: &mut egui::Ui, rows: &[&ModelRow]) {
+    for row in rows {
         let selected = app
             .selected_model
             .as_ref()
@@ -194,18 +232,13 @@ pub fn show_models_column(app: &mut GuiApp, ui: &mut egui::Ui) {
             };
         }
     }
-    if let Some(selected) = app.selected_model.clone() {
-        ui.separator();
-        show_selected_model(app, ui, &selected);
-    }
 }
 
 /// Portada: equipos USB conectados ahora mismo (en vivo).
-/// Es la lista que antes vivía en el panel de
-/// Dispositivos: el clic elige el equipo (y lo recuerda
-/// para sobrevivir al hueco del reinicio a Download,
-/// como el selector de la columna 1).
-fn show_connected_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
+/// Es un MONITOR: solo muestra cuál está seleccionado (en
+/// negrita); el chip de la barra superior es el selector
+/// y el clic aquí no cambia la selección.
+fn show_connected_devices(app: &GuiApp, ui: &mut egui::Ui) {
     ui.heading("Equipos conectados");
     ui.label(format!("{} dispositivos", app.devices.len()));
     ui.separator();
@@ -213,9 +246,8 @@ fn show_connected_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.label("No hay dispositivos conectados.");
         return;
     }
-    // Las filas se preparan antes, para poder cambiar
-    // app.selected dentro del bucle sin pelear con el
-    // préstamo.
+    // Las filas se preparan antes, para no pelear con el
+    // préstamo de app.devices dentro del bucle.
     let rows: Vec<String> = app
         .devices
         .iter()
@@ -236,74 +268,10 @@ fn show_connected_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
         })
         .collect();
     for (index, row) in rows.iter().enumerate() {
-        let selected = app.selected == Some(index);
-        if ui.selectable_label(selected, row).clicked() {
-            app.selected = Some(index);
-            if let Some(device) = app.devices.get(index) {
-                app.selection_memory.remember(device.identity());
-            }
-        }
-    }
-}
-
-/// Detalle del modelo elegido, bajo la lista: datos del
-/// catálogo, sin inventar nada (si el código ya no está
-/// en el catálogo, se dice y no se muestra nada más).
-fn show_selected_model(app: &GuiApp, ui: &mut egui::Ui, selected: &SelectedModel) {
-    ui.heading("Modelo seleccionado");
-    match selected {
-        SelectedModel::Tested(code) => {
-            match app
-                .tested_catalog
-                .iter()
-                .find(|device| device.model_code.eq_ignore_ascii_case(code))
-            {
-                Some(device) => {
-                    ui.label(format!("{} — {}", device.model_code, device.model));
-                    ui.label(format!("Chipset: {}", device.chipset));
-                    ui.label(format!("Android {} · {}", device.android_version, device.build));
-                    ui.label(format!("Parche: {}", device.security_patch));
-                    ui.label(format!("Método: {}", device.method.label()));
-                    ui.label(format!("Resultado: {}", device.outcome.label()));
-                    if !device.notes.trim().is_empty() {
-                        ui.label(format!("Notas: {}", device.notes));
-                    }
-                }
-                None => {
-                        ui.label(format!("{code}: ya no está en el catálogo."));
-                    }
-            }
-        }
-        SelectedModel::Mtk(code) => {
-            match app
-                .mtk_catalog
-                .iter()
-                .find(|device| device.model_code.eq_ignore_ascii_case(code))
-            {
-                Some(device) => {
-                    ui.label(device.detail());
-                    match &device.da {
-                        Some(da) => {
-                            ui.label(format!("DA: {da}"));
-                        }
-                        None => {
-                            ui.label("Sin DA catalogado.");
-                        }
-                    }
-                    if !device.da_alternatives.is_empty() {
-                        ui.label(format!(
-                            "DA alternativas: {}",
-                            device.da_alternatives.join(", ")
-                        ));
-                    }
-                    if !device.notes.trim().is_empty() {
-                        ui.label(format!("Notas: {}", device.notes));
-                    }
-                }
-                None => {
-                        ui.label(format!("{code}: ya no está en el catálogo."));
-                    }
-            }
+        if app.selected == Some(index) {
+            ui.label(egui::RichText::new(row).strong());
+        } else {
+            ui.label(row);
         }
     }
 }

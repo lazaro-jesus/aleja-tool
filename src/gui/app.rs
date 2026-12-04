@@ -51,7 +51,7 @@ use crate::adb::device_apps::DeviceApp;
 use crate::core::tested_devices::TestedDevice;
 use crate::core::usb_monitor::{DeviceIdentity, DeviceMode, SelectionMemory, UsbDevice};
 use crate::gui::models_column::{self, SelectedModel};
-use crate::gui::logos::{BRAND_BUTTON_SIZE, Brand};
+use crate::gui::logos::Brand;
 use crate::gui::panels_frp::FrpAtPhase;
 use crate::gui::panels_mtk::{SeccfgBackupRecord, SeccfgCurrentInfo};
 use crate::gui::panels_mtk_seccfg::{SECCFG_BACKUP_SENTINEL, SECCFG_CURRENT_SENTINEL};
@@ -94,7 +94,7 @@ pub struct PinnedDevice {
     pub display: String,
 }
 
-/// Paneles de la barra lateral (uno por operación del menú).
+/// Paneles de la interfaz (uno por operación del menú).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Panel {
     /// Portada: resumen y accesos rápidos; es el panel
@@ -527,7 +527,7 @@ impl Panel {
         }
     }
 
-    /// Destino de navegación del panel: la columna 1
+    /// Destino de navegación del panel: la fila superior
     /// muestra destinos, no paneles. General se parte en
     /// dos (Portada, que agrupa Portada/Información/
     /// Vigilar, y Dispositivos probados); cada una de las
@@ -563,13 +563,16 @@ impl Panel {
     pub fn title(&self) -> &'static str {
         match self {
             Panel::Portada => "Portada",
-            Panel::TestedDevices => "Tested Devices",
+            Panel::TestedDevices => "Dispositivos probados",
             Panel::Info => "Información del equipo",
             Panel::AdbReboot => "ADB: reboot e info",
             Panel::FastbootReboot => "Fastboot: reboot e info",
             Panel::ApkManager => "APK: instalar APK/XAPK",
             Panel::DeviceApps => "Apps del equipo: backup y desinstalación",
             Panel::Mtp => "MTP: almacenamientos",
+            // «Download Mode» es el panel que vuelca el PIT
+            // del equipo; no confundir con «reiniciar a
+            // Download Mode» (el reinicio, en consola).
             Panel::OdinPit => "Download Mode",
             Panel::OdinLz4 => "Download/Odin: flashear .lz4",
             Panel::OdinTar => "Download/Odin: flashear firmware .tar",
@@ -652,16 +655,16 @@ impl Panel {
     }
 }
 
-/// Destino de la columna 1 de navegación: un grupo de
+/// Destino de la fila superior de pestañas: un grupo de
 /// paneles que se muestra como una sola entrada. Antes la
 /// barra lateral tenía 9 destinos y los paneles del
 /// destino activo se cambiaban con la tira de pestañas del
-/// panel central; ahora la columna 1 lista los destinos
-/// (y ADB, Fastboot y APK como paneles sueltos, siempre
-/// visibles) y la columna 3 lista las operaciones del
-/// destino. General se parte en dos destinos (Portada y
-/// Dispositivos probados); cada una de las demás secciones
-/// es un destino. La consola no cambia: sigue usando Section
+/// panel central; ahora la fila superior lista los 8
+/// destinos como pestañas (NavDestination::ALL) y la
+/// columna 3 lista las operaciones del destino. General se
+/// parte en dos destinos (Portada y Dispositivos
+/// probados); cada una de las demás secciones es un
+/// destino. La consola no cambia: sigue usando Section
 /// (navigation.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavDestination {
@@ -684,7 +687,8 @@ pub enum NavDestination {
 }
 
 impl NavDestination {
-    /// Todos los destinos, en el orden de la barra lateral.
+    /// Todos los destinos, en el orden de la fila superior
+    /// de pestañas.
     pub const ALL: [NavDestination; 8] = [
         NavDestination::Portada,
         NavDestination::TestedDevices,
@@ -696,7 +700,8 @@ impl NavDestination {
         NavDestination::Xiaomi,
     ];
 
-    /// Etiqueta que se muestra en la barra lateral.
+    /// Etiqueta larga del destino: la muestran la cabecera
+    /// de operaciones y la columna de modelos.
     pub fn label(&self) -> &'static str {
         match self {
             NavDestination::Portada => "Portada",
@@ -710,10 +715,35 @@ impl NavDestination {
         }
     }
 
-    /// Marca con logo en la barra lateral, si el destino es
-    /// de una marca (Samsung, Qualcomm, Spreadtrum/Unisoc,
-    /// MTK/MediaTek, Xiaomi, ADB-Fastboot/Android). Los demás
-    /// destinos no tienen logo y muestran solo su etiqueta.
+    /// Etiqueta corta del destino para las pestañas de la
+    /// fila superior: «Dispositivos probados» no cabe como
+    /// pestaña (se acorta a «Probados», como el tab_title
+    /// del panel) y «Qualcomm (EDL)» a «Qualcomm».
+    pub fn tab_label(&self) -> &'static str {
+        match self {
+            NavDestination::Portada => "Portada",
+            NavDestination::TestedDevices => "Probados",
+            NavDestination::AdbFastboot => "ADB / Fastboot",
+            NavDestination::Samsung => "Samsung",
+            NavDestination::QualcommEdl => "Qualcomm",
+            NavDestination::Spreadtrum => "Spreadtrum",
+            NavDestination::Mtk => "MTK",
+            NavDestination::Xiaomi => "Xiaomi",
+        }
+    }
+
+    /// Marca con logo (tarjeta «Marcas» de la Portada), si
+    /// el destino es de una marca (Samsung, Qualcomm,
+    /// Spreadtrum/Unisoc, MTK/MediaTek, Xiaomi,
+    /// ADB-Fastboot/Android). Los demás destinos no tienen
+    /// logo y muestran solo su etiqueta.
+    ///
+    /// Sin llamador en la GUI desde que los destinos pasaron
+    /// a las pestañas de la fila superior (la Portada itera
+    /// Brand directamente): se conserva porque documenta el
+    /// mapeo destino → marca y la síntesis de la revisión
+    /// lo deja fuera de cambios.
+    #[allow(dead_code)]
     pub fn brand(&self) -> Option<Brand> {
         match self {
             NavDestination::Samsung => Some(Brand::Samsung),
@@ -841,6 +871,17 @@ pub struct GuiApp {
     /// dependen del modelo. Se limpia al cambiar de
     /// destino (ver go_to_panel).
     pub selected_model: Option<SelectedModel>,
+    /// Filtro de texto rápido de la columna de modelos
+    /// (código, nombre o chipset); vacío = sin filtrar.
+    pub models_filter: String,
+    /// La columna de modelos está desplegada (interruptor
+    /// de la cabecera de operaciones). No es la visibilidad
+    /// efectiva: col2_visible() además exige un destino con
+    /// modelos que listar.
+    pub models_column_open: bool,
+    /// La columna de salida está desplegada (interruptor de
+    /// la cabecera de operaciones).
+    pub output_column_open: bool,
     /// Catálogo de probados (tested-devices.json
     /// embebido): modelos de la columna 2 en Samsung y
     /// en Dispositivos probados.
@@ -857,7 +898,7 @@ pub struct GuiApp {
     /// porque la caché la gestiona logos.rs, módulo hermano.
     pub(crate) logos: HashMap<(Brand, Theme), Option<egui::TextureHandle>>,
     /// Equipos USB conectados (se refresca cada 2 s desde
-    /// logic() y a mano con el botón de la columna 1).
+    /// logic() y a mano con el chip de la barra superior).
     pub devices: Vec<UsbDevice>,
     /// Índice en `devices` del equipo elegido, si hay uno.
     pub selected: Option<usize>,
@@ -946,6 +987,9 @@ impl GuiApp {
             busy: None,
             panel: Panel::default(),
             selected_model: None,
+            models_filter: String::new(),
+            models_column_open: true,
+            output_column_open: true,
             tested_catalog: crate::core::tested_devices::load_embedded()
                 .unwrap_or_default(),
             mtk_catalog: crate::mtk::devices::embedded_devices(),
@@ -1504,10 +1548,12 @@ impl GuiApp {
         }
         egui::Panel::top("top_bar").show(ui, |ui| {
             let dark_mode = ui.visuals().dark_mode;
-            // Fila 1: chip de contexto. El desplegable se
-            // clona antes: dentro del closure no se puede
-            // pedir prestado `self.samsung_ports` mientras
-            // se escribe en `self.port_selection`.
+            // Fila 1: chip de contexto (puerto + equipo
+            // seleccionado). El desplegable se clona antes:
+            // dentro del closure no se puede pedir prestado
+            // `self.samsung_ports` mientras se escribe en
+            // `self.port_selection`. Las filas del selector
+            // se preparan antes por el mismo motivo.
             let ports = self.samsung_ports.clone();
             let selected_label = self.port_selection_label();
             let device = self.selected.and_then(|index| self.devices.get(index));
@@ -1530,41 +1576,120 @@ impl GuiApp {
                 None => "Sin equipo seleccionado".to_string(),
             };
             let has_device = device.is_some();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Puerto:");
-                    egui::ComboBox::from_id_salt("port_selector")
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.port_selection,
-                                PortSelection::Auto,
-                                "Automático",
-                            );
-                            for port in &ports {
+            let device_rows: Vec<String> = self
+                .devices
+                .iter()
+                .map(|device| {
+                    let serial = device
+                        .serial_number
+                        .clone()
+                        .map(|serial| format!(" serie={serial}"))
+                        .unwrap_or_default();
+                    format!(
+                        "{:04x}:{:04x}  {}  {}{}",
+                        device.vendor_id,
+                        device.product_id,
+                        device.mode.label(),
+                        device.display_name(),
+                        serial
+                    )
+                })
+                .collect();
+            let chip_response = egui::Frame::group(ui.style())
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Puerto:");
+                        egui::ComboBox::from_id_salt("port_selector")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.port_selection,
-                                    PortSelection::Named(port.port_name.clone()),
-                                    port.display(),
+                                    PortSelection::Auto,
+                                    "Automático",
                                 );
-                            }
-                        });
-                    ui.separator();
-                    if has_device {
-                        ui.label(egui::RichText::new(device_label).strong());
-                    } else {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            egui::RichText::new(format!(
-                                "{device_label}: conecta un equipo y elígelo en la columna 1"
-                            ))
-                            .strong(),
-                        );
+                                for port in &ports {
+                                    ui.selectable_value(
+                                        &mut self.port_selection,
+                                        PortSelection::Named(port.port_name.clone()),
+                                        port.display(),
+                                    );
+                                }
+                            });
+                        ui.separator();
+                        // El chip del equipo es el ÚNICO
+                        // selector: un botón con el equipo
+                        // actual, o el aviso si no hay
+                        // ninguno; el clic abre el
+                        // desplegable con la lista,
+                        // «Ninguno», el refresco, el
+                        // auto-refresco y el contador.
+                        let chip = if has_device {
+                            egui::Button::new(egui::RichText::new(device_label).strong())
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new("Sin equipo seleccionado")
+                                    .strong()
+                                    .color(ui.visuals().warn_fg_color),
+                            )
+                        };
+                        ui.add(chip).on_hover_text(if has_device {
+                            "Equipo seleccionado: clic para cambiarlo"
+                        } else {
+                            "Conecta un equipo y elígelo aquí"
+                        })
+                    })
+                    .inner
+                })
+                .inner;
+            // Desplegable del chip: la lista de equipos con
+            // la misma memoria del antiguo ComboBox
+            // (remember al elegir, forget en «Ninguno»), y
+            // en el mismo sitio el refresco manual, el
+            // auto-refresco y el contador: es el único sitio
+            // donde viven los tres (la Portada ya no tiene
+            // su propio «Refrescar USB»).
+            // Popup::menu cierra al hacer clic dentro o
+            // fuera, como un ComboBox.
+            egui::Popup::menu(&chip_response).show(|ui| {
+                if device_rows.is_empty() {
+                    ui.label("No hay dispositivos conectados.");
+                } else {
+                    if ui
+                        .selectable_value(&mut self.selected, None, "Ninguno")
+                        .changed()
+                    {
+                        // Quitar la selección es explícito:
+                        // olvidar la memoria para que el
+                        // próximo refresco no la resucite.
+                        self.selection_memory.forget();
                     }
+                    for (index, row) in device_rows.iter().enumerate() {
+                        if ui
+                            .selectable_value(&mut self.selected, Some(index), row)
+                            .changed()
+                        {
+                            // El clic es la selección explícita:
+                            // se recuerda para sobrevivir al
+                            // hueco del reinicio a Download.
+                            if let Some(device) = self.devices.get(index) {
+                                self.selection_memory.remember(device.identity());
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Refrescar").clicked() {
+                        panels_devices::refresh_devices(self);
+                        self.devices_state.last_refresh = Some(Instant::now());
+                    }
+                    ui.checkbox(&mut self.devices_state.auto_refresh, "Auto-refresco (2 s)");
                 });
+                ui.label(format!("{} dispositivos", self.devices.len()));
             });
-            // Fila 2: tema + trabajo en curso / último
-            // trabajo. El resumen se prepara antes: dentro
+            // Fila 2: pestañas de destino a la izquierda;
+            // tema + trabajo en curso / último trabajo a la
+            // derecha. El resumen se prepara antes: dentro
             // del layout de la derecha no se puede pedir
             // prestado `self.last_job_summary` mientras el
             // botón Stop escribe en el registro con
@@ -1578,6 +1703,24 @@ impl GuiApp {
                     )
                 });
             ui.horizontal(|ui| {
+                // Pestañas de destino (los 8 de
+                // NavDestination::ALL), a la izquierda: la
+                // navegación de primer nivel vive en esta
+                // fila, no en una columna. El activo es el
+                // del panel actual; el clic conserva la
+                // operación si ya se está en ese destino
+                // (ver go_to_destination).
+                for destination in NavDestination::ALL {
+                    let active = self.panel.destination() == destination;
+                    let hover = if active {
+                        "Ya estás en este destino: se conserva la operación actual"
+                    } else {
+                        destination.entry_panel().title()
+                    };
+                    if nav_tab_button(ui, destination.tab_label(), active, hover).clicked() {
+                        self.go_to_destination(destination);
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Conmutador de tema (claro/oscuro): icono de
                     // sol/luna dibujado, cambia el tema al momento,
@@ -1624,9 +1767,9 @@ impl GuiApp {
     }
 
     /// Cambia al panel dado. Lo usan los enlaces (por
-    /// ejemplo, el "Método" de un registro en Tested Devices,
-    /// que lleva al panel del método) y la tira de pestañas
-    /// del destino.
+    /// ejemplo, el "Método" de un registro en Dispositivos
+    /// probados, que lleva al panel del método) y la tira
+    /// de pestañas del destino.
     pub fn go_to_panel(&mut self, panel: Panel) {
         // Al cambiar de destino la columna 2 cambia de
         // modelos: la selección anterior ya no vale.
@@ -1639,154 +1782,62 @@ impl GuiApp {
     /// Cambia al destino dado: si el panel actual ya está en
     /// ese destino no hace nada (no saca al usuario del panel
     /// en el que está); si no, va al panel de entrada del
-    /// destino. Lo usa la columna 1 de navegación.
+    /// destino. Lo usan las pestañas de la fila superior.
     pub fn go_to_destination(&mut self, destination: NavDestination) {
         if self.panel.destination() != destination {
             self.go_to_panel(destination.entry_panel());
         }
     }
 
-    /// Columna 1: navegación. Arriba, el selector de
-    /// dispositivo (el mismo estado que antes:
-    /// self.selected) con el refresco manual y el
-    /// auto-refresco (2 s) al lado; debajo, las entradas
-    /// uniformes de 40 px: los destinos (los de marca con
-    /// su logo, los demás con texto) y ADB, Fastboot y APK
-    /// como paneles sueltos, siempre visibles sin entrar
-    /// en Android.
-    fn show_nav_column(&mut self, ui: &mut egui::Ui) {
-        ui.heading("ALEJA Tool");
-        ui.separator();
-        // Selector de dispositivo, visible en cualquier
-        // destino: el mismo estado que la columna 2 de
-        // Portada (self.selected). Sin esto había que
-        // cambiar de pantalla para elegir el equipo antes
-        // de usar las demás operaciones.
-        if self.devices.is_empty() {
-            ui.label("Dispositivo: ninguno conectado");
-        } else {
-            // Las filas se preparan antes, como en la
-            // columna 2: mismo formato.
-            let rows: Vec<String> = self
-                .devices
-                .iter()
-                .map(|device| {
-                    let serial = device
-                        .serial_number
-                        .clone()
-                        .map(|serial| format!(" serie={serial}"))
-                        .unwrap_or_default();
-                    format!(
-                        "{:04x}:{:04x}  {}  {}{}",
-                        device.vendor_id,
-                        device.product_id,
-                        device.mode.label(),
-                        device.display_name(),
-                        serial
-                    )
-                })
-                .collect();
-            let selected_text = match self.selected.and_then(|index| rows.get(index)) {
-                Some(row) => row.clone(),
-                None => "Elegir dispositivo…".to_string(),
-            };
-            egui::ComboBox::from_id_salt("device_selector")
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(&mut self.selected, None, "Ninguno")
-                        .changed()
-                    {
-                        // Quitar la selección es explícito:
-                        // olvidar la memoria para que el
-                        // próximo refresco no la resucite.
-                        self.selection_memory.forget();
-                    }
-                    for (index, row) in rows.iter().enumerate() {
-                        if ui
-                            .selectable_value(&mut self.selected, Some(index), row)
-                            .changed()
-                        {
-                            // El clic es la selección explícita:
-                            // se recuerda para sobrevivir al
-                            // hueco del reinicio a Download.
-                            if let Some(device) = self.devices.get(index) {
-                                self.selection_memory.remember(device.identity());
-                            }
-                        }
-                    }
-                });
-        }
-        // Refresco de la lista: manual + auto-refresco (2 s).
-        // Antes vivía en el panel de Dispositivos; el tick
-        // global sigue en logic() y respeta este interruptor.
-        ui.horizontal(|ui| {
-            if ui.button("Refrescar").clicked() {
-                panels_devices::refresh_devices(self);
-                self.devices_state.last_refresh = Some(Instant::now());
-            }
-            ui.checkbox(&mut self.devices_state.auto_refresh, "Auto-refresco (2 s)");
-        });
-        ui.label(format!("{} dispositivos", self.devices.len()));
-        ui.separator();
-        // Entradas: destinos de texto, paneles sueltos y
-        // destinos de marca, todos a 40 px y ancho completo.
-        self.nav_destination_button(ui, NavDestination::Portada);
-        self.nav_destination_button(ui, NavDestination::TestedDevices);
-        self.nav_panel_button(ui, Panel::AdbReboot, "ADB");
-        self.nav_panel_button(ui, Panel::FastbootReboot, "Fastboot");
-        self.nav_panel_button(ui, Panel::ApkManager, "APK");
-        for destination in [
-            NavDestination::Samsung,
-            NavDestination::QualcommEdl,
-            NavDestination::Spreadtrum,
-            NavDestination::Mtk,
-            NavDestination::Xiaomi,
-        ] {
-            self.nav_destination_button(ui, destination);
-        }
+    /// La columna de modelos está visible en este frame:
+    /// el interruptor del usuario Y un destino con modelos
+    /// que listar. Qualcomm (EDL), Spreadtrum y ADB/Fastboot
+    /// no tienen catálogo de modelos; la Portada sí muestra
+    /// la lista en vivo (monitor). Pura sobre el destino
+    /// para poder probarla sin GUI.
+    pub(crate) fn col2_visible(&self) -> bool {
+        models_column_visible(self.panel.destination(), self.models_column_open)
     }
 
-    /// Un destino de la columna 1: botón con logo si es de
-    /// marca, botón de texto uniforme si no. El activo es
-    /// el del panel actual.
-    fn nav_destination_button(&mut self, ui: &mut egui::Ui, destination: NavDestination) {
-        let active = self.panel.destination() == destination;
-        let hover = if active {
-            "Ya estás en este destino: se conserva la operación actual"
-        } else {
-            destination.entry_panel().title()
-        };
-        let response = if let Some(brand) = destination.brand() {
-            let size = egui::vec2(ui.available_width(), BRAND_BUTTON_SIZE.y);
-            self.brand_button(ui, brand, active, size)
-                .on_hover_text(hover)
-        } else {
-            nav_text_button(ui, destination.label(), active, hover)
-        };
-        if response.clicked() {
-            self.go_to_destination(destination);
-        }
+    /// La columna de salida está visible en este frame
+    /// (interruptor del usuario).
+    fn output_visible(&self) -> bool {
+        self.output_column_open
     }
 
-    /// Un panel suelto de la columna 1 (ADB, Fastboot, APK):
-    /// botón de texto uniforme; abre el panel directamente.
-    fn nav_panel_button(&mut self, ui: &mut egui::Ui, panel: Panel, label: &str) {
-        let active = self.panel == panel;
-        if nav_text_button(ui, label, active, panel.title()).clicked() {
-            self.go_to_panel(panel);
-        }
-    }
-
-    /// Columna 3: operaciones del destino activo (botones
-    /// uniformes de 40 px, con el título corto y el largo
-    /// en el hover) y, debajo, el panel de la operación
-    /// elegida. La columna tiene su propio scroll, así que
-    /// los paneles largos se desplazan sin mover las demás
-    /// columnas.
-    fn show_operations_column(&mut self, ui: &mut egui::Ui) {
+    /// Columna 3, cabecera: destino, modelo elegido,
+    /// interruptores de las columnas plegables y la lista de
+    /// operaciones del destino (botones uniformes de 40 px,
+    /// con el título corto y el largo en el hover). Tiene su
+    /// propio ScrollArea (id_salt("col_ops_header"), altura
+    /// acotada al 40%): antes compartía el scroll con el
+    /// panel y al volver a un panel con scroll profundo la
+    /// lista de operaciones se perdía.
+    fn show_operations_header(&mut self, ui: &mut egui::Ui) {
         let destination = self.panel.destination();
-        ui.heading(destination.label());
+        ui.horizontal(|ui| {
+            ui.heading(destination.label());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Interruptor de la columna de salida.
+                ui.toggle_value(&mut self.output_column_open, "Salida")
+                    .on_hover_text("Mostrar u ocultar la columna de salida");
+                // Interruptor de la columna de modelos: sin
+                // efecto en los destinos sin catálogo, donde
+                // va desactivado y su hover explica por qué
+                // no hay modelos (hogar de empty_models_note).
+                let models_available = models_column_visible(destination, true);
+                let models_response = ui
+                    .add_enabled_ui(models_available, |ui| {
+                        ui.toggle_value(&mut self.models_column_open, "Modelos")
+                    })
+                    .inner;
+                models_response.on_hover_text(if models_available {
+                    "Mostrar u ocultar la columna de modelos"
+                } else {
+                    models_column::empty_models_note(destination)
+                });
+            });
+        });
         if let Some(line) = self.selected_model_line() {
             ui.label(line);
         }
@@ -1797,7 +1848,12 @@ impl GuiApp {
                 self.go_to_panel(*panel);
             }
         }
-        ui.separator();
+    }
+
+    /// Columna 3, cuerpo: el panel de la operación elegida,
+    /// con su propio ScrollArea (id_salt(self.panel)): la
+    /// memoria de scroll es por panel.
+    fn show_operations_body(&mut self, ui: &mut egui::Ui) {
         self.show_current_panel(ui);
     }
 
@@ -1828,20 +1884,15 @@ impl GuiApp {
         ))
     }
 
-    /// Columna 4: salida. Arriba, el resumen del último
-    /// trabajo; debajo, la cola en memoria del registro de
-    /// la sesión (últimas 300 líneas; el archivo completo
-    /// queda en el log). El ScrollArea se queda abajo
-    /// (stick_to_bottom) para seguir el trabajo en curso.
+    /// Columna de salida: la cola en memoria del registro
+    /// de la sesión (últimas 300 líneas; el archivo
+    /// completo queda en el log). El ScrollArea se queda
+    /// abajo (stick_to_bottom) para seguir el trabajo en
+    /// curso. El resumen del último trabajo NO se repite
+    /// aquí: ya está en la barra superior (y en la Portada,
+    /// con su salida).
     fn show_output_column(&self, ui: &mut egui::Ui) {
         ui.heading("Salida");
-        if let Some(summary) = &self.last_job_summary {
-            ui.label(format!(
-                "Último: {} — {}",
-                summary.label,
-                summary.outcome.word()
-            ));
-        }
         ui.label("Registro de la sesión (el archivo completo queda en el log).");
         ui.separator();
         let lines = crate::core::file_log::global_log_tail();
@@ -1856,9 +1907,11 @@ impl GuiApp {
 }
 
 /// Botón de texto uniforme (40 px de alto, ancho completo,
-/// pegado al margen): entradas de la columna 1 sin logo y
-/// operaciones de la columna 3. El activo se marca con el
-/// color de selección; el título largo sale en el hover.
+/// pegado al margen): solo para las operaciones de la
+/// columna 3. Las pestañas de destino de la fila superior
+/// usan nav_tab_button (ancho intrínseco, 28 px): un nivel
+/// visual distinto. El activo se marca con el color de
+/// selección; el título largo sale en el hover.
 fn nav_text_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) -> egui::Response {
     let text = if active {
         egui::RichText::new(label).strong()
@@ -1873,12 +1926,92 @@ fn nav_text_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) ->
         .on_hover_text(hover)
 }
 
+/// Pestaña de destino de la fila superior (ancho
+/// intrínseco, 28 px de alto): un nivel visual distinto de
+/// las operaciones de la columna 3 (40 px, ancho
+/// completo). El activo se marca con el color de
+/// selección y el texto en negrita; el título largo sale
+/// en el hover.
+fn nav_tab_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) -> egui::Response {
+    let text = if active {
+        egui::RichText::new(label).strong()
+    } else {
+        egui::RichText::new(label)
+    };
+    let mut button = egui::Button::new(text);
+    if active {
+        button = button.fill(ui.visuals().selection.bg_fill);
+    }
+    ui.add(button.min_size(egui::vec2(0.0, NAV_TAB_HEIGHT)))
+        .on_hover_text(hover)
+}
+
+/// La columna de modelos tiene algo que listar para el
+/// destino y el usuario no la plegó. Conjunto explícito:
+/// Qualcomm (EDL), Spreadtrum y ADB/Fastboot no tienen
+/// catálogo; la Portada muestra la lista en vivo. Pura
+/// para poder probarla sin GUI.
+fn models_column_visible(destination: NavDestination, open: bool) -> bool {
+    open
+        && !matches!(
+            destination,
+            NavDestination::QualcommEdl | NavDestination::Spreadtrum | NavDestination::AdbFastboot
+        )
+}
+
+/// Ancho de la columna de operaciones: lo que queda del
+/// ancho disponible tras restar las columnas visibles y el
+/// hueco de los separadores. Cada separador consume su
+/// línea (SEPARATOR_SPACING) más el item_spacing a cada
+/// lado. Pura para poder probarla sin GUI.
+fn operations_width(
+    available_x: f32,
+    models_visible: bool,
+    output_visible: bool,
+    item_spacing_x: f32,
+) -> f32 {
+    let mut taken = 0.0;
+    let mut separators = 0;
+    if models_visible {
+        taken += MODELS_COL_W;
+        separators += 1;
+    }
+    if output_visible {
+        taken += OUTPUT_COL_W;
+        separators += 1;
+    }
+    // Un separador entre cada par de columnas visibles
+    // (modelos|operaciones y operaciones|salida).
+    taken += separators as f32 * (2.0 * item_spacing_x + SEPARATOR_SPACING);
+    available_x - taken
+}
+
 /// Altura uniforme de los botones internos de los paneles
 /// (40 px, como los de navegación y operaciones): la
 /// auditoría de botones de 2026-12-02 unificó todos los
 /// botones de acción de los paneles a esta altura. Solo
 /// presentación: ningún helper cambia texto, acción ni lógica.
 pub(crate) const PANEL_BUTTON_HEIGHT: f32 = 40.0;
+
+/// Altura de las pestañas de destino de la fila superior:
+/// compactas frente a los 40 px de las operaciones.
+pub(crate) const NAV_TAB_HEIGHT: f32 = 28.0;
+
+/// Anchos de las columnas del layout (ver GuiApp::ui):
+/// modelos 220, salida 300, operaciones mínimo 360.
+pub(crate) const MODELS_COL_W: f32 = 220.0;
+pub(crate) const OUTPUT_COL_W: f32 = 300.0;
+pub(crate) const OPS_COL_MIN_W: f32 = 360.0;
+
+/// Fracción máxima de la altura para la cabecera de
+/// operaciones (el resto es para el panel).
+const OPS_HEADER_MAX_HEIGHT_FRACTION: f32 = 0.4;
+
+/// Ancho que consume un separador vertical en el layout
+/// horizontal: el spacing por defecto de egui para el
+/// separador (theme::DefaultStyle: SeparatorStyle.spacing
+/// = 6.0).
+const SEPARATOR_SPACING: f32 = 6.0;
 
 /// Botón de acción principal de un panel, solo en su fila:
 /// 40 px de alto y ancho completo, pegado al margen (mismo
@@ -1980,15 +2113,20 @@ impl eframe::App for GuiApp {
         crate::core::file_log::flush_global_file_log();
     }
 
-    /// Layout: barra superior encima y 4 columnas debajo,
-    /// cada una con su propio ScrollArea vertical:
-    /// 1) navegación (marcas/módulos + ADB/Fastboot/APK),
-    /// 2) modelos del destino (o equipos conectados en la
-    /// Portada), 3) operaciones del destino + el panel de
-    /// la operación elegida, 4) salida (registro). Cada
-    /// columna recuerda su posición al volver a ella; la
-    /// columna 3 además recuerda la posición por panel
-    /// (Id de scroll por panel).
+    /// Layout: barra superior encima (chip del equipo +
+    /// pestañas de destino) y 3 columnas debajo, cada una
+    /// con su propio ScrollArea vertical:
+    /// 1) modelos del destino (o equipos conectados en la
+    /// Portada), oculta en los destinos sin catálogo y
+    /// plegable; 2) operaciones del destino (cabecera con
+    /// sus botones + el panel de la operación elegida, cada
+    /// uno con su ScrollArea); 3) salida (registro),
+    /// plegable. La columna de operaciones manda: mínimo
+    /// 360 px; si no cabe, se sacrifica primero modelos y
+    /// luego salida. Cada columna recuerda su posición al
+    /// volver a ella; el cuerpo de operaciones además
+    /// recuerda la posición por panel (Id de scroll por
+    /// panel).
     ///
     /// Los ScrollArea internos de algunos paneles (salida
     /// de jobs con max_height 220, registro de Vigilar)
@@ -2000,55 +2138,71 @@ impl eframe::App for GuiApp {
         self.show_top_bar(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             let available = ui.available_size();
-            let col1_w = 200.0;
-            let col2_w = 220.0;
-            let col4_w = 300.0;
-            let col3_w = (available.x - col1_w - col2_w - col4_w - 24.0).max(200.0);
+            let item_spacing_x = ui.spacing().item_spacing.x;
+            // Visibilidad efectiva en este frame: si la
+            // columna de operaciones quedara por debajo de
+            // su mínimo, se sacrifica primero modelos y
+            // luego salida (el interruptor del usuario no
+            // cambia: solo se esconde por falta de ancho).
+            let mut models_visible = self.col2_visible();
+            let mut output_visible = self.output_visible();
+            let mut ops_w =
+                operations_width(available.x, models_visible, output_visible, item_spacing_x);
+            if ops_w < OPS_COL_MIN_W {
+                models_visible = false;
+                ops_w =
+                    operations_width(available.x, models_visible, output_visible, item_spacing_x);
+            }
+            if ops_w < OPS_COL_MIN_W {
+                output_visible = false;
+                ops_w =
+                    operations_width(available.x, models_visible, output_visible, item_spacing_x);
+            }
+            let ops_w = ops_w.max(OPS_COL_MIN_W);
             ui.horizontal_top(|ui| {
+                if models_visible {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(MODELS_COL_W, available.y),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("col_models")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| models_column::show_models_column(self, ui));
+                        },
+                    );
+                    ui.separator();
+                }
                 ui.allocate_ui_with_layout(
-                    egui::vec2(col1_w, available.y),
+                    egui::vec2(ops_w, available.y),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
                         egui::ScrollArea::vertical()
-                            .id_salt("col_nav")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| self.show_nav_column(ui));
-                    },
-                );
-                ui.separator();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col2_w, available.y),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("col_models")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| models_column::show_models_column(self, ui));
-                    },
-                );
-                ui.separator();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col3_w, available.y),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
+                            .id_salt("col_ops_header")
+                            .auto_shrink([false, true])
+                            .max_height(available.y * OPS_HEADER_MAX_HEIGHT_FRACTION)
+                            .show(ui, |ui| self.show_operations_header(ui));
+                        ui.separator();
                         egui::ScrollArea::vertical()
                             .id_salt(self.panel)
                             .auto_shrink([false, false])
-                            .show(ui, |ui| self.show_operations_column(ui));
+                            .show(ui, |ui| self.show_operations_body(ui));
                     },
                 );
-                ui.separator();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col4_w, available.y),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("col_output")
-                            .auto_shrink([false, false])
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| self.show_output_column(ui));
-                    },
-                );
+                if output_visible {
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(OUTPUT_COL_W, available.y),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("col_output")
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| self.show_output_column(ui));
+                        },
+                    );
+                }
             });
         });
     }
@@ -2207,16 +2361,20 @@ fn decode_ico_dib(bytes: &[u8], width: u32, height: u32) -> Option<egui::IconDat
     })
 }
 
-/// Abre la ventana principal (1100x700, renderer glow) y no
-/// vuelve hasta que se cierra.
-pub fn run_gui() {
-    // El icono de la ventana NO viene del .exe (winres solo
-    // lo pone para el Explorador): se carga del .ico
-    // embebido y se pasa al viewport. Si falla, la ventana
-    // abre igual sin icono (ver load_window_icon).
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("ALEJA Tool")
-        .with_inner_size([1100.0, 700.0]);
+    /// Abre la ventana principal (1100x700, mínimo 820x600,
+    /// renderer glow) y no vuelve hasta que se cierra.
+    pub fn run_gui() {
+        // El icono de la ventana NO viene del .exe (winres solo
+        // lo pone para el Explorador): se carga del .ico
+        // embebido y se pasa al viewport. Si falla, la ventana
+        // abre igual sin icono (ver load_window_icon).
+        // Mínimo 820x600: por debajo la columna de operaciones
+        // (mínimo 360) no cabe con modelos y salida, y el
+        // layout sacrifica primero modelos y luego salida.
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title("ALEJA Tool")
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([820.0, 600.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -2381,7 +2539,7 @@ mod tests {
     /// si un panel nuevo cae en General sin actualizar
     /// destination(), este test lo caza (en vez de un
     /// unreachable!() en producción, que tiraría la GUI en
-    /// cada frame al pintar la columna 1).
+    /// cada frame al pintar la fila superior).
     #[test]
     fn destination_matches_the_destination_listing_each_panel() {
         for destination in super::NavDestination::ALL {
@@ -2414,8 +2572,8 @@ mod tests {
         assert_eq!(count(super::NavDestination::Xiaomi), 3);
     }
 
-    /// Las etiquetas de los destinos son únicas (la barra
-    /// lateral no puede tener dos entradas iguales).
+    /// Las etiquetas de los destinos son únicas (la fila
+    /// superior no puede tener dos entradas iguales).
     #[test]
     fn destination_labels_are_unique() {
         let labels: HashSet<&str> = super::NavDestination::ALL
@@ -2423,6 +2581,82 @@ mod tests {
             .map(|destination| destination.label())
             .collect();
         assert_eq!(labels.len(), super::NavDestination::ALL.len());
+    }
+
+    /// Las etiquetas cortas de las pestañas también son
+    /// únicas (mismo criterio que las largas).
+    #[test]
+    fn tab_labels_are_unique() {
+        let labels: HashSet<&str> = super::NavDestination::ALL
+            .iter()
+            .map(|destination| destination.tab_label())
+            .collect();
+        assert_eq!(labels.len(), super::NavDestination::ALL.len());
+    }
+
+    /// La columna de modelos se oculta en los destinos sin
+    /// catálogo (Qualcomm EDL, Spreadtrum, ADB/Fastboot) y
+    /// se muestra en los demás, incluida la Portada (lista
+    /// en vivo); plegada a mano, oculta en cualquier
+    /// destino.
+    #[test]
+    fn models_column_hides_for_destinations_without_a_catalog() {
+        let mut app = super::GuiApp::new();
+        for destination in [
+            super::NavDestination::QualcommEdl,
+            super::NavDestination::Spreadtrum,
+            super::NavDestination::AdbFastboot,
+        ] {
+            app.go_to_destination(destination);
+            assert!(
+                !app.col2_visible(),
+                "{destination:?} no debería mostrar la columna de modelos"
+            );
+        }
+        for destination in [
+            super::NavDestination::Portada,
+            super::NavDestination::TestedDevices,
+            super::NavDestination::Samsung,
+            super::NavDestination::Mtk,
+            super::NavDestination::Xiaomi,
+        ] {
+            app.go_to_destination(destination);
+            assert!(
+                app.col2_visible(),
+                "{destination:?} debería mostrar la columna de modelos"
+            );
+        }
+        app.models_column_open = false;
+        app.go_to_destination(super::NavDestination::Samsung);
+        assert!(!app.col2_visible());
+    }
+
+    /// El ancho de operaciones resta solo las columnas
+    /// visibles y el hueco de los separadores (cada uno su
+    /// línea de 6.0 más el item_spacing a cada lado).
+    #[test]
+    fn operations_width_subtracts_only_visible_columns() {
+        // 1100 de ancho, item_spacing 8: con las dos
+        // visibles, 1100 - 220 - 300 - 2*(16+6) = 536.
+        assert_eq!(
+            super::operations_width(1100.0, true, true, 8.0),
+            536.0
+        );
+        // Solo modelos: 1100 - 220 - 22 = 858.
+        assert_eq!(
+            super::operations_width(1100.0, true, false, 8.0),
+            858.0
+        );
+        // Solo salida: 1100 - 300 - 22 = 778.
+        assert_eq!(
+            super::operations_width(1100.0, false, true, 8.0),
+            778.0
+        );
+        // Ninguna: todo el ancho.
+        assert_eq!(
+            super::operations_width(1100.0, false, false, 8.0),
+            1100.0
+        );
     }
 
     /// Portada agrupa Portada, Información y Vigilar; el

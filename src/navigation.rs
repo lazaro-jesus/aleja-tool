@@ -7,7 +7,7 @@
 // consola (menu.rs) usa ESTAS secciones. La barra lateral de la
 // GUI (gui/app.rs) usa destinos (NavDestination) que las
 // reflejan — cada sección es un destino, salvo General, que se
-// parte en Portada, Equipos y Dispositivos probados —, no cada
+// parte en Portada y Dispositivos probados —, no cada
 // una su propia lista.
 //
 // Este módulo es puro (sin USB, sin UI): define las secciones,
@@ -19,7 +19,7 @@
 // panel que la consola no tiene, y viceversa — ver el informe
 // de la reorganización):
 //   General:        dispositivos, información, vigilar
-//                   (la GUI añade Tested Devices)
+//                   (la GUI añade Dispositivos probados)
 //   ADB / Fastboot: ADB reboot/info; Fastboot reboot/info;
 //                   APK instalar/gestionar; apps del equipo
 //                   (listar, backup, desinstalar)
@@ -113,6 +113,9 @@ impl Section {
                 "FRP Samsung TalkBack/Chrome (Android 14/15)",
                 "AT: reiniciar a Download con SUDDLMOD",
                 "Download/Odin: flashear firmware .tar/.tar.md5 (BL/AP/CP/CSC/USERDATA)",
+                // «Reiniciar a Download Mode» es el reinicio al
+                // modo Download; el panel «Download Mode» de la
+                // GUI vuelca el PIT, no reinicia.
                 "Download/Odin: reiniciar a Download Mode",
                 "Samsung: desactivar actualizaciones del sistema",
                 "Samsung: restaurar actualizaciones del sistema",
@@ -175,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_50() {
+    fn console_action_count_is_52() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
@@ -266,7 +269,9 @@ mod tests {
     #[test]
     fn frp_at_action_is_just_frp() {
         // El submódulo FRP Samsung por AT se llama "FRP" a
-        // secas en el menú, la navegación y la GUI.
+        // secas en el menú de consola. En la GUI el panel
+        // equivalente se muestra como «ADB» / «Samsung: ADB»
+        // (Panel::SamsungAdb), no como «FRP».
         let items = Section::Samsung.console_items();
         assert!(items.contains(&"FRP"));
         assert!(!items.iter().any(|item| item.contains("FRP Samsung por AT")));
@@ -278,7 +283,7 @@ mod tests {
         // submenú Partition manager, no como acción nueva
         // de la sección. La verificación de assets DA sí es
         // acción propia: MTK tiene 7 acciones y el conteo
-        // total es 43.
+        // total es 52.
         let items = Section::Mtk.console_items();
         assert_eq!(items.len(), 7);
         assert!(items.contains(&"MTK: Partition manager"));

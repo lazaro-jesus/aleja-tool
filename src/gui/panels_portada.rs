@@ -10,15 +10,11 @@
 // dispositivos y el resumen del último trabajo de GuiApp.
 // La navegación es solo vía GuiApp::go_to_panel.
 
-use std::time::Instant;
-
 use eframe::egui;
 
 use super::app::{job_outcome_color, GuiApp, Panel, row_button, row_button_enabled};
 use super::logos::{BRAND_BUTTON_SIZE, Brand};
-use super::panels_devices::{
-    card, launch_read_info, refresh_devices, selected_device, show_output,
-};
+use super::panels_devices::{card, launch_read_info, selected_device, show_output};
 
 /// Portada: resumen y accesos rápidos.
 pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
@@ -49,7 +45,7 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
                     egui::RichText::new(
-                        "Sin equipo seleccionado: conecta un equipo y elígelo en la columna 1.",
+                        "Sin equipo seleccionado: conecta un equipo y elígelo en el selector de arriba.",
                     )
                     .strong(),
                 );
@@ -64,10 +60,6 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                 if let Some(device) = device.clone() {
                     launch_read_info(app, device);
                 }
-            }
-            if row_button(ui, "Refrescar USB").clicked() {
-                refresh_devices(app);
-                app.devices_state.last_refresh = Some(Instant::now());
             }
             if row_button(ui, "Abrir flujo Samsung").clicked() {
                 app.go_to_panel(Panel::OdinTar);

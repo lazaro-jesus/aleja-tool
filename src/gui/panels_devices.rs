@@ -33,8 +33,8 @@ use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 /// Estado propio de los paneles de dispositivos (lo guarda
 /// GuiApp en `devices_state`).
 pub struct DevicesState {
-    /// Auto-refresco de la lista cada 2 s (columna 1 y
-    /// vigilancia).
+    /// Auto-refresco de la lista cada 2 s (selector
+    /// superior y vigilancia).
     pub auto_refresh: bool,
     /// Vigilancia de conexiones activa (panel de vigilancia).
     pub watching: bool,
@@ -375,7 +375,7 @@ pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
 /// por identidad (ver reselect_index en usb_monitor.rs), así que
 /// un equipo que cambia de modo al reiniciar (ADB -> Download:
 /// pierde la serie y cambia el PID) sigue seleccionado. La usan
-/// la columna 1 (selector y refresco), la columna 2 de Portada,
+/// el selector superior, la columna 2 de Portada,
 /// la vigilancia y el refresco global de la app (GuiApp::logic):
 /// la lista vive en toda la app, no solo donde se mira.
 pub(crate) fn refresh_devices(app: &mut GuiApp) {

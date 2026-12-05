@@ -3,7 +3,7 @@ use crate::core::usb_monitor::DeviceMode;
 use crate::mtk::MtkInfoSession;
 
 use crate::adb::device_info::{
-    detect_root, fill_adb_info, parse_getprop, parse_iphonesubinfo_parcel,
+    csc_carrier, detect_root, fill_adb_info, parse_getprop, parse_iphonesubinfo_parcel,
 };
 use super::at::{
     at_value, has_same_software_version, is_valid_imei, last_reply_line,
@@ -820,6 +820,81 @@ fn adb_info_operator_falls_back_to_numeric() {
         !info.warnings.iter().any(|w| w.contains("operator")),
         "warnings: {:?}",
         info.warnings
+    );
+}
+
+#[test]
+fn csc_carrier_maps_verified_us_carriers() {
+    assert_eq!(csc_carrier("XAU"), Some("AT&T (EE. UU.)"));
+    assert_eq!(csc_carrier("TMB"), Some("T-Mobile (EE. UU.)"));
+    assert_eq!(csc_carrier("TMK"), Some("T-Mobile (EE. UU.)"));
+    assert_eq!(csc_carrier("VZW"), Some("Verizon (EE. UU.)"));
+    assert_eq!(csc_carrier("USC"), Some("US Cellular (EE. UU.)"));
+    assert_eq!(csc_carrier("ZZZ"), None);
+    assert_eq!(csc_carrier(""), None);
+}
+
+#[test]
+fn adb_info_network_locked_xau_shows_carrier_note() {
+    let props = parse_getprop(
+        "[gsm.sim.state]: [NETWORK_LOCKED]\n[ro.csc.sales_code]: [XAU]\n[ro.product.model]: [SM-A156U]\n",
+    );
+    let mut info = DeviceInfo::new(DeviceMode::Adb);
+    fill_adb_info(&mut info, &props);
+    let extra = |key: &str| {
+        info.extra
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(extra("sales code"), Some("XAU"));
+    let note = extra("network lock").expect("network lock note");
+    assert!(note.contains("AT&T (EE. UU.)"), "note: {note}");
+    assert!(note.contains("CSC XAU"), "note: {note}");
+    assert!(note.contains("#7465625*638*#"), "note: {note}");
+    let shown = info.display();
+    assert!(
+        shown.contains("network lock: Bloqueado por red"),
+        "display:\n{shown}"
+    );
+}
+
+#[test]
+fn adb_info_network_locked_unknown_csc_shows_generic_note() {
+    let props = parse_getprop(
+        "[gsm.sim.state]: [NETWORK_LOCKED]\n[ro.csc.sales_code]: [ZZZ]\n[ro.product.model]: [SM-A156U]\n",
+    );
+    let mut info = DeviceInfo::new(DeviceMode::Adb);
+    fill_adb_info(&mut info, &props);
+    let note = info
+        .extra
+        .iter()
+        .find(|(name, _)| name == "network lock")
+        .map(|(_, value)| value.as_str())
+        .expect("network lock note");
+    assert!(note.contains("Bloqueado por red"), "note: {note}");
+    assert!(note.contains("CSC ZZZ"), "note: {note}");
+    assert!(!note.contains("AT&T"), "note: {note}");
+}
+
+#[test]
+fn adb_info_ready_sim_has_no_network_lock_note() {
+    let props = parse_getprop(
+        "[gsm.sim.state]: [READY]\n[ro.csc.sales_code]: [XAU]\n[ro.product.model]: [SM-A156U]\n",
+    );
+    let mut info = DeviceInfo::new(DeviceMode::Adb);
+    fill_adb_info(&mut info, &props);
+    assert_eq!(
+        info.extra
+            .iter()
+            .find(|(name, _)| name == "sales code")
+            .map(|(_, value)| value.as_str()),
+        Some("XAU")
+    );
+    assert!(
+        !info.extra.iter().any(|(name, _)| name == "network lock"),
+        "extras: {:?}",
+        info.extra
     );
 }
 

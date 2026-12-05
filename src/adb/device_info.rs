@@ -127,11 +127,25 @@ pub(crate) fn detect_root(props: &[(String, String)], which_su_output: &str) -> 
     }
 }
 
+/// Operadora de un CSC de Samsung (modelos U de EE. UU.).
+/// Solo mapeos verificados: XAU es AT&T; TMB/TMK, T-Mobile;
+/// VZW, Verizon; USC, US Cellular. Cualquier otro código
+/// devuelve None: no se inventa la operadora.
+pub(crate) fn csc_carrier(code: &str) -> Option<&'static str> {
+    match code {
+        "XAU" => Some("AT&T (EE. UU.)"),
+        "TMB" | "TMK" => Some("T-Mobile (EE. UU.)"),
+        "VZW" => Some("Verizon (EE. UU.)"),
+        "USC" => Some("US Cellular (EE. UU.)"),
+        _ => None,
+    }
+}
+
 /// Rellena los campos de un DeviceInfo con las propiedades de
 /// `getprop` (función pura para poder probarla sin equipo). Cada
 /// propiedad que falta deja su aviso y el resto se lee igual;
 /// los detalles de `extra` que no son del conjunto pedido
-/// (device, fingerprint, platform) se omiten sin aviso, como
+/// (device, fingerprint, platform, sales code) se omiten sin aviso, como
 /// antes. El IMEI y el root no van aquí: salen de comandos
 /// aparte en `read_adb_info`.
 pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
@@ -217,6 +231,32 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
         "sim state",
         prop(props, "gsm.sim.state"),
     );
+    // CSC (sales code): la operadora de fábrica del equipo.
+    // Sin aviso si falta: es un detalle opcional, como
+    // device/fingerprint/platform.
+    take_extra(
+        &mut info.extra,
+        "sales code",
+        prop(props, "ro.csc.sales_code"),
+    );
+    // Bloqueo de red: si la SIM está bloqueada por red y el CSC
+    // identifica la operadora, se muestra en la info del equipo
+    // (GUI y consola la enseñan vía display()).
+    if prop(props, "gsm.sim.state") == Some("NETWORK_LOCKED") {
+        let code = prop(props, "ro.csc.sales_code")
+            .map(str::trim)
+            .filter(|code| !code.is_empty());
+        let note = match code {
+            Some(code) => match csc_carrier(code) {
+                Some(carrier) => format!(
+                    "Bloqueado por red — {carrier} · CSC {code}. Desbloqueo: SIM de otra operadora y escribir el código cuando lo pida, o marcar #7465625*638*# para abrir la pantalla (intentos limitados, normalmente 5)."
+                ),
+                None => format!("Bloqueado por red · CSC {code}"),
+            },
+            None => "Bloqueado por red (CSC no leído)".to_string(),
+        };
+        info.extra.push(("network lock".to_string(), note));
+    }
     // Operadora: el nombre si está; si no, el código numérico
     // (MCC+MNC). Solo se avisa si no hay ninguno de los dos.
     let operator = prop(props, "gsm.operator.alpha")
@@ -250,8 +290,8 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
 /// Información por ADB: un `getprop` por shell y parseo de las
 /// líneas `[clave]: [valor]` (serie, fabricante, marca, modelo,
 /// build, SIM, operadora, hardware, baseband, versión de Android,
-/// flavor, parche, bloqueo y arranque verificado), `service call
-/// iphonesubinfo 1` para el IMEI y `which su` para la detección
+/// flavor, parche, bloqueo y arranque verificado, CSC y bloqueo
+/// de red), `service call iphonesubinfo 1` para el IMEI y `which su` para la detección
 /// de root. La shell v1 no da código de salida: una respuesta
 /// vacía es un aviso, no un fallo. Solo un error de transporte
 /// en el `getprop` devuelve Err; los dos comandos extra que

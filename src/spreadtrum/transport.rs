@@ -53,6 +53,10 @@ pub(crate) struct SpdTransport {
     in_endpoint: Endpoint<Bulk, In>,
     out_endpoint: Endpoint<Bulk, Out>,
     max_packet_size: usize,
+    /// Tamaño de paquete máximo del endpoint bulk OUT. En UMS9117,
+    /// si es 512, cada transferencia múltiplo de 512 necesita un
+    /// paquete vacío (ZLP) detrás para señalar el fin (spd_dump).
+    out_max_packet_size: usize,
     /// Bytes recibidos que aún no forman una trama completa.
     rx_buf: Vec<u8>,
 }
@@ -102,10 +106,12 @@ impl SpdTransport {
 
         let (in_endpoint, out_endpoint) = channel.into_endpoints();
         let max_packet_size = in_endpoint.max_packet_size().max(64);
+        let out_max_packet_size = out_endpoint.max_packet_size();
         Ok(Self {
             in_endpoint,
             out_endpoint,
             max_packet_size,
+            out_max_packet_size,
             rx_buf: Vec::new(),
         })
     }
@@ -116,6 +122,17 @@ impl SpdTransport {
             .out_endpoint
             .transfer_blocking(data.to_vec().into(), timeout);
         let _ = completion.into_result()?;
+        // Peculiaridad de UMS9117 (spd_dump): si el paquete máximo de
+        // salida es 512 y la transferencia es múltiplo de 512, el
+        // equipo espera demasiado sin un paquete vacío que señale el
+        // fin. Se manda el ZLP detrás. Sin hardware no se puede
+        // probar: queda como comportamiento del transporte.
+        if self.out_max_packet_size == 512 && !data.is_empty() && data.len() % 512 == 0 {
+            let completion = self
+                .out_endpoint
+                .transfer_blocking(Vec::<u8>::new().into(), timeout);
+            let _ = completion.into_result()?;
+        }
         Ok(())
     }
 

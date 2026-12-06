@@ -1467,6 +1467,66 @@ fn flash_failed_mid_partition_reports_partial_write() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Un mismo nombre de entrada en dos slots (BL y AP) solo se
+/// flashea una vez por sesión: el segundo es un duplicado y se
+/// salta (SharpOdinClient dedup por nombre en su programa de
+/// ejemplo; aquí gana el primer slot, como el duplicado dentro
+/// de un mismo tar).
+#[test]
+fn duplicate_entry_across_slots_flashed_once() {
+    let image = b"BOOTDATA";
+    let bl_tar = ustar_archive(&[("boot.img", image)]);
+    let ap_tar = ustar_archive(&[("boot.img", image)]);
+    let bl_path = temp_file("dup-slots", "BL.tar.md5", &bl_tar);
+    let ap_path = temp_file("dup-slots", "AP.tar.md5", &ap_tar);
+    let bl_plan = inspect_firmware_file(FirmwareSlot::Bl, &bl_path).expect("BL plan must inspect");
+    let ap_plan = inspect_firmware_file(FirmwareSlot::Ap, &ap_path).expect("AP plan must inspect");
+    let device_pit = pit_data(vec![pit_entry_sized("BOOT", 1, 100)]);
+    let mapping = MappingPit {
+        pit: device_pit,
+        pit_bytes: None,
+        pit_source: None,
+    };
+    // Respuestas para UN solo flasheo crudo (protocolo 2):
+    // inicio, tamaño de trozo, total de sesión, 0x66/0x00,
+    // 0x66/0x02, ACK del trozo y 0x66/0x03. Si el duplicado
+    // se flasheara, el transporte falso se quedaría sin
+    // respuestas y el informe traería el fallo.
+    let replies = vec![
+        odin_response_8(0x64, 2 << 16),
+        odin_response_8(0x64, 0),
+        odin_response_8(0x64, 0),
+        odin_response_8(0x66, 0),
+        odin_response_8(0x66, 0),
+        odin_response_8(0x00, 0),
+        odin_response_8(0x66, 0),
+    ];
+    let (mut session, _written, _dropped, _controls) =
+        crate::samsung::odin::fake_transport::session_with_controls(
+            vec![b"LOKE".to_vec()],
+            replies,
+        );
+    let plans = vec![
+        (FirmwareSlot::Bl, bl_path.clone(), Ok(bl_plan)),
+        (FirmwareSlot::Ap, ap_path.clone(), Ok(ap_plan)),
+    ];
+    let report = flash_firmware_slots_with_plans(
+        &mut session,
+        &mapping,
+        &plans,
+        false,
+        false,
+        &FlashSelection::default(),
+        &mut |_| {},
+    );
+    assert!(report.failed.is_none(), "flash must succeed, got: {:?}", report.failed);
+    assert_eq!(report.flashed.len(), 1, "same entry name in two slots must flash once");
+    assert_eq!(report.flashed[0].entry_name, "boot.img");
+    let _ = std::fs::remove_file(bl_path);
+    let _ = std::fs::remove_file(ap_path);
+}
+
+
 #[test]
 fn read_firmware_entry_bytes_roundtrip() {
     let tar = ustar_archive(&[

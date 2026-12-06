@@ -84,6 +84,10 @@ pub struct SamsungState {
     /// MTP): se conserva tras enviar, para editarlo y
     /// reenviarlo.
     pub at_manual_input: String,
+    /// Nuevo CSC del formulario de cambio de CSC (panel MTP):
+    /// 3 caracteres, mayúsculas/dígitos. Se conserva tras
+    /// enviar, para editarlo y reenviarlo.
+    pub csc_input: String,
     /// Historial de la sesión del formulario manual de
     /// comandos AT (panel MTP): comando enviado + respuesta
     /// cruda, en orden. Lo alimenta el job con el evento
@@ -198,6 +202,12 @@ pub struct SamsungState {
     /// del borrado (se puede reparticionar sin borrar, y borrar
     /// sin reparticionar).
     pub tar_repartition: bool,
+    /// Casilla "Boot update" del panel de firmware: con ella
+    /// encendida, el commit de slice (0x66/0x03 y 0x66/0x07)
+    /// lleva intData[7] = 1 (SharpOdinClient/Freya lo mandan
+    /// a 1 en el flasheo completo y a 0 en el de un solo
+    /// fichero). Por defecto apagada.
+    pub tar_boot_update: bool,
     /// Plataforma MTK del campo "Scatter" del panel de
     /// firmware (p. ej. "MT6765"): se usa para la cabecera
     /// general del scatter y el nombre del fichero. No la
@@ -252,6 +262,7 @@ impl Default for SamsungState {
             confirm_pit_alias: Default::default(),
             confirm_pit_alias_kind: Default::default(),
             at_manual_input: Default::default(),
+            csc_input: Default::default(),
             at_manual_history: Default::default(),
             pit_alias_backup: Default::default(),
             partitions_output: Default::default(),
@@ -284,6 +295,7 @@ impl Default for SamsungState {
             tar_pending: Default::default(),
             tar_erase_userdata: Default::default(),
             tar_repartition: Default::default(),
+            tar_boot_update: Default::default(),
             tar_scatter_platform: crate::samsung::DEFAULT_PLATFORM.to_string(),
             tar_deselected: Default::default(),
             tar_slot_plan: Default::default(),
@@ -333,6 +345,10 @@ pub struct TarFlashRequest {
     /// apagada (por defecto), el .pit se omite del plan y el
     /// flasheo usa la tabla PIT actual del teléfono.
     pub repartition: bool,
+    /// Casilla "Boot update": con ella encendida, el commit de
+    /// slice lleva intData[7] = 1 (actualizar el bootloader al
+    /// flashear). Por defecto apagada.
+    pub boot_update: bool,
     /// Casilla "Reboot": con ella encendida, tras un flasheo con
     /// éxito y trabajo se envía la orden de reinicio al teléfono
     /// (finish(true)); apagada, solo se cierra la sesión y hay
@@ -381,6 +397,36 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             },
         );
     }
+    // Cambio de CSC por AT (Alephgsm/Change-CSC-AT-Command):
+    // AT+SWATD=0, AT+ACTIVATE=0,0,0, AT+SWATD=1,
+    // AT+PRECONFG=2,<CSC> y AT+CFUN=1,1 (reinicio). Solo
+    // documentado para Android 9-10 y algunos Android 11.
+    // Requisitos: teléfono en modo normal, *#0*# marcado
+    // antes (abre el puerto módem), puerto módem visible. El
+    // cambio solo se confirma releyendo el sales code tras el
+    // reinicio (un OK por comando solo dice que el módem
+    // contestó). El código se valida antes de mandar nada.
+    ui.separator();
+    ui.heading("Change CSC");
+    ui.label("Change the sales code (CSC) with AT commands over the modem serial port. Documented for Android 9-10 and some Android 11 only. Requirements: phone in normal mode, *#0*# dialled first, modem port visible. The phone reboots at the end; confirm the change by reading the sales code again afterwards.");
+    let csc_blank = app.samsung_state.csc_input.trim().is_empty();
+    ui.horizontal(|ui| {
+        ui.label("New CSC:");
+        ui.text_edit_singleline(&mut app.samsung_state.csc_input);
+        if panel_button_enabled(ui, !busy && !csc_blank, "Change CSC").clicked() {
+            match crate::samsung::csc_at::validate_csc_code(&app.samsung_state.csc_input) {
+                Ok(csc) => {
+                    let port = app.selected_samsung_port();
+                    app.spawn_job("AT change CSC", JobOutput::Mtp, move |tx| {
+                        csc_change_job(&tx, csc, port);
+                    });
+                }
+                Err(error) => {
+                    app.log_line(format!("Invalid CSC code: {error}"));
+                }
+            }
+        }
+    });
     // Comandos AT manuales: el técnico escribe el comando
     // y ve la respuesta cruda del módem. Mismo transporte
     // que la lectura de info por módem (FrpAtSession): el
@@ -504,6 +550,31 @@ fn suddlemod_reboot_job(tx: &Sender<JobEvent>, port: Option<String>) {
             );
         }
         Err(error) => send_line(tx, &format!("Could not send the command: {error}")),
+    }
+}
+
+/// Trabajo del job de cambio de CSC (hilo de trabajo, nunca
+/// UI): abre el puerto módem elegido en la barra superior (o
+/// el único Samsung) y manda los cinco comandos de
+/// Alephgsm/Change-CSC-AT-Command, con 1 s entre comandos y
+/// aborto al primer fallo (el reinicio nunca se manda tras un
+/// fallo). El código ya viene validado por el panel. Un OK por
+/// comando solo dice que el módem contestó: el cambio solo se
+/// confirma releyendo el sales code tras el reinicio.
+fn csc_change_job(tx: &Sender<JobEvent>, csc: String, port: Option<String>) {
+    send_line(
+        tx,
+        "Change CSC by AT (Alephgsm/Change-CSC-AT-Command; Android 9-10 and some 11). The phone reboots at the end.",
+    );
+    if let Some(name) = &port {
+        send_line(tx, &format!("modem port chosen in the top bar: {name}"));
+    }
+    match crate::samsung::csc_at::change_csc_via_at(port.as_deref(), &csc) {
+        Ok((port_name, outcome)) => {
+            send_line(tx, &format!("modem port: {port_name}"));
+            send_block(tx, &crate::samsung::csc_at::format_csc_outcome(&outcome));
+        }
+        Err(error) => send_line(tx, &format!("Could not send the sequence: {error}")),
     }
 }
 
@@ -2103,6 +2174,8 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             .on_hover_text("Verify every .tar.md5 before flashing. Slow on big AP files (the whole file is hashed); OFF by default, like Odin 3.");
         ui.checkbox(&mut app.samsung_state.tar_repartition, "Re-partition")
             .on_hover_text("Send the .pit from the CSC file first (0x65) so the phone re-partitions. OFF: no PIT is sent; the phone keeps its current partition table (HOME_CSC-style, no repartition).");
+        ui.checkbox(&mut app.samsung_state.tar_boot_update, "Boot update")
+            .on_hover_text("Set intData[7] of the slice commit (0x66/0x03 and 0x66/0x07) to 1: update the bootloader while flashing. OFF by default (Freya sends 1 on full flash, 0 on single-file flash).");
         ui.checkbox(&mut app.samsung_state.tar_erase_userdata, "NAND erase")
             .on_hover_text("Flash the USERDATA factory image AND run NandErase (0x64/0x07) at the end. Erases all user data (factory reset); cannot be undone. The wipe is guaranteed even if neither CSC nor USERDATA is flashed.");
         if panel_button_enabled(ui, !busy, "FLASH").clicked() {
@@ -2230,6 +2303,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             plan_fingerprints: fingerprints,
             erase: app.samsung_state.tar_erase_userdata,
             repartition: app.samsung_state.tar_repartition,
+            boot_update: app.samsung_state.tar_boot_update,
             reboot: app.samsung_state.tar_reboot,
             check_md5: app.samsung_state.tar_check_md5,
             // La selección ya se hizo en línea, bajo cada
@@ -2783,6 +2857,7 @@ fn odin_flash_firmware_tar_job(
             display_selection: request.selection.clone(),
             erase: request.erase,
             repartition: request.repartition,
+            boot_update: request.boot_update,
             md5_verified: request.check_md5,
         },
         TarFlashLang::English,

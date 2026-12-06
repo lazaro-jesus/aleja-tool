@@ -14,11 +14,13 @@ use nusb::{DeviceInfo, MaybeFuture};
 
 use crate::core::usb_monitor::UsbDevice;
 
+use super::chip::parse_chip_id;
 use super::protocol::{
     build_packet, decode_frame, encode_frame, parse_packet, ChecksumMode, SpdError, SpdReply,
-    BSL_CMD_CHANGE_BAUD, BSL_CMD_CONNECT, BSL_CMD_END_DATA, BSL_CMD_ERASE_FLASH, BSL_CMD_EXEC_DATA,
-    BSL_CMD_MIDST_DATA, BSL_CMD_NORMAL_RESET, BSL_CMD_READ_FLASH, BSL_CMD_READ_PARTITION,
-    BSL_CMD_START_DATA, BSL_FLASH_CFG_ERROR, BSL_REP_ACK, BSL_REP_DOWN_SIZE_ERROR,
+    BSL_CMD_CHANGE_BAUD, BSL_CMD_CONNECT, BSL_CMD_DISABLE_TRANSCODE, BSL_CMD_END_DATA,
+    BSL_CMD_ERASE_FLASH, BSL_CMD_EXEC_DATA, BSL_CMD_KEEP_CHARGE, BSL_CMD_MIDST_DATA,
+    BSL_CMD_NORMAL_RESET, BSL_CMD_READ_FLASH, BSL_CMD_READ_PARTITION, BSL_CMD_START_DATA,
+    BSL_FLASH_CFG_ERROR, BSL_REP_ACK, BSL_REP_DOWN_SIZE_ERROR,
     BSL_REP_READ_FLASH, BSL_REP_READ_PARTITION, BSL_REP_VER, HDLC_FLAG,
 };
 use super::transport::{SpdTransport, SPD_DEFAULT_TIMEOUT, SPD_DOWNLOAD_PRODUCT_ID, SPD_VENDOR_ID};
@@ -191,6 +193,9 @@ pub struct SpdSession {
     transcode: bool,
     stage: SpdStage,
     version: Option<String>,
+    /// ID del chip (de "CHIP ID = 0x..." en la versión que devuelve
+    /// el equipo tras FDL1). None si la versión no lo trae. Ver chip.rs.
+    chip_id: Option<u32>,
     timeout: Duration,
     /// Permite ignorar BSL_FLASH_CFG_ERROR (0xA4) tras END_DATA en
     /// write_flash(). Solo para FDLs de feature phone (SC6531E).
@@ -213,6 +218,7 @@ impl SpdSession {
             transcode: true,
             stage: SpdStage::BootRom,
             version: None,
+            chip_id: None,
             timeout: SPD_DEFAULT_TIMEOUT,
             ignore_flash_cfg_error: false,
         };
@@ -235,6 +241,13 @@ impl SpdSession {
         self.version.as_deref()
     }
 
+    /// ID del chip ("CHIP ID = 0x...") que trajo la versión del último
+    /// handshake tras FDL1. None si la versión no lo trae. Ver chip.rs:
+    /// con el ID se derivan las direcciones base de RAM y firmware.
+    pub fn chip_id(&self) -> Option<u32> {
+        self.chip_id
+    }
+
     /// En qué código está corriendo el equipo ahora mismo.
     pub fn stage(&self) -> SpdStage {
         self.stage
@@ -251,10 +264,10 @@ impl SpdSession {
     }
 
     /// Activa o desactiva el transcode solo en el lado del host.
-    /// El comando del dispositivo para desactivarlo sí está
-    /// verificado desde 2026-11-17: BSL_CMD_DISABLE_TRANSCODE = 0x21
-    /// en spd_cmd.h (rama main, commit 3d05825). Implementar el envío
-    /// queda para otro punto; aquí solo cambia el lado del host. TODO.
+    /// Para desactivarlo también en el dispositivo, usar
+    /// disable_transcode() (manda BSL_CMD_DISABLE_TRANSCODE = 0x21
+    /// y espera ACK; en el ejemplo del Tiger T310 de spd_dump se
+    /// manda tras subir FDL2).
     pub fn set_transcode(&mut self, enabled: bool) {
         self.transcode = enabled;
     }
@@ -307,7 +320,9 @@ impl SpdSession {
                         )));
                     }
                     let version = String::from_utf8_lossy(&data);
-                    self.version = Some(version.trim_end_matches('\0').to_string());
+                    let version = version.trim_end_matches('\0').to_string();
+                    self.chip_id = parse_chip_id(&version);
+                    self.version = Some(version);
                     return Ok(());
                 }
                 Err(error) => {
@@ -362,9 +377,9 @@ impl SpdSession {
     }
 
     /// Sube un cargador (FDL1 o FDL2) a RAM: START_DATA, MIDST_DATA en
-    /// trozos, END_DATA y EXEC_DATA. EXEC no espera respuesta: el
-    /// equipo arranca el código nada más recibirlo.
-    fn upload_loader(&mut self, data: &[u8], address: u32) -> Result<(), SpdError> {
+    /// trozos y END_DATA. NO ejecuta: el EXEC_DATA lo manda cada
+    /// llamador, porque FDL1 lo espera con ACK y FDL2 no (spd_dump).
+    fn upload_loader_data(&mut self, data: &[u8], address: u32) -> Result<(), SpdError> {
         if data.is_empty() {
             return Err(SpdError::Protocol("empty loader image".to_string()));
         }
@@ -379,9 +394,6 @@ impl SpdSession {
         }
         let reply = self.send_command(BSL_CMD_END_DATA, &[])?;
         self.expect_ack(&reply)?;
-        let packet = build_packet(BSL_CMD_EXEC_DATA, &address.to_be_bytes());
-        let frame = encode_frame(&packet, self.checksum, self.transcode);
-        self.transport.write_raw(&frame, self.timeout)?;
         Ok(())
     }
 
@@ -394,7 +406,11 @@ impl SpdSession {
                 "upload_fdl1 needs a BootROM session".to_string(),
             ));
         }
-        self.upload_loader(data, address)?;
+        self.upload_loader_data(data, address)?;
+        // EXEC_DATA sin parámetros y esperando ACK, como spd_dump:
+        // el BootROM arranca el código nada más recibirlo.
+        let reply = self.send_command(BSL_CMD_EXEC_DATA, &[])?;
+        self.expect_ack(&reply)?;
         self.reconnect_after_fdl1()?;
         Ok(())
     }
@@ -413,6 +429,7 @@ impl SpdSession {
                         self.checksum = ChecksumMode::Fdl;
                         self.stage = SpdStage::Fdl1;
                         self.version = None;
+                        self.chip_id = None;
                         self.check_baud()?;
                         self.send_connect()?;
                         return Ok(());
@@ -440,14 +457,36 @@ impl SpdSession {
                 "upload_fdl2 needs an FDL1 session".to_string(),
             ));
         }
-        self.upload_loader(data, address)?;
+        self.upload_loader_data(data, address)?;
+        // EXEC_DATA sin parámetros y sin esperar respuesta (spd_dump):
         // FDL2 puede responder INCOMPATIBLE_PARTITION (lo devuelve
         // siempre, está cableado) o no responder nada. Se tolera.
+        let packet = build_packet(BSL_CMD_EXEC_DATA, &[]);
+        let frame = encode_frame(&packet, self.checksum, self.transcode);
+        self.transport.write_raw(&frame, self.timeout)?;
         let _ = self
             .transport
             .read_frame_deadline(Instant::now() + Duration::from_secs(15));
         self.change_baud(FDL_DEFAULT_BAUD)?;
         self.stage = SpdStage::Fdl2;
+        Ok(())
+    }
+
+    /// KEEP_CHARGE: pide al equipo que siga cargando mientras FDL está
+    /// activo. En spd_dump es opt-in y se manda tras el CONNECT
+    /// posterior a FDL1. Espera ACK.
+    pub fn keep_charge(&mut self) -> Result<(), SpdError> {
+        let reply = self.send_command(BSL_CMD_KEEP_CHARGE, &[])?;
+        self.expect_ack(&reply)
+    }
+
+    /// DISABLE_TRANSCODE: desactiva el escape HDLC en el dispositivo
+    /// y en el host (en el ejemplo del Tiger T310 de spd_dump se manda
+    /// tras subir FDL2, antes de listar particiones). Espera ACK.
+    pub fn disable_transcode(&mut self) -> Result<(), SpdError> {
+        let reply = self.send_command(BSL_CMD_DISABLE_TRANSCODE, &[])?;
+        self.expect_ack(&reply)?;
+        self.transcode = false;
         Ok(())
     }
 

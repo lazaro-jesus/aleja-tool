@@ -230,7 +230,7 @@ pub fn show_spd_fdl(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
-        "Load addresses depend on the chipset (spreadtrum/mod.rs header): T310 FDL1 0x5500, FDL2 0x9efffe00; UMS9230 (T606/T615) FDL1 0x65000800, FDL2 0x9efffe00; UMS9117 (T107/T117) FDL1 0x6200, FDL2 0x80100000; SC6531E FDL1 0x40004000, FDL2 0x14000000. A wrong FDL or address can brick the device.",
+        "Load addresses depend on the chipset (spreadtrum/mod.rs header): T310 FDL1 0x5500, FDL2 0x9efffe00; UMS9230 (T606/T615) FDL1 0x65000800, FDL2 0x9efffe00; UMS9117 (T107/T117) FDL1 0x6200, FDL2 0x80100000; SC6531E FDL1 0x40004000, FDL2 0x14000000; SC9863A FDL1 0x5000, FDL2 0x9efffe00 (confirmed from the stock Lenovo K13 .pac). A wrong FDL or address can brick the device.",
     );
     ui.label("Upload FDL1 first: after it runs, the device re-enumerates and stays in FDL1. Then upload FDL2.");
     ui.label("FDL1 file:");

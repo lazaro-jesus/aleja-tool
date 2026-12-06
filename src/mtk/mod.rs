@@ -86,6 +86,8 @@ pub mod da;
 pub mod da_chain;
 pub mod devices;
 pub mod handshake;
+#[allow(dead_code)]
+pub mod lk_patch;
 pub mod patch_misc;
 pub mod procedures;
 pub mod rusb_channel;

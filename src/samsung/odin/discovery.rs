@@ -46,6 +46,28 @@ pub fn wait_for_download_device(timeout: Duration) -> Option<UsbDevice> {
     }
 }
 
+/// Espera a que NO quede ningún equipo en Download Mode (p. ej.
+/// tras pedir el reinicio al sistema: el teléfono abandona el
+/// modo Download y desaparece de la lista USB). Sondea cada
+/// 500 ms hasta `timeout`. Devuelve true si la lista quedó sin
+/// equipos en Download Mode, false si se agotó el plazo o el
+/// usuario pulsó Stop. OJO: mira la lista completa, no un equipo
+/// concreto: si hay OTRO teléfono en Download Mode conectado,
+/// nunca se cumple y se agota el plazo (falso negativo inofensivo:
+/// el llamador solo avisa, no falla el flasheo).
+pub fn wait_for_download_device_gone(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if find_download_device(&list_devices()).is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline || crate::core::cancel::cancel_requested() {
+            return false;
+        }
+        thread::sleep(ODIN_REAPPEAR_POLL_INTERVAL);
+    }
+}
+
 /// Equipos en Download Mode conectados ahora mismo. Sin
 /// llamadores hoy (la consola y la GUI seleccionan por id):
 /// se conserva como listado directo del protocolo.

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -308,9 +309,20 @@ pub(crate) fn planned_session_total_bytes_with_plans(
     let mut ordered: Vec<&(FirmwareSlot, PathBuf, Vec<PlannedEntry>)> = plans.iter().collect();
     ordered.sort_by_key(|(slot, _, _)| slot.order());
     let mut total: u64 = 0;
+    // Nombres ya contados, con su propio String: el `mapped` de
+    // cada slot se descarta al final de su iteración y no puede
+    // prestar &str de una vuelta a la siguiente (E0597).
+    let mut seen_names: HashSet<String> = HashSet::new();
     for (_, path, plan) in ordered {
         let mapped = map_plan_to_pit(pit, plan, erase, repartition, selection);
         for entry in &mapped.partitions {
+            // Contar cada nombre una sola vez por sesión:
+            // el flasheo dedup igual (ver flash.rs), y el
+            // total anunciado al teléfono debe ser lo que
+            // se va a escribir de verdad.
+            if !seen_names.insert(entry.planned.entry_name.clone()) {
+                continue;
+            }
             let Some(size) = mapped_entry_decompressed_size(path, entry)? else {
                 return Ok(None);
             };

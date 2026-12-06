@@ -134,6 +134,7 @@ impl Section {
                 "Download/Odin: PIT alias solo a persistent (7.6)",
                 "Download/Odin: PIT alias solo a frp (7.6)",
                 "AT: enviar comando manual por módem",
+                "AT: cambiar CSC (sales code) por AT",
             ],
             Section::QualcommEdl => &[
                 "EDL: handshake Sahara",
@@ -194,14 +195,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_58() {
+    fn console_action_count_is_59() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
-        // 3 general + 9 ADB/Fastboot + 18 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 3 Xiaomi + 6 iPhone = 58.
-        assert_eq!(total, 58);
+        // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
+        // 4 Spreadtrum + 7 MTK + 3 Xiaomi + 6 iPhone = 59.
+        assert_eq!(total, 59);
     }
 
     #[test]
@@ -234,7 +235,7 @@ mod tests {
     #[test]
     fn samsung_holds_mtp_odin_and_frp() {
         let items = Section::Samsung.console_items();
-        assert_eq!(items.len(), 18);
+        assert_eq!(items.len(), 19);
         // Sin listar por MTP ni leer por WPD en consola: esas
         // acciones se eliminaron por completo (GUI y consola).
         assert!(!items.iter().any(|item| item.contains("MTP")));
@@ -279,6 +280,9 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("enviar comando manual por módem")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("cambiar CSC (sales code) por AT")));
         assert!(!items.iter().any(|item| item.contains("experimental")));
     }
 

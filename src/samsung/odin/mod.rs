@@ -61,7 +61,9 @@ pub use self::pit_alias::{
 // La apertura (OdinOpener) y el descubrimiento de equipos en
 // Download Mode viven en sus propios módulos; la sesión se
 // queda con protocolo + PIT + flash + cierre (P1-3).
-pub use self::discovery::{find_devices, find_download_device, wait_for_download_device};
+pub use self::discovery::{
+    find_devices, find_download_device, wait_for_download_device, wait_for_download_device_gone,
+};
 pub use self::opener::OdinOpener;
 // Internos del crate: los usan la sesión (mod.rs) y los tests.
 // lz4_header_checksum solo lo usan los tests hoy (las cabeceras
@@ -399,6 +401,13 @@ pub struct DownloadInfo {
     pub ver: Option<String>,
     pub did: Option<String>,
     pub rand: Option<String>,
+    /// Temperatura TMU (clave "TMU_TEMP" de la DVIF, la que
+    /// imprime SharpOdinClient PrintInfo; no todos los
+    /// teléfonos la traen).
+    pub tmu_temp: Option<String>,
+    /// Provision (clave "PROV" de la DVIF, la que imprime
+    /// SharpOdinClient PrintInfo).
+    pub prov: Option<String>,
 }
 
 /// Parsea la cadena de información DVIF: `@#CLAVE=valor;...=@#`.
@@ -435,6 +444,8 @@ pub fn parse_download_info(text: &str) -> Option<DownloadInfo> {
             "VER" => &mut info.ver,
             "DID" => &mut info.did,
             "RAND" => &mut info.rand,
+            "TMU_TEMP" => &mut info.tmu_temp,
+            "PROV" => &mut info.prov,
             _ => continue,
         };
         *slot = Some(value.to_string());
@@ -819,6 +830,13 @@ pub struct OdinSession {
     /// este hueco es el canal: el llamador lo lee tras
     /// dump_pit() y lo registra en su log.
     pit_close_warning: Option<String>,
+    /// "Update boot" de Freya/SharpOdinClient (Odin.cs SendAsync):
+    /// intData[7] del commit de slice (0x66/0x03 y 0x66/0x07,
+    /// offset 36 de la caja). Por defecto false (= comportamiento
+    /// actual: ese intData va a 0). Lo pone el que llama con
+    /// set_boot_update() antes de flashear (p. ej. la casilla
+    /// "Boot update" del panel de firmware).
+    boot_update: bool,
 }
 
 /// Hueco compartido para UNA sesión Odin entre el job de
@@ -1045,6 +1063,9 @@ impl OdinSession {
             // Sin aviso de cierre de PIT: lo pone dump_pit()
             // solo si el 0x65/0x03 falla.
             pit_close_warning: None,
+            // Sin boot update: el intData[7] del commit de slice
+            // va a 0 (comportamiento actual).
+            boot_update: false,
         };
 
         // Iniciar sesión: 0x64/0x00, intData[0] = versión pedida.
@@ -1092,6 +1113,16 @@ impl OdinSession {
     #[allow(dead_code)]
     pub fn set_zlp_after_commands(&mut self, enabled: bool) {
         self.transport.set_zlp_after_commands(enabled);
+    }
+
+    /// Activa o desactiva el flag "boot update" del commit de
+    /// slice (ver el campo boot_update): con true, el intData[7]
+    /// del 0x66/0x03 y del 0x66/0x07 va a 1. Sin llamadores hoy:
+    /// la casilla del panel de firmware lo pondrá a true cuando
+    /// el usuario la marque (Freya lo manda a 1 en el flasheo
+    /// completo y a 0 en el de un solo fichero).
+    pub fn set_boot_update(&mut self, enabled: bool) {
+        self.boot_update = enabled;
     }
 
     /// Informa al equipo del total de bytes a flashear en la sesión
@@ -2381,12 +2412,16 @@ impl OdinSession {
 
     /// Datos intData del commit de slice (0x66/0x03), según samloader:
     /// Unified si protocolo >= 3 o la partición es AP, LegacyModem si
-    /// protocolo < 3 y la partición es CP. El documento de odin4
-    /// describe además flags EFS/bootloader que samloader no tiene:
-    /// no se mandan.
+    /// protocolo < 3 y la partición es CP. El intData[7] (offset 36
+    /// de la caja) es el flag "boot update" de SharpOdinClient
+    /// (Odin.cs SendAsync: command.BootUpdate): 1 si la sesión
+    /// tiene boot_update activado, 0 si no. El documento de odin4
+    /// describe además un flag EFS que samloader no tiene: no se
+    /// manda (el parámetro EfsClear de SharpOdinClient tampoco
+    /// llega nunca al cable: ver el informe freya).
     fn slice_commit_data(&self, entry: &PitEntry, slice_size: u32, is_last: bool) -> Vec<u32> {
         let last = u32::from(is_last);
-        if self.protocol_version >= 3 || entry.is_ap() {
+        let mut commit = if self.protocol_version >= 3 || entry.is_ap() {
             vec![
                 0,
                 slice_size,
@@ -2405,7 +2440,15 @@ impl OdinSession {
                 0,
                 entry.partition_id,
             ]
-        }
+        };
+        // intData[6] reservado (0) e intData[7] = boot update:
+        // build_request_box escribe hasta 9 intData y el resto
+        // queda a 0; el resize deja el [6] a 0 en el camino
+        // Unified (que solo trae 6) y no toca el Legacy (que
+        // ya trae 7).
+        commit.resize(7, 0);
+        commit.push(u32::from(self.boot_update));
+        commit
     }
 
     /// Termina la sesión (0x67/0x00). No reinicia el equipo.

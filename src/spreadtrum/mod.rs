@@ -1,11 +1,15 @@
 // spreadtrum/ — Unisoc / Spreadtrum (SPD) download mode (BSL/FDL), con Rust y nusb 0.2.9
 //
-// Repartido en tres ficheros (reorganización 2026-11-18, sin cambios
-// de comportamiento): protocol.rs (tramas HDLC, checksums, paquetes
-// BSL y SpdError), transport.rs (apertura bulk + CDC y lectura de
-// tramas) y commands.rs (SpdSession y los comandos). La API pública
-// se re-exporta aquí, así que `crate::spreadtrum::SpdSession` y
-// demás rutas siguen funcionando sin cambios.
+// Repartido en seis ficheros (reorganización 2026-11-18, sin cambios
+// de comportamiento, más pac.rs, dhtb.rs y chip.rs en 2026-12-06):
+// protocol.rs (tramas HDLC, checksums, paquetes BSL y SpdError),
+// transport.rs (apertura bulk + CDC y lectura de tramas), commands.rs
+// (SpdSession y los comandos), pac.rs (XML de configuración del .pac
+// y marcadores del FDL2), dhtb.rs (cabecera DHTB de los binarios de
+// arranque) y chip.rs (ID del chip y direcciones base por familia).
+// La API pública se re-exporta aquí, así que
+// `crate::spreadtrum::SpdSession` y demás rutas siguen funcionando
+// sin cambios.
 //
 // Qué es: la parte de la herramienta que habla con un teléfono Unisoc /
 // Spreadtrum cuando está en modo descarga (BootROM). Es el protocolo que
@@ -24,12 +28,19 @@
 //   1. CHECK_BAUD (byte 0x7E "pelado") -> BSL_REP_VER ("SPRD3").
 //   2. CONNECT (0x00) -> ACK (0x80).
 //   3. Subir FDL1: START_DATA (dirección + tamaño) -> MIDST_DATA en
-//      trozos de 528 bytes -> END_DATA -> EXEC_DATA (dirección).
+//      trozos de 528 bytes -> END_DATA -> EXEC_DATA sin parámetros,
+//      esperando ACK (spd_dump: send_and_check; antes se mandaba la
+//      dirección como parámetro y no se esperaba respuesta).
 //   4. Al ejecutar FDL1 el equipo se re-enumera: hay que reabrir el
 //      transporte y repetir el handshake, ya con el checksum FDL.
 //      La versión pasa a ser "Spreadtrum Boot Block version 1.1".
-//   5. Subir FDL2 igual que FDL1, pero SIN reconectar después.
-//      Se verifica con CHANGE_BAUD a 921600.
+//      La versión puede traer el ID del chip ("CHIP ID = 0x..."):
+//      SpdSession::chip_id() lo expone y chip.rs deriva de él las
+//      direcciones base de RAM y firmware por familia.
+//   5. Subir FDL2 igual que FDL1, pero SIN reconectar después: el
+//      EXEC_DATA también va sin parámetros y sin esperar respuesta
+//      (FDL2 puede devolver INCOMPATIBLE_PARTITION o nada; se
+//      tolera). Se verifica con CHANGE_BAUD a 921600.
 //   6. Operaciones de flash con FDL2: READ_FLASH por dirección,
 //      escritura con START_DATA / MIDST_DATA / END_DATA, RESET.
 //
@@ -54,7 +65,49 @@
 //     inferido y erróneo: 0x82 es BSL_REP_INVALID_CMD).
 // Otras fuentes consultadas: README de ilyakurdyukov/spreadtrum_flash
 // (spd_dump), notas de protocolo de xun404/spd_dump-macos, y la página
-// de FDL2 en DeepWiki (fxsheep/sprd-u-boot-kyletd).
+// de FDL2 en DeepWiki (fxsheep/sprd-u-boot-kyletd). Revisión Alephgsm
+// (2026-12-06): DLoader (Alephgsm/DLoader) — el esquema BMAConfig del
+// XML del .pac (ProductList/Product[@name]/SchemeName y
+// SchemeList/Scheme[@name]/File con ID, Type, Block{Base, Size},
+// Flag, CheckFlag) y los cuatro marcadores de capacidades del FDL2
+// (GetFdl2Flag); y spd_dump (rama main @ 3d05825) — EXEC_DATA sin
+// parámetros con ACK en FDL1 y sin espera en FDL2, KEEP_CHARGE (0x13)
+// y DISABLE_TRANSCODE (0x21), el parseo de "CHIP ID = 0x..." con sus
+// máscaras de familia, la peculiaridad del ZLP en UMS9117 cuando el
+// paquete OUT es 512, y la cabecera DHTB (tamaño en 0x30, bloque de
+// firma en 0x200 + tamaño). Ver pac.rs, dhtb.rs y chip.rs.
+//
+// Los FDL se mandan tal cual, sin quitar ni añadir nada: DLoader no
+// hace ninguna manipulación de cabecera (solo parsea el .pac y la
+// interfaz) y spd_dump manda el fichero entero desde el offset 0.
+// ABIERTO (2026-12-06, .pac stock SC9863A): los FDL stock
+// (fdl1-sign.bin / fdl2-sign.bin) traen cabecera DHTB de 512 B y un
+// pie de 692 B (firma). Si el BootROM salta la cabecera por su cuenta,
+// mandar el fichero entero funciona; si los fdl1-dl.bin/fdl2-dl.bin
+// de la guía XDA son el payload ya pelado, mandar el -sign entero
+// fallaría. No se deduce del .pac: lo decide una prueba en hardware
+// (primero el -sign entero en la dirección del XML; si no responde
+// CHECK_BAUD, el payload solo, bytes 512..512+tamaño). En el host la
+// cabecera DHTB sirve para conocer el tamaño del binario al leer
+// flash (dhtb.rs).
+//
+// Direcciones de carga de FDL (dependen del chipset, las da el XML del
+// .pac del equipo; el llamador las pasa como parámetros, no van
+// cableadas aquí; pac.rs las lee del XML):
+//   Tiger T310:            FDL1 0x5500,     FDL2 0x9efffe00
+//   UMS9230 (T606 / T615): FDL1 0x65000800, FDL2 0x9efffe00
+//   UMS9117 (T107 / T117): FDL1 0x6200,     FDL2 0x80100000
+//   SC6531E (feature):     FDL1 0x40004000, FDL2 0x14000000
+//   SC9863A:               FDL1 0x5000,     FDL2 0x9efffe00
+//   (confirmado 2026-12-06 por el XML del .pac stock del Lenovo K13
+//   XT2097-15 maltalsc, build QOJS30.500-16-2: FDL Base 0x00005000,
+//   FDL2 Base 0x9EFFFE00; es el mismo par de la guía XDA del ZTE
+//   Blade A7s. Los "loader1"/"loader2" del lote de Telegram NO son
+//   estos FDL stock: loader1 131712 B sin DHTB contra fdl1-sign.bin
+//   53076 B con DHTB, loader2 841216 B contra fdl2-sign.bin 841348 B
+//   — ni tamaño ni hash coinciden; son de otro firmware u origen y
+//   no se mezclan con estas direcciones sin verificar. El par stock
+//   está en ~/workspace/user/files/sc9863a-pac/extracted/.)
 //
 // Qué NO hace (huecos honestos, ver los TODO del código):
 // - erase() por dirección y partition_list() SÍ están implementados
@@ -67,21 +120,15 @@
 //   escritura con write_flash() ya borra la zona destino como parte
 //   de START_DATA, así que erase() solo hace falta para borrar sin
 //   escribir después.
-// - No implementa disable_transcode (comando del dispositivo): solo el
-//   flag local set_transcode(). El transcode va activado por defecto.
-// - No implementa keep_charge, read_mem ni repartition.
+// - keep_charge() y disable_transcode() SÍ están implementados
+//   (2026-12-06, revisión Alephgsm): son opt-in y no van cableados
+//   en el flujo de subida; el llamador los usa cuando toca (spd_dump
+//   los manda tras FDL1 y tras FDL2, respectivamente).
+// - No implementa read_mem ni repartition.
 // - No implementa el bypass CVE-2022-38694 (exec_addr): los FDL que se
 //   suben tienen que ser los firmados del firmware del equipo (o los
 //   de otro equipo con el mismo chipset). Sin FDL válidos no hay nada
 //   que hacer: el BootROM rechaza ejecutar código sin firmar.
-//
-// Direcciones de carga de FDL (dependen del chipset, las da el XML del
-// .pac del equipo; el llamador las pasa como parámetros, no van
-// cableadas aquí):
-//   Tiger T310:            FDL1 0x5500,     FDL2 0x9efffe00
-//   UMS9230 (T606 / T615): FDL1 0x65000800, FDL2 0x9efffe00
-//   UMS9117 (T107 / T117): FDL1 0x6200,     FDL2 0x80100000
-//   SC6531E (feature):     FDL1 0x40004000, FDL2 0x14000000
 //
 // Seguridad: leer, escribir y borrar flash son operaciones destructivas.
 // Un FDL o una dirección equivocados pueden dejar el equipo inservible.
@@ -106,9 +153,29 @@
 // Cargo.toml: no hace falta ninguna dependencia nueva, solo std + nusb
 // 0.2.9 + futures-lite 2.6.1, que ya están.
 
+#[allow(dead_code)]
+mod chip;
 mod commands;
+#[allow(dead_code)]
+mod dhtb;
+#[allow(dead_code)]
+mod pac;
 mod protocol;
 mod transport;
+
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::chip::{
+    family_for_chip_id, fw_address, parse_chip_id, ram_address, ChipFamily,
+};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::dhtb::{parse_dhtb_header, DhtbHeader, DHTB_HEADER_SIZE, DHTB_MAGIC};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::pac::{
+    fdl2_flags, parse_pac_config, Fdl2Flags, PacBlock, PacConfig, PacFile, PacProduct,
+};
 
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
@@ -133,8 +200,7 @@ pub use self::transport::{
 //   erase, 15 s partition_list). El borrado por NOMBRE de partición
 //   sigue sin implementar (formato del payload con el nombre sin
 //   verificar).
-// - disable_transcode en el dispositivo: falta verificar su código.
-// - keep_charge, read_mem, repartition: no implementados.
+// - read_mem, repartition: no implementados.
 // - El bypass CVE-2022-38694 (exec_addr) no está implementado a propósito:
 //   es otro módulo. Sin FDL firmados del firmware del equipo no se puede
 //   ejecutar código en el BootROM.

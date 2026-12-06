@@ -50,6 +50,36 @@ fn fake_session_for_slot(
 }
 
 #[test]
+fn slice_commit_data_carries_boot_update_at_int_data_7() {
+    // El commit Unified (AP, protocolo 2) y el Legacy (CP,
+    // protocolo 2) llevan el flag boot update en intData[7]
+    // y dejan el resto igual: por defecto 0, 1 con
+    // set_boot_update(true). Es el flag "Boot update" de
+    // Freya/SharpOdinClient (Odin.cs SendAsync).
+    let (mut session, _written, _dropped) = fake_session_for_slot(vec![]);
+    let ap = super_entry();
+    let commit = session.slice_commit_data(&ap, 1024, true);
+    assert_eq!(commit, vec![0, 1024, 0, 1, 7, 1, 0, 0]);
+    session.set_boot_update(true);
+    assert_eq!(
+        session.slice_commit_data(&ap, 1024, true),
+        vec![0, 1024, 0, 1, 7, 1, 0, 1]
+    );
+    let mut cp = super_entry();
+    cp.binary_type = 1;
+    cp.partition_id = 9;
+    assert_eq!(
+        session.slice_commit_data(&cp, 512, false),
+        vec![1, 512, 1, 1, 0, 0, 9, 1]
+    );
+    session.set_boot_update(false);
+    assert_eq!(
+        session.slice_commit_data(&cp, 512, false),
+        vec![1, 512, 1, 1, 0, 0, 9, 0]
+    );
+}
+
+#[test]
 fn slot_take_returns_stored_session_and_empties() {
     let slot = OdinSessionSlot::new();
     assert!(slot.take().is_none());
@@ -1410,6 +1440,90 @@ fn box_at(bytes: &[u8], offset: usize) -> (u32, u32) {
 fn int_data_at(bytes: &[u8], offset: usize, i: usize) -> u32 {
     let base = offset + 8 + i * 4;
     u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap())
+}
+
+/// Offset de la primera caja commit 0x66/0x03 en `written`:
+/// tras el trozo de datos las cajas ya no van alineadas a
+/// 1024, así que se busca por cabecera en vez de calcular
+/// el offset. Solo hay un commit por flasheo de partición.
+fn find_commit_box(bytes: &[u8]) -> usize {
+    let mut offset = 4;
+    while offset + 8 <= bytes.len() {
+        if box_at(bytes, offset) == (ODIN_CMD_TRANSMIT, 0x03) {
+            return offset;
+        }
+        offset += 1;
+    }
+    panic!("no 0x66/0x03 commit box in written bytes");
+}
+
+/// Layout del commit de slice (0x66/0x03) fijado contra
+/// samloader-rs: SharpOdinClient manda otro layout en el commit
+/// (intData[0] = binary_type, intData[1] = tamaño) y otra
+/// numeración en la subida del PIT, propios de una generación
+/// Odin anterior. Estos tests dejan constancia de que el layout
+/// de ALEJA es el verificado y no debe "corregirse" para igualar
+/// a SharpOdinClient sin evidencia en hardware.
+#[test]
+fn slice_commit_unified_layout_for_ap_on_protocol_2() {
+    let entry = PitEntry {
+        binary_type: 0,
+        device_type: 2,
+        partition_id: 7,
+        attributes: 0,
+        update_attributes: 0,
+        block_size: 0,
+        block_count: 100,
+        name: "BOOT".to_string(),
+        flash_filename: "boot.img".to_string(),
+        fota_filename: String::new(),
+    };
+    let (mut session, written, _dropped) = fake_session_for_slot(one_partition_flash_replies());
+    session.flash(&entry, &[0xAA; 8]).expect("AP flash must succeed");
+    let bytes = written_bytes(&written);
+    // El commit 0x66/0x03 se busca por su cabecera, no por
+    // offset fijo: tras el trozo de datos las cajas se
+    // desplazan (ver el aviso de written_int_data) y la
+    // aritmética 4 + 5*1024 + 1 MiB no cae en la caja.
+    let commit = find_commit_box(&bytes);
+    assert_eq!(box_at(&bytes, commit), (ODIN_CMD_TRANSMIT, 0x03));
+    assert_eq!(int_data_at(&bytes, commit, 0), 0);
+    assert_eq!(int_data_at(&bytes, commit, 1), 8);
+    assert_eq!(int_data_at(&bytes, commit, 2), 0);
+    assert_eq!(int_data_at(&bytes, commit, 3), 2);
+    assert_eq!(int_data_at(&bytes, commit, 4), 7);
+    assert_eq!(int_data_at(&bytes, commit, 5), 1);
+    assert_eq!(int_data_at(&bytes, commit, 6), 0);
+    assert_eq!(int_data_at(&bytes, commit, 7), 0);
+}
+
+#[test]
+fn slice_commit_legacy_layout_for_cp_on_protocol_2() {
+    let entry = PitEntry {
+        binary_type: 1,
+        device_type: 2,
+        partition_id: 9,
+        attributes: 0,
+        update_attributes: 0,
+        block_size: 0,
+        block_count: 100,
+        name: "MODEM".to_string(),
+        flash_filename: "modem.bin".to_string(),
+        fota_filename: String::new(),
+    };
+    let (mut session, written, _dropped) = fake_session_for_slot(one_partition_flash_replies());
+    session.flash(&entry, &[0xAA; 8]).expect("CP flash must succeed");
+    let bytes = written_bytes(&written);
+    let commit = find_commit_box(&bytes);
+    assert_eq!(box_at(&bytes, commit), (ODIN_CMD_TRANSMIT, 0x03));
+    assert_eq!(int_data_at(&bytes, commit, 0), 1);
+    assert_eq!(int_data_at(&bytes, commit, 1), 8);
+    assert_eq!(int_data_at(&bytes, commit, 2), 1);
+    assert_eq!(int_data_at(&bytes, commit, 3), 2);
+    assert_eq!(int_data_at(&bytes, commit, 4), 1);
+    assert_eq!(int_data_at(&bytes, commit, 5), 0);
+    assert_eq!(int_data_at(&bytes, commit, 6), 9);
+    assert_eq!(int_data_at(&bytes, commit, 7), 0);
 }
 
 #[test]
@@ -2783,6 +2897,20 @@ fn parse_download_info_full_string() {
     let rand = info.rand.as_deref().expect("RAND must parse");
     assert_eq!(rand.len(), 44);
     assert!(rand.ends_with('='));
+}
+
+/// DVIF con las dos claves que SharpOdinClient lista en
+/// PrintInfo y ALEJA no parseaba: TMU_TEMP y PROV.
+/// (PROV va en medio: el último valor de la cadena se queda
+/// con el '=' final — el padding base64 de RAND — y aquí se
+/// prueba el valor limpio.)
+#[test]
+fn parse_download_info_tmu_temp_and_prov() {
+    let info = parse_download_info("@#MODEL=SM-A115F;TMU_TEMP=42;PROV=1;VER=A115FXXS6CWK2=@#")
+        .expect("DVIF with TMU_TEMP and PROV must parse");
+    assert_eq!(info.model.as_deref(), Some("SM-A115F"));
+    assert_eq!(info.tmu_temp.as_deref(), Some("42"));
+    assert_eq!(info.prov.as_deref(), Some("1"));
 }
 
 #[test]

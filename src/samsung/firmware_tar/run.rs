@@ -55,8 +55,11 @@
 //   backup: todo eso sigue en flash.rs / odin/.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use crate::samsung::odin::{save_pit_backup, OdinOpener, OdinSession, PitData};
+use crate::samsung::odin::{
+    save_pit_backup, wait_for_download_device_gone, OdinOpener, OdinSession, PitData,
+};
 
 use super::flash::flash_firmware_slots_with_plans;
 use super::mapping::{compare_pit_with_device, map_plan_to_pit, resolve_mapping_pit};
@@ -258,6 +261,11 @@ pub(crate) struct TarFlashInput {
     pub erase: bool,
     /// Repartición opcional (enviar el .pit por 0x65).
     pub repartition: bool,
+    /// Flag "Boot update" opcional (intData[7] del commit de
+    /// slice 0x66/0x03 y 0x66/0x07; Freya/SharpOdinClient lo
+    /// manda a 1 en el flasheo completo y a 0 en el de un solo
+    /// fichero). Por defecto false = comportamiento actual.
+    pub boot_update: bool,
     /// True si los .tar.md5 ya se verificaron antes de
     /// abrir la sesión (solo la GUI, con Check MD5).
     pub md5_verified: bool,
@@ -508,6 +516,7 @@ pub(crate) fn run_tar_flash(
     }
     // Flasheo en una sola sesión, en orden de slot.
     ui.setup_progress(&mut session, total_bytes, total_mapped);
+    session.set_boot_update(input.boot_update);
     let mut report = flash_firmware_slots_with_plans(
         &mut session,
         &mapping,
@@ -546,7 +555,21 @@ pub(crate) fn run_tar_flash(
                 // el teléfono reinició.
                 if ui.reboot_after_flash() {
                     match session.finish(true) {
-                        Ok(()) => ui.log(&TarFlashMsg::RebootSent.render(lang)),
+                        Ok(()) => {
+                            ui.log(&TarFlashMsg::RebootSent.render(lang));
+                            // Confirmar que el teléfono sale de Download
+                            // Mode (SharpOdinClient PDAToNormal espera
+                            // hasta 60 s a que se cierre el puerto): aquí
+                            // se espera a que desaparezca de la lista USB
+                            // (30 s, como la reaparición). No es un fallo
+                            // si no se confirma: el reinicio ya se pidió
+                            // y el teléfono puede tardar en re-enumerar.
+                            if wait_for_download_device_gone(Duration::from_secs(30)) {
+                                ui.log("Phone left Download Mode.");
+                            } else {
+                                ui.log("WARNING: could not confirm the phone left Download Mode (the reboot order was sent; it may still be rebooting).");
+                            }
+                        }
                         Err(error) => ui.log(
                             &TarFlashMsg::RebootFailed(error.to_string()).render(lang),
                         ),

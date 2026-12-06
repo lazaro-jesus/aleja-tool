@@ -35,6 +35,20 @@ pub(crate) const BSL_CMD_ERASE_FLASH: u16 = 0x000a;
 /// envía sin parámetros, ver el diff del commit 6ba15ed de
 /// spreadtrum_flash). Verificado 2026-11-17.
 pub(crate) const BSL_CMD_READ_PARTITION: u16 = 0x002d;
+/// BSL_CMD_READ_CHIP_TYPE = 0x07 (spd_cmd.h, "Read chip type").
+/// Sin uso todavía: la identificación del chip se hace con el ID que
+/// trae la versión (ver chip.rs); el comando queda documentado para
+/// cuando haga falta leerlo directamente.
+#[allow(dead_code)]
+pub(crate) const BSL_CMD_READ_CHIP_TYPE: u16 = 0x0007;
+/// BSL_CMD_KEEP_CHARGE = 0x13 (spd_cmd.h, "Keep charge"): se manda
+/// tras el CONNECT posterior a FDL1 si se quiere que el equipo siga
+/// cargando mientras FDL está activo (spd_dump: opt-in).
+pub(crate) const BSL_CMD_KEEP_CHARGE: u16 = 0x0013;
+/// BSL_CMD_DISABLE_TRANSCODE = 0x21 (spd_cmd.h, "Use the non-escape
+/// function"): desactiva el escape HDLC en el dispositivo. En el
+/// ejemplo del Tiger T310 de spd_dump se manda tras subir FDL2.
+pub(crate) const BSL_CMD_DISABLE_TRANSCODE: u16 = 0x0021;
 
 /// Respuestas BSL (dispositivo -> host).
 pub(crate) const BSL_REP_ACK: u16 = 0x0080;
@@ -54,6 +68,17 @@ pub(crate) const BSL_REP_READ_FLASH: u16 = 0x0093;
 /// particiones en crudo (ver parse_partition_table).
 /// Verificado contra spd_cmd.h (0xBA), 2026-11-17.
 pub(crate) const BSL_REP_READ_PARTITION: u16 = 0x00ba;
+/// Respuesta que FDL2 devuelve siempre tras ejecutar (está cableada
+/// en el propio FDL2): no es un error real; upload_fdl2 la tolera
+/// (spd_dump: "Is it always bullshit?"). Verificado contra spd_cmd.h
+/// (0x96). Sin uso en código: la lectura tolerante de upload_fdl2 no
+/// clasifica la respuesta; queda documentada aquí.
+#[allow(dead_code)]
+pub(crate) const BSL_REP_INCOMPATIBLE_PARTITION: u16 = 0x0096;
+/// Respuesta a BSL_CMD_READ_CHIP_UID (spd_cmd.h, 0xAB). Sin uso
+/// todavía: queda documentada para cuando haga falta leer el UID.
+#[allow(dead_code)]
+pub(crate) const BSL_REP_READ_CHIP_UID: u16 = 0x00ab;
 /// Error que devuelve FDL2 cuando rechaza una operación (observado en
 /// campo; no siempre es un problema de tamaño, pese al nombre).
 pub(crate) const BSL_REP_DOWN_SIZE_ERROR: u16 = 0x008a;

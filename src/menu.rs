@@ -230,6 +230,7 @@ fn run_section_action(
         }
         (Section::Samsung, 16) => odin_pit_alias_run(&[PitAliasTarget::Frp]),
         (Section::Samsung, 17) => samsung_at_manual(),
+        (Section::Samsung, 18) => samsung_change_csc_via_at(),
         (Section::QualcommEdl, 0) => edl_sahara_hello(),
         (Section::QualcommEdl, 1) => edl_read_info(),
         (Section::QualcommEdl, 2) => edl_read_gpt(),
@@ -1118,6 +1119,48 @@ fn samsung_reboot_download_suddlemod() {
     }
 }
 
+/// AT: cambia el CSC (sales code) de un Samsung con los cinco comandos
+/// de Alephgsm/Change-CSC-AT-Command: AT+SWATD=0, AT+ACTIVATE=0,0,0,
+/// AT+SWATD=1, AT+PRECONFG=2,<CSC> y AT+CFUN=1,1 (reinicio). Solo
+/// documentado para Android 9-10 y algunos Android 11; en Android 12+
+/// no está verificado. Requisitos: teléfono en modo normal, *#0*#
+/// marcado antes (abre el puerto módem), puerto módem visible. Pide el
+/// código (3 caracteres, mayúsculas/dígitos) y confirmación antes de
+/// mandar nada: si funciona, el equipo se reinicia. Un OK por comando
+/// solo dice que el módem contestó; el cambio solo se confirma
+/// releyendo el sales code tras el reinicio.
+fn samsung_change_csc_via_at() {
+    clog!("Cambiar CSC por AT (Alephgsm/Change-CSC-AT-Command; Android 9-10 y algunos 11).");
+    clog!("Requisitos: teléfono en modo normal, *#0*# marcado antes, puerto módem visible.");
+    clog!("Si funciona, el equipo se reinicia. El cambio solo se confirma releyendo el sales code después.");
+    let raw = ask("Nuevo CSC (3 caracteres, p. ej. THL, XAU)");
+    if raw.trim().is_empty() {
+        clog!("Cancelado: sin código CSC.");
+        return;
+    }
+    let csc = match crate::samsung::csc_at::validate_csc_code(&raw) {
+        Ok(csc) => csc,
+        Err(error) => {
+            clog!("Código CSC no válido: {error}");
+            return;
+        }
+    };
+    if !crate::ask_yes_no(&format!("¿Enviar la secuencia de cambio de CSC a {csc}?")) {
+        clog!("Cancelado.");
+        return;
+    }
+    match crate::samsung::csc_at::change_csc_via_at(None, &csc) {
+        Ok((port_name, outcome)) => {
+            clog!("Puerto módem: {port_name}");
+            clog!(
+                "{}",
+                crate::samsung::csc_at::format_csc_outcome(&outcome)
+            );
+        }
+        Err(error) => clog!("No se pudo enviar la secuencia: {error}"),
+    }
+}
+
 /// Samsung: quita las actualizaciones del sistema por ADB.
 ///
 /// Desinstala para el usuario 0 los dos paquetes de
@@ -1531,6 +1574,7 @@ fn odin_flash_firmware() {
             display_selection: FlashSelection::default(),
             erase,
             repartition,
+            boot_update: false,
             md5_verified: false,
         },
         TarFlashLang::Spanish,

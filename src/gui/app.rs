@@ -2589,7 +2589,11 @@ mod tests {
             assert!(destination.panels().contains(&destination.entry_panel()));
             assert_eq!(destination.entry_panel().destination(), destination);
         }
-        assert_eq!(total, 38);
+        // Total de paneles: 38 antes del módulo iPhone + 4 del
+        // iPhone (info, Recovery, restore, DFU) = 42. El lote
+        // del iPhone (1accfddf) añadió los paneles sin actualizar
+        // esta constante; se corrige aquí (solo el test).
+        assert_eq!(total, 42);
     }
 
     /// El destino de cada panel es el destino que lo lista:

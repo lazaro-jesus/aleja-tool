@@ -10,7 +10,7 @@ use super::inspect::{
     firmware_kind_of, inspect_firmware_file, planned_session_total_bytes_with_plans,
     FirmwareFileKind,
 };
-use super::mapping::map_plan_to_pit;
+use super::mapping::{compare_pit_with_device, map_plan_to_pit};
 use super::md5::firmware_tar_effective_len;
 use super::plan::{
     FirmwareFlashReport, FlashSelection, FlashedEntry, MappedEntry, MappingPit, PlannedEntry,
@@ -117,6 +117,33 @@ pub fn flash_firmware_slots_with_plans(
                 return report;
             }
         }
+        // Verificar la repartición releyendo el PIT del equipo
+        // (Freya/SharpOdinClient hace Read_Pit justo después de
+        // Write_Pit, en la misma sesión): el PIT que el teléfono
+        // aplica debe ser el que se le envió. Si el volcado falla,
+        // solo se avisa y se sigue (el PIT enviado ya se validó
+        // antes de enviarlo; un fallo de lectura suele ser ruido
+        // del transporte, no una repartición fallida). Si el PIT
+        // releído es el de OTRO modelo (o pierde particiones del
+        // enviado), la repartición no se aplicó: se aborta antes
+        // de escribir ninguna partición.
+        match session.dump_pit() {
+            Ok(fresh) => {
+                let diff = compare_pit_with_device(&mapping.pit, &fresh);
+                log(&format!("  {}", diff.describe()));
+                if let Some(reason) = diff.wrong_model_reason() {
+                    report.failed = Some(format!(
+                        "repartition verification failed: the phone's PIT after sending the new PIT still looks wrong ({reason}); refusing to flash partitions on a wrong table"
+                    ));
+                    return report;
+                }
+            }
+            Err(error) => {
+                log(&format!(
+                    "  WARNING: could not re-read the PIT after repartition ({error}); continuing with the sent PIT (it was validated before sending)."
+                ));
+            }
+        }
     }
     // Total de la sesión, UNA sola vez (0x64/0x02): el teléfono
     // muestra su barra con el total de TODAS las particiones
@@ -176,6 +203,11 @@ pub fn flash_firmware_slots_with_plans(
     let mut ordered: Vec<&(FirmwareSlot, PathBuf, Result<Vec<PlannedEntry>, String>)> =
         plans.iter().collect();
     ordered.sort_by_key(|(slot, _, _)| slot.order());
+    // Nombres de entrada ya flasheados en esta sesión
+    // (SharpOdinClient dedup: un mismo nombre de fichero solo
+    // se flashea una vez por sesión y gana el primer slot;
+    // ver flash_tar_data).
+    let mut flashed_names: HashSet<String> = HashSet::new();
     for (slot, path, plan) in ordered {
         let plan = match plan {
             Ok(plan) => plan,
@@ -193,6 +225,7 @@ pub fn flash_firmware_slots_with_plans(
             erase,
             repartition,
             selection,
+            &mut flashed_names,
             log,
             &mut report,
         ) {
@@ -260,6 +293,7 @@ fn flash_one_firmware_file(
     erase: bool,
     repartition: bool,
     selection: &FlashSelection,
+    flashed_names: &mut HashSet<String>,
     log: &mut dyn FnMut(&str),
     report: &mut FirmwareFlashReport,
 ) -> Result<(), String> {
@@ -283,7 +317,7 @@ fn flash_one_firmware_file(
     }
     match firmware_kind_of(path) {
         FirmwareFileKind::Tar => {
-            flash_tar_data(session, path, &mapped.partitions, log, report)
+            flash_tar_data(session, path, &mapped.partitions, flashed_names, log, report)
         }
         FirmwareFileKind::SingleImage => {
             // Una imagen suelta es una sola entrada mapeada.
@@ -291,6 +325,15 @@ fn flash_one_firmware_file(
             // cargarlo entero en RAM, como el tar): el lector
             // es el File abierto y el tamaño, su metadata.
             let mapped_entry = &mapped.partitions[0];
+            // Mismo nombre ya flasheado desde otro slot: se
+            // salta, como el duplicado dentro de un tar.
+            if !flashed_names.insert(mapped_entry.planned.entry_name.clone()) {
+                log(&format!(
+                    "  {}: duplicate entry, already flashed, skipped",
+                    mapped_entry.planned.entry_name
+                ));
+                return Ok(());
+            }
             let mut file =
                 File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
             let total_len = file
@@ -318,6 +361,7 @@ fn flash_tar_data(
     session: &mut OdinSession,
     path: &Path,
     mapped: &[MappedEntry],
+    flashed_names: &mut HashSet<String>,
     log: &mut dyn FnMut(&str),
     report: &mut FirmwareFlashReport,
 ) -> Result<(), String> {
@@ -337,8 +381,10 @@ fn flash_tar_data(
     let entries = archive
         .entries_with_seek()
         .map_err(|error| format!("cannot read tar {}: {error}", path.display()))?;
-    // Una entrada duplicada no se flashea dos veces.
-    let mut flashed_names: HashSet<String> = HashSet::new();
+    // Una entrada duplicada no se flashea dos veces: el
+    // conjunto vive en la sesión entera (lo crea
+    // flash_firmware_slots_with_plans), así que un mismo
+    // nombre en dos slots distintos tampoco se repite.
     for entry in entries {
         let mut entry = entry
             .map_err(|error| format!("cannot read tar entry in {}: {error}", path.display()))?;

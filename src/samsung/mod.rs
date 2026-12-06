@@ -21,7 +21,10 @@
 // WinUSB— si no hay un único COM Samsung.
 
 pub mod at_manual;
+pub mod csc_at;
 pub mod disable_updates;
+#[allow(dead_code)]
+pub mod download_brom_switch;
 pub mod firmware_tar;
 pub mod frp;
 pub mod mtp;

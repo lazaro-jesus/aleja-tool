@@ -3,7 +3,8 @@ use crate::core::usb_monitor::DeviceMode;
 use crate::mtk::MtkInfoSession;
 
 use crate::adb::device_info::{
-    csc_carrier, detect_root, fill_adb_info, parse_getprop, parse_iphonesubinfo_parcel,
+    csc_carrier, detect_root, fill_adb_info, november_2026_patch_verdict, parse_getprop,
+    parse_iphonesubinfo_parcel,
 };
 use super::at::{
     at_value, has_same_software_version, is_valid_imei, last_reply_line,
@@ -658,6 +659,7 @@ fn adb_getprop_full() -> &'static str {
         "[ro.build.version.sdk]: [29]\n",
         "[ro.build.flavor]: [a20ue-user]\n",
         "[ro.build.version.security_patch]: [2023-02-01]\n",
+        "[ro.vendor.build.security_patch]: [2023-02-01]\n",
         "[ro.boot.flash.locked]: [1]\n",
         "[ro.boot.verifiedbootstate]: [green]\n",
         "[ro.build.tags]: [release-keys]\n",
@@ -695,6 +697,13 @@ fn adb_info_reads_full_getprop() {
     assert_eq!(extra("device"), Some("a20"));
     assert_eq!(extra("flavor"), Some("a20ue-user"));
     assert_eq!(extra("security patch"), Some("2023-02-01"));
+    assert_eq!(extra("vendor security patch"), Some("2023-02-01"));
+    assert_eq!(
+        extra("november 2026 patch"),
+        Some(
+            "No trae el parche de noviembre de 2026 (plataforma 2023-02-01 < 2026-11-01; fabricante 2023-02-01 < 2026-11-05)"
+        )
+    );
     assert_eq!(extra("sim state"), Some("READY"));
     assert_eq!(extra("operator"), Some("T-Mobile"));
     assert_eq!(extra("flash locked"), Some("1"));
@@ -705,6 +714,14 @@ fn adb_info_reads_full_getprop() {
     assert!(shown.contains("operator: T-Mobile"), "display:\n{shown}");
     assert!(
         shown.contains("security patch: 2023-02-01"),
+        "display:\n{shown}"
+    );
+    assert!(
+        shown.contains("vendor security patch: 2023-02-01"),
+        "display:\n{shown}"
+    );
+    assert!(
+        shown.contains("november 2026 patch: No trae el parche de noviembre de 2026"),
         "display:\n{shown}"
     );
     assert!(shown.contains("chip: exynos7885"), "display:\n{shown}");
@@ -789,6 +806,7 @@ fn adb_info_missing_props_warn_each_field() {
         "brand",
         "flavor",
         "security patch",
+        "vendor security patch",
         "sim state",
         "operator",
         "flash locked",
@@ -893,6 +911,101 @@ fn adb_info_ready_sim_has_no_network_lock_note() {
     );
     assert!(
         !info.extra.iter().any(|(name, _)| name == "network lock"),
+        "extras: {:?}",
+        info.extra
+    );
+}
+
+#[test]
+fn november_2026_patch_verdict_both_reach() {
+    assert_eq!(
+        november_2026_patch_verdict(Some("2026-11-01"), Some("2026-11-05")),
+        "Trae el parche de noviembre de 2026"
+    );
+    assert_eq!(
+        november_2026_patch_verdict(Some("2026-12-01"), Some("2026-12-05")),
+        "Trae el parche de noviembre de 2026"
+    );
+}
+
+#[test]
+fn november_2026_patch_verdict_short_platform() {
+    assert_eq!(
+        november_2026_patch_verdict(Some("2026-10-01"), Some("2026-11-05")),
+        "No trae el parche de noviembre de 2026 (plataforma 2026-10-01 < 2026-11-01)"
+    );
+}
+
+#[test]
+fn november_2026_patch_verdict_short_vendor() {
+    assert_eq!(
+        november_2026_patch_verdict(Some("2026-11-01"), Some("2026-10-05")),
+        "No trae el parche de noviembre de 2026 (fabricante 2026-10-05 < 2026-11-05)"
+    );
+}
+
+#[test]
+fn november_2026_patch_verdict_missing_date_is_short() {
+    assert_eq!(
+        november_2026_patch_verdict(Some("2026-11-01"), None),
+        "No trae el parche de noviembre de 2026 (fabricante no disponible)"
+    );
+    assert_eq!(
+        november_2026_patch_verdict(None, Some("2026-11-05")),
+        "No trae el parche de noviembre de 2026 (plataforma no disponible)"
+    );
+}
+
+#[test]
+fn november_2026_patch_verdict_malformed_date_does_not_count() {
+    assert_eq!(
+        november_2026_patch_verdict(Some("2026-11"), Some("2026-11-05")),
+        "No trae el parche de noviembre de 2026 (plataforma 2026-11 < 2026-11-01)"
+    );
+    assert_eq!(
+        november_2026_patch_verdict(Some("noviembre"), Some("2026-11-05")),
+        "No trae el parche de noviembre de 2026 (plataforma noviembre < 2026-11-01)"
+    );
+}
+
+#[test]
+fn adb_info_november_patch_verdict_appears_with_either_date() {
+    let props = parse_getprop(
+        "[ro.build.version.security_patch]: [2026-11-01]\n[ro.vendor.build.security_patch]: [2026-11-05]\n[ro.product.model]: [SM-S938U]\n",
+    );
+    let mut info = DeviceInfo::new(DeviceMode::Adb);
+    fill_adb_info(&mut info, &props);
+    let verdict = info
+        .extra
+        .iter()
+        .find(|(name, _)| name == "november 2026 patch")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(verdict, Some("Trae el parche de noviembre de 2026"));
+    // Con solo la fecha de plataforma, el veredicto aparece
+    // y señala la del fabricante como no disponible.
+    let props = parse_getprop(
+        "[ro.build.version.security_patch]: [2026-11-01]\n[ro.product.model]: [SM-S938U]\n",
+    );
+    let mut info = DeviceInfo::new(DeviceMode::Adb);
+    fill_adb_info(&mut info, &props);
+    let verdict = info
+        .extra
+        .iter()
+        .find(|(name, _)| name == "november 2026 patch")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(
+        verdict,
+        Some("No trae el parche de noviembre de 2026 (fabricante no disponible)")
+    );
+    // Sin ninguna fecha no hay veredicto: nada que juzgar.
+    let props = parse_getprop("[ro.product.model]: [SM-S938U]\n");
+    let mut info = DeviceInfo::new(DeviceMode::Adb);
+    fill_adb_info(&mut info, &props);
+    assert!(
+        !info
+            .extra
+            .iter()
+            .any(|(name, _)| name == "november 2026 patch"),
         "extras: {:?}",
         info.extra
     );

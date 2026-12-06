@@ -141,6 +141,53 @@ pub(crate) fn csc_carrier(code: &str) -> Option<&'static str> {
     }
 }
 
+/// Fecha de parche (AAAA-MM-DD) que llega al umbral, o no.
+/// Solo vale el formato ISO con los guiones en su sitio:
+/// cualquier otro valor, o una fecha vacía, no cuenta como
+/// que llega. La comparación por texto coincide con la
+/// cronológica en ese formato.
+fn patch_date_at_least(date: &str, threshold: &str) -> bool {
+    let date = date.trim();
+    date.len() == 10
+        && date.as_bytes()[4] == b'-'
+        && date.as_bytes()[7] == b'-'
+        && date
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        && date >= threshold
+}
+
+/// Veredicto del parche de noviembre de 2026: la plataforma
+/// llega al 2026-11-01 y el fabricante al 2026-11-05. Si
+/// ambas llegan, trae el parche; si alguna no llega o falta,
+/// dice cuál queda corta. Solo lee las fechas que reporta el
+/// teléfono, sin adivinar ninguna.
+pub(crate) fn november_2026_patch_verdict(
+    platform: Option<&str>,
+    vendor: Option<&str>,
+) -> String {
+    let mut short: Vec<String> = Vec::new();
+    match platform {
+        Some(date) if patch_date_at_least(date, "2026-11-01") => {}
+        Some(date) => short.push(format!("plataforma {} < 2026-11-01", date.trim())),
+        None => short.push("plataforma no disponible".to_string()),
+    }
+    match vendor {
+        Some(date) if patch_date_at_least(date, "2026-11-05") => {}
+        Some(date) => short.push(format!("fabricante {} < 2026-11-05", date.trim())),
+        None => short.push("fabricante no disponible".to_string()),
+    }
+    if short.is_empty() {
+        "Trae el parche de noviembre de 2026".to_string()
+    } else {
+        format!(
+            "No trae el parche de noviembre de 2026 ({})",
+            short.join("; ")
+        )
+    }
+}
+
 /// Rellena los campos de un DeviceInfo con las propiedades de
 /// `getprop` (función pura para poder probarla sin equipo). Cada
 /// propiedad que falta deja su aviso y el resto se lee igual;
@@ -225,6 +272,26 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
         "security patch",
         prop(props, "ro.build.version.security_patch"),
     );
+    // Parche del fabricante, junto al de plataforma: el
+    // veredicto de noviembre de 2026 compara ambas fechas.
+    // Si falta, deja su aviso como los demás campos.
+    take_extra_or_warn(
+        &mut info.extra,
+        &mut info.warnings,
+        "vendor security patch",
+        prop(props, "ro.vendor.build.security_patch"),
+    );
+    // Veredicto de noviembre de 2026, solo si el teléfono
+    // reporta al menos una de las dos fechas: sin ninguna no
+    // hay nada que juzgar y el extra no aparece.
+    let platform_patch = prop(props, "ro.build.version.security_patch");
+    let vendor_patch = prop(props, "ro.vendor.build.security_patch");
+    if platform_patch.is_some() || vendor_patch.is_some() {
+        info.extra.push((
+            "november 2026 patch".to_string(),
+            november_2026_patch_verdict(platform_patch, vendor_patch),
+        ));
+    }
     take_extra_or_warn(
         &mut info.extra,
         &mut info.warnings,
@@ -290,8 +357,9 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
 /// Información por ADB: un `getprop` por shell y parseo de las
 /// líneas `[clave]: [valor]` (serie, fabricante, marca, modelo,
 /// build, SIM, operadora, hardware, baseband, versión de Android,
-/// flavor, parche, bloqueo y arranque verificado, CSC y bloqueo
-/// de red), `service call iphonesubinfo 1` para el IMEI y `which su` para la detección
+/// flavor, parches de plataforma y fabricante con el veredicto
+/// de noviembre de 2026, bloqueo y arranque verificado, CSC y
+/// bloqueo de red), `service call iphonesubinfo 1` para el IMEI y `which su` para la detección
 /// de root. La shell v1 no da código de salida: una respuesta
 /// vacía es un aviso, no un fallo. Solo un error de transporte
 /// en el `getprop` devuelve Err; los dos comandos extra que

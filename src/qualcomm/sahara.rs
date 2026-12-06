@@ -98,6 +98,18 @@ pub const SAHARA_SUCCESS: u32 = 0;
 pub const SAHARA_CMD_SERIAL_NUM_READ: u32 = 0x01;
 pub const SAHARA_CMD_MSM_HW_ID_READ: u32 = 0x02;
 pub const SAHARA_CMD_OEM_PK_HASH_READ: u32 = 0x03;
+/// Cambia el PBL a descarga DMSS (EXECUTE 0x04, SharpEDLClient
+/// SaharaStructs.cs SAHARA_EXEC_CMD_SWITCH_TO_DMSS_DLOAD).
+pub const SAHARA_CMD_SWITCH_TO_DMSS_DLOAD: u32 = 0x04;
+/// Cambia el PBL a descarga por streaming (EXECUTE 0x05,
+/// SAHARA_EXEC_CMD_SWITCH_TO_STREAM_DLOAD).
+pub const SAHARA_CMD_SWITCH_TO_STREAM_DLOAD: u32 = 0x05;
+/// Lee datos de depuración del PBL (EXECUTE 0x06,
+/// SAHARA_EXEC_CMD_READ_DEBUG_DATA).
+pub const SAHARA_CMD_READ_DEBUG_DATA: u32 = 0x06;
+/// Versión de software del SBL (EXECUTE 0x07,
+/// SAHARA_EXEC_CMD_GET_SOFTWARE_VERSION_SBL).
+pub const SAHARA_CMD_GET_SOFTWARE_VERSION_SBL: u32 = 0x07;
 pub const SAHARA_CMD_READ_CHIP_ID_V3: u32 = 0x0a;
 
 // Tiempos. Sahara usa 5 s por transferencia (como el resto de la
@@ -236,8 +248,9 @@ fn end_of_image_error(status: u32) -> ChannelError {
                 .to_string(),
         ),
         _ => ChannelError::Protocol(format!(
-            "END_OF_IMAGE failed with status {}",
-            status
+            "END_OF_IMAGE failed with status {} ({})",
+            status,
+            super::sahara_status::sahara_status_description(status)
         )),
     }
 }
@@ -824,6 +837,105 @@ impl SaharaSession {
         }
         self.send_packet(SAHARA_EXECUTE_DATA_CMD, &client_cmd.to_le_bytes())?;
         self.transport.read_exact(data_length, SAHARA_TIMEOUT)
+    }
+
+    /// Variante de execute() para comandos de cambio de modo
+    /// (SWITCH_TO_*): algunos PBL responden EXECUTE_RESPONSE con
+    /// data_length 0 (no hay payload que pedir). En ese caso no se
+    /// envía EXECUTE_DATA ni se leen datos; si sí hay payload, se
+    /// lee igual que en execute(). La referencia solo da los ids de
+    /// comando, no la forma de sus respuestas: verificar en hardware.
+    fn execute_maybe_data(&mut self, client_cmd: u32) -> Result<Vec<u8>, ChannelError> {
+        self.send_packet(SAHARA_EXECUTE_CMD, &client_cmd.to_le_bytes())?;
+        let resp = self.read_packet()?;
+        if u32_le(&resp, 0) != SAHARA_EXECUTE_RESP_CMD {
+            return Err(ChannelError::Protocol(format!(
+                "expected EXECUTE_RESPONSE (0x0e), got 0x{:02x}",
+                u32_le(&resp, 0)
+            )));
+        }
+        if resp.len() < SAHARA_EXECUTE_RESP_LENGTH {
+            return Err(ChannelError::Protocol(
+                "short EXECUTE_RESPONSE packet".to_string(),
+            ));
+        }
+        let resp_cmd = u32_le(&resp, 8);
+        let data_length = u32_le(&resp, 12) as usize;
+        if resp_cmd != client_cmd {
+            return Err(ChannelError::Protocol(format!(
+                "EXECUTE_RESPONSE for command 0x{:02x}, expected 0x{:02x}",
+                resp_cmd, client_cmd
+            )));
+        }
+        if data_length == 0 {
+            return Ok(Vec::new());
+        }
+        self.send_packet(SAHARA_EXECUTE_DATA_CMD, &client_cmd.to_le_bytes())?;
+        self.transport.read_exact(data_length, SAHARA_TIMEOUT)
+    }
+
+    /// Versión de software del SBL (modo comando, EXECUTE 0x07):
+    /// devuelve los bytes crudos de la respuesta como texto.
+    pub fn sbl_software_version(&mut self) -> Result<String, ChannelError> {
+        let hello = self
+            .hello
+            .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
+        if hello.mode != SaharaMode::Command {
+            return Err(ChannelError::Protocol(
+                "sbl_software_version needs Command mode (HELLO mode 3)".to_string(),
+            ));
+        }
+        let data = self.execute(SAHARA_CMD_GET_SOFTWARE_VERSION_SBL)?;
+        Ok(String::from_utf8_lossy(&data)
+            .trim_end_matches('\0')
+            .to_string())
+    }
+
+    /// Datos de depuración del PBL (modo comando, EXECUTE 0x06):
+    /// bytes crudos, sin interpretar (la referencia no documenta
+    /// su formato).
+    pub fn read_debug_data(&mut self) -> Result<Vec<u8>, ChannelError> {
+        let hello = self
+            .hello
+            .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
+        if hello.mode != SaharaMode::Command {
+            return Err(ChannelError::Protocol(
+                "read_debug_data needs Command mode (HELLO mode 3)".to_string(),
+            ));
+        }
+        self.execute(SAHARA_CMD_READ_DEBUG_DATA)
+    }
+
+    /// Pide al PBL cambiar a descarga DMSS (modo comando, EXECUTE
+    /// 0x04). Tras esto, la sesión Sahara ya no sirve para más
+    /// EXECUTE: el equipo deja el modo comando.
+    pub fn switch_to_dmss_dload(&mut self) -> Result<(), ChannelError> {
+        let hello = self
+            .hello
+            .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
+        if hello.mode != SaharaMode::Command {
+            return Err(ChannelError::Protocol(
+                "switch_to_dmss_dload needs Command mode (HELLO mode 3)".to_string(),
+            ));
+        }
+        self.execute_maybe_data(SAHARA_CMD_SWITCH_TO_DMSS_DLOAD)?;
+        Ok(())
+    }
+
+    /// Pide al PBL cambiar a descarga por streaming (modo comando,
+    /// EXECUTE 0x05). Tras esto, la sesión Sahara ya no sirve para
+    /// más EXECUTE: el equipo deja el modo comando.
+    pub fn switch_to_stream_dload(&mut self) -> Result<(), ChannelError> {
+        let hello = self
+            .hello
+            .ok_or_else(|| ChannelError::Protocol("hello_handshake() first".to_string()))?;
+        if hello.mode != SaharaMode::Command {
+            return Err(ChannelError::Protocol(
+                "switch_to_stream_dload needs Command mode (HELLO mode 3)".to_string(),
+            ));
+        }
+        self.execute_maybe_data(SAHARA_CMD_SWITCH_TO_STREAM_DLOAD)?;
+        Ok(())
     }
 
     /// Lee la identidad del chip (modo comando). En protocolo v3+ usa
@@ -1683,6 +1795,104 @@ mod tests {
             session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
         let error = session.chip_id().expect_err("not Command mode");
         assert!(error.to_string().contains("chip_id needs Command mode"), "{error}");
+    }
+
+    /// Respuesta EXECUTE enlatada: EXECUTE_RESP (0x0e) con
+    /// (client_cmd, data_length) + data_length bytes de datos.
+    fn execute_resp_packet(client_cmd: u32, data: &[u8]) -> Vec<u8> {
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&client_cmd.to_le_bytes());
+        resp.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let mut packet = build_sahara_packet(SAHARA_EXECUTE_RESP_CMD, &resp);
+        packet.extend_from_slice(data);
+        packet
+    }
+
+    #[test]
+    fn sbl_software_version_returns_payload_as_text() {
+        let (mut session, written) = session_with_hello(
+            SaharaMode::Command,
+            vec![],
+            execute_resp_packet(SAHARA_CMD_GET_SOFTWARE_VERSION_SBL, b"v1.2.3\0"),
+        );
+        let version = session.sbl_software_version().expect("version");
+        assert_eq!(version, "v1.2.3");
+        // EXECUTE (0x0d) con 0x07 y EXECUTE_DATA (0x0f) con 0x07.
+        let mut expected = build_sahara_packet(
+            SAHARA_EXECUTE_CMD,
+            &SAHARA_CMD_GET_SOFTWARE_VERSION_SBL.to_le_bytes(),
+        );
+        expected.extend_from_slice(&build_sahara_packet(
+            SAHARA_EXECUTE_DATA_CMD,
+            &SAHARA_CMD_GET_SOFTWARE_VERSION_SBL.to_le_bytes(),
+        ));
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn read_debug_data_returns_raw_bytes() {
+        let (mut session, _) = session_with_hello(
+            SaharaMode::Command,
+            vec![],
+            execute_resp_packet(SAHARA_CMD_READ_DEBUG_DATA, &[1, 2, 3]),
+        );
+        let data = session.read_debug_data().expect("debug data");
+        assert_eq!(data, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn switch_to_dmss_dload_with_empty_response_sends_no_execute_data() {
+        let (mut session, written) = session_with_hello(
+            SaharaMode::Command,
+            vec![],
+            execute_resp_packet(SAHARA_CMD_SWITCH_TO_DMSS_DLOAD, &[]),
+        );
+        session.switch_to_dmss_dload().expect("switch");
+        // Solo el EXECUTE (0x0d) con 0x04: sin EXECUTE_DATA.
+        let expected = build_sahara_packet(
+            SAHARA_EXECUTE_CMD,
+            &SAHARA_CMD_SWITCH_TO_DMSS_DLOAD.to_le_bytes(),
+        );
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn switch_to_stream_dload_reads_payload_when_present() {
+        let (mut session, written) = session_with_hello(
+            SaharaMode::Command,
+            vec![],
+            execute_resp_packet(SAHARA_CMD_SWITCH_TO_STREAM_DLOAD, &[0xAA, 0xBB]),
+        );
+        session.switch_to_stream_dload().expect("switch");
+        let mut expected = build_sahara_packet(
+            SAHARA_EXECUTE_CMD,
+            &SAHARA_CMD_SWITCH_TO_STREAM_DLOAD.to_le_bytes(),
+        );
+        expected.extend_from_slice(&build_sahara_packet(
+            SAHARA_EXECUTE_DATA_CMD,
+            &SAHARA_CMD_SWITCH_TO_STREAM_DLOAD.to_le_bytes(),
+        ));
+        assert_eq!(*written.lock().expect("written"), expected);
+    }
+
+    #[test]
+    fn execute_methods_require_command_mode() {
+        let (mut session, _) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
+        let error = session
+            .sbl_software_version()
+            .expect_err("not Command mode");
+        assert!(error.to_string().contains("needs Command mode"), "{error}");
+        let error = session.read_debug_data().expect_err("not Command mode");
+        assert!(error.to_string().contains("needs Command mode"), "{error}");
+        let error = session
+            .switch_to_dmss_dload()
+            .expect_err("not Command mode");
+        assert!(error.to_string().contains("needs Command mode"), "{error}");
+        let error = session
+            .switch_to_stream_dload()
+            .expect_err("not Command mode");
+        assert!(error.to_string().contains("needs Command mode"), "{error}");
     }
 
     #[test]

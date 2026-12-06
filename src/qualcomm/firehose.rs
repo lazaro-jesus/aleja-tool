@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nusb::DeviceInfo;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::core::bulk_channel::ChannelError;
@@ -26,6 +27,13 @@ const FIREHOSE_SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const FIREHOSE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const FIREHOSE_FINAL_TIMEOUT: Duration = Duration::from_secs(30);
 const FIREHOSE_DATA_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Texto que devuelve un programmer Firehose que exige autenticación
+/// EDL antes de aceptar comandos (SharpEDLClient usb.cs, `edlAuthErr`;
+/// la errata "recevied" es del original). Se detecta en
+/// read_xml_response() para dar un error claro en vez de un NAK genérico.
+pub const FIREHOSE_PRE_AUTH_NAK: &str =
+    "error: only nop and sig tag can be recevied before authentication";
 /// Tamaño de trozo de las lecturas por streaming (backup y
 /// verificación tras programar): 1 MiB, el payload negociado
 /// habitual, para no cargar la partición entera en RAM.
@@ -280,6 +288,13 @@ pub struct FirehoseConfig {
     /// Tamaño máximo de payload ofrecido al equipo (1 MiB por defecto).
     /// El equipo puede negociar otro con MaxPayloadSizeToTargetInBytesSupported.
     pub max_payload_size: usize,
+    /// Pide al equipo un ACK cada N paquetes de datos crudos durante
+    /// program/read (atributo AckRawDataEveryNumPackets del
+    /// <configure>). None = no se manda (comportamiento actual).
+    /// SharpEDLClient FIREHOSE_CONFIG (Firehose_pkts.cs, líneas 9-18)
+    /// lo lista junto a MaxPayloadSizeToTargetInBytes. Con VIP activo,
+    /// solo ponerlo si el plan se generó con ese mismo valor.
+    pub ack_raw_data_every_num_packets: Option<u32>,
     pub skip_storage_init: bool,
     /// Tamaño de sector en bytes. 0 = auto-detectar por GPT (512, y si
     /// no cuadra, 4096); si sabes que tu UFS es de 4096, ponlo directo.
@@ -301,6 +316,7 @@ impl Default for FirehoseConfig {
         Self {
             memory_name: "emmc".to_string(),
             max_payload_size: 1024 * 1024,
+            ack_raw_data_every_num_packets: None,
             skip_storage_init: false,
             sector_size: 0,
             vip_tables: None,
@@ -360,6 +376,65 @@ fn extract_logs(text: &str) -> Vec<String> {
     logs
 }
 
+/// Información de almacenamiento que devuelve <getstorageinfo>,
+/// parseada del JSON que viaja en una línea <log> de la respuesta
+/// (SharpEDLClient: StorageInfo en SaharaStructs.cs, líneas 100-131,
+/// y storage_info en RawProgram.cs). Los campos que el equipo no
+/// manda quedan en 0 / cadena vacía (serde default).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StorageInfo {
+    #[serde(default)]
+    pub total_blocks: u64,
+    #[serde(default)]
+    pub block_size: u64,
+    #[serde(default)]
+    pub page_size: u32,
+    #[serde(default)]
+    pub num_physical: u32,
+    #[serde(default)]
+    pub manufacturer_id: u32,
+    #[serde(default)]
+    pub serial_num: u64,
+    #[serde(default)]
+    pub fw_version: String,
+    #[serde(default)]
+    pub mem_type: String,
+    #[serde(default)]
+    pub prod_name: String,
+}
+
+/// Sobre con el que viene el JSON de storage_info:
+/// {"storage_info": {...}}.
+#[derive(Deserialize)]
+struct StorageInfoEnvelope {
+    storage_info: StorageInfo,
+}
+
+/// Extrae el JSON de storage_info de una respuesta de
+/// <getstorageinfo> (el JSON va en una línea <log value="...">,
+/// con las comillas escapadas como &quot; en el XML) y lo parsea.
+/// Devuelve error si ninguna línea <log> trae el JSON.
+pub fn parse_storage_info_json(response_xml: &str) -> Result<StorageInfo, ChannelError> {
+    for log in extract_logs(response_xml) {
+        let unescaped = log
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        let trimmed = unescaped.trim();
+        if trimmed.starts_with('{') && trimmed.contains("\"storage_info\"") {
+            let envelope: StorageInfoEnvelope = serde_json::from_str(trimmed).map_err(|error| {
+                ChannelError::Protocol(format!("cannot parse storage_info JSON: {error}"))
+            })?;
+            return Ok(envelope.storage_info);
+        }
+    }
+    Err(ChannelError::Protocol(
+        "getstorageinfo response has no storage_info JSON in its <log> lines".to_string(),
+    ))
+}
+
 /// Sesión Firehose: comandos XML sobre el mismo transporte bulk, una
 /// vez que el loader está corriendo.
 pub struct FirehoseSession {
@@ -371,6 +446,10 @@ pub struct FirehoseSession {
     pub skip_storage_init: bool,
     /// Tamaño de payload negociado con el equipo (configure).
     pub max_payload_size: usize,
+    /// Pide al equipo un ACK cada N paquetes de datos crudos
+    /// (copia de FirehoseConfig::ack_raw_data_every_num_packets;
+    /// None = no se manda). Ver configure().
+    pub ack_raw_data_every_num_packets: Option<u32>,
     /// Tamaño de sector en bytes (512 o 4096).
     pub sector_size: usize,
     /// El saludo inicial del programmer (texto XML con sus logs).
@@ -403,6 +482,7 @@ impl FirehoseSession {
             memory_name: "emmc".to_string(),
             skip_storage_init: false,
             max_payload_size: 1024 * 1024,
+            ack_raw_data_every_num_packets: None,
             sector_size: 512,
             greeting: String::new(),
             last_backup: None,
@@ -434,6 +514,7 @@ impl FirehoseSession {
             memory_name: config.memory_name.clone(),
             skip_storage_init: config.skip_storage_init,
             max_payload_size: config.max_payload_size,
+            ack_raw_data_every_num_packets: config.ack_raw_data_every_num_packets,
             sector_size: config.sector_size,
             greeting: String::new(),
             last_backup: None,
@@ -792,6 +873,14 @@ impl FirehoseSession {
                             return Ok(text);
                         }
                         let logs = extract_logs(&text);
+                        if logs.iter().any(|log| {
+                            log.to_lowercase().contains(FIREHOSE_PRE_AUTH_NAK)
+                        }) {
+                            return Err(ChannelError::Protocol(
+                                "programmer requires EDL authentication: it only accepts nop/sig before auth — this loader needs a server-signed auth (Xiaomi/OPPO EDL auth), which has no public protocol; supply an authorized loader or programmer"
+                                    .to_string(),
+                            ));
+                        }
                         return Err(ChannelError::Protocol(format!(
                             "firehose NAK{}",
                             if logs.is_empty() {
@@ -868,11 +957,16 @@ impl FirehoseSession {
         let mut memory_swapped = false;
         loop {
             sends += 1;
+            let ack = match self.ack_raw_data_every_num_packets {
+                Some(n) => format!(" AckRawDataEveryNumPackets=\"{}\"", n),
+                None => String::new(),
+            };
             let xml = format!(
-                "<configure MemoryName=\"{}\" MaxPayloadSizeToTargetInBytes=\"{}\" Verbose=\"0\" ZlpAwareHost=\"1\" SkipStorageInit=\"{}\" />",
+                "<configure MemoryName=\"{}\" MaxPayloadSizeToTargetInBytes=\"{}\" Verbose=\"0\" ZlpAwareHost=\"1\" SkipStorageInit=\"{}\"{} />",
                 escape_xml_attr(&memory),
                 offered,
-                if self.skip_storage_init { 1 } else { 0 }
+                if self.skip_storage_init { 1 } else { 0 },
+                ack
             );
             self.transport.write(wrap_xml(&xml).as_bytes())?;
             match self.read_configure_response(FIREHOSE_SHORT_TIMEOUT) {
@@ -912,11 +1006,16 @@ impl FirehoseSession {
     /// tamaño que propone el equipo se guarda como negociado,
     /// pero NO se reenvía.
     fn configure_once(&mut self) -> Result<(), ChannelError> {
+        let ack = match self.ack_raw_data_every_num_packets {
+            Some(n) => format!(" AckRawDataEveryNumPackets=\"{}\"", n),
+            None => String::new(),
+        };
         let xml = format!(
-            "<configure MemoryName=\"{}\" MaxPayloadSizeToTargetInBytes=\"{}\" Verbose=\"0\" ZlpAwareHost=\"1\" SkipStorageInit=\"{}\" />",
+            "<configure MemoryName=\"{}\" MaxPayloadSizeToTargetInBytes=\"{}\" Verbose=\"0\" ZlpAwareHost=\"1\" SkipStorageInit=\"{}\"{} />",
             escape_xml_attr(&self.memory_name),
             self.max_payload_size,
-            if self.skip_storage_init { 1 } else { 0 }
+            if self.skip_storage_init { 1 } else { 0 },
+            ack
         );
         self.vip.before_packet(self.transport.as_mut())?;
         self.transport.write(wrap_xml(&xml).as_bytes())?;
@@ -1003,6 +1102,39 @@ impl FirehoseSession {
         }
         self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
         Ok(out)
+    }
+
+    /// Lee memoria del equipo (<peek address64="..." size_in_bytes="..."/>):
+    /// mismo patrón que read_raw_sectors (ACK, bytes crudos, ACK final).
+    /// Útil para leer registros o identidad sin tocar el flash (p. ej.
+    /// la dirección del CPUID o del secure-boot, cuando se conoce).
+    /// Con VIP activo, prohibido en v1 como el resto de lecturas fuera
+    /// del plan generado.
+    /// NOTA: la referencia solo da el nombre del comando (Firehose.cs:
+    /// PEEK / PEEKCPUID, Firehose_pkts.cs: pkt_peekMem); el patrón
+    /// ACK-datos-ACK se reconstruye del read_raw_sectors de este
+    /// archivo. Verificar en hardware antes de usar.
+    pub fn peek(&mut self, address: u64, size: u32) -> Result<Vec<u8>, ChannelError> {
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot peek memory while VIP is active: peek reads are not part of the VIP digest table in v1".to_string(),
+            ));
+        }
+        if size == 0 {
+            return Err(ChannelError::Protocol("peek size must not be 0".to_string()));
+        }
+        let xml = format!(
+            "<peek address64=\"{}\" size_in_bytes=\"{}\" />",
+            address, size
+        );
+        self.vip.before_packet(self.transport.as_mut())?;
+        self.transport.write(wrap_xml(&xml).as_bytes())?;
+        self.vip.after_packet();
+        self.read_xml_response(FIREHOSE_SETUP_TIMEOUT)?;
+        let chunk = self.transport.read_exact(size as usize, FIREHOSE_DATA_TIMEOUT)?;
+        self.transport.drain_zlp()?;
+        self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
+        Ok(chunk)
     }
 
     /// Lee el GPT de un LUN (34 sectores: MBR + cabecera + entradas)
@@ -1350,6 +1482,16 @@ impl FirehoseSession {
         self.send_xml_timeout(&xml, FIREHOSE_FINAL_TIMEOUT)
     }
 
+    /// Como get_storage_info(), pero con el JSON ya parseado en
+    /// StorageInfo. Hereda la guarda VIP de get_storage_info().
+    pub fn get_storage_info_typed(
+        &mut self,
+        physical_partition_number: u32,
+    ) -> Result<StorageInfo, ChannelError> {
+        let text = self.get_storage_info(physical_partition_number)?;
+        parse_storage_info_json(&text)
+    }
+
     /// Marca un LUN como arrancable (<setbootablestoragedrive>).
     /// Cambia configuración persistente del equipo.
     pub fn set_bootable(&mut self, physical_partition_number: u32) -> Result<(), ChannelError> {
@@ -1367,6 +1509,36 @@ impl FirehoseSession {
     pub fn power_reset(&mut self) -> Result<(), ChannelError> {
         self.send_xml_timeout(
             "<power value=\"reset\" DelayInSeconds=\"10\" />",
+            FIREHOSE_SHORT_TIMEOUT,
+        )?;
+        let _ = self.read_xml_text(Duration::from_secs(1));
+        Ok(())
+    }
+
+    /// Reinicia el equipo de vuelta a EDL (<power value="reset_to_edl" />).
+    /// Después de esto, la sesión ya no sirve.
+    /// NOTA: la cadena exacta del valor no está en el fuente público
+    /// de referencia (Firehose.cs: Reset_To_Edl es un stub); es la
+    /// forma habitual de Firehose. Verificar en hardware antes de usar.
+    pub fn power_reset_to_edl(&mut self) -> Result<(), ChannelError> {
+        self.send_xml_timeout(
+            "<power value=\"reset_to_edl\" />",
+            FIREHOSE_SHORT_TIMEOUT,
+        )?;
+        let _ = self.read_xml_text(Duration::from_secs(1));
+        Ok(())
+    }
+
+    /// Reinicio parcial del programmer (<power value="partial_reset" />):
+    /// reinicia el programmer sin reiniciar el equipo. Solo en
+    /// programmers que lo anuncian (SharpEDLClient usb.cs:
+    /// isSupportPartialReset). Después de esto, la sesión ya no sirve.
+    /// NOTA: igual que reset_to_edl, la cadena exacta del valor no
+    /// está en el fuente público de referencia (stub); verificar en
+    /// hardware antes de usar.
+    pub fn power_partial_reset(&mut self) -> Result<(), ChannelError> {
+        self.send_xml_timeout(
+            "<power value=\"partial_reset\" />",
             FIREHOSE_SHORT_TIMEOUT,
         )?;
         let _ = self.read_xml_text(Duration::from_secs(1));
@@ -2278,5 +2450,162 @@ mod tests {
         assert_eq!(session.vip.frames_sent(), 1);
         session.nop().expect("nop");
         assert_eq!(session.vip.frames_sent(), 2);
+    }
+
+    #[test]
+    fn peek_reads_memory_with_ack_data_ack() {
+        // ACK, 4 bytes crudos, ACK final (mismo guion que
+        // read_raw_sectors).
+        let script = Script::new().raw_read(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let (mut session, written) = session_from_script(script);
+        let data = session.peek(0x1000, 4).expect("peek");
+        assert_eq!(data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert!(
+            written_text(&written)
+                .contains("<peek address64=\"4096\" size_in_bytes=\"4\" />"),
+            "{}",
+            written_text(&written)
+        );
+    }
+
+    #[test]
+    fn peek_rejects_zero_size() {
+        let (mut session, _) = session_from_script(Script::new());
+        let error = session.peek(0x1000, 0).expect_err("size 0");
+        assert!(error.to_string().contains("must not be 0"), "{error}");
+    }
+
+    #[test]
+    fn peek_is_forbidden_while_vip_is_active() {
+        let script = Script::new()
+            .packet(vip_greeting_packet())
+            .packet(ack_packet())
+            .packet(ack_with_payload_size(1024 * 1024))
+            .packet(ack_packet());
+        let mut session =
+            FirehoseSession::start(Box::new(script.fake()), vip_config())
+                .expect("VIP start");
+        assert!(session.vip.is_active());
+        let error = session.peek(0x1000, 4).expect_err("VIP");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot peek memory while VIP is active"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pre_auth_nak_names_the_auth_problem() {
+        let script = Script::new().packet(nak_packet(
+            "error: only nop and sig tag can be recevied before authentication",
+        ));
+        let (mut session, _) = session_from_script(script);
+        let error = session.nop().expect_err("pre-auth NAK");
+        assert!(
+            error
+                .to_string()
+                .contains("programmer requires EDL authentication"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn power_reset_to_edl_and_partial_reset_send_the_right_power_values() {
+        // Cada reset espera el ACK de su <power>; el read_xml_text
+        // posterior agota su segundo sin más paquetes (se ignora).
+        let (mut session, written) =
+            session_from_script(Script::new().packet(ack_packet()));
+        session.power_reset_to_edl().expect("reset to edl");
+        assert!(
+            written_text(&written).contains("<power value=\"reset_to_edl\" />"),
+            "{}",
+            written_text(&written)
+        );
+        let (mut session, written) =
+            session_from_script(Script::new().packet(ack_packet()));
+        session.power_partial_reset().expect("partial reset");
+        assert!(
+            written_text(&written).contains("<power value=\"partial_reset\" />"),
+            "{}",
+            written_text(&written)
+        );
+    }
+
+    #[test]
+    fn parse_storage_info_json_parses_escaped_log_json() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data>",
+            "<log value=\"{&quot;storage_info&quot;: {&quot;total_blocks&quot;: 12345, ",
+            "&quot;block_size&quot;: 4096, &quot;mem_type&quot;: &quot;UFS&quot;, ",
+            "&quot;prod_name&quot;: &quot;TEST&quot;}}\" />",
+            "</data>",
+        );
+        let info = parse_storage_info_json(xml).expect("storage info");
+        assert_eq!(info.total_blocks, 12345);
+        assert_eq!(info.block_size, 4096);
+        assert_eq!(info.mem_type, "UFS");
+        assert_eq!(info.prod_name, "TEST");
+        // Campos que el equipo no manda quedan en 0 / vacío.
+        assert_eq!(info.page_size, 0);
+        assert_eq!(info.fw_version, "");
+    }
+
+    #[test]
+    fn parse_storage_info_json_rejects_responses_without_it() {
+        let xml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><log value=\"hello\" /></data>";
+        let error = parse_storage_info_json(xml).expect_err("sin storage_info");
+        assert!(
+            error.to_string().contains("no storage_info JSON"),
+            "{error}"
+        );
+        let empty = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data></data>";
+        assert!(parse_storage_info_json(empty).is_err());
+    }
+
+    #[test]
+    fn configure_sends_ack_raw_attribute_when_set() {
+        let script = Script::new()
+            .packet(greeting_packet())
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let _session = FirehoseSession::start(
+            Box::new(fake),
+            FirehoseConfig {
+                ack_raw_data_every_num_packets: Some(8),
+                sector_size: 512,
+                ..FirehoseConfig::default()
+            },
+        )
+        .expect("start");
+        assert!(
+            written_text(&written).contains("AckRawDataEveryNumPackets=\"8\""),
+            "{}",
+            written_text(&written)
+        );
+    }
+
+    #[test]
+    fn configure_omits_ack_raw_attribute_by_default() {
+        let script = Script::new()
+            .packet(greeting_packet())
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let _session = FirehoseSession::start(
+            Box::new(fake),
+            FirehoseConfig {
+                sector_size: 512,
+                ..FirehoseConfig::default()
+            },
+        )
+        .expect("start");
+        assert!(
+            !written_text(&written).contains("AckRawDataEveryNumPackets"),
+            "{}",
+            written_text(&written)
+        );
     }
 }

@@ -54,6 +54,11 @@ pub mod firehose;
 pub mod loaders;
 pub mod ramdump;
 pub mod sahara;
+pub mod sahara_status;
+// Parseo sparse sin llamante en producción todavía (F8: solo
+// parseo; el flujo expandir-a-temporal + program() es aparte).
+#[allow(dead_code)]
+pub mod sparse;
 pub mod vip;
 mod transport;
 
@@ -67,13 +72,19 @@ pub use self::vip::{
 #[allow(unused_imports)]
 pub use self::firehose::{
     edl_backup_plan, edl_critical_reason, is_critical_edl_partition_name, EdlBackupInfo,
-    EdlBackupPlan, FirehoseConfig, FirehoseSession, Partition, CRITICAL_EDL_PARTITION_NAMES,
+    EdlBackupPlan, FirehoseConfig, FirehoseSession, Partition, StorageInfo,
+    CRITICAL_EDL_PARTITION_NAMES,
 };
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::sahara::{
     parse_image_map, ChipId, SaharaDebugRegion, SaharaHello, SaharaMode, SaharaSession,
     SAHARA_ID_FIREHOSE_PROGRAMMER,
+};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::sahara_status::{
+    sahara_image_id_name, sahara_status_description,
 };
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]

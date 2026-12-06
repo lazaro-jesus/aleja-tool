@@ -46,6 +46,8 @@
 //                      vigilancia.
 //   panels_xiaomi.rs   Xiaomi: estado del bootloader,
 //                      anti-rollback y entrada a EDL.
+//   panels_iphone.rs   iPhone: información, Recovery,
+//                      restore con IPSW y DFU.
 //   panels_tested_devices.rs catálogo local persistente de equipos probados.
 //   models_column.rs   Columna 2: modelos del destino
 //                      (tested-devices.json, mtk-devices.json
@@ -76,6 +78,7 @@ pub mod panels_devices;
 pub mod panels_edl;
 pub mod panels_edl_firehose;
 pub mod panels_frp;
+pub mod panels_iphone;
 pub mod panels_mtk;
 pub mod panels_mtk_erase;
 pub mod panels_mtk_seccfg;

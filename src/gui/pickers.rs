@@ -80,6 +80,14 @@ pub const SCATTER_FILTERS: FileFilters<'static> = &[
     ("All files", &["*"]),
 ];
 
+/// Firmware Apple (.ipsw) para el restore de iPhone
+/// (iphone/restore.rs): solo IPSW firmado por Apple para el
+/// modelo exacto.
+pub const IPSW_FILTERS: FileFilters<'static> = &[
+    ("iPhone firmware", &["ipsw"]),
+    ("All files", &["*"]),
+];
+
 /// Carpeta inicial del diálogo: el padre de la ruta que ya
 /// hay en el campo, si existe (o la propia ruta si es una
 /// carpeta); si el campo está vacío o su carpeta no existe,

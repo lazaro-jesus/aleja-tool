@@ -1,0 +1,620 @@
+// cli.rs — operaciones iPhone mediante los CLIs de
+// libimobiledevice (ideviceinfo, idevice_id,
+// ideviceenterrecovery, idevicerestore, irecovery).
+//
+// Igual que adb/cli.rs: cada llamada es un proceso corto
+// (sin servidor propio: en Windows los CLIs hablan con el
+// servicio Apple Mobile Device en 127.0.0.1:27015), con
+// timeout y cancelación (botón Stop de la GUI mata al
+// hijo). El restore es la excepción: dura minutos y su
+// salida se retransmite línea a línea (run_streaming),
+// para que el panel vea el progreso.
+//
+// Localización de un ejecutable (en orden): carpeta
+// libimobiledevice/ del zip (assets.rs) primero; si falta,
+// instalación existente (PATH y la ruta típica de MSYS2
+// UCRT64 en Windows). Si no hay ninguno, error claro.
+//
+// Requisito previo (no empaquetable: software propietario
+// de Apple): Apple Mobile Device Support instalado, con su
+// driver (usbaapl64.inf) y su servicio en marcha. Sin él,
+// los CLIs de modo normal no ven el equipo; Recovery/DFU
+// van por libusb (irecovery/idevicerestore) y no dependen
+// del servicio. Ver apple_mobile_device_status.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::core::bulk_channel::ChannelError;
+use crate::core::cancel::cancel_requested;
+
+use super::assets;
+use super::dfu::{parse_irecovery_query_output, DfuQuery, IrecoveryCommand, irecovery_args};
+use super::info::{parse_ideviceinfo_output, IphoneInfo};
+use super::restore::{
+    cryptex_override_confirmed, idevicerestore_args, CRYPTEX_SIZE_ENV, RestoreOptions,
+};
+
+/// Tiempo para los comandos cortos (info, listado,
+/// consulta DFU).
+pub const SHORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tiempo para entrar/salir de Recovery.
+pub const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Tiempo máximo de un restore completo (el flasheo del
+/// IPSW dura minutos).
+pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// Localiza un ejecutable del motor: carpeta del zip
+/// primero, instalación existente después. None si no hay
+/// ninguno.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    if let Ok(path) = assets::tool_path(name) {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    find_installed_tool(name)
+}
+
+fn find_installed_tool(name: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("PATH") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for dir in path.split(sep) {
+            if !dir.is_empty() {
+                candidates.push(PathBuf::from(dir).join(name));
+            }
+        }
+    }
+    if cfg!(windows) {
+        // MSYS2 UCRT64, la instalación típica desde la que
+        // sale el motor extendido.
+        candidates.push(PathBuf::from(r"C:\msys64\ucrt64\bin").join(name));
+    }
+    for path in candidates {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Ejecuta un programa corto y recoge su salida (stdout +
+/// stderr). Err si no arranca, si se agota el timeout o si
+/// el usuario lo para; si termina con código distinto de 0,
+/// Err con su salida.
+fn run_capture(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    tool: &str,
+) -> Result<String, ChannelError> {
+    run_capture_env(executable, args, timeout, tool, None)
+}
+
+fn run_capture_env(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    tool: &str,
+    env: Option<(&str, String)>,
+) -> Result<String, ChannelError> {
+    let output = run_program(executable, args, timeout, tool, env)?;
+    Ok(program_text(&output))
+}
+
+/// Salida de un programa ejecutado con run_program.
+struct ProgramOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn program_text(output: &ProgramOutput) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    text
+}
+
+/// Ejecuta un programa con timeout y cancelación, como
+/// run_program en adb/cli.rs: el hijo se mata si se agota
+/// el timeout o el usuario pulsa Stop.
+fn run_program(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    tool: &str,
+    env: Option<(&str, String)>,
+) -> Result<ProgramOutput, ChannelError> {
+    let mut command = Command::new(executable);
+    command.args(args);
+    if let Some((key, value)) = env {
+        command.env(key, value);
+    }
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW evita una consola fugaz desde la GUI.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child: Child = command.spawn().map_err(|error| {
+        ChannelError::Usb(format!(
+            "no se pudo lanzar {}: {error}",
+            executable.display()
+        ))
+    })?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if cancel_requested() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(ChannelError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(ChannelError::Protocol(format!(
+                        "{tool} {} no respondió en {} s",
+                        args.join(" "),
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(ChannelError::Usb(format!(
+                    "esperar a {}: {error}",
+                    executable.display()
+                )));
+            }
+        }
+    };
+    let Some(status) = status else {
+        let _ = out_thread.join();
+        let _ = err_thread.join();
+        return Err(ChannelError::Protocol(format!(
+            "{tool} {} terminó sin código de salida",
+            args.join(" ")
+        )));
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let output = ProgramOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    };
+    if output.success {
+        return Ok(output);
+    }
+    let message = program_text(&output).trim().to_string();
+    Err(ChannelError::Protocol(if message.is_empty() {
+        format!("{tool} terminó con código {}", status.code().unwrap_or(-1))
+    } else {
+        message
+    }))
+}
+
+/// UDIDs de los equipos en modo normal que ve
+/// `idevice_id -l` (uno por línea). Vacío si no hay
+/// ninguno (o si falta el driver/servicio de Apple).
+pub fn list_udids() -> Result<Vec<String>, ChannelError> {
+    let Some(tool) = find_tool("idevice_id.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevice_id.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)".to_string(),
+        ));
+    };
+    let text = run_capture(&tool, &["-l".to_string()], SHORT_TIMEOUT, "idevice_id")?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Información del equipo por `ideviceinfo` (modo
+/// normal, equipo confiado). Sin UDID se usa el único
+/// conectado; con varios, hay que pasar uno.
+pub fn device_info(udid: Option<&str>) -> Result<IphoneInfo, ChannelError> {
+    let Some(tool) = find_tool("ideviceinfo.exe") else {
+        return Err(ChannelError::NotFound(
+            "ideviceinfo.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)".to_string(),
+        ));
+    };
+    let mut args: Vec<String> = Vec::new();
+    if let Some(udid) = udid {
+        if !udid.is_empty() {
+            args.push("-u".to_string());
+            args.push(udid.to_string());
+        }
+    }
+    let text = run_capture(&tool, &args, SHORT_TIMEOUT, "ideviceinfo")?;
+    Ok(parse_ideviceinfo_output(&text))
+}
+
+/// Mete el equipo en Recovery (`ideviceenterrecovery`):
+/// el equipo tiene que estar en modo normal y confiado
+/// (emparejado). Después, el equipo aparece como
+/// 0x05ac:0x1281.
+pub fn enter_recovery(udid: &str) -> Result<(), ChannelError> {
+    let Some(tool) = find_tool("ideviceenterrecovery.exe") else {
+        return Err(ChannelError::NotFound(
+            "ideviceenterrecovery.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)".to_string(),
+        ));
+    };
+    run_capture(
+        &tool,
+        &[udid.to_string()],
+        RECOVERY_TIMEOUT,
+        "ideviceenterrecovery",
+    )?;
+    Ok(())
+}
+
+/// Ejecuta un comando de irecovery y devuelve su salida.
+fn run_irecovery(
+    command: &IrecoveryCommand,
+    ecid: Option<&str>,
+) -> Result<String, ChannelError> {
+    let Some(tool) = find_tool("irecovery.exe") else {
+        return Err(ChannelError::NotFound(
+            "irecovery.exe no encontrado: falta el motor extendido (ver panel iPhone)".to_string(),
+        ));
+    };
+    let args = irecovery_args(command, ecid);
+    run_capture(&tool, &args, SHORT_TIMEOUT, "irecovery")
+}
+
+/// Consulta el estado del equipo en Recovery/DFU
+/// (`irecovery -q`).
+pub fn dfu_query(ecid: Option<&str>) -> Result<DfuQuery, ChannelError> {
+    let text = run_irecovery(&IrecoveryCommand::Query, ecid)?;
+    Ok(parse_irecovery_query_output(&text))
+}
+
+/// Saca el equipo de Recovery reiniciándolo a modo normal
+/// (`irecovery -n`). En DFU no sirve: DFU solo sale con
+/// reinicio por botones o con un restore.
+pub fn exit_recovery(ecid: Option<&str>) -> Result<(), ChannelError> {
+    run_irecovery(&IrecoveryCommand::RebootToNormal, ecid)?;
+    Ok(())
+}
+
+/// Envía un comando iBoot al equipo en Recovery/DFU
+/// (`irecovery -c`).
+pub fn dfu_send_command(ecid: Option<&str>, command: &str) -> Result<String, ChannelError> {
+    run_irecovery(&IrecoveryCommand::SendCommand(command.to_string()), ecid)
+}
+
+/// Envía un fichero al equipo en Recovery/DFU
+/// (`irecovery -f`): solo iBSS/iBEC de un IPSW firmado
+/// (ver dfu.rs).
+pub fn dfu_send_file(ecid: Option<&str>, path: &Path) -> Result<String, ChannelError> {
+    run_irecovery(&IrecoveryCommand::SendFile(path.to_path_buf()), ecid)
+}
+
+/// Resultado de un restore.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// True si el registro trae "Status: Restore Finished".
+    pub finished: bool,
+    /// (declarado, real) si el registro confirma que el
+    /// override del cryptex se aplicó.
+    pub cryptex_override: Option<(u64, u64)>,
+    /// Todas las líneas del registro del restore.
+    pub lines: Vec<String>,
+}
+
+/// Actualiza/restaura el equipo con el IPSW
+/// (idevicerestore). El equipo tiene que estar en
+/// Recovery. La salida se retransmite línea a línea por
+/// `on_line` (progreso en el panel); al terminar se
+/// devuelve el informe. El override del cryptex solo se
+/// pasa si options.cryptex_size_mib tiene valor (nunca
+/// forzado) y solo surte efecto con el idevicerestore con
+/// el parche de 3SENN (ver restore.rs).
+pub fn restore(
+    options: &RestoreOptions,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<RestoreReport, ChannelError> {
+    let Some(tool) = find_tool("idevicerestore.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicerestore.exe no encontrado: falta el motor extendido (ver panel iPhone)".to_string(),
+        ));
+    };
+    let args = idevicerestore_args(options);
+    let env = options
+        .cryptex_size_mib
+        .map(|size| (CRYPTEX_SIZE_ENV, size.to_string()));
+    let output = run_streaming(&tool, &args, RESTORE_TIMEOUT, "idevicerestore", env, on_line)?;
+    let text = output.join("\n");
+    Ok(RestoreReport {
+        finished: text.contains("Status: Restore Finished"),
+        cryptex_override: cryptex_override_confirmed(&text),
+        lines: output,
+    })
+}
+
+/// Ejecuta un programa largo retransmitiendo su salida
+/// línea a línea (stdout y stderr mezclados, en orden de
+/// llegada). Timeout y cancelación como en run_program.
+#[allow(clippy::too_many_arguments)]
+fn run_streaming(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    tool: &str,
+    env: Option<(&str, String)>,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Vec<String>, ChannelError> {
+    let mut command = Command::new(executable);
+    command.args(args);
+    if let Some((key, value)) = env {
+        command.env(key, value);
+    }
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child: Child = command.spawn().map_err(|error| {
+        ChannelError::Usb(format!(
+            "no se pudo lanzar {}: {error}",
+            executable.display()
+        ))
+    })?;
+    let (tx, rx) = mpsc::channel::<String>();
+    // stdout y stderr son tipos distintos (ChildStdout /
+    // ChildStderr): un hilo por cada uno, no un bucle sobre
+    // una lista (no compila).
+    if let Some(stdout) = child.stdout.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    drop(tx);
+    let mut lines: Vec<String> = Vec::new();
+    let deadline = Instant::now() + timeout;
+    // Estado de salida del hijo, si ya se observó: el
+    // bucle lo devuelve (sin variable mutable que el
+    // compilador marque como no leída).
+    let exit_status: Option<std::process::ExitStatus> = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                on_line(&line);
+                lines.push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel_requested() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ChannelError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ChannelError::Protocol(format!(
+                        "{tool} no terminó en {} s",
+                        timeout.as_secs()
+                    )));
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        // Terminó: vaciar lo que quede.
+                        while let Ok(line) = rx.try_recv() {
+                            on_line(&line);
+                            lines.push(line);
+                        }
+                        break Some(status);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ChannelError::Usb(format!(
+                            "esperar a {}: {error}",
+                            executable.display()
+                        )));
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Los dos lectores terminaron: el hijo está
+                // a punto de terminar (o ya terminó).
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        break Some(status);
+                    }
+                    Ok(None) => {
+                        // Sin lectores pero vivo: esperar al
+                        // estado sin bloquear la cancelación.
+                        let status = child.wait().map_err(|error| {
+                            ChannelError::Usb(format!(
+                                "esperar a {}: {error}",
+                                executable.display()
+                            ))
+                        })?;
+                        break Some(status);
+                    }
+                    Err(error) => {
+                        return Err(ChannelError::Usb(format!(
+                            "esperar a {}: {error}",
+                            executable.display()
+                        )));
+                    }
+                }
+            }
+        }
+    };
+    let status = match exit_status {
+        Some(status) => status,
+        None => child.wait().map_err(|error| {
+            ChannelError::Usb(format!(
+                "esperar a {}: {error}",
+                executable.display()
+            ))
+        })?,
+    };
+    if !status.success() {
+        return Err(ChannelError::Protocol(format!(
+            "{tool} terminó con código {}",
+            status.code().unwrap_or(-1)
+        )));
+    }
+    Ok(lines)
+}
+
+/// Estado del requisito previo de Apple en Windows:
+/// Apple Mobile Device Support (driver + servicio).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppleMobileDeviceStatus {
+    /// Driver presente y servicio en marcha.
+    Available,
+    /// Falta el driver (o no se pudo comprobar).
+    MissingDriver,
+    /// Driver presente pero el servicio no está en marcha.
+    ServiceNotRunning,
+}
+
+/// Comprueba el requisito previo de Apple (solo Windows:
+/// en otro sistema devuelve MissingDriver, porque el
+/// driver de Apple no existe ahí). No toca el equipo.
+pub fn apple_mobile_device_status() -> AppleMobileDeviceStatus {
+    if !cfg!(windows) {
+        return AppleMobileDeviceStatus::MissingDriver;
+    }
+    let driver_paths = [
+        r"C:\Program Files\Common Files\Apple\Mobile Device Support\Drivers\usbaapl64.inf",
+        r"C:\Program Files (x86)\Common Files\Apple\Mobile Device Support\Drivers\usbaapl64.inf",
+    ];
+    if !driver_paths.iter().any(|path| Path::new(path).is_file()) {
+        return AppleMobileDeviceStatus::MissingDriver;
+    }
+    // Servicio en marcha: `sc query` y buscar RUNNING.
+    let output = Command::new("sc")
+        .args(["query", "Apple Mobile Device Service"])
+        .output();
+    match output {
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if text.contains("RUNNING") {
+                AppleMobileDeviceStatus::Available
+            } else {
+                AppleMobileDeviceStatus::ServiceNotRunning
+            }
+        }
+        Err(_) => AppleMobileDeviceStatus::ServiceNotRunning,
+    }
+}
+
+/// Texto de ayuda cuando falta el requisito previo de
+/// Apple (para el panel): cómo instalarlo, sin
+/// empaquetarlo (software propietario de Apple).
+pub const APPLE_MOBILE_DEVICE_HINT: &str = "Falta Apple Mobile Device Support (driver y servicio de Apple; no se puede empaquetar). Instálalo con: winget install --id Apple.AppleMobileDeviceSupport -e  (o desde la app Apple Devices de Microsoft Store). Después, desbloquea el iPhone y toca «Confiar en este ordenador».";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_tool_returns_none_for_unknown_name() {
+        // Un nombre que no está en ninguna tabla ni en
+        // PATH: None (no pánico, no ruta inventada).
+        assert!(find_tool("nope-definitivamente-no-existe.exe").is_none());
+    }
+
+    #[test]
+    fn apple_status_is_missing_driver_off_windows() {
+        // En esta máquina Linux no hay driver de Apple: el
+        // estado es MissingDriver (en Windows depende del
+        // equipo, así que este test solo vale fuera de
+        // Windows).
+        if !cfg!(windows) {
+            assert_eq!(
+                apple_mobile_device_status(),
+                AppleMobileDeviceStatus::MissingDriver
+            );
+        }
+    }
+
+    #[test]
+    fn restore_timeout_is_30_minutes() {
+        assert_eq!(RESTORE_TIMEOUT, Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn apple_hint_mentions_winget() {
+        assert!(APPLE_MOBILE_DEVICE_HINT.contains("winget"));
+        assert!(APPLE_MOBILE_DEVICE_HINT.contains("Confiar"));
+    }
+}

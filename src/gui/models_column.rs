@@ -73,7 +73,7 @@ pub struct ModelRow {
 ///   (por código de modelo, sin distinguir mayúsculas).
 /// - Mtk: todo el catálogo MTK, en su orden.
 /// - Xiaomi: solo los Xiaomi del catálogo MTK.
-/// - Portada, Qualcomm, Spreadtrum, ADB/Fastboot: vacío
+/// - Portada, Qualcomm, Spreadtrum, ADB/Fastboot, iPhone: vacío
 ///   (Portada muestra los equipos conectados en vivo, no
 ///   modelos de catálogo; los demás no tienen catálogo).
 pub fn models_for_destination(
@@ -120,7 +120,8 @@ pub fn models_for_destination(
         NavDestination::Portada
         | NavDestination::QualcommEdl
         | NavDestination::Spreadtrum
-        | NavDestination::AdbFastboot => Vec::new(),
+        | NavDestination::AdbFastboot
+        | NavDestination::Iphone => Vec::new(),
     }
 }
 

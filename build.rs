@@ -70,6 +70,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/platform-tools");
     println!("cargo:rerun-if-changed=assets/mtk-da");
     println!("cargo:rerun-if-changed=assets/qualcomm-firehose");
+    println!("cargo:rerun-if-changed=assets/libimobiledevice");
     println!("cargo:rerun-if-changed=assets/aleja-icon.ico");
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo provides CARGO_CFG_TARGET_OS");
@@ -117,6 +118,23 @@ fn main() {
         println!(
             "cargo:warning=build.rs: loaders Qualcomm no preparados: {error} (súbelos al repo qualcomm-loaders o ponlos en {} y recompila)",
             qcom_dir.display(),
+        );
+    }
+
+    // Motor base libimobiledevice (iPhone): OPCIONAL como
+    // los loaders Qualcomm — el tool compila y funciona sin
+    // él (las operaciones iPhone avisan de que faltan los
+    // binarios). Un fallo NO rompe la compilación: solo
+    // avisa. Solo descarga los 9 ficheros base (3
+    // ejecutables + 6 DLLs) del zip jrjr; el motor
+    // extendido (idevicerestore, irecovery y sus DLLs) NO
+    // se descarga aquí: son paquetes MSYS2 .pkg.tar.zst y
+    // build.rs no los extrae (ver docs/iphone-engine.md).
+    let iphone_dir = manifest_dir.join("assets").join("libimobiledevice");
+    if let Err(error) = ensure_libimobiledevice_core(&iphone_dir) {
+        println!(
+            "cargo:warning=build.rs: motor base iPhone no preparado: {error} (descarga el zip jrjr a mano y pon los 9 ficheros base en {} y recompila)",
+            iphone_dir.display(),
         );
     }
 }
@@ -865,6 +883,129 @@ fn ensure_qualcomm_loaders(dir: &Path) -> Result<(), String> {
             .map_err(|error| format!("escribir marcador {marker:?}: {error}"))?;
     }
     Ok(())
+}
+
+/// Motor base iPhone (libimobiledevice): zip prebuilt de
+/// jrjr/libimobiledevice-windows (LGPL-2.1, rebuilds
+/// semanales). URL VERSIONADA para que la descarga sea
+/// reproducible; SHA-256 y tamaño verificados el
+/// 2026-12-06 por descarga directa. El zip trae 45
+/// ficheros planos (sin carpeta interior); de ellos solo
+/// se copian los 9 del motor base (los 3 ejecutables de
+/// CORE_TOOLS + las 6 DLLs de BASE_DLLS en
+/// src/iphone/assets.rs). El resto (idevicepair,
+/// idevicebackup, ...) no lo usa el tool. libtatsu.dll
+/// también viene en el zip pero pertenece al grupo
+/// extendido (la carga idevicerestore en runtime), así que
+/// no se copia aquí.
+const LIBIMOBILE_ZIP_URL: &str = "https://github.com/jrjr/libimobiledevice-windows/releases/download/v20261206-74585f8/libimobile-suite-latest_w64.zip";
+const LIBIMOBILE_ZIP_SIZE: u64 = 8_361_754;
+const LIBIMOBILE_ZIP_SHA256: &str =
+    "66118d7a2bc991dfa1a978b89f7ea1df92d775df83e41cd9ac8d23c078283de9";
+
+/// Ficheros base del zip jrjr que se copian a
+/// assets/libimobiledevice/ (mismo orden y nombres que
+/// src/iphone/assets.rs: CORE_TOOLS + BASE_DLLS).
+const LIBIMOBILE_CORE_FILES: &[&str] = &[
+    "ideviceinfo.exe",
+    "idevice_id.exe",
+    "ideviceenterrecovery.exe",
+    "libimobiledevice-1.0.dll",
+    "libplist-2.0.dll",
+    "libimobiledevice-glue-1.0.dll",
+    "libssl-4-x64.dll",
+    "libcrypto-4-x64.dll",
+    "libusbmuxd-2.0.dll",
+];
+
+/// Descarga el zip jrjr (si hace falta), lo verifica por
+/// tamaño y SHA-256 y copia los 9 ficheros base. Fail-soft:
+/// el llamador solo avisa con cargo:warning.
+fn ensure_libimobiledevice_core(dir: &Path) -> Result<(), String> {
+    let marker = dir.join(".ok");
+    let ready = marker.is_file()
+        && LIBIMOBILE_CORE_FILES
+            .iter()
+            .all(|name| dir.join(name).metadata().map(|meta| meta.len() > 0).unwrap_or(false));
+    if ready {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|error| format!("crear {dir:?}: {error}"))?;
+    let zip_path = dir.join("libimobile-suite-latest_w64.zip");
+    let tmp_dir = dir.join("tmp-extract");
+    download(LIBIMOBILE_ZIP_URL, &zip_path)?;
+    if !file_verified(&zip_path, LIBIMOBILE_ZIP_SIZE, LIBIMOBILE_ZIP_SHA256) {
+        let _ = fs::remove_file(&zip_path);
+        return Err(
+            "el zip descargado no coincide (tamaño o SHA-256); revisa la versión o actualiza el hash en build.rs"
+                .to_string(),
+        );
+    }
+    extract_zip_all(&zip_path, &tmp_dir)?;
+    for name in LIBIMOBILE_CORE_FILES {
+        let from = tmp_dir.join(name);
+        let to = dir.join(name);
+        fs::copy(&from, &to).map_err(|error| format!("copiar {from:?} a {to:?}: {error}"))?;
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let _ = fs::remove_file(&zip_path);
+    fs::write(&marker, format!("{LIBIMOBILE_ZIP_URL}\n"))
+        .map_err(|error| format!("escribir marcador {marker:?}: {error}"))?;
+    Ok(())
+}
+
+/// Extrae un zip ENTERO (sin filtrar miembros): en
+/// Windows Expand-Archive, en Linux unzip o python3
+/// -m zipfile. A diferencia de extract(), que solo saca
+/// los 4 miembros de platform-tools.
+fn extract_zip_all(zip_path: &Path, tmp_dir: &Path) -> Result<(), String> {
+    let _ = fs::remove_dir_all(tmp_dir);
+    fs::create_dir_all(tmp_dir).map_err(|error| format!("crear {tmp_dir:?}: {error}"))?;
+    if cfg!(windows) {
+        let ps = Command::new("powershell")
+            .args(["-NoProfile", "-Command"])
+            .arg(format!(
+                "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                zip_path.display(),
+                tmp_dir.display()
+            ))
+            .status()
+            .map_err(|error| format!("PowerShell no disponible: {error}"))?;
+        return if ps.success() {
+            Ok(())
+        } else {
+            Err(format!("Expand-Archive terminó con {ps}"))
+        };
+    }
+    let unzip = Command::new("unzip")
+        .args([
+            "-o",
+            "-q",
+            &zip_path.to_string_lossy(),
+            "-d",
+            &tmp_dir.to_string_lossy(),
+        ])
+        .status();
+    match unzip {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    let py = Command::new("python3")
+        .args([
+            "-m",
+            "zipfile",
+            "-e",
+            &zip_path.to_string_lossy(),
+            &tmp_dir.to_string_lossy(),
+        ])
+        .status()
+        .map_err(|error| format!("ni unzip ni python3 disponibles ({error})"))?;
+    if py.success() {
+        Ok(())
+    } else {
+        Err(format!("python3 -m zipfile terminó con {py}"))
+    }
 }
 
 /// ¿Existe el fichero con el tamaño y el SHA-256 esperados?

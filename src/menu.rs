@@ -4,12 +4,12 @@
 // Selección con flechas y Enter (dialoguer 0.12.0), en DOS
 // NIVELES: el menú principal lista las secciones de
 // navigation.rs (General, ADB / Fastboot, Samsung, Qualcomm
-// EDL, Spreadtrum, MTK, Xiaomi); elegir una abre un submenú
+// EDL, Spreadtrum, MTK, Xiaomi, iPhone); elegir una abre un submenú
 // con sus acciones + "Volver". Esc en el principal sale; Esc
 // en un submenú vuelve al principal. Solo pregunta, elige y
 // despacha: toda la lógica de cada operación vive en los
 // módulos (adb/ y fastboot/ CLI, samsung/, qualcomm/,
-// spreadtrum/, mtk/, xiaomi/, mtk/da/, device_info/),
+// spreadtrum/, mtk/, xiaomi/, iphone/, mtk/da/, device_info/),
 // así la futura interfaz gráfica puede llamar a las mismas
 // funciones. Ninguna operación cierra el programa: si algo falla
 // se imprime el error y se vuelve al menú. Sin unwrap/expect/
@@ -34,6 +34,12 @@ use crate::device_info::{
 use crate::core::parse::parse_u32;
 use crate::core::usb_monitor::{
     find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
+};
+use crate::iphone::{
+    apple_mobile_device_status, dfu_entry_steps, dfu_query, device_info as iphone_device_info,
+    enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery,
+    extended_ready, is_iphone_device, list_udids, missing_extended_files, restore as iphone_restore,
+    validate_cryptex_size_mib, AppleMobileDeviceStatus, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
 };
 use crate::fastboot::{FastbootCli, FastbootScript, diagnose_after_flash};
 use crate::core::gpt::GptTable;
@@ -246,6 +252,12 @@ fn run_section_action(
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
+        (Section::Iphone, 0) => iphone_info_action(),
+        (Section::Iphone, 1) => iphone_enter_recovery_action(),
+        (Section::Iphone, 2) => iphone_exit_recovery_action(),
+        (Section::Iphone, 3) => iphone_restore_action(),
+        (Section::Iphone, 4) => iphone_dfu_query_action(),
+        (Section::Iphone, 5) => iphone_dfu_entry_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -3881,6 +3893,283 @@ fn xiaomi_enter_edl_action() {
             }
         }
         _ => clog!("Cancelado."),
+    }
+}
+
+/// Aviso del requisito previo de Apple (driver + servicio)
+/// cuando falta: se avisa, no se bloquea (el driver de la
+/// versión Store de iTunes vive en otra ruta y la
+/// comprobación puede no verlo; si el equipo no aparece,
+/// el mensaje dice cómo instalarlo).
+fn warn_apple_prerequisite() {
+    match apple_mobile_device_status() {
+        AppleMobileDeviceStatus::Available => {}
+        AppleMobileDeviceStatus::MissingDriver => {
+            clog!("Aviso: {APPLE_MOBILE_DEVICE_HINT}");
+        }
+        AppleMobileDeviceStatus::ServiceNotRunning => {
+            clog!("Aviso: el driver de Apple está instalado pero el servicio «Apple Mobile Device Service» no está en marcha (servicios de Windows).");
+        }
+    }
+}
+
+/// Elige un UDID de iPhone en modo normal (idevice_id -l).
+/// Con uno solo lo usa directo; con varios deja elegir;
+/// sin ninguno, lo dice y devuelve None.
+fn pick_iphone_udid() -> Option<String> {
+    let udids = match list_udids() {
+        Ok(udids) => udids,
+        Err(error) => {
+            clog!("No se pudo listar iPhones: {error}");
+            return None;
+        }
+    };
+    if udids.is_empty() {
+        clog!("No hay ningún iPhone en modo normal (o falta Apple Mobile Device Support).");
+        return None;
+    }
+    if udids.len() == 1 {
+        return Some(udids.into_iter().next().unwrap_or_default());
+    }
+    let mut items: Vec<String> = udids.clone();
+    items.push("Cancelar".to_string());
+    let selection = Select::new()
+        .with_prompt("Elige un iPhone (Esc para cancelar)")
+        .items(&items)
+        .default(0)
+        .interact_opt();
+    match selection {
+        Ok(Some(index)) => udids.get(index).cloned(),
+        _ => None,
+    }
+}
+
+/// Elige un iPhone en el modo USB dado (VID 0x05ac). Si no
+/// hay ninguno en ese modo, lo dice y devuelve None.
+fn pick_iphone_device(mode: DeviceMode) -> Option<UsbDevice> {
+    let devices: Vec<UsbDevice> = list_devices()
+        .into_iter()
+        .filter(|device| device.mode == mode && is_iphone_device(device.vendor_id))
+        .collect();
+    if devices.is_empty() {
+        clog!(
+            "No hay ningún iPhone (VID 0x05ac) en modo {}.",
+            mode.label()
+        );
+        return None;
+    }
+    pick_device(&devices)
+}
+
+/// iPhone: información del equipo por `ideviceinfo` (modo
+/// normal, equipo confiado). Solo lectura.
+fn iphone_info_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    match iphone_device_info(Some(&udid)) {
+        Ok(info) => {
+            for line in info.display_lines() {
+                clog!("{line}");
+            }
+        }
+        Err(error) => clog!("No se pudo leer la información del iPhone: {error}"),
+    }
+}
+
+/// iPhone: entrar a Recovery (`ideviceenterrecovery`).
+/// El equipo tiene que estar en modo normal y confiado.
+fn iphone_enter_recovery_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    match iphone_enter_recovery(&udid) {
+        Ok(()) => clog!("Orden de entrada a Recovery enviada. El equipo debe aparecer como iPhone Recovery (0x05ac:0x1281)."),
+        Err(error) => clog!("No se pudo entrar a Recovery: {error}"),
+    }
+}
+
+/// iPhone: salir de Recovery (`irecovery -n`): reinicia a
+/// modo normal. En DFU no sirve (DFU solo sale con
+/// reinicio por botones o con un restore).
+fn iphone_exit_recovery_action() {
+    if !extended_ready() {
+        clog!(
+            "Falta el motor extendido (irecovery.exe y sus DLLs): {}",
+            missing_extended_files().join(", ")
+        );
+        return;
+    }
+    match iphone_exit_recovery(None) {
+        Ok(()) => clog!("Orden de reinicio a modo normal enviada."),
+        Err(error) => clog!("No se pudo salir de Recovery: {error}"),
+    }
+}
+
+/// iPhone: actualizar/restaurar con IPSW firmado por Apple
+/// (`idevicerestore`). El equipo tiene que estar en
+/// Recovery. La actualización por defecto preserva datos;
+/// el borrado (`-e`) se confirma aparte. El override del
+/// tamaño declarado del cryptex es opt-in y solo surte
+/// efecto con el idevicerestore con el parche de 3SENN
+/// (ver iphone/restore.rs).
+fn iphone_restore_action() {
+    if !extended_ready() {
+        clog!(
+            "Falta el motor extendido (idevicerestore.exe y sus DLLs): {}",
+            missing_extended_files().join(", ")
+        );
+        return;
+    }
+    let Some(device) = pick_iphone_device(DeviceMode::IphoneRecovery) else {
+        return;
+    };
+    let _ = device;
+    let ipsw = ask("Ruta del .ipsw firmado por Apple para el modelo");
+    if ipsw.is_empty() {
+        return;
+    }
+    if !Path::new(&ipsw).is_file() {
+        clog!("No existe el fichero: {ipsw}");
+        return;
+    }
+    let erase = match Select::new()
+        .with_prompt("¿Actualizar (preserva datos) o borrar todo (restaurar, DESTRUYE los datos)?")
+        .items(&["Actualizar (preserva datos)", "Borrar todo (-e)", "Cancelar"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(0)) => false,
+        Ok(Some(1)) => true,
+        _ => return,
+    };
+    if erase {
+        let confirmed = match Select::new()
+            .with_prompt("El borrado DESTRUYE todos los datos del iPhone. ¿Seguro?")
+            .items(&["Sí, borrar todo", "No, cancelar"])
+            .default(1)
+            .interact_opt()
+        {
+            Ok(Some(0)) => true,
+            _ => false,
+        };
+        if !confirmed {
+            clog!("Cancelado.");
+            return;
+        }
+    }
+    // Override del cryptex (opt-in): vacío = sin override
+    // (comportamiento upstream). Solo tiene sentido si el
+    // registro de un intento anterior muestra install_splat
+    // con "Failed preallocation due to space".
+    let cryptex_text = ask("Tamaño declarado del cryptex en MiB (vacío = sin override; solo si el log mostró «Failed preallocation due to space»)");
+    let cryptex_size_mib = if cryptex_text.is_empty() {
+        None
+    } else {
+        match cryptex_text.parse::<u64>() {
+            Ok(size) => match validate_cryptex_size_mib(size, None) {
+                Ok(()) => Some(size),
+                Err(error) => {
+                    clog!("Tamaño no válido: {error}");
+                    return;
+                }
+            },
+            Err(_) => {
+                clog!("Tamaño no válido: «{cryptex_text}» no es un número entero.");
+                return;
+            }
+        }
+    };
+    if cryptex_size_mib.is_some() {
+        clog!("Aviso: el override solo surte efecto con el idevicerestore con el parche de 3SENN; con el binario sin parchear se ignora. El registro lo confirma con la línea «Declaring Cryptex1,SystemOSSize as …».");
+    }
+    let options = RestoreOptions {
+        ipsw: PathBuf::from(&ipsw),
+        ecid: None,
+        erase,
+        cryptex_size_mib,
+    };
+    clog!("Restaurando con {} (esto dura minutos; Ctrl+C o Stop lo paran)...", ipsw);
+    match iphone_restore(&options, &mut |line| clog!("{line}")) {
+        Ok(report) => {
+            if report.finished {
+                clog!("Status: Restore Finished. El iPhone debe arrancar.");
+            } else {
+                clog!("El restore terminó sin «Status: Restore Finished»: revisa el registro de arriba.");
+            }
+            if let Some((declared, real)) = report.cryptex_override {
+                clog!("Override del cryptex confirmado: declarado {declared} MiB (real {real} MiB).");
+            } else if cryptex_size_mib.is_some() {
+                clog!("El registro NO confirma el override: el idevicerestore no tiene el parche de 3SENN.");
+            }
+        }
+        Err(error) => clog!("Restore fallido: {error}"),
+    }
+}
+
+/// iPhone: consultar el estado en Recovery/DFU
+/// (`irecovery -q`).
+fn iphone_dfu_query_action() {
+    if !extended_ready() {
+        clog!(
+            "Falta el motor extendido (irecovery.exe y sus DLLs): {}",
+            missing_extended_files().join(", ")
+        );
+        return;
+    }
+    match dfu_query(None) {
+        Ok(query) => {
+            let lines = query.display_lines();
+            if lines.is_empty() {
+                clog!("irecovery no devolvió datos (¿hay un iPhone en Recovery o DFU conectado?).");
+            } else {
+                for line in lines {
+                    clog!("{line}");
+                }
+            }
+        }
+        Err(error) => clog!("No se pudo consultar el equipo: {error}"),
+    }
+}
+
+/// iPhone: entrar a DFU (pasos MANUALES con los botones).
+/// Muestra los pasos y espera a que el equipo aparezca en
+/// DFU (hasta 90 s).
+fn iphone_dfu_entry_action() {
+    let home_button = match Select::new()
+        .with_prompt("¿Qué iPhone es?")
+        .items(&[
+            "iPhone 8 o posterior (sin botón Home)",
+            "iPhone 7 o anterior (con botón Home)",
+            "Cancelar",
+        ])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(0)) => false,
+        Ok(Some(1)) => true,
+        _ => return,
+    };
+    for step in dfu_entry_steps(home_button) {
+        clog!("{step}");
+    }
+    clog!("Esperando a que aparezca en DFU (hasta 90 s)...");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        if list_devices()
+            .iter()
+            .any(|device| device.mode == DeviceMode::IphoneDfu)
+        {
+            clog!("Equipo en DFU detectado (0x05ac:0x1227). Usa «consultar DFU» para ver su estado.");
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            clog!("No apareció ningún equipo en DFU en 90 s. Repite los pasos (la pantalla tiene que quedar en negro, sin logo).");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 

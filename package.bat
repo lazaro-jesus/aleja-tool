@@ -9,6 +9,11 @@ rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (81 archivos: da\ + payloads\)
 rem   qualcomm-firehose\... (84 loaders Firehose)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
+rem   libimobiledevice\... (motor base iPhone: 3 ejecutables + 6 DLLs;
+rem     opcional: si la carpeta no esta, el zip sale sin ella y el
+rem     tool avisa al usar las operaciones iPhone; el motor
+rem     extendido -idevicerestore, irecovery y sus DLLs- no se
+rem     empaqueta todavia, ver docs/iphone-engine.md)
 rem El zip se crea con 7z si esta instalado (se busca en PATH y en
 rem C:\Program Files\7-Zip\7z.exe); si no hay 7z, con Compress-Archive.
 rem El .exe busca esas carpetas junto a el; sin ellas no arrancan
@@ -37,6 +42,7 @@ set "LIBUSB=%ROOT%assets\libusb\libusb-1.0.dll"
 set "MTKDIR=%ROOT%assets\mtk-da"
 set "QCOMDIR=%ROOT%assets\qualcomm-firehose"
 set "PTDIR=%ROOT%assets\platform-tools"
+set "IPHONEDIR=%ROOT%assets\libimobiledevice"
 
 if not exist "%EXE%" (
   echo No esta el ejecutable: %EXE% - compila primero con cargo build --release
@@ -57,6 +63,13 @@ if not exist "%QCOMDIR%" (
 if not exist "%PTDIR%" (
   echo No esta la carpeta platform-tools: %PTDIR% - build.rs la descarga en la primera compilacion
   exit /b 1
+)
+rem Motor base iPhone: OPCIONAL y sin conteo fijo (el motor
+rem extendido no existe como unidad descargable todavia, asi
+rem que el numero de ficheros varia). Si falta, el zip sale
+rem sin el y el tool avisa al usar las operaciones iPhone.
+if not exist "%IPHONEDIR%" (
+  echo Aviso: no esta la carpeta libimobiledevice: %IPHONEDIR% - build.rs la descarga en la primera compilacion; el zip saldra sin las operaciones iPhone
 )
 
 set MTKCOUNT=0
@@ -96,9 +109,11 @@ copy /Y "%LIBUSB%" "%STAGE%\libusb-1.0.dll" >nul || (echo No se pudo copiar libu
 xcopy /E /I /Y "%MTKDIR%" "%STAGE%\mtk-da" >nul || (echo No se pudo copiar mtk-da a %STAGE% & exit /b 1)
 xcopy /E /I /Y "%QCOMDIR%" "%STAGE%\qualcomm-firehose" >nul || (echo No se pudo copiar qualcomm-firehose a %STAGE% & exit /b 1)
 xcopy /E /I /Y "%PTDIR%" "%STAGE%\platform-tools" >nul || (echo No se pudo copiar platform-tools a %STAGE% & exit /b 1)
+if exist "%IPHONEDIR%" xcopy /E /I /Y "%IPHONEDIR%" "%STAGE%\libimobiledevice" >nul || (echo No se pudo copiar libimobiledevice a %STAGE% & exit /b 1)
 if exist "%STAGE%\mtk-da\.ok" del "%STAGE%\mtk-da\.ok"
 if exist "%STAGE%\qualcomm-firehose\.ok" del "%STAGE%\qualcomm-firehose\.ok"
 if exist "%STAGE%\platform-tools\.ok" del "%STAGE%\platform-tools\.ok"
+if exist "%STAGE%\libimobiledevice\.ok" del "%STAGE%\libimobiledevice\.ok"
 
 set "OUTZIP=%ROOT%ALEJA-Tool.zip"
 if exist "%OUTZIP%" del "%OUTZIP%"

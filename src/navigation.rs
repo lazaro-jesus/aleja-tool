@@ -32,6 +32,9 @@
 //                   partitions, Partition manager, seccfg,
 //                   BROM por serie, verificar assets DA)
 //   Xiaomi:         device-info, anti-rollback, entrar a EDL
+//   iPhone:         información, entrar/salir de Recovery,
+//                   actualizar/restaurar con IPSW, DFU
+//                   (iphone/)
 //
 // La entrada a la GUI no es una acción de ninguna sección:
 // vive en el menú principal de consola.
@@ -54,11 +57,14 @@ pub enum Section {
     Mtk,
     /// Xiaomi: bootloader y entrada a EDL (xiaomi/).
     Xiaomi,
+    /// iPhone/iPad: info, Recovery, restore con IPSW y DFU
+    /// (iphone/).
+    Iphone,
 }
 
 impl Section {
     /// Todas las secciones, en el orden del menú principal.
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::General,
         Section::AdbFastboot,
         Section::Samsung,
@@ -66,6 +72,7 @@ impl Section {
         Section::Spreadtrum,
         Section::Mtk,
         Section::Xiaomi,
+        Section::Iphone,
     ];
 
     /// Etiqueta que se muestra en el menú principal de
@@ -79,6 +86,7 @@ impl Section {
             Section::Spreadtrum => "Spreadtrum",
             Section::Mtk => "MTK",
             Section::Xiaomi => "Xiaomi",
+            Section::Iphone => "iPhone",
         }
     }
 
@@ -157,6 +165,14 @@ impl Section {
                 "Xiaomi: anti-rollback (getvar anti)",
                 "Xiaomi: entrar a EDL",
             ],
+            Section::Iphone => &[
+                "iPhone: leer información",
+                "iPhone: entrar a Recovery",
+                "iPhone: salir de Recovery",
+                "iPhone: actualizar/restaurar con IPSW",
+                "iPhone: consultar DFU (irecovery)",
+                "iPhone: entrar a DFU (pasos manuales)",
+            ],
         }
     }
 }
@@ -178,14 +194,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_52() {
+    fn console_action_count_is_58() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 18 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 3 Xiaomi = 52.
-        assert_eq!(total, 52);
+        // 4 Spreadtrum + 7 MTK + 3 Xiaomi + 6 iPhone = 58.
+        assert_eq!(total, 58);
     }
 
     #[test]
@@ -303,6 +319,24 @@ mod tests {
         assert!(items.iter().any(|item| item.contains("device-info")));
         assert!(items.iter().any(|item| item.contains("anti-rollback")));
         assert!(items.iter().any(|item| item.contains("entrar a EDL")));
+    }
+
+    #[test]
+    fn iphone_holds_info_recovery_restore_and_dfu() {
+        let items = Section::Iphone.console_items();
+        assert_eq!(items.len(), 6);
+        assert!(items.iter().any(|item| item.contains("leer información")));
+        assert!(items.iter().any(|item| item.contains("entrar a Recovery")));
+        assert!(items.iter().any(|item| item.contains("salir de Recovery")));
+        assert!(items.iter().any(|item| item.contains("actualizar/restaurar con IPSW")));
+        assert!(items.iter().any(|item| item.contains("consultar DFU")));
+        assert!(items.iter().any(|item| item.contains("entrar a DFU")));
+        // Sin bypass: nada de passcode, Activation Lock,
+        // MDM ni desbloqueo de operadora en las acciones.
+        assert!(!items.iter().any(|item| item.contains("passcode")));
+        assert!(!items.iter().any(|item| item.contains("Activation")));
+        assert!(!items.iter().any(|item| item.contains("MDM")));
+        assert!(!items.iter().any(|item| item.contains("operadora")));
     }
 
     #[test]

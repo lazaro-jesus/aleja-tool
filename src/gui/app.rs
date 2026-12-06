@@ -28,6 +28,9 @@
 //                   show_watch
 //   panels_xiaomi:  XiaomiState, show_xiaomi_device_info,
 //                   show_xiaomi_anti, show_xiaomi_edl
+//   panels_iphone:  IphoneState, show_iphone_info,
+//                   show_iphone_recovery, show_iphone_restore,
+//                   show_iphone_dfu
 //   panels_tested_devices: persistent lab device catalog
 //
 // Los trabajos largos (conectar, flashear, ...) nunca corren
@@ -71,10 +74,12 @@ use crate::gui::panels_samsung::SamsungState;
 use crate::gui::panels_spd::SpdState;
 use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
+use crate::gui::panels_iphone::IphoneState;
 use crate::gui::{
     panels_adb, panels_apk_manager, panels_device_apps, panels_devices, panels_edl,
-    panels_edl_firehose, panels_frp, panels_mtk, panels_mtk_erase, panels_mtk_seccfg,
-    panels_portada, panels_samsung, panels_spd, panels_tested_devices, panels_xiaomi,
+    panels_edl_firehose, panels_frp, panels_iphone, panels_mtk, panels_mtk_erase,
+    panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd, panels_tested_devices,
+    panels_xiaomi,
 };
 use crate::navigation::Section;
 
@@ -138,6 +143,10 @@ pub enum Panel {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
+    IphoneInfo,
+    IphoneRecovery,
+    IphoneRestore,
+    IphoneDfu,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -310,13 +319,17 @@ pub enum JobOutput {
     XiaomiDeviceInfo,
     XiaomiAnti,
     XiaomiEdl,
+    IphoneInfo,
+    IphoneRecovery,
+    IphoneRestore,
+    IphoneDfu,
 }
 
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 39] = [
+    pub const ALL: [JobOutput; 43] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -356,6 +369,10 @@ impl JobOutput {
         JobOutput::XiaomiDeviceInfo,
         JobOutput::XiaomiAnti,
         JobOutput::XiaomiEdl,
+        JobOutput::IphoneInfo,
+        JobOutput::IphoneRecovery,
+        JobOutput::IphoneRestore,
+        JobOutput::IphoneDfu,
     ];
 }
 
@@ -524,6 +541,10 @@ impl Panel {
             Panel::XiaomiDeviceInfo
             | Panel::XiaomiAnti
             | Panel::XiaomiEdl => Section::Xiaomi,
+            Panel::IphoneInfo
+            | Panel::IphoneRecovery
+            | Panel::IphoneRestore
+            | Panel::IphoneDfu => Section::Iphone,
         }
     }
 
@@ -545,6 +566,7 @@ impl Panel {
                 Section::Spreadtrum => NavDestination::Spreadtrum,
                 Section::Mtk => NavDestination::Mtk,
                 Section::Xiaomi => NavDestination::Xiaomi,
+                Section::Iphone => NavDestination::Iphone,
                 // General no llega aquí: sus paneles están
                 // cubiertos arriba (Portada y Dispositivos
                 // probados). Si un panel nuevo cae en
@@ -603,6 +625,10 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Xiaomi: estado del bootloader",
             Panel::XiaomiAnti => "Xiaomi: anti-rollback",
             Panel::XiaomiEdl => "Xiaomi: entrar a EDL",
+            Panel::IphoneInfo => "iPhone: información del equipo",
+            Panel::IphoneRecovery => "iPhone: entrar/salir de Recovery",
+            Panel::IphoneRestore => "iPhone: actualizar/restaurar con IPSW",
+            Panel::IphoneDfu => "iPhone: DFU",
         }
     }
 
@@ -651,6 +677,10 @@ impl Panel {
             Panel::XiaomiDeviceInfo => "Bootloader",
             Panel::XiaomiAnti => "Anti-rollback",
             Panel::XiaomiEdl => "Entrar a EDL",
+            Panel::IphoneInfo => "Información",
+            Panel::IphoneRecovery => "Recovery",
+            Panel::IphoneRestore => "Restore",
+            Panel::IphoneDfu => "DFU",
         }
     }
 }
@@ -684,12 +714,15 @@ pub enum NavDestination {
     Mtk,
     /// Xiaomi: bootloader y entrada a EDL.
     Xiaomi,
+    /// iPhone/iPad: información, Recovery, restore con IPSW
+    /// y DFU.
+    Iphone,
 }
 
 impl NavDestination {
     /// Todos los destinos, en el orden de la fila superior
     /// de pestañas.
-    pub const ALL: [NavDestination; 8] = [
+    pub const ALL: [NavDestination; 9] = [
         NavDestination::Portada,
         NavDestination::TestedDevices,
         NavDestination::AdbFastboot,
@@ -698,6 +731,7 @@ impl NavDestination {
         NavDestination::Spreadtrum,
         NavDestination::Mtk,
         NavDestination::Xiaomi,
+        NavDestination::Iphone,
     ];
 
     /// Etiqueta larga del destino: la muestran la cabecera
@@ -712,6 +746,7 @@ impl NavDestination {
             NavDestination::Spreadtrum => "Spreadtrum",
             NavDestination::Mtk => "MTK",
             NavDestination::Xiaomi => "Xiaomi",
+            NavDestination::Iphone => "iPhone",
         }
     }
 
@@ -729,6 +764,7 @@ impl NavDestination {
             NavDestination::Spreadtrum => "Spreadtrum",
             NavDestination::Mtk => "MTK",
             NavDestination::Xiaomi => "Xiaomi",
+            NavDestination::Iphone => "iPhone",
         }
     }
 
@@ -808,6 +844,12 @@ impl NavDestination {
                 Panel::XiaomiDeviceInfo,
                 Panel::XiaomiAnti,
                 Panel::XiaomiEdl,
+            ],
+            NavDestination::Iphone => &[
+                Panel::IphoneInfo,
+                Panel::IphoneRecovery,
+                Panel::IphoneRestore,
+                Panel::IphoneDfu,
             ],
         }
     }
@@ -928,6 +970,8 @@ pub struct GuiApp {
     pub frp_state: FrpState,
     /// Estado de los paneles Xiaomi.
     pub xiaomi_state: XiaomiState,
+    /// Estado de los paneles iPhone.
+    pub iphone_state: IphoneState,
     /// Catálogo persistente de dispositivos comprobados en laboratorio.
     pub tested_devices_state: TestedDevicesState,
     /// Puerto serie Samsung elegido en la barra superior
@@ -1008,6 +1052,7 @@ impl GuiApp {
             mtk_state: MtkState::default(),
             frp_state: FrpState::default(),
             xiaomi_state: XiaomiState::default(),
+            iphone_state: IphoneState::default(),
             tested_devices_state: TestedDevicesState::default(),
             port_selection: PortSelection::default(),
             samsung_ports: Vec::new(),
@@ -1245,6 +1290,10 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &mut self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &mut self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &mut self.xiaomi_state.edl_output,
+            JobOutput::IphoneInfo => &mut self.iphone_state.info_output,
+            JobOutput::IphoneRecovery => &mut self.iphone_state.recovery_output,
+            JobOutput::IphoneRestore => &mut self.iphone_state.restore_output,
+            JobOutput::IphoneDfu => &mut self.iphone_state.dfu_output,
         }
     }
 
@@ -1295,6 +1344,10 @@ impl GuiApp {
             JobOutput::XiaomiDeviceInfo => &self.xiaomi_state.device_info_output,
             JobOutput::XiaomiAnti => &self.xiaomi_state.anti_output,
             JobOutput::XiaomiEdl => &self.xiaomi_state.edl_output,
+            JobOutput::IphoneInfo => &self.iphone_state.info_output,
+            JobOutput::IphoneRecovery => &self.iphone_state.recovery_output,
+            JobOutput::IphoneRestore => &self.iphone_state.restore_output,
+            JobOutput::IphoneDfu => &self.iphone_state.dfu_output,
         }
     }
 
@@ -1503,6 +1556,10 @@ impl GuiApp {
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
             Panel::XiaomiAnti => panels_xiaomi::show_xiaomi_anti(self, ui),
             Panel::XiaomiEdl => panels_xiaomi::show_xiaomi_edl(self, ui),
+            Panel::IphoneInfo => panels_iphone::show_iphone_info(self, ui),
+            Panel::IphoneRecovery => panels_iphone::show_iphone_recovery(self, ui),
+            Panel::IphoneRestore => panels_iphone::show_iphone_restore(self, ui),
+            Panel::IphoneDfu => panels_iphone::show_iphone_dfu(self, ui),
         }
     }
 
@@ -2517,7 +2574,7 @@ mod tests {
     /// destino y su destino es ese.
     #[test]
     fn destinations_cover_every_panel_once() {
-        assert_eq!(super::NavDestination::ALL.len(), 8);
+        assert_eq!(super::NavDestination::ALL.len(), 9);
         let mut seen: HashSet<Panel> = HashSet::new();
         let mut total = 0;
         for destination in super::NavDestination::ALL {
@@ -2822,7 +2879,7 @@ mod tests {
         let unique: HashSet<super::JobOutput> =
             super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 39);
+        assert_eq!(super::JobOutput::ALL.len(), 43);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

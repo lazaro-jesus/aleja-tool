@@ -1,0 +1,49 @@
+//! iPhone / iPad por libimobiledevice (CLIs empaquetados).
+//!
+//! Alcance: detección por USB (normal, Recovery, DFU),
+//! información del equipo (`ideviceinfo`), entrar y salir
+//! de Recovery, actualizar/restaurar con IPSW firmado por
+//! Apple (`idevicerestore`) y comunicación con Recovery/DFU
+//! por `irecovery`. El motor son los ejecutables de
+//! libimobiledevice para Windows (MinGW/UCRT64) en
+//! `assets/libimobiledevice/` (ver assets.rs y ENGINE.md):
+//! mismo patrón que platform-tools para ADB/Fastboot.
+//!
+//! LÍMITES (por diseño):
+//! - Sin bypass de passcode, sin Activation Lock/iCloud,
+//!   sin MDM y sin desbloqueo de operadora: nada que burle
+//!   seguridad de Apple.
+//! - Sin exploits: `irecovery -k` (payload limera1n) no
+//!   está implementado y `-f` solo acepta iBSS/iBEC de un
+//!   IPSW firmado.
+//! - Entrar a DFU es manual (botones del equipo): no hay
+//!   comando por software.
+//! - El override del tamaño declarado del cryptex solo
+//!   surte efecto con el idevicerestore con el parche de
+//!   3SENN (ver restore.rs): es una opción, nunca forzado.
+//! - Requisito previo no empaquetable: Apple Mobile Device
+//!   Support (driver + servicio de Apple) para el modo
+//!   normal; Recovery/DFU van por libusb y no lo necesitan.
+
+pub mod assets;
+pub mod cli;
+pub mod dfu;
+pub mod info;
+pub mod modes;
+pub mod restore;
+
+pub use assets::{extended_ready, missing_extended_files};
+pub use cli::{
+    apple_mobile_device_status, device_info, dfu_query, dfu_send_command, dfu_send_file,
+    enter_recovery, exit_recovery, list_udids, restore, AppleMobileDeviceStatus,
+    APPLE_MOBILE_DEVICE_HINT,
+};
+pub use dfu::dfu_entry_steps;
+pub use modes::is_apple_device;
+pub use restore::{suggest_cryptex_size_mib, validate_cryptex_size_mib, RestoreOptions};
+
+/// True si el VID es de Apple (0x05ac): el equipo es un
+/// iPhone/iPad (o un equipo Apple en general).
+pub fn is_iphone_device(vendor_id: u16) -> bool {
+    is_apple_device(vendor_id)
+}

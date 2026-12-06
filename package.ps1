@@ -11,6 +11,11 @@
 #   mtk-da\...         (81 archivos: da\ + payloads\)
 #   qualcomm-firehose\... (84 loaders Firehose)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
+#   libimobiledevice\... (motor base iPhone: 3 ejecutables + 6 DLLs;
+#     opcional: si la carpeta no está, el zip sale sin ella y el
+#     tool avisa al usar las operaciones iPhone; el motor
+#     extendido —idevicerestore, irecovery y sus DLLs— no se
+#     empaqueta todavía, ver docs/iphone-engine.md)
 # El zip se crea con 7z si está instalado (se busca en PATH y en
 # C:\Program Files\7-Zip\7z.exe y C:\Program Files (x86)\7-Zip\7z.exe);
 # si no hay 7z, con Compress-Archive.
@@ -43,6 +48,7 @@ $libusbDll = Join-Path $root "assets\libusb\libusb-1.0.dll"
 $mtkDir = Join-Path $root "assets\mtk-da"
 $qcomDir = Join-Path $root "assets\qualcomm-firehose"
 $ptDir = Join-Path $root "assets\platform-tools"
+$iphoneDir = Join-Path $root "assets\libimobiledevice"
 
 if (-not (Test-Path $exe)) {
     throw "No está el ejecutable: $exe (compila primero: cargo build --release)"
@@ -58,6 +64,13 @@ if (-not (Test-Path $qcomDir)) {
 }
 if (-not (Test-Path $ptDir)) {
     throw "No está la carpeta platform-tools: $ptDir (la descarga build.rs en la primera compilación)"
+}
+# Motor base iPhone: OPCIONAL y sin conteo fijo (el motor
+# extendido no existe como unidad descargable todavía, así
+# que el número de ficheros varía). Si falta, el zip sale
+# sin él y el tool avisa al usar las operaciones iPhone.
+if (-not (Test-Path $iphoneDir)) {
+    Write-Host "Aviso: no está la carpeta libimobiledevice: $iphoneDir (build.rs la descarga en la primera compilación) — el zip saldrá sin las operaciones iPhone"
 }
 
 $mtkFiles = Get-ChildItem -Recurse -File $mtkDir | Where-Object { $_.Name -ne ".ok" }
@@ -87,9 +100,13 @@ Copy-Item -Path $libusbDll -Destination (Join-Path $stage "libusb-1.0.dll") -Err
 Copy-Item -Recurse -Path $mtkDir -Destination (Join-Path $stage "mtk-da") -ErrorAction Stop
 Copy-Item -Recurse -Path $qcomDir -Destination (Join-Path $stage "qualcomm-firehose") -ErrorAction Stop
 Copy-Item -Recurse -Path $ptDir -Destination (Join-Path $stage "platform-tools") -ErrorAction Stop
+if (Test-Path $iphoneDir) {
+    Copy-Item -Recurse -Path $iphoneDir -Destination (Join-Path $stage "libimobiledevice") -ErrorAction Stop
+}
 Remove-Item -Path (Join-Path $stage "mtk-da\.ok") -ErrorAction SilentlyContinue
 Remove-Item -Path (Join-Path $stage "qualcomm-firehose\.ok") -ErrorAction SilentlyContinue
 Remove-Item -Path (Join-Path $stage "platform-tools\.ok") -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path $stage "libimobiledevice\.ok") -ErrorAction SilentlyContinue
 
 $outPath = Join-Path $root $OutZip
 if (Test-Path $outPath) { Remove-Item -Force $outPath }
@@ -121,4 +138,4 @@ Remove-Item -Recurse -Force $stage
 
 $zip = Get-Item $outPath
 Write-Host "Listo: $outPath ($([math]::Round($zip.Length / 1MB, 1)) MB)"
-Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos)"
+Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos) + libimobiledevice/ (motor base iPhone, si estaba)"

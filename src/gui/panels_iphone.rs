@@ -1,0 +1,559 @@
+// panels_iphone.rs — Paneles iPhone de la GUI (egui):
+// información, Recovery, restore con IPSW y DFU.
+//
+// Espejo de menu.rs (iphone_info_action,
+// iphone_enter_recovery_action, iphone_exit_recovery_action,
+// iphone_restore_action, iphone_dfu_query_action,
+// iphone_dfu_entry_action): llaman a las MISMAS APIs de
+// iphone/ (device_info, enter_recovery, exit_recovery,
+// restore, dfu_query). Todo el trabajo que bloquea va por
+// GuiApp::spawn_job, nunca en el hilo de UI.
+//
+// Sin logo de marca (no hay Brand::Apple: el logo no está
+// en logos_data.rs): la cabecera es un título en texto.
+// El requisito previo de Apple (driver + servicio) se
+// comprueba solo al pulsar el botón, no en cada frame
+// (llama a `sc query` en Windows).
+//
+// Solo lectura, salvo entrar/salir de Recovery y el
+// restore (que escribe en el equipo con un IPSW firmado
+// por Apple). El borrado (`-e`) pide confirmación modal
+// como el borrado de userdata de Odin. Sin bypass de
+// passcode, Activation Lock, MDM ni desbloqueo de
+// operadora (ver iphone/mod.rs).
+
+use std::path::PathBuf;
+
+use eframe::egui;
+
+use crate::core::usb_monitor::DeviceMode;
+use crate::gui::app::{GuiApp, JobOutput, panel_button_enabled, row_button};
+use crate::iphone::{
+    apple_mobile_device_status, dfu_entry_steps, dfu_query, dfu_send_command, dfu_send_file,
+    device_info, enter_recovery, exit_recovery, extended_ready, is_iphone_device,
+    missing_extended_files, restore as iphone_restore, suggest_cryptex_size_mib,
+    validate_cryptex_size_mib, AppleMobileDeviceStatus, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+};
+
+use super::panels_adb::send_line;
+use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::pickers;
+use super::theme::{error_text_color, warning_text_color};
+
+/// Estado propio de los paneles iPhone. Vive en
+/// GuiApp::iphone_state.
+pub struct IphoneState {
+    /// Salida propia del último job de información.
+    pub info_output: Vec<String>,
+    /// Salida propia del último job de Recovery.
+    pub recovery_output: Vec<String>,
+    /// Salida propia del último job de restore.
+    pub restore_output: Vec<String>,
+    /// Salida propia del último job de DFU.
+    pub dfu_output: Vec<String>,
+    /// Ruta del .ipsw del panel de restore.
+    pub ipsw_path: String,
+    /// Borrar todo (`-e`) en el restore.
+    pub erase: bool,
+    /// Ventana de confirmación del borrado abierta.
+    pub confirm_restore: bool,
+    /// Usar el override del tamaño declarado del cryptex.
+    pub use_cryptex_override: bool,
+    /// Tamaño real del cryptex en MiB (para sugerir).
+    pub cryptex_real_mib: String,
+    /// Tamaño declarado del cryptex en MiB.
+    pub cryptex_declared_mib: String,
+    /// Comando iBoot del panel DFU.
+    pub dfu_command: String,
+    /// Fichero iBSS/iBEC del panel DFU (`irecovery -f`).
+    pub dfu_file: String,
+    /// Pasos de entrada a DFU para iPhone con botón Home.
+    pub dfu_home_button: bool,
+    /// Último estado comprobado del requisito de Apple
+    /// (None = aún no comprobado en esta sesión).
+    pub amds_status: Option<AppleMobileDeviceStatus>,
+}
+
+impl Default for IphoneState {
+    fn default() -> Self {
+        Self {
+            info_output: Vec::new(),
+            recovery_output: Vec::new(),
+            restore_output: Vec::new(),
+            dfu_output: Vec::new(),
+            ipsw_path: String::new(),
+            erase: false,
+            confirm_restore: false,
+            use_cryptex_override: false,
+            cryptex_real_mib: String::new(),
+            cryptex_declared_mib: String::new(),
+            dfu_command: "reboot".to_string(),
+            dfu_file: String::new(),
+            dfu_home_button: false,
+            amds_status: None,
+        }
+    }
+}
+
+/// Cabecera del panel (sin logo: no hay Brand::Apple).
+fn iphone_header(ui: &mut egui::Ui, title: &str) {
+    ui.heading(title);
+}
+
+/// Aviso si el equipo seleccionado no es un iPhone (VID
+/// 0x05ac): las operaciones de iphone/ solo tienen sentido
+/// en un iPhone/iPad, pero se deja intentar (el CLI dirá
+/// si no hay equipo).
+fn iphone_warning(app: &GuiApp, ui: &mut egui::Ui) {
+    if let Some(device) = app.selected.and_then(|index| app.devices.get(index)) {
+        if !is_iphone_device(device.vendor_id) {
+            ui.label(format!(
+                "Aviso: el equipo seleccionado ({}) no es un iPhone (VID 0x05ac).",
+                device.display()
+            ));
+        }
+    }
+}
+
+/// Aviso del requisito previo de Apple según el último
+/// estado comprobado (None = aún no comprobado).
+fn amds_warning(app: &GuiApp, ui: &mut egui::Ui) {
+    match app.iphone_state.amds_status {
+        None => {}
+        Some(AppleMobileDeviceStatus::Available) => {}
+        Some(AppleMobileDeviceStatus::MissingDriver) => {
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                APPLE_MOBILE_DEVICE_HINT,
+            );
+        }
+        Some(AppleMobileDeviceStatus::ServiceNotRunning) => {
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                "El driver de Apple está instalado pero el servicio «Apple Mobile Device Service» no está en marcha (servicios de Windows).",
+            );
+        }
+    }
+}
+
+/// Aviso si falta el motor extendido (restore y DFU por
+/// irecovery): lista lo que falta.
+fn extended_warning(ui: &mut egui::Ui) {
+    if !extended_ready() {
+        let missing = missing_extended_files();
+        if missing.is_empty() {
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                "Falta el motor libimobiledevice (carpeta libimobiledevice/ junto al .exe).",
+            );
+        } else {
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                format!(
+                    "Falta el motor extendido (restore y DFU): {}. Ver docs/iphone-engine.md.",
+                    missing.join(", ")
+                ),
+            );
+        }
+    }
+}
+
+/// Panel de información: `ideviceinfo` (solo lectura). El
+/// equipo tiene que estar en modo normal y confiado.
+pub fn show_iphone_info(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: información del equipo");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    amds_warning(app, ui);
+    if ui
+        .button("Comprobar requisito de Apple (driver + servicio)")
+        .clicked()
+    {
+        app.iphone_state.amds_status = Some(apple_mobile_device_status());
+    }
+    let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+        Ok(device) => device,
+        Err(message) => {
+            ui.label(message);
+            show_output(ui, &app.iphone_state.info_output, app.is_busy());
+            return;
+        }
+    };
+    let busy = app.is_busy();
+    if panel_button_enabled(ui, !busy, "Leer información").clicked() {
+        let udid = device.serial_number.clone();
+        app.spawn_job("iPhone info", JobOutput::IphoneInfo, move |tx| {
+            match device_info(udid.as_deref()) {
+                Ok(info) => {
+                    for line in info.display_lines() {
+                        send_line(&tx, &line);
+                    }
+                }
+                Err(error) => send_line(
+                    &tx,
+                    &format!("No se pudo leer la información del iPhone: {error}"),
+                ),
+            }
+        });
+    }
+    if app.is_busy() {
+        ui.label("Leyendo…");
+    }
+    show_output(ui, &app.iphone_state.info_output, app.is_busy());
+}
+
+/// Panel de Recovery: entrar (`ideviceenterrecovery`, desde
+/// modo normal y confiado) y salir (`irecovery -n`).
+pub fn show_iphone_recovery(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: entrar/salir de Recovery");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    extended_warning(ui);
+    ui.label("Entrar a Recovery reinicia el equipo desde modo normal (tiene que estar confiado). Salir de Recovery lo reinicia a modo normal.");
+    let busy = app.is_busy();
+    ui.horizontal(|ui| {
+        let normal = selected_device_in_mode(app, DeviceMode::IphoneNormal);
+        let normal_ok = normal.is_ok();
+        if panel_button_enabled(ui, !busy && normal_ok, "Entrar a Recovery").clicked() {
+            let Ok(device) = normal else {
+                return;
+            };
+            let Some(udid) = device.serial_number.clone() else {
+                app.log_line(
+                    "El equipo no expone serie (UDID): no se puede entrar a Recovery por ideviceenterrecovery.".to_string(),
+                );
+                return;
+            };
+            app.spawn_job(
+                "iPhone entrar a Recovery",
+                JobOutput::IphoneRecovery,
+                move |tx| match enter_recovery(&udid) {
+                    Ok(()) => send_line(
+                        &tx,
+                        "Orden de entrada a Recovery enviada. El equipo debe aparecer como iPhone Recovery (0x05ac:0x1281).",
+                    ),
+                    Err(error) => send_line(
+                        &tx,
+                        &format!("No se pudo entrar a Recovery: {error}"),
+                    ),
+                },
+            );
+        }
+        if panel_button_enabled(ui, !busy && extended_ready(), "Salir de Recovery").clicked() {
+            app.spawn_job(
+                "iPhone salir de Recovery",
+                JobOutput::IphoneRecovery,
+                move |tx| match exit_recovery(None) {
+                    Ok(()) => send_line(&tx, "Orden de reinicio a modo normal enviada."),
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo salir de Recovery: {error}"))
+                    }
+                },
+            );
+        }
+    });
+    if app.is_busy() {
+        ui.label("Enviando…");
+    }
+    show_output(ui, &app.iphone_state.recovery_output, app.is_busy());
+}
+
+/// Panel de restore: actualizar (preserva datos) o borrar
+/// todo (`-e`) con un IPSW firmado por Apple. El equipo
+/// tiene que estar en Recovery. El override del cryptex es
+/// opt-in y solo surte efecto con el idevicerestore con el
+/// parche de 3SENN (ver iphone/restore.rs).
+pub fn show_iphone_restore(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: actualizar/restaurar con IPSW");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    extended_warning(ui);
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Solo IPSW firmado por Apple para el modelo exacto. La actualización preserva los datos; el borrado (-e) los DESTRUYE y pide confirmación.",
+    );
+    ui.label("IPSW:");
+    pickers::open_file_field(
+        ui,
+        &mut app.iphone_state.ipsw_path,
+        pickers::IPSW_FILTERS,
+        None,
+    );
+    ui.checkbox(
+        &mut app.iphone_state.erase,
+        "Borrar todo (-e): DESTRUYE los datos del iPhone",
+    );
+    ui.checkbox(
+        &mut app.iphone_state.use_cryptex_override,
+        "Usar override del tamaño declarado del cryptex (solo si el log de un intento anterior mostró «Failed preallocation due to space»)",
+    );
+    if app.iphone_state.use_cryptex_override {
+        ui.label("Tamaño real del cryptex (MiB, del registro o del IPSW):");
+        ui.text_edit_singleline(&mut app.iphone_state.cryptex_real_mib);
+        ui.horizontal(|ui| {
+            ui.label("Tamaño declarado (MiB):");
+            ui.text_edit_singleline(&mut app.iphone_state.cryptex_declared_mib);
+            if ui.button("Sugerir (real + 748)").clicked() {
+                if let Ok(real) = app.iphone_state.cryptex_real_mib.trim().parse::<u64>() {
+                    app.iphone_state.cryptex_declared_mib =
+                        suggest_cryptex_size_mib(real).to_string();
+                }
+            }
+        });
+        ui.colored_label(
+            warning_text_color(ui.visuals().dark_mode),
+            "El override solo surte efecto con el idevicerestore con el parche de 3SENN; con el binario sin parchear se ignora. El registro lo confirma con la línea «Declaring Cryptex1,SystemOSSize as …».",
+        );
+    }
+    let busy = app.is_busy();
+    let can_restore =
+        extended_ready() && !app.iphone_state.ipsw_path.trim().is_empty();
+    if panel_button_enabled(ui, !busy && can_restore, "Restaurar con este IPSW").clicked() {
+        if app.iphone_state.erase {
+            match selected_device_in_mode(app, DeviceMode::IphoneRecovery) {
+                Ok(device) => {
+                    app.pin_confirm_device(Some(&device));
+                    app.iphone_state.confirm_restore = true;
+                }
+                Err(message) => app.log_line(message),
+            }
+        } else {
+            start_restore_job(app);
+        }
+    }
+    show_restore_confirm_window(app, ui);
+    if app.is_busy() {
+        ui.label("Restaurando… (dura minutos; Stop lo para)");
+    }
+    show_output(ui, &app.iphone_state.restore_output, app.is_busy());
+}
+
+/// Lanza el job de restore con los datos del panel (el
+/// llamador ya validó el IPSW y, si es borrado, la
+/// confirmación modal).
+fn start_restore_job(app: &mut GuiApp) {
+    let ipsw = app.iphone_state.ipsw_path.trim().to_string();
+    let erase = app.iphone_state.erase;
+    let cryptex_size_mib = if app.iphone_state.use_cryptex_override {
+        match app.iphone_state.cryptex_declared_mib.trim().parse::<u64>() {
+            Ok(size) => match validate_cryptex_size_mib(size, None) {
+                Ok(()) => Some(size),
+                Err(error) => {
+                    app.log_line(format!("Tamaño declarado no válido: {error}"));
+                    return;
+                }
+            },
+            Err(_) => {
+                app.log_line(format!(
+                    "Tamaño declarado no válido: «{}» no es un número entero.",
+                    app.iphone_state.cryptex_declared_mib.trim()
+                ));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let options = RestoreOptions {
+        ipsw: PathBuf::from(&ipsw),
+        ecid: None,
+        erase,
+        cryptex_size_mib,
+    };
+    app.spawn_job("iPhone restore", JobOutput::IphoneRestore, move |tx| {
+        let mut send = |line: &str| send_line(&tx, line);
+        match iphone_restore(&options, &mut send) {
+            Ok(report) => {
+                if report.finished {
+                    send_line(&tx, "Status: Restore Finished. El iPhone debe arrancar.");
+                } else {
+                    send_line(
+                        &tx,
+                        "El restore terminó sin «Status: Restore Finished»: revisa el registro de arriba.",
+                    );
+                }
+                if let Some((declared, real)) = report.cryptex_override {
+                    send_line(
+                        &tx,
+                        &format!("Override del cryptex confirmado: declarado {declared} MiB (real {real} MiB)."),
+                    );
+                } else if cryptex_size_mib.is_some() {
+                    send_line(
+                        &tx,
+                        "El registro NO confirma el override: el idevicerestore no tiene el parche de 3SENN.",
+                    );
+                }
+            }
+            Err(error) => send_line(&tx, &format!("Restore fallido: {error}")),
+        }
+    });
+}
+
+/// Ventana de confirmación del borrado (`-e`): mismo
+/// patrón que el borrado de userdata de Odin.
+fn show_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.iphone_state.confirm_restore {
+        return;
+    }
+    let device_line = app.confirm_device_label();
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let response = egui::Modal::new(egui::Id::unique("confirm-iphone-restore-erase")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirmar borrado del iPhone");
+            ui.label(device_line.as_str());
+            ui.colored_label(
+                error_text_color(ui.visuals().dark_mode),
+                "El borrado (-e) DESTRUYE todos los datos del iPhone. No hay vuelta atrás.",
+            );
+            ui.label("Haz una copia de seguridad antes de borrar.");
+            ui.horizontal(|ui| {
+                if row_button(ui, "Borrar todo").clicked() {
+                    confirmed = true;
+                }
+                if row_button(ui, "Cancelar").clicked() {
+                    cancelled = true;
+                }
+            });
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.iphone_state.confirm_restore = false;
+    }
+    if confirmed {
+        // El equipo es el fijado al abrir la ventana.
+        match app.resolve_pinned_device_in_mode(DeviceMode::IphoneRecovery) {
+            Ok(_) => start_restore_job(app),
+            Err(message) => {
+                app.iphone_state.restore_output.push(message.clone());
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
+    }
+}
+
+/// Panel DFU: consulta por `irecovery -q`, salida de
+/// Recovery, comando iBoot y pasos manuales de entrada a
+/// DFU (no hay comando por software que meta un iPhone en
+/// DFU).
+pub fn show_iphone_dfu(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: DFU");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    extended_warning(ui);
+    let busy = app.is_busy();
+    ui.horizontal(|ui| {
+        if panel_button_enabled(ui, !busy && extended_ready(), "Consultar DFU (irecovery -q)")
+            .clicked()
+        {
+            app.spawn_job("iPhone DFU query", JobOutput::IphoneDfu, move |tx| {
+                match dfu_query(None) {
+                    Ok(query) => {
+                        let lines = query.display_lines();
+                        if lines.is_empty() {
+                            send_line(
+                                &tx,
+                                "irecovery no devolvió datos (¿hay un iPhone en Recovery o DFU conectado?).",
+                            );
+                        } else {
+                            for line in lines {
+                                send_line(&tx, &line);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo consultar el equipo: {error}"))
+                    }
+                }
+            });
+        }
+        if panel_button_enabled(ui, !busy && extended_ready(), "Reiniciar a modo normal").clicked()
+        {
+            app.spawn_job(
+                "iPhone DFU salir de Recovery",
+                JobOutput::IphoneDfu,
+                move |tx| match exit_recovery(None) {
+                    Ok(()) => send_line(&tx, "Orden de reinicio a modo normal enviada."),
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo salir de Recovery: {error}"))
+                    }
+                },
+            );
+        }
+    });
+    ui.label("Comando iBoot (p. ej. reboot):");
+    ui.horizontal(|ui| {
+        ui.text_edit_singleline(&mut app.iphone_state.dfu_command);
+        if panel_button_enabled(ui, !busy && extended_ready(), "Enviar comando").clicked() {
+            let command = app.iphone_state.dfu_command.trim().to_string();
+            app.spawn_job("iPhone DFU comando", JobOutput::IphoneDfu, move |tx| {
+                match dfu_send_command(None, &command) {
+                    Ok(output) => {
+                        if output.trim().is_empty() {
+                            send_line(&tx, "Comando enviado (sin salida).");
+                        } else {
+                            for line in output.lines() {
+                                send_line(&tx, line);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo enviar el comando: {error}"))
+                    }
+                }
+            });
+        }
+    });
+    ui.label("Fichero iBSS/iBEC firmado (del IPSW) para enviar con `irecovery -f`:");
+    ui.horizontal(|ui| {
+        pickers::open_file_field(
+            ui,
+            &mut app.iphone_state.dfu_file,
+            pickers::BIN_FILTERS,
+            None,
+        );
+        if panel_button_enabled(
+            ui,
+            !busy && extended_ready() && !app.iphone_state.dfu_file.trim().is_empty(),
+            "Enviar fichero",
+        )
+        .clicked()
+        {
+            let file = PathBuf::from(app.iphone_state.dfu_file.trim());
+            app.spawn_job("iPhone DFU fichero", JobOutput::IphoneDfu, move |tx| {
+                match dfu_send_file(None, &file) {
+                    Ok(output) => {
+                        if output.trim().is_empty() {
+                            send_line(&tx, "Fichero enviado (sin salida).");
+                        } else {
+                            for line in output.lines() {
+                                send_line(&tx, line);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo enviar el fichero: {error}"))
+                    }
+                }
+            });
+        }
+    });
+    ui.separator();
+    ui.label("Entrar a DFU es MANUAL (botones del equipo): no hay comando por software.");
+    ui.checkbox(
+        &mut app.iphone_state.dfu_home_button,
+        "iPhone 7 o anterior (con botón Home)",
+    );
+    for step in dfu_entry_steps(app.iphone_state.dfu_home_button) {
+        ui.label(*step);
+    }
+    if app.is_busy() {
+        ui.label("Trabajando…");
+    }
+    show_output(ui, &app.iphone_state.dfu_output, app.is_busy());
+}

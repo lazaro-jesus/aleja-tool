@@ -60,6 +60,8 @@ use std::time::{Duration, Instant};
 use nusb::hotplug::HotplugEvent;
 use nusb::{DeviceId, DeviceInfo, InterfaceInfo, MaybeFuture};
 
+use crate::iphone::modes::{IphoneMode, mode_for_usb};
+
 /// Modo del dispositivo, según VID/PID e interfaces.
 /// La interfaz ADB/Fastboot (terna 0xFF/0x42/0x01/0x03) tiene
 /// prioridad cuando está presente en el resumen, porque ningún
@@ -78,6 +80,12 @@ pub enum DeviceMode {
     MassStorage,
     Serial,
     Hid,
+    /// iPhone/iPad encendido (modo normal, VID Apple).
+    IphoneNormal,
+    /// iPhone/iPad en Recovery (0x05ac:0x1281/0x1280).
+    IphoneRecovery,
+    /// iPhone/iPad en DFU (0x05ac:0x1227).
+    IphoneDfu,
     Unknown,
 }
 
@@ -95,15 +103,19 @@ impl DeviceMode {
             DeviceMode::MassStorage => "Mass Storage",
             DeviceMode::Serial => "Serial (CDC)",
             DeviceMode::Hid => "HID",
+            DeviceMode::IphoneNormal => "iPhone (normal)",
+            DeviceMode::IphoneRecovery => "iPhone Recovery",
+            DeviceMode::IphoneDfu => "iPhone DFU",
             DeviceMode::Unknown => "Unknown",
         }
     }
 
     /// True si el modo es uno de teléfono: ADB, Fastboot, EDL,
-    /// Preloader, BROM, Download, Spreadtrum o MTP. Serial, HID,
-    /// Mass Storage y Unknown NO son modos de teléfono por sí
-    /// solos: un adaptador serie genérico, un ratón o un
-    /// pendrive caen ahí.
+    /// Preloader, BROM, Download, Spreadtrum, MTP o iPhone
+    /// (normal, Recovery o DFU). Serial, HID, Mass Storage y
+    /// Unknown NO son modos de teléfono por sí solos: un
+    /// adaptador serie genérico, un ratón o un pendrive caen
+    /// ahí.
     pub fn is_phone_mode(&self) -> bool {
         matches!(
             self,
@@ -115,6 +127,9 @@ impl DeviceMode {
                 | DeviceMode::DownloadMode
                 | DeviceMode::Spreadtrum
                 | DeviceMode::Mtp
+                | DeviceMode::IphoneNormal
+                | DeviceMode::IphoneRecovery
+                | DeviceMode::IphoneDfu
         )
     }
 
@@ -273,8 +288,9 @@ impl UsbDevice {
 /// 0x12d1, Sony 0x0fce, LG 0x1004, Motorola 0x22b8, HTC
 /// 0x0bb4, OnePlus 0x2a70, ZTE 0x19d2, Lenovo 0x17ef,
 /// TCL/Alcatel 0x1bbb, Asus 0x0b05, Vivo 0x2b0e, Oppo 0x22d9,
-/// HMD/Nokia 0x2e85, Meizu 0x2a45. Si falta un fabricante, se
-/// añade aquí: es la lista única para USB y para COM.
+/// HMD/Nokia 0x2e85, Meizu 0x2a45, Apple 0x05ac. Si falta un
+/// fabricante, se añade aquí: es la lista única para USB y
+/// para COM.
 pub fn is_mobile_vid(vendor_id: u16) -> bool {
     matches!(
         vendor_id,
@@ -298,6 +314,7 @@ pub fn is_mobile_vid(vendor_id: u16) -> bool {
             | 0x22d9
             | 0x2e85
             | 0x2a45
+            | 0x05ac
     )
 }
 
@@ -546,6 +563,17 @@ pub fn detect_mode(
     // Paso 2: VID/PID exacto conocido. Prioridad máxima cuando
     // no hay interfaces: cubre los modos que en Windows no
     // exponen interfaces (driver específico).
+    // Apple: la tabla de PIDs vive en iphone::modes
+    // (mode_for_usb): Recovery, DFU o normal según el PID.
+    // Unknown no se da con VID Apple (mode_for_usb solo lo
+    // devuelve para otro VID), así que se trata como normal.
+    if vendor_id == 0x05ac {
+        return match mode_for_usb(vendor_id, product_id) {
+            IphoneMode::Recovery => DeviceMode::IphoneRecovery,
+            IphoneMode::Dfu => DeviceMode::IphoneDfu,
+            IphoneMode::Normal | IphoneMode::Unknown => DeviceMode::IphoneNormal,
+        };
+    }
     match (vendor_id, product_id) {
         // Qualcomm EDL (9008 y otros PIDs EDL; 0x900e es el modo
         // ramdump / Memory Debug, que también habla Sahara).

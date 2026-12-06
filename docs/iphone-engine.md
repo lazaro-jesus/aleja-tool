@@ -1,0 +1,204 @@
+# Motor iPhone (libimobiledevice) — ALEJA Tool
+
+El módulo `src/iphone/` habla con el iPhone a través de
+ejecutables externos, con el mismo patrón que
+platform-tools para ADB/Fastboot: los binarios viven en
+`libimobiledevice/` junto al `.exe` (o en la carpeta
+`assets/libimobiledevice/` del repo) y se buscan en este
+orden: carpeta junto al `.exe` → `PATH` → `C:\msys64\ucrt64\bin`.
+
+## Qué hace el motor
+
+- `ideviceinfo` — información del equipo en modo normal
+  (requiere equipo confiado).
+- `idevice_id -l` — lista de UDIDs conectados.
+- `ideviceenterrecovery` — entrar a Recovery desde modo
+  normal.
+- `irecovery -q` — consulta de Recovery/DFU; `-n`
+  reinicia a modo normal; `-c` envía un comando iBoot;
+  `-f` envía un fichero.
+- `idevicerestore` — actualizar (preserva datos) o borrar
+  todo (`-e`) con un IPSW firmado por Apple.
+
+Sin bypass de passcode, Activation Lock/iCloud, MDM ni
+desbloqueo de operadora: este motor no burla ninguna
+seguridad de Apple (ver `src/iphone/mod.rs`).
+
+## Fuentes (prebuilt, verificadas 2026-12-06)
+
+### A — jrjr/libimobiledevice-windows (motor base)
+
+- Repo: https://github.com/jrjr/libimobiledevice-windows
+- Licencia: LGPL-2.1. Rebuilds semanales.
+- Versión fijada: **v20261206-74585f8**
+- URL: https://github.com/jrjr/libimobiledevice-windows/releases/download/v20261206-74585f8/libimobile-suite-latest_w64.zip
+- Tamaño: 8.361.754 B
+- SHA-256: `66118d7a2bc991dfa1a978b89f7ea1df92d775df83e41cd9ac8d23c078283de9`
+- El zip trae 45 ficheros planos (sin carpeta interior).
+  De ellos el tool usa 9 (motor base):
+  - Ejecutables: `ideviceinfo.exe`, `idevice_id.exe`,
+    `ideviceenterrecovery.exe`.
+  - DLLs: `libimobiledevice-1.0.dll`,
+    `libplist-2.0.dll`, `libimobiledevice-glue-1.0.dll`,
+    `libssl-4-x64.dll`, `libcrypto-4-x64.dll`,
+    `libusbmuxd-2.0.dll`.
+  - `libtatsu.dll` también viene en el zip, pero
+    pertenece al grupo extendido (la carga
+    `idevicerestore` en runtime para TSS).
+- `build.rs` descarga este zip (fail-soft: solo un
+  `cargo:warning`, nunca rompe la compilación) y copia
+  los 9 ficheros base a `assets/libimobiledevice/`.
+
+### B — Paquetes MSYS2 UCRT64 (motor extendido)
+
+El zip jrjr NO trae `idevicerestore` ni `irecovery`.
+Vienen de MSYS2 (https://repo.msys2.org/mingw/ucrt64/),
+14 ficheros:
+
+| Fichero | Paquete MSYS2 |
+|---|---|
+| `idevicerestore.exe` (renombrado desde `x86_64-w64-mingw32-idevicerestore.exe`) | `mingw-w64-ucrt-x86_64-idevicerestore-1.0.0-6` |
+| `irecovery.exe`, `libirecovery-1.0.dll` | `mingw-w64-ucrt-x86_64-libirecovery-1.4.0-1` |
+| `libcurl-4.dll` | `mingw-w64-ucrt-x86_64-curl-8.23.0-3` |
+| `libngtcp2-16.dll`, `libngtcp2_crypto_ossl-0.dll` | `mingw-w64-ucrt-x86_64-ngtcp2-1.18.0-1` |
+| `libz-1.dll` | `mingw-w64-ucrt-x86_64-zlib-1.4-2` |
+| `libzip.dll` | `mingw-w64-ucrt-x86_64-libzip-1.12.1-1` |
+| `libbz2-1.dll` | `mingw-w64-ucrt-x86_64-bzip2-1.0.8-4` |
+| `liblzma-5.dll` | `mingw-w64-ucrt-x86_64-xz-5.8.5-1` |
+| `libreadline8.dll` | `mingw-w64-ucrt-x86_64-readline-8.3.003-1` |
+| `libtermcap-0.dll` | `mingw-w64-ucrt-x86_64-termcap-1.3.1-8` |
+| `libssl-3-x64.dll`, `libcrypto-3-x64.dll` | `mingw-w64-ucrt-x86_64-openssl-3.6.5-1` |
+
+Los paquetes son `.pkg.tar.zst` (tar con zstd): en
+Linux se extraen con el módulo `zstandard` de Python
+(`python3 -m pip install zstandard`) y `tar`; en
+Windows con `pacman -S` en MSYS2 UCRT64 o con
+`tar -I zstd -xf`.
+
+`build.rs` NO descarga estos 14 ficheros: no sabe
+extraer `.pkg.tar.zst`. Hay que ponerlos a mano en
+`assets/libimobiledevice/` (o junto al `.exe`).
+
+## Motor completo: 59 ficheros
+
+45 del zip jrjr + 14 de MSYS2 = 59 ficheros. El motor
+completo verificado (con tamaños y SHA-256 por fichero)
+está en `~/workspace/user/files/iphone-engine/`
+(`files/` + `manifest.json` + `iphone-engine.zip`,
+12.400.702 B) para publicarlo como repo aparte (como
+`qualcomm-loaders` / `mtk-assets`): la creación del repo
+es por la web de GitHub y la subida de binarios por el
+formulario web, en tandas de 28.
+
+## Cierre de dependencias (verificado con objdump)
+
+- `ideviceinfo.exe` → libimobiledevice-1.0,
+  libplist-2.0.
+- `idevice_id.exe`, `ideviceenterrecovery.exe` →
+  libimobiledevice-1.0.
+- `libimobiledevice-1.0.dll` → glue, plist, ssl-4,
+  usbmuxd-2.0. `libusbmuxd-2.0.dll` → glue, plist.
+- `idevicerestore.exe` → libcurl-4, libirecovery-1.0,
+  libz-1, libzip (+ base).
+- `libcurl-4.dll` → libngtcp2-16,
+  libngtcp2_crypto_ossl-0, libz-1 (+ DLLs del bundle
+  jrjr: brotlidec, idn2, nghttp2/3, psl, ssh2, ssl-4,
+  zstd).
+- `libzip.dll` → libbz2-1, liblzma-5, zlib1 (del zip
+  jrjr). `irecovery.exe` → libirecovery-1.0,
+  libreadline8. `libreadline8.dll` → libtermcap-0.
+- `libtatsu.dll` la carga `idevicerestore` en runtime
+  (TSS).
+
+## Quirk: OpenSSL 3 y 4 a la vez
+
+`libngtcp2_crypto_ossl-0.dll` enlaza `libssl-3-x64.dll`
+(OpenSSL 3) mientras el resto del stack usa OpenSSL 4
+(`libssl-4-x64.dll`): el paquete ngtcp2 no se recompiló
+tras la transición a OpenSSL 4 en MSYS2. Hay que
+distribuir ambas majors lado a lado.
+
+## Requisito previo de Apple (NO se empaqueta)
+
+libimobiledevice en Windows no tiene usbmuxd propio
+usable: necesita **Apple Mobile Device Support**
+(driver `usbaapl64.inf` en
+`C:\Program Files\Common Files\Apple\Mobile Device Support\Drivers\`,
+servicio en `127.0.0.1:27015`). Instalación:
+
+```
+winget install --id Apple.AppleMobileDeviceSupport -e
+```
+
+(o la app Apple Devices de Microsoft Store; se
+desaconseja el iTunes de Microsoft Store). El teléfono
+tiene que estar desbloqueado y haber pulsado «Confiar
+en este ordenador». AMDS / usbaapl64 / Apple Devices /
+iTunes son privativos de Apple: **nunca se empaquetan**;
+el tool solo detecta si están (`apple_mobile_device_status()`)
+y guía.
+
+Lo mismo para el IPSW: nunca se empaqueta; lo descarga
+el usuario (solo IPSW firmado por Apple para el modelo
+exacto; sin downgrade más allá de la versión firmada).
+
+## Override del tamaño declarado del cryptex
+
+`IDEVICERESTORE_CRYPTEX_SIZE_MIB` es una opción del
+parche de 3SENN sobre `idevicerestore` (solo existe en
+su fork, sobre el commit 60192e9; NO está en el
+upstream). Mecanismo: en una actualización con poco
+espacio libre, el restore falla en `install_splat` con
+«Failed preallocation due to space» porque APFS se niega
+a reservar más del ~84 % del espacio libre y el
+preflight de `restored` no tiene en cuenta ese límite.
+Declarar un tamaño MAYOR hace que el preflight reporte
+poco espacio, se ejecute la limpieza y la reserva real
+quepa. Verificado en Windows: iPhone 12 mini, iOS
+27.2.1, MSYS2 UCRT64 build 60192e9 + parche,
+`IDEVICERESTORE_CRYPTEX_SIZE_MIB=5642` → «Status:
+Restore Finished», datos intactos.
+
+- Tamaño sugerido sin registro de un intento fallido:
+  real + 748 MiB.
+- Con registro: `real + (ContainerFreeSpace −
+  SpaceNeededForRestore) + 150` MiB.
+- La confirmación se lee del registro:
+  `Declaring Cryptex1,SystemOSSize as <N> MiB (real size <M> MiB)`.
+- **El binario MSYS2 1.0.0-6 NO tiene el parche: la
+  variable se ignora en silencio.** Para que el override
+  surta efecto hay que compilar `idevicerestore` desde
+  fuente con el parche de 3SENN (solo toca
+  `src/restore.c`). Pendiente como trabajo aparte.
+
+## Caveats conocidos
+
+- **iPhone 14+ con IPSW de iOS 27**: libtatsu 1.0.5
+  elige el componente de firmware equivocado
+  («Unable to fetch Yonkers ticket»); hace falta
+  libtatsu compilado desde fuente (corrección en el
+  commit `cdbca26`, posterior a 1.0.5).
+- **Fase DFU por libusb en Windows**: no está
+  establecido de forma concluyente si `irecovery` /
+  `idevicerestore` funcionan en DFU con solo AMDS
+  instalado o hace falta un binding WinUSB para los PID
+  de Recovery/DFU. El éxito de 3SENN en Windows usó el
+  servicio de la app Apple Devices y `irecovery -q`
+  funcionó. Pendiente de prueba en hardware real.
+- USB: VID Apple 0x05ac. Normal 0x12a8 (variantes
+  0x12aa, 0x12ab). Recovery 0x1281 (también 0x1280).
+  DFU 0x1227 (desde el iPhone 3GS).
+- `idevice` (crate Rust 0.1.68) y `rusty_libimobiledevice`
+  (FFI) no dan restore/Recovery/DFU en
+  x86_64-pc-windows-gnu hoy: el CLI empaquetado es la
+  única vía completa (ver `src/iphone/mod.rs`).
+
+## Licencias
+
+Todo el stack libimobiledevice es redistribuible con
+cumplimiento: LGPL-2.1 (libimobiledevice, libplist,
+libusbmuxd, libirecovery, libtatsu, glue), LGPL-3.0-only
+(idevicerestore según MSYS2), parche 3SENN
+LGPL-2.1-or-later, herramientas/docs 3SENN CC0.
+Enlazado dinámico (DLLs junto al ejecutable): incluir
+los textos de licencia y el enlace/fuente.

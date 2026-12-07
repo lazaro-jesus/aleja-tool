@@ -9,23 +9,75 @@ use md5::{Digest, Md5};
 pub const MD5_TRAILER_LEN: usize = 32;
 
 /// Longitud del trailer md5 al final de `tail` (últimos bytes del
-/// fichero): 0 si no lo hay; 32 (+ los saltos de línea finales)
-/// si los últimos 32 caracteres antes de esos saltos son hex.
-/// Solo se llama para ficheros *.tar.md5: un .tar puro termina
-/// en bloques cero, nunca en hex, así que no hay falsos positivos.
+/// fichero): 0 si no lo hay; si lo hay, su longitud completa
+/// (hex + nombre + saltos finales). Dos formatos (ver
+/// md5_trailer_span): md5sum pelado (`<32 hex>`) y Samsung
+/// (`<32 hex>  <nombre>.tar`). Solo se llama para ficheros
+/// *.tar.md5: un .tar puro termina en bloques cero, nunca en
+/// hex ni en un nombre, así que no hay falsos positivos.
 pub fn md5_trailer_len(tail: &[u8]) -> usize {
+    md5_trailer_span(tail).map_or(0, |(_start, len)| len)
+}
+
+/// Alcance del trailer md5 dentro de `tail`: (inicio,
+/// longitud) o None si no hay trailer. El trailer NO es
+/// "la última línea": el cuerpo del tar termina en bloques
+/// cero, sin salto de línea, así que el hex va pegado al
+/// cuerpo y buscar el último `\n` se comería el cuerpo (o
+/// no encontraría la línea). Se decide por el final, tras
+/// quitar los saltos y espacios finales:
+/// - si los últimos 32 bytes son hex, es el formato pelado
+///   de md5sum y el trailer son esos 32;
+/// - si no, se busca el último grupo de espacios: el nombre
+///   es lo que sigue hasta el final y el hex son los 32
+///   bytes justo antes del grupo (formato Samsung).
+/// El orden importa: un cuerpo que termina en espacios (o
+/// con un espacio dentro, p. ej. "hello world") no debe
+/// confundirse con el separador del trailer Samsung.
+fn md5_trailer_span(tail: &[u8]) -> Option<(usize, usize)> {
     let mut end = tail.len();
-    while end > 0 && (tail[end - 1] == b'\n' || tail[end - 1] == b'\r') {
+    while end > 0
+        && (tail[end - 1] == b'\n'
+            || tail[end - 1] == b'\r'
+            || tail[end - 1] == b' '
+            || tail[end - 1] == b'\t')
+    {
         end -= 1;
     }
-    if end < MD5_TRAILER_LEN {
-        return 0;
+    if end >= MD5_TRAILER_LEN
+        && tail[end - MD5_TRAILER_LEN..end]
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        let start = end - MD5_TRAILER_LEN;
+        return Some((start, tail.len() - start));
     }
-    let hash = &tail[end - MD5_TRAILER_LEN..end];
-    if hash.iter().all(|b| b.is_ascii_hexdigit()) {
-        tail.len() - (end - MD5_TRAILER_LEN)
+    // Samsung: `<hex>  <nombre>`: el nombre es el último
+    // token (sin espacios) y antes van los espacios y el hex.
+    // El último espacio de la cola es el del separador, porque
+    // el trailer es lo último del fichero.
+    let name_start = tail[..end]
+        .iter()
+        .rposition(|byte| *byte == b' ' || *byte == b'\t')
+        .map_or(0, |pos| pos + 1);
+    if name_start >= end {
+        return None;
+    }
+    let mut hex_end = name_start;
+    while hex_end > 0 && (tail[hex_end - 1] == b' ' || tail[hex_end - 1] == b'\t') {
+        hex_end -= 1;
+    }
+    if hex_end < MD5_TRAILER_LEN {
+        return None;
+    }
+    let hex_start = hex_end - MD5_TRAILER_LEN;
+    if tail[hex_start..hex_end]
+        .iter()
+        .all(|byte| byte.is_ascii_hexdigit())
+    {
+        Some((hex_start, tail.len() - hex_start))
     } else {
-        0
+        None
     }
 }
 
@@ -43,8 +95,11 @@ pub fn firmware_tar_effective_len(path: &Path) -> std::io::Result<u64> {
         return Ok(len);
     }
     // Solo se mira la cola del fichero: el md5 va al final.
+    // 256 bytes sobran para la línea del trailer Samsung
+    // (`<32 hex>  <nombre>.tar`: el nombre puede pasar de
+    // 30 caracteres y la línea superar los 64 bytes).
     let mut file = File::open(path)?;
-    let take = len.min(64);
+    let take = len.min(256);
     file.seek(SeekFrom::End(-(take as i64)))?;
     let mut tail = vec![0u8; take as usize];
     file.read_exact(&mut tail)?;
@@ -108,26 +163,14 @@ pub fn verify_tar_md5_with_progress(
     let mut tail = vec![0u8; take as usize];
     file.read_exact(&mut tail)
         .map_err(|error| format!("Could not read {name}: {error}"))?;
-    let mut end = tail.len();
-    while end > 0 && (tail[end - 1] == b'\n' || tail[end - 1] == b'\r') {
-        end -= 1;
-    }
-    let line_start = tail[..end]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |pos| pos + 1);
-    let line = &tail[line_start..end];
-    let token = line
-        .split(|byte| *byte == b' ' || *byte == b'\t')
-        .next()
-        .unwrap_or_default();
-    if token.len() != MD5_TRAILER_LEN || !token.iter().all(|byte| byte.is_ascii_hexdigit()) {
+    let Some((span_start, _span_len)) = md5_trailer_span(&tail) else {
         return Err(format!(
             "{name} has no valid md5 trailer (last line is not '<32 hex> [name]')"
         ));
-    }
-    let expected = String::from_utf8_lossy(token).to_lowercase();
-    let trailer_start = len - (tail.len() as u64 - line_start as u64);
+    };
+    let expected =
+        String::from_utf8_lossy(&tail[span_start..span_start + MD5_TRAILER_LEN]).to_lowercase();
+    let trailer_start = len - (tail.len() as u64 - span_start as u64);
     // Hasheo en streaming del cuerpo (sin el trailer).
     file.seek(SeekFrom::Start(0))
         .map_err(|error| format!("Could not seek {name}: {error}"))?;
@@ -151,10 +194,7 @@ pub fn verify_tar_md5_with_progress(
         }
     }
     let digest = hasher.finalize();
-    let actual: String = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     if actual == expected {
         Ok(())
     } else {

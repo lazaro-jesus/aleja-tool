@@ -1,11 +1,9 @@
 use std::fs::File;
 use std::path::PathBuf;
 
-use crate::samsung::odin::{PitData, PitEntry};
+use super::inspect::{inspect_tar_with_reader, planned_session_total_bytes_with_plans};
 use super::mapping::compare_pit_with_device;
-use super::inspect::{
-    inspect_tar_with_reader, planned_session_total_bytes_with_plans,
-};
+use crate::samsung::odin::{PitData, PitEntry};
 
 // El crate md5, no el submódulo local `md5` (que `use super::*`
 // también trae a la vista): la ruta absoluta lo desambigua.
@@ -198,10 +196,7 @@ fn planned_with_size(
 #[test]
 fn md5_trailer_len_detects_32_hex_chars() {
     // Con salto de línea final (como lo escribe md5sum).
-    assert_eq!(
-        md5_trailer_len(b"0123456789abcdef0123456789abcdef\n"),
-        33
-    );
+    assert_eq!(md5_trailer_len(b"0123456789abcdef0123456789abcdef\n"), 33);
     // Sin salto de línea.
     assert_eq!(md5_trailer_len(b"0123456789ABCDEF0123456789ABCDEF"), 32);
     // Cola de ceros (fin de un .tar puro): no hay trailer.
@@ -212,6 +207,26 @@ fn md5_trailer_len_detects_32_hex_chars() {
     assert_eq!(md5_trailer_len(b"0123456789abcdef0123456789abcdeg"), 0);
     // Cola corta.
     assert_eq!(md5_trailer_len(b"abc"), 0);
+}
+
+#[test]
+fn md5_trailer_len_detects_samsung_trailer() {
+    // Formato real de Samsung: `<hex>  <nombre>.tar\n` pegado
+    // al cuerpo (el tar termina en bloques cero, sin salto de
+    // línea antes del hex): el trailer son 32 + 2 + 12 + 1.
+    let hex = b"0123456789abcdef0123456789abcdef";
+    let mut tail = vec![0u8; 1024];
+    tail.extend_from_slice(hex);
+    tail.extend_from_slice(b"  AP_A115F.tar\n");
+    assert_eq!(md5_trailer_len(&tail), 47);
+    // Sin salto final, y sin bloques cero delante: igual.
+    let mut short = hex.to_vec();
+    short.extend_from_slice(b"  AP_A115F.tar");
+    assert_eq!(md5_trailer_len(&short), 46);
+    // Nombre con un espacio no es un trailer Samsung válido.
+    let mut spaced = hex.to_vec();
+    spaced.extend_from_slice(b"  AP A115F.tar\n");
+    assert_eq!(md5_trailer_len(&spaced), 0);
 }
 
 #[test]
@@ -232,6 +247,25 @@ fn effective_len_strips_trailer_only_for_md5_files() {
         tar.len() as u64
     );
     let _ = std::fs::remove_file(tar_path);
+    let _ = std::fs::remove_file(md5_path);
+}
+
+#[test]
+fn effective_len_strips_samsung_trailer_with_long_name() {
+    // Trailer Samsung con nombre largo: la línea mide 69
+    // bytes (32 + 2 + 34 + 1), más que la ventana vieja de
+    // 64 bytes: la longitud efectiva tiene que seguir
+    // quitando el trailer entero.
+    let tar = ustar_archive(&[("boot.img.lz4", b"fake-lz4")]);
+    let mut tar_md5 = tar.clone();
+    tar_md5.extend_from_slice(
+        b"00000000000000000000000000000000  AP_A115FXXU1AXXX_A115FOWO1AXXX.tar\n",
+    );
+    let md5_path = temp_file("c", "c.tar.md5", &tar_md5);
+    assert_eq!(
+        firmware_tar_effective_len(&md5_path).unwrap(),
+        tar.len() as u64
+    );
     let _ = std::fs::remove_file(md5_path);
 }
 
@@ -381,6 +415,20 @@ fn verify_tar_md5_accepts_bare_hex_trailer() {
 }
 
 #[test]
+fn verify_tar_md5_bare_hex_with_space_in_body() {
+    // Cuerpo con un espacio: el espacio del cuerpo no es el
+    // separador del trailer Samsung — el formato pelado se
+    // decide por los últimos 32 hex, no por el último espacio.
+    let body = b"hello world";
+    let hex = md5_hex(body);
+    let mut bytes = body.to_vec();
+    bytes.extend_from_slice(format!("{hex}\n").as_bytes());
+    let path = temp_file("verify-bare-space", "AP_X.tar.md5", &bytes);
+    assert_eq!(verify_tar_md5(&path), Ok(()));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
 fn verify_tar_md5_rejects_wrong_md5() {
     let body = ustar_archive(&[("boot.img", b"1234")]);
     let bytes = tar_md5_fixture(&body, "AP_A115F.tar", &"0".repeat(32));
@@ -509,8 +557,7 @@ struct CountingReader<R> {
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.read_bytes
-            .set(self.read_bytes.get() + n as u64);
+        self.read_bytes.set(self.read_bytes.get() + n as u64);
         Ok(n)
     }
 }
@@ -613,7 +660,14 @@ fn map_plan_to_pit_matches_name_and_flash_filename() {
 fn map_plan_skips_entries_without_pit_partition_and_empty_files() {
     let pit = test_pit();
     let plan = vec![
-        planned("unknown.img", "unknown", 100, false, false, FirmwareSlot::Ap),
+        planned(
+            "unknown.img",
+            "unknown",
+            100,
+            false,
+            false,
+            FirmwareSlot::Ap,
+        ),
         planned("boot.img.lz4", "boot", 0, true, false, FirmwareSlot::Ap),
     ];
     let mapped = map_plan_to_pit(&pit, &plan, true, true, &FlashSelection::default());
@@ -632,7 +686,14 @@ fn map_plan_to_pit_flags_unknown_partition_and_resolves_loose_images() {
     ]);
     let plan = vec![
         planned("boot.img", "boot", 100, false, false, FirmwareSlot::Ap),
-        planned("recovery.img", "recovery", 200, false, false, FirmwareSlot::Ap),
+        planned(
+            "recovery.img",
+            "recovery",
+            200,
+            false,
+            false,
+            FirmwareSlot::Ap,
+        ),
         planned("mystery.img", "mystery", 50, false, false, FirmwareSlot::Ap),
         planned("system.img", "system", 0, false, false, FirmwareSlot::Ap),
     ];
@@ -1093,15 +1154,9 @@ fn is_userdata_image_matches_usrdata_alias() {
         FirmwareSlot::Userdata
     )
     .is_userdata_image());
-    assert!(!planned(
-        "boot.img.lz4",
-        "boot",
-        100,
-        true,
-        false,
-        FirmwareSlot::Ap
-    )
-    .is_userdata_image());
+    assert!(
+        !planned("boot.img.lz4", "boot", 100, true, false, FirmwareSlot::Ap).is_userdata_image()
+    );
 }
 
 #[test]
@@ -1134,7 +1189,13 @@ fn resolve_mapping_pit_uses_tar_pit_when_repartition_is_on() {
     assert!(mapping.pit_bytes.is_none());
     assert!(mapping.pit_source.is_none());
     assert_eq!(mapping.pit.entries.len(), 4);
-    let mapped = map_plan_to_pit(&mapping.pit, &plan, false, false, &FlashSelection::default());
+    let mapped = map_plan_to_pit(
+        &mapping.pit,
+        &plan,
+        false,
+        false,
+        &FlashSelection::default(),
+    );
     assert_eq!(mapped.partitions.len(), 1);
     assert!(mapped.pit.is_none());
     let _ = std::fs::remove_file(path);
@@ -1519,13 +1580,20 @@ fn duplicate_entry_across_slots_flashed_once() {
         &FlashSelection::default(),
         &mut |_| {},
     );
-    assert!(report.failed.is_none(), "flash must succeed, got: {:?}", report.failed);
-    assert_eq!(report.flashed.len(), 1, "same entry name in two slots must flash once");
+    assert!(
+        report.failed.is_none(),
+        "flash must succeed, got: {:?}",
+        report.failed
+    );
+    assert_eq!(
+        report.flashed.len(),
+        1,
+        "same entry name in two slots must flash once"
+    );
     assert_eq!(report.flashed[0].entry_name, "boot.img");
     let _ = std::fs::remove_file(bl_path);
     let _ = std::fs::remove_file(ap_path);
 }
-
 
 #[test]
 fn read_firmware_entry_bytes_roundtrip() {
@@ -1555,10 +1623,7 @@ fn read_firmware_entry_bytes_finds_pit_after_large_entry() {
     let pit = minimal_pit_bytes();
     let tar = ustar_archive(&[("super.img", big.as_slice()), ("A125U1.pit", &pit)]);
     let path = temp_file("pit-after-big", "CSC.tar.md5", &tar);
-    assert_eq!(
-        read_firmware_entry_bytes(&path, "A125U1.pit").unwrap(),
-        pit
-    );
+    assert_eq!(read_firmware_entry_bytes(&path, "A125U1.pit").unwrap(), pit);
     let _ = std::fs::remove_file(path);
 }
 
@@ -1575,7 +1640,14 @@ fn flash_report_display_lists_flashed_skipped_and_failure() {
         compressed: true,
     });
     report.skipped.push(SkippedEntry {
-        planned: planned("unknown.img", "unknown", 100, false, false, FirmwareSlot::Ap),
+        planned: planned(
+            "unknown.img",
+            "unknown",
+            100,
+            false,
+            false,
+            FirmwareSlot::Ap,
+        ),
         reason: "no partition 'unknown' in the PIT".to_string(),
         unknown_partition: true,
     });

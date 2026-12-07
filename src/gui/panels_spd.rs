@@ -845,20 +845,36 @@ fn launch_write_job(app: &mut GuiApp, device: UsbDevice, request: SpdWriteReques
         // se escribe nada (fail-closed).
         let backup_path = format!("{}.bak", request.path);
         match session.read_flash(request.address, 0, data.len()) {
-            Ok(backup) => match std::fs::write(&backup_path, &backup) {
-                Ok(()) => send_line(
-                    &tx,
-                    &format!(
-                        "Backup of 0x{:08x} ({} bytes) saved to {backup_path}.",
-                        request.address,
-                        backup.len()
-                    ),
-                ),
-                Err(error) => {
-                    send_line(&tx, &format!("Could not save backup {backup_path}: {error}"));
+            Ok(backup) => {
+                // read_flash() puede devolver una lectura parcial
+                // (spd_dump): un backup corto no sirve para
+                // restaurar, así que no se escribe nada.
+                if backup.len() != data.len() {
+                    send_line(
+                        &tx,
+                        &format!(
+                            "Backup read is short: got {} of {} bytes, not writing.",
+                            backup.len(),
+                            data.len()
+                        ),
+                    );
                     return;
                 }
-            },
+                match std::fs::write(&backup_path, &backup) {
+                    Ok(()) => send_line(
+                        &tx,
+                        &format!(
+                            "Backup of 0x{:08x} ({} bytes) saved to {backup_path}.",
+                            request.address,
+                            backup.len()
+                        ),
+                    ),
+                    Err(error) => {
+                        send_line(&tx, &format!("Could not save backup {backup_path}: {error}"));
+                        return;
+                    }
+                }
+            }
             Err(error) => {
                 send_line(&tx, &format!("Backup read failed, not writing: {error}"));
                 return;

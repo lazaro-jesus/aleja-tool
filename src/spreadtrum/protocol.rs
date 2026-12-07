@@ -190,19 +190,22 @@ fn crc16_xmodem(data: &[u8]) -> u16 {
     crc
 }
 
-/// Checksum de FDL1/FDL2: suma de palabras de 16 bits en big-endian
-/// (el último byte suelto se suma tal cual), se pliegan los acarreos y
-/// se complementa a uno. Código exacto del artículo de Opus Spreadtrum.
-///
-/// TODO: UltronTool §13 dice además "byte-swap on even lengths" para
-/// este checksum, sin más detalle, y eso no aparece en el artículo de
-/// Opus. Si el checksum falla solo en fase FDL, esa discrepancia es lo
-/// primero que hay que revisar contra el código fuente de spd_dump.
+/// Checksum de FDL1/FDL2: suma de palabras de 16 bits en
+/// little-endian (el último byte suelto se suma tal cual), se
+/// pliegan los acarreos, se complementa a uno y, si la longitud
+/// es par, se intercambian los bytes. Es spd_checksum(..., 
+/// CHK_FIXZERO) de spd_dump (spd_dump.c L537-568), portado tal
+/// cual: la versión anterior sumaba palabras big-endian sin
+/// byte-swap final, que solo coincide en longitudes pares (el
+/// byte-swap es un homomorfismo de la suma en complemento a uno)
+/// y fallaba en longitudes impares — justo el último trozo
+/// MIDST_DATA de un FDL o de write_flash() cuando el tamaño es
+/// impar.
 fn crc16_fdl(data: &[u8]) -> u16 {
     let mut crc: u32 = 0;
     let mut i = 0;
     while i + 1 < data.len() {
-        crc += ((data[i] as u32) << 8) | data[i + 1] as u32;
+        crc += ((data[i + 1] as u32) << 8) | data[i] as u32;
         i += 2;
     }
     if i < data.len() {
@@ -210,7 +213,11 @@ fn crc16_fdl(data: &[u8]) -> u16 {
     }
     crc = (crc >> 16) + (crc & 0xffff);
     crc += crc >> 16;
-    !(crc as u16)
+    let mut crc = !(crc as u16);
+    if data.len() % 2 == 0 {
+        crc = crc.swap_bytes();
+    }
+    crc
 }
 
 /// Escapa un byte según HDLC (0x7d -> 0x7d 0x5d, 0x7e -> 0x7d 0x5e).
@@ -295,12 +302,20 @@ pub(crate) fn decode_frame(
 }
 
 /// Construye un paquete BSL: [tipo u16 BE] [longitud u16 BE] [payload].
-pub(crate) fn build_packet(command: u16, payload: &[u8]) -> Vec<u8> {
+/// La longitud es u16: un payload mayor de 64 KiB no cabe en el
+/// formato y es error (antes se truncaba en silencio con `as u16`).
+pub(crate) fn build_packet(command: u16, payload: &[u8]) -> Result<Vec<u8>, SpdError> {
+    if payload.len() > u16::MAX as usize {
+        return Err(SpdError::Protocol(format!(
+            "BSL packet payload too large: {} bytes (max 65535)",
+            payload.len()
+        )));
+    }
     let mut packet = Vec::with_capacity(4 + payload.len());
     packet.extend_from_slice(&command.to_be_bytes());
     packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     packet.extend_from_slice(payload);
-    packet
+    Ok(packet)
 }
 
 /// Desmonta un paquete BSL en (tipo, payload). La longitud declarada
@@ -366,6 +381,32 @@ mod tests {
             SpdError::Protocol(message) => assert!(message.contains("trailing bytes")),
             other => panic!("expected Protocol error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn crc16_fdl_matches_spd_checksum_on_odd_length() {
+        // spd_checksum(CHK_FIXZERO) de spd_dump para [01 02 03]:
+        // palabra LE 0x0201 + byte suelto 0x03 = 0x0204, complemento
+        // 0xFDFB, sin byte-swap (longitud impar). La fórmula vieja
+        // (palabras BE, sin swap) daba 0xFEFA y el FDL rechazaba el
+        // último trozo impar.
+        assert_eq!(crc16_fdl(&[0x01, 0x02, 0x03]), 0xFDFB);
+    }
+
+    #[test]
+    fn crc16_fdl_matches_old_formula_on_even_length() {
+        // En longitudes pares ambas formulaciones coinciden (el
+        // byte-swap es un homomorfismo de la suma en complemento
+        // a uno): [01 02] da 0xFEFD en las dos.
+        assert_eq!(crc16_fdl(&[0x01, 0x02]), 0xFEFD);
+        assert_eq!(crc16_fdl(&[]), 0xFFFF);
+    }
+
+    #[test]
+    fn build_packet_rejects_oversize_payload() {
+        let big = vec![0u8; 65536];
+        let error = build_packet(0x0000, &big).expect_err("payload over 64 KiB must fail");
+        assert!(matches!(error, SpdError::Protocol(_)));
     }
 
     #[test]

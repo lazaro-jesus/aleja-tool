@@ -75,6 +75,11 @@ pub fn parse_dhtb_header(data: &[u8]) -> Option<DhtbHeader> {
         return None;
     }
     let data_size = u32::from_le_bytes([data[0x30], data[0x31], data[0x32], data[0x33]]);
+    // spd_dump rechaza data_size >= 2^31 ("unexpected DHTB size"):
+    // un tamaño con el bit alto es un fichero corrupto, no un FDL.
+    if data_size >> 31 != 0 {
+        return None;
+    }
     let mut header = DhtbHeader {
         data_size,
         sign_size: None,
@@ -160,6 +165,16 @@ mod tests {
         assert!(parse_dhtb_header(&data).is_none());
         let mut data = header_bytes(100, 0x254);
         data[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(parse_dhtb_header(&data).is_none());
+    }
+
+    #[test]
+    fn rejects_data_size_with_high_bit_set() {
+        // spd_dump: data_size >= 2^31 es "unexpected DHTB size".
+        let mut data = vec![0u8; 0x34];
+        data[0..4].copy_from_slice(b"DHTB");
+        data[4..8].copy_from_slice(&1u32.to_le_bytes());
+        data[0x30..0x34].copy_from_slice(&0x8000_0000u32.to_le_bytes());
         assert!(parse_dhtb_header(&data).is_none());
     }
 

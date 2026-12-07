@@ -60,7 +60,10 @@ impl PacConfig {
     /// "FDL2". Devuelve None si el producto no existe o si falta
     /// alguno de los dos ficheros (o no trae bloques).
     pub fn fdl_addresses(&self, product: &str) -> Option<(u32, u32)> {
-        let product = self.products.iter().find(|p| p.name == product)?;
+        let product = self
+            .products
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(product))?;
         let fdl1 = product
             .files
             .iter()
@@ -183,20 +186,17 @@ fn parse_pac_file(node: &XmlNode) -> Result<Option<PacFile>, String> {
         if blocks.len() >= 5 {
             continue;
         }
-        let base = block
-            .children
-            .iter()
-            .find(|n| n.name == "Base")
-            .map(|n| parse_hex(n.text.trim()))
-            .transpose()?
-            .unwrap_or(0);
-        let size = block
-            .children
-            .iter()
-            .find(|n| n.name == "Size")
-            .map(|n| parse_hex(n.text.trim()))
-            .transpose()?
-            .unwrap_or(0);
+        // Base y Size ausentes son error, no 0: una base 0 subiría
+        // el FDL1 a la dirección 0. Un valor ilegible ya era error;
+        // el ausente no puede ser silencioso.
+        let Some(base_node) = block.children.iter().find(|n| n.name == "Base") else {
+            return Err(format!("pac File '{id}' Block is missing Base"));
+        };
+        let base = parse_hex(base_node.text.trim())?;
+        let Some(size_node) = block.children.iter().find(|n| n.name == "Size") else {
+            return Err(format!("pac File '{id}' Block is missing Size"));
+        };
+        let size = parse_hex(size_node.text.trim())?;
         blocks.push(PacBlock { base, size });
     }
     let flag = node
@@ -443,13 +443,37 @@ fn input_text(bytes: &[u8], start: usize, end: usize) -> String {
     String::from_utf8_lossy(&bytes[start..end]).into_owned()
 }
 
-/// Des-escapa las cinco entidades XML básicas.
+/// Des-escapa las cinco entidades XML básicas en una sola pasada.
+/// La versión anterior con replace() en cadena decodificaba dos
+/// veces: "&amp;lt;" pasaba a "&lt;" con el primer replace y a "<"
+/// con el segundo, cuando debe quedar "&lt;".
 fn unescape(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let (replacement, len) = if rest.starts_with("&amp;") {
+            ("&", 5)
+        } else if rest.starts_with("&lt;") {
+            ("<", 4)
+        } else if rest.starts_with("&gt;") {
+            (">", 4)
+        } else if rest.starts_with("&quot;") {
+            ("\"", 6)
+        } else if rest.starts_with("&apos;") {
+            ("'", 6)
+        } else {
+            // '&' sin entidad conocida: se conserva tal cual.
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        out.push_str(replacement);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -617,6 +641,44 @@ mod tests {
             <Block><Base>zz</Base><Size>0x10</Size></Block>
             </File></Scheme></SchemeList></BMAConfig>"#;
         assert!(parse_pac_config(bad).is_err());
+    }
+
+    #[test]
+    fn rejects_block_without_base_or_size() {
+        // Antes, un Block sin Base o sin Size daba base/tamaño 0 en
+        // silencio (subir el FDL1 a la dirección 0).
+        let no_base = r#"<BMAConfig><ProductList><Product name="P">
+            <SchemeName>S</SchemeName></Product></ProductList>
+          <SchemeList><Scheme name="S"><File><ID>FDL</ID>
+            <Block><Size>0x10</Size></Block>
+            </File></Scheme></SchemeList></BMAConfig>"#;
+        assert!(parse_pac_config(no_base).is_err());
+        let no_size = r#"<BMAConfig><ProductList><Product name="P">
+            <SchemeName>S</SchemeName></Product></ProductList>
+          <SchemeList><Scheme name="S"><File><ID>FDL</ID>
+            <Block><Base>0x1000</Base></Block>
+            </File></Scheme></SchemeList></BMAConfig>"#;
+        assert!(parse_pac_config(no_size).is_err());
+    }
+
+    #[test]
+    fn fdl_addresses_matches_product_case_insensitively() {
+        let config = parse_pac_config(sample_xml()).expect("sample XML must parse");
+        assert_eq!(
+            config.fdl_addresses("tigert310"),
+            config.fdl_addresses("TigerT310")
+        );
+    }
+
+    #[test]
+    fn unescape_decodes_each_entity_once() {
+        // "&amp;lt;" es el carácter '&' seguido de "lt;": debe quedar
+        // "&lt;", no "<" (la versión con replace() en cadena lo
+        // decodificaba dos veces).
+        assert_eq!(unescape("&amp;lt;"), "&lt;");
+        assert_eq!(unescape("a &lt; b &amp; c &gt; d"), "a < b & c > d");
+        assert_eq!(unescape("&quot;x&quot; &apos;y&apos;"), "\"x\" 'y'");
+        assert_eq!(unescape("sin entidades & suelto"), "sin entidades & suelto");
     }
 
     #[test]

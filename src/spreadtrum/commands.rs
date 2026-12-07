@@ -21,7 +21,8 @@ use super::protocol::{
     BSL_CMD_ERASE_FLASH, BSL_CMD_EXEC_DATA, BSL_CMD_KEEP_CHARGE, BSL_CMD_MIDST_DATA,
     BSL_CMD_NORMAL_RESET, BSL_CMD_READ_FLASH, BSL_CMD_READ_PARTITION, BSL_CMD_START_DATA,
     BSL_FLASH_CFG_ERROR, BSL_REP_ACK, BSL_REP_DOWN_SIZE_ERROR,
-    BSL_REP_READ_FLASH, BSL_REP_READ_PARTITION, BSL_REP_VER, HDLC_FLAG,
+    BSL_REP_INCOMPATIBLE_PARTITION, BSL_REP_READ_FLASH, BSL_REP_READ_PARTITION, BSL_REP_VER,
+    HDLC_FLAG,
 };
 use super::transport::{SpdTransport, SPD_DEFAULT_TIMEOUT, SPD_DOWNLOAD_PRODUCT_ID, SPD_VENDOR_ID};
 
@@ -47,10 +48,20 @@ const SPD_CRITICAL_PARTITIONS: &[&str] = &["splloader", "uboot"];
 const ERASE_IO_CHUNK: usize = 1024 * 1024;
 
 /// Tamaño de cada entrada de la tabla de particiones: nombre de 36 u16
-/// UTF-16LE (72 bytes) + tamaño u32 LE en 0x48 + palabra alta u32 LE en
-// 0x4c. El stride 0x50 se infiere de UltronTool §13 ("36 u16 + LE size,
-// high word for 64-bit mode"); TODO: confirmarlo contra spd_dump.
-const PARTITION_ENTRY_SIZE: usize = 0x50;
+/// UTF-16LE (72 bytes) + tamaño u32 LE en 0x48, stride 0x4c. Es el
+/// formato de la RESPUESTA a READ_PARTITION en spd_dump
+/// (partition_list: exige size % 0x4c, stride 0x4c, tamaño
+/// READ32_LE(p+0x48) sin palabra alta; repartition y
+/// scan_xml_partitions usan también 0x4c). El formato 0x50 con
+/// palabra alta es el paquete de SELECCIÓN que manda el host
+/// (select_partition: nombre + tamaño [+ palabra alta en modo 64]),
+/// no la tabla: con 0x50 el parser se desalineaba 4 B por entrada y
+/// la "palabra alta" leía el nombre de la entrada siguiente. Un
+/// tamaño 0xFFFFFFFF en la última entrada es la convención del XML
+/// de spd_dump ("hasta el final de la flash"), no un tamaño real del
+/// equipo: el equipo sí reporta un tamaño, que aquí se conserva tal
+/// cual.
+const PARTITION_ENTRY_SIZE: usize = 0x4c;
 /// Unidades UTF-16LE del nombre de partición en cada entrada.
 const PARTITION_NAME_UNITS: usize = 36;
 
@@ -72,9 +83,11 @@ pub struct PartitionInfo {
 /// Desmonta la tabla de particiones que devuelve FDL2 (respuesta a
 /// BSL_CMD_READ_PARTITION) en una lista de PartitionInfo.
 /// Formato verificado de cada entrada: nombre de 36 unidades UTF-16LE
-/// (72 bytes, terminado en 0x0000), tamaño u32 little-endian en el
-/// offset 0x48 y palabra alta u32 little-endian en 0x4c. Las entradas
-/// con el nombre vacío se saltan.
+/// (72 bytes, terminado en 0x0000) y tamaño u32 little-endian en el
+/// offset 0x48, stride 0x4c (spd_dump). Sin palabra alta: las
+/// particiones mayores de 4 GiB no se pueden representar en este
+/// formato y su tamaño llega truncado a u32. Las entradas con el
+/// nombre vacío se saltan.
 pub fn parse_partition_table(data: &[u8]) -> Vec<PartitionInfo> {
     let mut out = Vec::new();
     let mut offset = 0;
@@ -86,19 +99,54 @@ pub fn parse_partition_table(data: &[u8]) -> Vec<PartitionInfo> {
             .take_while(|&unit| unit != 0)
             .collect();
         let name = String::from_utf16_lossy(&units);
-        let size_low =
+        let size =
             u32::from_le_bytes([entry[0x48], entry[0x49], entry[0x4a], entry[0x4b]]) as u64;
-        let size_high =
-            u32::from_le_bytes([entry[0x4c], entry[0x4d], entry[0x4e], entry[0x4f]]) as u64;
         if !name.is_empty() {
-            out.push(PartitionInfo {
-                name,
-                size: size_low | (size_high << 32),
-            });
+            out.push(PartitionInfo { name, size });
         }
         offset += PARTITION_ENTRY_SIZE;
     }
     out
+}
+
+/// Construye el paquete de selección de partición de spd_dump
+/// (select_partition, spd_dump.c L1486-1524): nombre de 36 u16
+/// UTF-16LE (72 bytes, terminado en NUL) + tamaño u32 LE, y en
+/// modo 64 bits la palabra alta u32 LE + 8 bytes a cero (payload
+/// 76 u 88 bytes). El nombre admite como mucho 35 caracteres: la
+/// unidad 36 es el terminador. Solo ASCII (copy_to_wstr escribe
+/// bytes como u16; un carácter no ASCII se corrompería).
+fn select_partition_packet(
+    name: &str,
+    size: u64,
+    mode64: bool,
+    command: u16,
+) -> Result<Vec<u8>, SpdError> {
+    if name.is_empty() {
+        return Err(SpdError::Protocol(
+            "partition name is empty".to_string(),
+        ));
+    }
+    if name.chars().count() > 35 {
+        return Err(SpdError::Protocol(format!(
+            "partition name '{name}' is too long (max 35 characters)"
+        )));
+    }
+    if !name.is_ascii() {
+        return Err(SpdError::Protocol(format!(
+            "partition name '{name}' is not ASCII"
+        )));
+    }
+    let mut payload = vec![0u8; 72];
+    for (i, unit) in name.encode_utf16().enumerate() {
+        payload[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    payload.extend_from_slice(&(size as u32).to_le_bytes());
+    if mode64 {
+        payload.extend_from_slice(&((size >> 32) as u32).to_le_bytes());
+        payload.extend_from_slice(&[0u8; 8]);
+    }
+    build_packet(command, &payload)
 }
 
 /// Valida un rango de borrado contra la tabla de particiones que
@@ -283,15 +331,22 @@ impl SpdSession {
         self.ignore_flash_cfg_error = allow;
     }
 
-    /// CHECK_BAUD: envía el byte 0x7E "pelado" y espera la versión.
+    /// CHECK_BAUD: envía bytes 0x7E "pelados" y espera la versión.
     /// Reintenta unas veces: algunos chipsets necesitan varios envíos.
     /// Si el equipo ya está en FDL1/FDL2 (sesión de otro proceso, que
     /// sobrevive al salir), el checksum XMODEM falla y se prueba con el
     /// checksum FDL antes de rendirse.
+    /// `burst`: bytes 0x7E por intento — spd_dump manda 1 en BootROM
+    /// y 4 tras FDL1.
     fn check_baud(&mut self) -> Result<(), SpdError> {
+        self.check_baud_burst(1)
+    }
+
+    fn check_baud_burst(&mut self, burst: usize) -> Result<(), SpdError> {
         let mut last_error: Option<SpdError> = None;
         for _ in 0..5 {
-            self.transport.write_raw(&[HDLC_FLAG], self.timeout)?;
+            self.transport
+                .write_raw(&vec![HDLC_FLAG; burst], self.timeout)?;
             match self
                 .transport
                 .read_frame_deadline(Instant::now() + Duration::from_secs(1))
@@ -304,14 +359,29 @@ impl SpdSession {
                                 ChecksumMode::Xmodem => ChecksumMode::Fdl,
                                 ChecksumMode::Fdl => ChecksumMode::Xmodem,
                             };
-                            let packet = decode_frame(&frame, other, self.transcode)?;
-                            self.checksum = other;
-                            if other == ChecksumMode::Fdl {
-                                self.stage = SpdStage::Fdl1;
+                            match decode_frame(&frame, other, self.transcode) {
+                                Ok(packet) => {
+                                    self.checksum = other;
+                                    if other == ChecksumMode::Fdl {
+                                        self.stage = SpdStage::Fdl1;
+                                    }
+                                    packet
+                                }
+                                // Antes este fallo abortaba los
+                                // reintentos con `?`: un paquete
+                                // corrupto no es motivo para rendirse.
+                                Err(error) => {
+                                    last_error = Some(error);
+                                    std::thread::sleep(Duration::from_millis(200));
+                                    continue;
+                                }
                             }
-                            packet
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            last_error = Some(error);
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
                     };
                     let (code, data) = parse_packet(&packet)?;
                     if code != BSL_REP_VER {
@@ -352,7 +422,7 @@ impl SpdSession {
         payload: &[u8],
         timeout: Duration,
     ) -> Result<SpdReply, SpdError> {
-        let packet = build_packet(command, payload);
+        let packet = build_packet(command, payload)?;
         let frame = encode_frame(&packet, self.checksum, self.transcode);
         self.transport.write_raw(&frame, timeout)?;
         let raw = self
@@ -417,9 +487,39 @@ impl SpdSession {
 
     /// Reabre el transporte tras ejecutar FDL1: el equipo desaparece
     /// del USB y vuelve a aparecer como 1782:4d00. Espera hasta 15 s.
+    /// Primero se prueba el transporte ACTUAL: spd_dump nunca reabre
+    /// (mismo handle, CHECK_BAUD inmediato tras EXEC) y el equipo no
+    /// se desconecta a nivel USB al arrancar FDL1 (mismo VID/PID), así
+    /// que reabrir mientras el transporte viejo sigue con la interfaz
+    /// reclamada falla con "dispositivo ocupado" durante los 15 s.
+    /// Solo si el transporte actual está muerto (el equipo sí se
+    /// re-enumeró) se reabre el transporte, con el mismo plazo.
     fn reconnect_after_fdl1(&mut self) -> Result<(), SpdError> {
         std::thread::sleep(Duration::from_millis(500));
         let deadline = Instant::now() + Duration::from_secs(15);
+        self.checksum = ChecksumMode::Fdl;
+        self.stage = SpdStage::Fdl1;
+        self.version = None;
+        self.chip_id = None;
+        // Mismo handle: ráfaga de 4 bytes 0x7E como spd_dump tras FDL1.
+        match self.check_baud_burst(4) {
+            Ok(()) if self.checksum == ChecksumMode::Fdl => {
+                self.send_connect()?;
+                return Ok(());
+            }
+            Ok(()) => {
+                // El EXEC tuvo ACK pero el equipo sigue contestando
+                // con el checksum del BootROM: FDL1 no arrancó.
+                return Err(SpdError::Protocol(
+                    "FDL1 did not start: device still answers with the BootROM checksum after EXEC"
+                        .to_string(),
+                ));
+            }
+            Err(_) => {
+                // El transporte actual está muerto (el equipo sí se
+                // re-enumeró): se reabre abajo, con el mismo plazo.
+            }
+        }
         let mut last_error: Option<SpdError> = None;
         loop {
             if let Some(info) = find_spreadtrum_download_info() {
@@ -458,15 +558,29 @@ impl SpdSession {
             ));
         }
         self.upload_loader_data(data, address)?;
-        // EXEC_DATA sin parámetros y sin esperar respuesta (spd_dump):
-        // FDL2 puede responder INCOMPATIBLE_PARTITION (lo devuelve
-        // siempre, está cableado) o no responder nada. Se tolera.
-        let packet = build_packet(BSL_CMD_EXEC_DATA, &[]);
+        // EXEC_DATA sin parámetros (spd_dump): la respuesta es
+        // obligatoria en 15 s y solo vale ACK o
+        // BSL_REP_INCOMPATIBLE_PARTITION (0x96, que FDL2 devuelve
+        // siempre, está cableado); cualquier otro código o el
+        // timeout es error. Antes se descartaba la respuesta con
+        // `let _ =` y CHANGE_BAUD podía dar ACK contra un FDL1 que
+        // no entiende los comandos siguientes, dejando stage en Fdl2.
+        let packet = build_packet(BSL_CMD_EXEC_DATA, &[])?;
         let frame = encode_frame(&packet, self.checksum, self.transcode);
         self.transport.write_raw(&frame, self.timeout)?;
-        let _ = self
+        let raw = self
             .transport
-            .read_frame_deadline(Instant::now() + Duration::from_secs(15));
+            .read_frame_deadline(Instant::now() + Duration::from_secs(15))?;
+        let decoded = decode_frame(&raw, self.checksum, self.transcode)?;
+        let (code, _data) = parse_packet(&decoded)?;
+        match code {
+            BSL_REP_ACK | BSL_REP_INCOMPATIBLE_PARTITION => {}
+            code => {
+                return Err(SpdError::Protocol(format!(
+                    "unexpected reply to FDL2 EXEC_DATA: 0x{code:04x} (expected ACK or INCOMPATIBLE_PARTITION)"
+                )));
+            }
+        }
         self.change_baud(FDL_DEFAULT_BAUD)?;
         self.stage = SpdStage::Fdl2;
         Ok(())
@@ -504,6 +618,13 @@ impl SpdSession {
     /// `offset` es el desplazamiento dentro de esa zona y `length` el
     /// número de bytes. Lee en trozos de 1024 bytes. Necesita FDL1 o
     /// FDL2 corriendo; el BootROM solo no sabe leer flash.
+    ///
+    /// Semántica de longitud como spd_dump (read_flash): si el equipo
+    /// devuelve MÁS bytes de los pedidos es error fatal ("unexpected
+    /// length"); si devuelve MENOS, se acepta la lectura parcial y se
+    /// para (el llamador recibe los bytes leídos, que pueden ser menos
+    /// que `length`). Un llamador que necesite la longitud exacta
+    /// (backup antes de escribir/borrar) debe comprobarla él mismo.
     pub fn read_flash(
         &mut self,
         address: u32,
@@ -515,7 +636,7 @@ impl SpdSession {
                 "read_flash needs FDL1 or FDL2 running".to_string(),
             ));
         }
-        let mut out = Vec::with_capacity(length);
+        let mut out = Vec::with_capacity(length.min(1 << 20));
         let mut remaining = length;
         let mut current_offset = offset;
         while remaining > 0 {
@@ -531,16 +652,24 @@ impl SpdSession {
                     reply.code
                 )));
             }
-            if reply.data.len() < chunk_len {
+            if reply.data.len() > chunk_len {
                 return Err(SpdError::Protocol(format!(
-                    "short READ_FLASH reply: got {} of {} bytes",
+                    "unexpected READ_FLASH length: got {} bytes, asked {}",
                     reply.data.len(),
                     chunk_len
                 )));
             }
-            out.extend_from_slice(&reply.data[..chunk_len]);
-            current_offset += chunk_len as u32;
-            remaining -= chunk_len;
+            let nread = reply.data.len();
+            out.extend_from_slice(&reply.data);
+            current_offset = current_offset.checked_add(nread as u32).ok_or_else(|| {
+                SpdError::Protocol("READ_FLASH offset overflow".to_string())
+            })?;
+            remaining -= nread;
+            if nread < chunk_len {
+                // Lectura parcial: spd_dump para aquí y devuelve lo
+                // leído, en vez de dar error.
+                break;
+            }
         }
         Ok(out)
     }
@@ -550,6 +679,9 @@ impl SpdSession {
     /// (partición), así que no hace falta borrar por separado.
     /// En feature phones la dirección tiene que estar en el rango
     /// donde el chip mapea la flash (0x10000000 en SC6531E).
+    /// Escribir vía FDL1 no está verificado: en spd_dump todas las
+    /// operaciones de flash corren tras subir FDL2, y el borrado
+    /// previo a escribir es comportamiento de FDL2.
     /// No verifica lo escrito: el llamador debe leer de vuelta y
     /// comparar. Operación destructiva, úsala con cuidado.
     /// No hay límite de tamaño que validar aquí: el tamaño de la
@@ -642,6 +774,40 @@ impl SpdSession {
         self.expect_ack(&reply)
     }
 
+    /// Borra una partición por NOMBRE, como spd_dump
+    /// (erase_partition): selecciona la partición con
+    /// select_partition(nombre, 0, 0, ERASE_FLASH) y espera ACK.
+    /// Es la vía que usa spd_dump para borrar por nombre; la vía por
+    /// dirección (erase()) necesita resolver antes el nombre a
+    /// dirección/tamaño con la tabla. Sin las guardas de
+    /// erase_guarded(): sin validación contra la tabla, sin backup y
+    /// sin readback — el llamador debe respaldar antes si hace falta.
+    /// Operación destructiva. Necesita FDL1 o FDL2 corriendo.
+    pub fn erase_partition_by_name(&mut self, name: &str) -> Result<(), SpdError> {
+        if self.stage == SpdStage::BootRom {
+            return Err(SpdError::WrongStage(
+                "erase_partition_by_name needs FDL1 or FDL2 running".to_string(),
+            ));
+        }
+        let packet = select_partition_packet(name, 0, false, BSL_CMD_ERASE_FLASH)?;
+        let frame = encode_frame(&packet, self.checksum, self.transcode);
+        self.transport.write_raw(&frame, self.timeout)?;
+        let raw = self
+            .transport
+            .read_frame_deadline(Instant::now() + self.timeout)?;
+        let decoded = decode_frame(&raw, self.checksum, self.transcode)?;
+        let (code, _data) = parse_packet(&decoded)?;
+        match code {
+            BSL_REP_ACK => Ok(()),
+            BSL_REP_DOWN_SIZE_ERROR => Err(SpdError::Protocol(
+                "device refused: DOWN_SIZE_ERROR (0x8a)".to_string(),
+            )),
+            code => Err(SpdError::Protocol(format!(
+                "unexpected reply to erase partition '{name}': 0x{code:04x}"
+            ))),
+        }
+    }
+
     /// Ruta del backup de un borrado: en el directorio actual,
     /// `spd_erase_0x{address:08x}_{size}.bak`, misma convención que
     /// spd_write (`<fichero>.bak` junto al fichero). El borrado no
@@ -654,7 +820,7 @@ impl SpdSession {
     /// Borra una zona de flash con las tres guardas del TOP 10
     /// ítem 2: valida el rango contra la tabla de particiones,
     /// respalda la zona antes de borrar y verifica con readback que
-    /// quedó a cero.
+    /// quedó a cero o a 0xFF (flash borrada).
     ///
     /// 1. Lee la tabla con partition_list() y valida dirección y
     ///    tamaño con validate_erase_range(): rechaza el bootloader
@@ -687,7 +853,9 @@ impl SpdSession {
         let partitions = self.partition_list()?;
         validate_erase_range(address, size, &partitions)?;
         // Backup por trozos (fail-closed): si no se puede leer la
-        // zona o guardar la copia, no se borra nada.
+        // zona o guardar la copia, no se borra nada. read_flash()
+        // puede devolver una lectura parcial (spd_dump): aquí la
+        // longitud exacta es obligatoria, o el backup quedaría corto.
         let mut backup_file = File::create(backup_path).map_err(|error| {
             SpdError::Protocol(format!(
                 "could not save backup {}: {error}",
@@ -707,6 +875,13 @@ impl SpdSession {
                         "backup read failed, nothing erased: {error}"
                     ))
                 })?;
+            if data.len() as u64 != chunk {
+                return Err(SpdError::Protocol(format!(
+                    "backup read is short: got {} of {} bytes, nothing erased",
+                    data.len(),
+                    chunk
+                )));
+            }
             backup_file.write_all(&data).map_err(|error| {
                 SpdError::Protocol(format!(
                     "could not save backup {}: {error}",
@@ -722,9 +897,10 @@ impl SpdSession {
             ))
         })?;
         // Readback por trozos: la zona borrada tiene que estar a
-        // cero. Si no lo está, el borrado ya se mandó: error real
-        // (no aviso) y el mensaje pide restaurar el backup antes
-        // de reiniciar.
+        // cero o a 0xFF (la flash NAND/NOR borrada lee 0xFF, no
+        // 0x00; spd_dump no verifica el borrado). Si no lo está, el
+        // borrado ya se mandó: error real (no aviso) y el mensaje
+        // pide restaurar el backup antes de reiniciar.
         let mut done: u64 = 0;
         while done < u64::from(size) {
             let chunk = (u64::from(size) - done).min(ERASE_IO_CHUNK as u64);
@@ -739,9 +915,17 @@ impl SpdSession {
                         backup_path.display()
                     ))
                 })?;
-            if data.iter().any(|byte| *byte != 0) {
+            if data.len() as u64 != chunk {
                 return Err(SpdError::Protocol(format!(
-                    "erase sent, but the readback is NOT all zeros: the erase may not have landed; restore the backup at {} before rebooting",
+                    "erase sent, but the readback is short: got {} of {} bytes; restore the backup at {} before rebooting",
+                    data.len(),
+                    chunk,
+                    backup_path.display()
+                )));
+            }
+            if data.iter().any(|byte| *byte != 0 && *byte != 0xff) {
+                return Err(SpdError::Protocol(format!(
+                    "erase sent, but the readback is NOT all zeros or all 0xFF: the erase may not have landed; restore the backup at {} before rebooting",
                     backup_path.display()
                 )));
             }
@@ -758,7 +942,7 @@ impl SpdSession {
     /// Respuesta esperada: BSL_REP_READ_PARTITION = 0xBA (spd_cmd.h),
     /// con la tabla en crudo como payload; cada entrada se desmonta
     /// con parse_partition_table() (nombre UTF-16LE de 36 unidades +
-    /// tamaño u32 LE en 0x48, stride 0x50). Necesita FDL1 o FDL2
+    /// tamaño u32 LE en 0x48, stride 0x4c). Necesita FDL1 o FDL2
     /// corriendo; en la práctica es FDL2 quien contesta la tabla.
     /// Es solo lectura. Ojo con la unidad del
     /// tamaño: en la mayoría de equipos el campo es en bytes, pero
@@ -791,7 +975,7 @@ impl SpdSession {
     /// puede reiniciarse antes de responder: si no llega el ACK en
     /// 2 s, o si se desconecta, se da por bueno igualmente.
     pub fn reset(&mut self) -> Result<(), SpdError> {
-        let packet = build_packet(BSL_CMD_NORMAL_RESET, &[]);
+        let packet = build_packet(BSL_CMD_NORMAL_RESET, &[])?;
         let frame = encode_frame(&packet, self.checksum, self.transcode);
         self.transport.write_raw(&frame, self.timeout)?;
         match self
@@ -846,28 +1030,27 @@ mod tests {
 
     /// Construye una entrada de tabla sintética con el layout de
     /// parse_partition_table (nombre UTF-16LE de 36 unidades +
-    /// tamaño u32 LE en 0x48 y palabra alta en 0x4c, stride 0x50).
+    /// tamaño u32 LE en 0x48, stride 0x4c, sin palabra alta).
     fn table_entry_bytes(name: &str, size: u64) -> Vec<u8> {
         let mut entry = vec![0u8; PARTITION_ENTRY_SIZE];
         for (i, unit) in name.encode_utf16().enumerate() {
             entry[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
         }
         entry[0x48..0x4c].copy_from_slice(&(size as u32).to_le_bytes());
-        entry[0x4c..0x50].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
         entry
     }
 
     /// Tabla sintética, pasada por el parser real:
     /// splloader [0, 0x10000), uboot [0x10000, 0x30000),
     /// boot [0x30000, 0x2030000), system [0x2030000, 0x82030000),
-    /// userdata [0x82030000, 0x182030000). Total 0x182030000.
+    /// userdata [0x82030000, 0x92300000). Total 0x92300000.
     fn test_partitions() -> Vec<PartitionInfo> {
         let mut raw = Vec::new();
         raw.extend_from_slice(&table_entry_bytes("splloader", 0x10000));
         raw.extend_from_slice(&table_entry_bytes("uboot", 0x20000));
         raw.extend_from_slice(&table_entry_bytes("boot", 0x2000000));
         raw.extend_from_slice(&table_entry_bytes("system", 0x80000000));
-        raw.extend_from_slice(&table_entry_bytes("userdata", 0x100000000));
+        raw.extend_from_slice(&table_entry_bytes("userdata", 0x10000000));
         parse_partition_table(&raw)
     }
 
@@ -888,9 +1071,26 @@ mod tests {
         assert_eq!(parts[0].size, 0x10000);
         assert_eq!(parts[2].name, "boot");
         assert_eq!(parts[2].size, 0x2000000);
-        // La palabra alta (0x4c) también se lee: userdata > 4 GiB.
+        // El formato 0x4c no tiene palabra alta: el tamaño es solo
+        // el u32 de 0x48 (las particiones > 4 GiB llegan truncadas).
         assert_eq!(parts[4].name, "userdata");
-        assert_eq!(parts[4].size, 0x100000000);
+        assert_eq!(parts[4].size, 0x10000000);
+    }
+
+    #[test]
+    fn parse_partition_table_ignores_bytes_after_0x48() {
+        // Regresión del stride 0x50: con el formato viejo, los
+        // primeros bytes UTF-16LE del nombre de la entrada siguiente
+        // se leían como "palabra alta" del tamaño y la segunda
+        // entrada en adelante salía con tamaños astronómicos.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&table_entry_bytes("boot", 0x10000));
+        raw.extend_from_slice(&table_entry_bytes("system", 0x20000));
+        let parts = parse_partition_table(&raw);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].size, 0x10000);
+        assert_eq!(parts[1].name, "system");
+        assert_eq!(parts[1].size, 0x20000);
     }
 
     #[test]
@@ -1020,5 +1220,35 @@ mod tests {
             SpdSession::erase_backup_path(0x1234, 5678),
             PathBuf::from("spd_erase_0x00001234_5678.bak")
         );
+    }
+
+    #[test]
+    fn select_partition_packet_layout_matches_spd_dump() {
+        // Nombre UTF-16LE de 36 unidades + tamaño u32 LE: 76 bytes
+        // en modo 32 bits (spd_dump select_partition).
+        let packet = select_partition_packet("system", 0x1234, false, BSL_CMD_ERASE_FLASH)
+            .expect("packet");
+        assert_eq!(packet.len(), 4 + 76);
+        assert_eq!(&packet[4..6], b"s\0");
+        assert_eq!(&packet[4 + 72..4 + 76], 0x1234u32.to_le_bytes());
+        // Modo 64 bits: palabra alta + 8 ceros, 88 bytes.
+        let packet64 =
+            select_partition_packet("system", 0x1_0000_1234, true, BSL_CMD_ERASE_FLASH)
+                .expect("packet64");
+        assert_eq!(packet64.len(), 4 + 88);
+        assert_eq!(&packet64[4 + 72..4 + 76], 0x1234u32.to_le_bytes());
+        assert_eq!(&packet64[4 + 76..4 + 80], 1u32.to_le_bytes());
+        assert_eq!(&packet64[4 + 80..4 + 88], [0u8; 8]);
+    }
+
+    #[test]
+    fn select_partition_packet_rejects_bad_names() {
+        let long = "a".repeat(36);
+        assert!(select_partition_packet(&long, 0, false, BSL_CMD_ERASE_FLASH).is_err());
+        assert!(select_partition_packet("", 0, false, BSL_CMD_ERASE_FLASH).is_err());
+        assert!(select_partition_packet("sístem", 0, false, BSL_CMD_ERASE_FLASH).is_err());
+        // 35 caracteres sí caben (la unidad 36 es el terminador).
+        let max = "a".repeat(35);
+        assert!(select_partition_packet(&max, 0, false, BSL_CMD_ERASE_FLASH).is_ok());
     }
 }

@@ -149,21 +149,25 @@ impl SpdTransport {
     /// Saca la primera trama HDLC completa del búfer, si la hay.
     /// Descarta la basura anterior al primer 0x7E y las tramas vacías
     /// (dos 0x7E seguidos). Los bytes sobrantes quedan para la próxima.
+    /// Iterativo, no recursivo: un flujo largo de 0x7E seguidos
+    /// (equipo atascado) desbordaba la pila con la versión recursiva.
     fn extract_frame(&mut self) -> Option<Vec<u8>> {
-        let start = self.rx_buf.iter().position(|&byte| byte == HDLC_FLAG)?;
-        if start > 0 {
-            self.rx_buf.drain(..start);
+        loop {
+            let start = self.rx_buf.iter().position(|&byte| byte == HDLC_FLAG)?;
+            if start > 0 {
+                self.rx_buf.drain(..start);
+            }
+            let end = self.rx_buf[1..]
+                .iter()
+                .position(|&byte| byte == HDLC_FLAG)?
+                + 1;
+            if end == 1 {
+                self.rx_buf.drain(..1);
+                continue;
+            }
+            let frame: Vec<u8> = self.rx_buf.drain(..=end).collect();
+            return Some(frame);
         }
-        let end = self.rx_buf[1..]
-            .iter()
-            .position(|&byte| byte == HDLC_FLAG)?
-            + 1;
-        if end == 1 {
-            self.rx_buf.drain(..1);
-            return self.extract_frame();
-        }
-        let frame: Vec<u8> = self.rx_buf.drain(..=end).collect();
-        Some(frame)
     }
 
     /// Lee una trama HDLC completa, juntando paquetes bulk hasta el

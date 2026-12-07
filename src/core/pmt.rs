@@ -1,7 +1,7 @@
 // core/pmt.rs — Tabla de particiones PMT de MediaTek, pura: sin I/O,
 // sin abrir dispositivos, sin escribir nada.
 //
-// Punto 8 (continuación) de la §13.6 de learning-resources.md:
+// Punto 8 (continuación) de la §13.6 de docs/learning-resources.md:
 // los equipos sin GPT (típico en NAND) guardan su tabla de
 // particiones en formato PMT, que se lee con LEGACY_READ_PMT_CMD
 // (0xA5, DaSession::read_pmt). La tabla se parsea a partir de
@@ -28,7 +28,7 @@
 //   bytes), y struct.unpack levanta struct.error siempre: en
 //   la práctica read_pmt nunca llega a distinguir 64 de 32
 //   bits, y cualquier PMT con partdata[0x48] != 0xFF rompe
-//   (véase §12 de learning-resources.md). Aquí no se copia
+//   (véase §12 de docs/learning-resources.md). Aquí no se copia
 //   esa rama: la variante se decide por candidatos (longitud
 //   divisible por el tamaño de entrada, y para 0x60 además el
 //   byte sondeo 0xFF) y puntuación estructural (nombres
@@ -146,8 +146,8 @@ pub enum PmtError {
     /// No hay ninguna partición con ese nombre.
     PartitionNotFound(String),
     /// La partición es más pequeña que los datos a escribir.
-// Error de partición pequeña: variante del protocolo PMT que se conserva.
-#[allow(dead_code)]
+    // Error de partición pequeña: variante del protocolo PMT que se conserva.
+    #[allow(dead_code)]
     PartitionTooSmall {
         name: String,
         needed: u64,
@@ -369,7 +369,9 @@ pub enum PmtReadEvent {
     /// Una partición de la tabla leída (línea display()).
     Partition(String),
     /// La lectura falló.
-    ReadFailed { error: super::bulk_channel::ChannelError },
+    ReadFailed {
+        error: super::bulk_channel::ChannelError,
+    },
 }
 
 /// Núcleo único de lectura PMT (P0-6): lee la tabla con el
@@ -700,19 +702,15 @@ mod tests {
     fn read_pmt_table_with_reader_returns_table() {
         let fixture = pmt_table_with_one_partition();
         let mut events = Vec::new();
-        let table = read_pmt_table_with_reader(
-            || Ok(fixture.clone()),
-            &mut |event| push_pmt_event(event, &mut events),
-        );
+        let table = read_pmt_table_with_reader(|| Ok(fixture.clone()), &mut |event| {
+            push_pmt_event(event, &mut events)
+        });
         let table = table.expect("PMT");
         assert_eq!(table.partitions.len(), 1);
         assert_eq!(table.partitions[0].name, "boot");
         assert_eq!(
             events,
-            vec![
-                "found 1",
-                "partition boot (offset 0x1000, size 8192 bytes)"
-            ]
+            vec!["found 1", "partition boot (offset 0x1000, size 8192 bytes)"]
         );
     }
 

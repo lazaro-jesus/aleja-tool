@@ -1,0 +1,6 @@
+# Toolchain fijada a la MSRV del proyecto (ver rust-version en
+# Cargo.toml): eframe 0.37.0 exige Rust 1.95+. Con este fichero,
+# `cargo` usa 1.95 aunque haya otra stable instalada, y la CI
+# también la respeta al estar el fichero en el repo.
+[toolchain]
+channel = "1.95"

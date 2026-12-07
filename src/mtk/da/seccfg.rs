@@ -89,7 +89,7 @@
 //     el hash con cada algoritmo (Sha = comparación directa;
 //     el resto = `sej_aes` por extensión DA), `SecCfgAlgoNotFound`
 //     si ninguno cuadra, escribir por nombre de partición.
-//   - learning-resources.md §12.2 (seccfg) y §13.1 (la regla de
+//   - docs/learning-resources.md §12.2 (seccfg) y §13.1 (la regla de
 //     verificar antes de escribir).
 //
 // Reglas de seguridad de este módulo (§13.6 punto 10):
@@ -114,11 +114,11 @@ use aes::Aes256;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
-use crate::core::partition_names::SECCFG_PARTITION_NAME;
 use super::sej::{Sej, SejError, SejVariant};
 use super::sej_ext::{SejAesTransport, SejExtError};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
+use crate::core::partition_names::SECCFG_PARTITION_NAME;
 
 /// Tamaño de la estructura SecCfg V4 (60 bytes).
 pub const SECCFG_SIZE: usize = 60;
@@ -569,9 +569,9 @@ impl From<HwError> for SeccfgError {
         match error {
             HwError::Sej(error) => Self::Sej(error),
             HwError::Extension(error) => Self::Extension(error.to_string()),
-            HwError::BadLength(len) => Self::Extension(format!(
-                "hardware crypto expected 32 bytes, got {len}"
-            )),
+            HwError::BadLength(len) => {
+                Self::Extension(format!("hardware crypto expected 32 bytes, got {len}"))
+            }
         }
     }
 }
@@ -630,8 +630,7 @@ impl From<SejExtError> for HwError {
 /// es el del closure que lo implementa (captura la sesión o el
 /// transporte): los núcleos lo reciben como `&mut HwCrypt<'_>`,
 /// nunca `'static`.
-pub type HwCrypt<'a> =
-    dyn FnMut(SeccfgAlgo, &[u8]) -> Result<Option<Vec<u8>>, HwError> + 'a;
+pub type HwCrypt<'a> = dyn FnMut(SeccfgAlgo, &[u8]) -> Result<Option<Vec<u8>>, HwError> + 'a;
 
 /// Acceso HW al motor SEJ para los núcleos de construcción
 /// (P0-7): descifrar y cifrar con el mismo mecanismo. Dos
@@ -928,9 +927,7 @@ pub fn verify_hash_with_session(
         return Ok(None);
     }
     let mut ops = SessionHwCryptOps { session };
-    verify_hash_with_hw(header, stored, &mut |algo, data| {
-        ops.decrypt_hw(algo, data)
-    })
+    verify_hash_with_hw(header, stored, &mut |algo, data| ops.decrypt_hw(algo, data))
 }
 
 /// Lee los campos de un seccfg V4 y valida magias, versión y
@@ -1013,9 +1010,7 @@ pub fn verify_hash_with_transport(
     // 3-5. Algoritmos HW por la extensión (orden de mtkclient:
     // V3, V4, V2).
     let mut ops = TransportHwCryptOps { transport };
-    verify_hash_with_hw(header, stored, &mut |algo, data| {
-        ops.decrypt_hw(algo, data)
-    })
+    verify_hash_with_hw(header, stored, &mut |algo, data| ops.decrypt_hw(algo, data))
 }
 
 /// Núcleo de parseo V4 (P0-7): campos + verificación del hash
@@ -1024,7 +1019,7 @@ pub fn verify_hash_with_transport(
 fn parse_seccfg_with_hw(
     data: &[u8],
     verify: &mut (dyn FnMut(&[u8], &[u8; SECCFG_HASH_LEN]) -> Result<Option<SeccfgAlgo>, SeccfgError>
-             + '_),
+              + '_),
 ) -> Result<Seccfg, SeccfgError> {
     let (lock, dm_verity, sboot_runtime, stored) = parse_seccfg_fields(data)?;
     let algo = verify(&data[..SECCFG_HEADER_LEN], &stored)?.ok_or(SeccfgError::HashMismatch)?;
@@ -1231,11 +1226,9 @@ fn build_seccfg_bytes_with_hw(
     // no se escribe.
     let check = match verify_hash(&bytes[..SECCFG_HEADER_LEN], &stored) {
         Some(algo) => Some(algo),
-        None => verify_hash_with_hw(
-            &bytes[..SECCFG_HEADER_LEN],
-            &stored,
-            &mut |algo, data| ops.decrypt_hw(algo, data),
-        )?,
+        None => verify_hash_with_hw(&bytes[..SECCFG_HEADER_LEN], &stored, &mut |algo, data| {
+            ops.decrypt_hw(algo, data)
+        })?,
     }
     .ok_or(SeccfgError::HashMismatch)?;
     if check != current.algo {
@@ -1786,13 +1779,16 @@ mod tests {
         // Bloquear solo vale desde Unlock: desde Verified (5),
         // Custom (6) y MpDefault (2) es error de transición.
         for lock in [5u32, 6, 2] {
-            let current = parse_seccfg(&synthetic_sha_seccfg(lock))
-                .expect("synthetic Sha seccfg must parse");
+            let current =
+                parse_seccfg(&synthetic_sha_seccfg(lock)).expect("synthetic Sha seccfg must parse");
             let result = build_seccfg_bytes(&current, SeccfgLockState::Locked, false);
             assert!(
                 matches!(
                     result,
-                    Err(SeccfgError::InvalidTransition { desired: SeccfgLockState::Locked, .. })
+                    Err(SeccfgError::InvalidTransition {
+                        desired: SeccfgLockState::Locked,
+                        ..
+                    })
                 ),
                 "lock from {lock} must be an invalid transition: {result:?}"
             );
@@ -1802,14 +1798,17 @@ mod tests {
     #[test]
     fn unlock_rejected_from_unknown_lock() {
         // Desbloquear no acepta un estado desconocido.
-        let current = parse_seccfg(&synthetic_sha_seccfg(0x99))
-            .expect("synthetic Sha seccfg must parse");
+        let current =
+            parse_seccfg(&synthetic_sha_seccfg(0x99)).expect("synthetic Sha seccfg must parse");
         assert_eq!(current.lock, SeccfgLock::Unknown(0x99));
         let result = build_seccfg_bytes(&current, SeccfgLockState::Unlocked, false);
         assert!(
             matches!(
                 result,
-                Err(SeccfgError::InvalidTransition { desired: SeccfgLockState::Unlocked, .. })
+                Err(SeccfgError::InvalidTransition {
+                    desired: SeccfgLockState::Unlocked,
+                    ..
+                })
             ),
             "unlock from Unknown must be an invalid transition: {result:?}"
         );
@@ -1828,8 +1827,8 @@ mod tests {
         // El valor 4 es el valor por defecto del enum en hacc,
         // no el estado de fábrica; mtkclient `create`
         // (lockflag=True) escribe 1.
-        let current = parse_seccfg(&synthetic_sha_seccfg(4))
-            .expect("synthetic Sha seccfg must parse");
+        let current =
+            parse_seccfg(&synthetic_sha_seccfg(4)).expect("synthetic Sha seccfg must parse");
         assert_eq!(current.lock, SeccfgLock::Lock);
         let bytes = build_seccfg_bytes(&current, SeccfgLockState::Locked, false)
             .expect("lock from Lock=4 must build");

@@ -20,7 +20,7 @@
 //!   aquí se tratan como no verificadas (ver `FRP14_NOTES`).
 //!   Su PRD no se pudo abrir directamente esta vez (no se
 //!   localizó su URL); se usan las prácticas que la §14.4 de
-//!   learning-resources.md ya resume de él: copia de seguridad
+//!   docs/learning-resources.md ya resume de él: copia de seguridad
 //!   antes de escribir, límite de 3 intentos por equipo y día,
 //!   registro de auditoría, verificación de propiedad y
 //!   procesado local.

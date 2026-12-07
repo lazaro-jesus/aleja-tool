@@ -141,13 +141,12 @@
 //   - Penumbra `core/src/da/xflash/protocol.rs` y
 //     `core/src/da/xml/protocol.rs` (`set_seccfg_lock_state`):
 //     V4-only.
-//   - learning-resources.md §12.2 (seccfg) y §13.1 (la regla de
+//   - docs/learning-resources.md §12.2 (seccfg) y §13.1 (la regla de
 //     verificar antes de escribir).
 
 use std::fmt;
 
 use super::legacy::DaSession;
-use crate::core::partition_names::SECCFG_PARTITION_NAME;
 use super::seccfg::{
     aes256_cbc_decrypt_sw, aes256_cbc_encrypt_sw, HwCrypt, HwCryptOps, HwError, SeccfgAlgo,
     SeccfgError, SeccfgLockState, TransportHwCryptOps,
@@ -156,6 +155,7 @@ use super::sej::{Sej, SejError};
 use super::sej_ext::{SejAesTransport, SejExtError};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
+use crate::core::partition_names::SECCFG_PARTITION_NAME;
 
 /// Tamaño de la estructura SecCfg V3 (0x1860 bytes).
 pub const SECCFG_V3_SIZE: usize = 0x1860;
@@ -600,9 +600,9 @@ impl From<HwError> for SeccfgV3Error {
         match error {
             HwError::Sej(error) => Self::Sej(error),
             HwError::Extension(error) => Self::Extension(error.to_string()),
-            HwError::BadLength(len) => Self::Extension(format!(
-                "hardware crypto expected 32 bytes, got {len}"
-            )),
+            HwError::BadLength(len) => {
+                Self::Extension(format!("hardware crypto expected 32 bytes, got {len}"))
+            }
         }
     }
 }
@@ -856,9 +856,7 @@ fn encrypt_inner(
     plain: &[u8],
 ) -> Result<Vec<u8>, SeccfgV3Error> {
     let mut ops = SessionV3HwCryptOps { session };
-    encrypt_inner_with_hw(algo, plain, &mut |algo, data| {
-        ops.encrypt_hw(algo, data)
-    })
+    encrypt_inner_with_hw(algo, plain, &mut |algo, data| ops.encrypt_hw(algo, data))
 }
 
 /// Núcleo de detección del algoritmo del interior (P0-7):
@@ -957,9 +955,8 @@ fn encrypt_inner_with_transport(
     plain: &[u8],
 ) -> Result<Vec<u8>, SeccfgV3Error> {
     let mut ops = TransportHwCryptOps { transport };
-    let encrypted = encrypt_inner_with_hw(algo, plain, &mut |algo, data| {
-        ops.encrypt_hw(algo, data)
-    })?;
+    let encrypted =
+        encrypt_inner_with_hw(algo, plain, &mut |algo, data| ops.encrypt_hw(algo, data))?;
     check_sej_len(encrypted.len(), plain.len(), "plain")?;
     Ok(encrypted)
 }
@@ -979,9 +976,7 @@ fn detect_inner_algorithm_with_transport(
     encrypted: &[u8],
 ) -> Result<(Vec<u8>, SeccfgAlgo), SeccfgV3Error> {
     let mut ops = TransportHwCryptOps { transport };
-    detect_inner_algorithm_with_hw(encrypted, &mut |algo, data| {
-        ops.decrypt_hw(algo, data)
-    })
+    detect_inner_algorithm_with_hw(encrypted, &mut |algo, data| ops.decrypt_hw(algo, data))
 }
 
 /// Núcleo de parseo V3 (P0-7): cabecera + detección del
@@ -1223,9 +1218,7 @@ fn build_seccfg_v3_bytes_with_hw(
     // el mismo init y decide el orden de detección); lo que
     // manda es que los bytes lleven el estado deseado.
     let check = parse_seccfg_v3_with_hw(&bytes, &mut |encrypted| {
-        detect_inner_algorithm_with_hw(encrypted, &mut |algo, data| {
-            ops.decrypt_hw(algo, data)
-        })
+        detect_inner_algorithm_with_hw(encrypted, &mut |algo, data| ops.decrypt_hw(algo, data))
     })?;
     if check.attr.value() != desired_attr || check.enc_len != new_enc_len {
         return Err(SeccfgV3Error::InnerUnverified);

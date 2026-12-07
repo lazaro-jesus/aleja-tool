@@ -635,17 +635,23 @@ pub fn parse_xapk(path: &Path) -> Result<XapkInfo, String> {
         }
     };
     // Los splits son los .apk que SÍ están en split_apks
-    // (en el orden del manifiesto).
-    let split_apks: Vec<String> = split_names
-        .into_iter()
-        .filter_map(|wanted| {
-            let wanted_base = entry_basename(&wanted).to_lowercase();
-            apk_entries
-                .iter()
-                .find(|name| entry_basename(name).to_lowercase() == wanted_base)
-                .cloned()
-        })
-        .collect();
+    // (en el orden del manifiesto). Un split declarado en el
+    // manifiesto pero ausente en el archivo es error: instalar
+    // sin él dejaría la app incompleta sin avisar.
+    let mut split_apks: Vec<String> = Vec::new();
+    for wanted in split_names {
+        let wanted_base = entry_basename(&wanted).to_lowercase();
+        let Some(found) = apk_entries
+            .iter()
+            .find(|name| entry_basename(name).to_lowercase() == wanted_base)
+            .cloned()
+        else {
+            return Err(format!(
+                "el XAPK declara el split {wanted} en manifest.json pero no está en el archivo"
+            ));
+        };
+        split_apks.push(found);
+    }
 
     Ok(XapkInfo {
         package_name: manifest.package_name,
@@ -800,6 +806,18 @@ fn install_apk(
     Ok(())
 }
 
+/// Ruta remota de un OBB: el nombre original de la entrada
+/// del zip, no el del fichero temporal (`adb push` a un
+/// directorio conserva el nombre local y el temporal lleva
+/// prefijo `obb_NN_`; Android solo reconoce el OBB si se llama
+/// exactamente `main.<versionCode>.<paquete>.obb`).
+fn obb_remote_path(package_name: &str, entry_name: &str) -> String {
+    format!(
+        "/sdcard/Android/obb/{package_name}/{}",
+        entry_basename(entry_name)
+    )
+}
+
 fn install_xapk(
     adb: Option<&Path>,
     serial: &str,
@@ -862,16 +880,17 @@ fn install_xapk(
     log("APK base y splits instalados.");
 
     // Los OBB van a /sdcard/Android/obb/<paquete>/ tras el
-    // install (si el install falla, no se suben).
-    let remote_dir = format!("/sdcard/Android/obb/{}/", info.package_name);
-    for obb_path in &obb_paths {
-        cli::push(adb, serial, obb_path, &remote_dir).map_err(|error| error.to_string())?;
+    // install (si el install falla, no se suben). El push
+    // lleva la ruta remota completa con el nombre original
+    // del zip: `adb push` a un directorio conserva el nombre
+    // local y el temporal lleva prefijo obb_NN_, que Android
+    // no reconocería como OBB del juego.
+    for (obb_path, name) in obb_paths.iter().zip(info.obbs.iter()) {
+        let remote_file = obb_remote_path(&info.package_name, name);
+        cli::push(adb, serial, obb_path, &remote_file).map_err(|error| error.to_string())?;
         log(&format!(
-            "OBB subido: {} -> {remote_dir}",
-            obb_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| obb_path.display().to_string())
+            "OBB subido: {} -> {remote_file}",
+            entry_basename(name)
         ));
     }
     log(&format!("Instalado: {}", xapk.display()));
@@ -1284,6 +1303,30 @@ mod tests {
         writer.finish().unwrap();
         assert!(parse_xapk(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_xapk_rejects_missing_declared_split() {
+        // El manifiesto declara un split que el zip no trae:
+        // instalar sin él dejaría la app incompleta sin avisar.
+        let dir = test_dir();
+        let path = write_test_xapk(&dir, SAMPLE_MANIFEST, &[("base.apk", b"fake")]);
+        let error = parse_xapk(&path).unwrap_err();
+        assert!(error.contains("split_config.arm64_v8a.apk"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obb_remote_path_keeps_original_name() {
+        assert_eq!(
+            obb_remote_path("com.example.app", "main.42.com.example.app.obb"),
+            "/sdcard/Android/obb/com.example.app/main.42.com.example.app.obb"
+        );
+        // Con subcarpeta en el zip, solo el basename viaja.
+        assert_eq!(
+            obb_remote_path("com.example.app", "obb/main.42.com.example.app.obb"),
+            "/sdcard/Android/obb/com.example.app/main.42.com.example.app.obb"
+        );
     }
 
     #[test]

@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check
+        run: cargo check --locked
+      - name: Check tests
+        run: cargo check --tests --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
+
+  test:
+    runs-on: windows-latest
+    # La suite tiene una base de fallos preexistentes dependientes del
+    # entorno (p. ej. tests ADB sin dispositivo); no bloquea el push
+    # hasta que esa base se limpie.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test --locked

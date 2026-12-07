@@ -83,8 +83,7 @@ pub struct DriverFacts {
 /// (verificado en hardware 2026-11-22: A125U1 con VCOM + filtro,
 /// rusb daba "Access denied" y el serie funcionaba).
 pub fn classify_driver(facts: &DriverFacts) -> Option<MtkTransport> {
-    if matches!(facts.service.as_deref(), Some(service) if service.eq_ignore_ascii_case("WinUSB"))
-    {
+    if matches!(facts.service.as_deref(), Some(service) if service.eq_ignore_ascii_case("WinUSB")) {
         return Some(MtkTransport::Nusb);
     }
     if facts.com_port.is_some() {
@@ -207,7 +206,10 @@ fn find_serial_port_for(vendor_id: u16, product_id: u16) -> Option<String> {
 /// Informe legible de una detección sin resultado: VID/PID y todo
 /// lo que se encontró (servicio, filtros, COM).
 pub fn describe_undetermined(vendor_id: u16, product_id: u16, facts: &DriverFacts) -> String {
-    let service = facts.service.clone().unwrap_or_else(|| "unknown".to_string());
+    let service = facts
+        .service
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
     let upper = if facts.upper_filters.is_empty() {
         "none".to_string()
     } else {
@@ -218,10 +220,7 @@ pub fn describe_undetermined(vendor_id: u16, product_id: u16, facts: &DriverFact
     } else {
         facts.lower_filters.join(", ")
     };
-    let com = facts
-        .com_port
-        .clone()
-        .unwrap_or_else(|| "none".to_string());
+    let com = facts.com_port.clone().unwrap_or_else(|| "none".to_string());
     format!(
         "could not determine the driver for the MTK device [{vendor_id:04x}:{product_id:04x}]: \
          service '{service}', upper filters [{upper}], lower filters [{lower}], COM port {com}. \
@@ -357,7 +356,12 @@ mod tests {
     use super::*;
     use serialport::{SerialPortType, UsbPortInfo};
 
-    fn facts(service: Option<&str>, upper: &[&str], lower: &[&str], com: Option<&str>) -> DriverFacts {
+    fn facts(
+        service: Option<&str>,
+        upper: &[&str],
+        lower: &[&str],
+        com: Option<&str>,
+    ) -> DriverFacts {
         DriverFacts {
             service: service.map(|s| s.to_string()),
             upper_filters: upper.iter().map(|s| s.to_string()).collect(),
@@ -403,12 +407,7 @@ mod tests {
         // Servicio WinUSB con filtro y COM presentes: manda el
         // servicio (el filtro no cambia que el driver sea WinUSB).
         assert_eq!(
-            classify_driver(&facts(
-                Some("WinUSB"),
-                &["libusb0"],
-                &[],
-                Some("COM23")
-            )),
+            classify_driver(&facts(Some("WinUSB"), &["libusb0"], &[], Some("COM23"))),
             Some(MtkTransport::Nusb)
         );
     }

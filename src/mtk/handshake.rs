@@ -30,7 +30,8 @@ pub const HANDSHAKE_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 /// Qué revisar cuando el teléfono no contesta al handshake BROM.
 /// Va en todos los errores de no-respuesta, para que el log diga
 /// qué hacer en vez de solo que falló.
-pub const HANDSHAKE_NO_ANSWER_HINT: &str = "check the phone is in BROM/Preloader mode (not META mode), the VCOM driver and the cable";
+pub const HANDSHAKE_NO_ANSWER_HINT: &str =
+    "check the phone is in BROM/Preloader mode (not META mode), the VCOM driver and the cable";
 
 /// El usuario pulsó Stop: el handshake se aborta con el error de
 /// cancelación de siempre ("cancelled by user"), no con un error
@@ -76,10 +77,7 @@ pub(crate) fn handshake_no_answer_error(port_label: &str, attempts: u32) -> Chan
 /// qué revisar. Distinto del de intentos agotados: aquí el
 /// handshake no llegó a agotar sus intentos porque una o varias
 /// operaciones de I/O tardaron más de lo natural.
-pub(crate) fn handshake_timeout_error(
-    port_label: &str,
-    overall_timeout: Duration,
-) -> ChannelError {
+pub(crate) fn handshake_timeout_error(port_label: &str, overall_timeout: Duration) -> ChannelError {
     ChannelError::Auth(format!(
         "BROM handshake timed out after {overall_timeout:?} on {port_label}: the phone did not answer the BROM handshake; {HANDSHAKE_NO_ANSWER_HINT}"
     ))
@@ -91,7 +89,8 @@ mod tests {
 
     #[test]
     fn timeout_error_names_port_deadline_and_hint() {
-        let error = handshake_timeout_error("COM283 (serial, 115200 baud 8N1)", Duration::from_secs(30));
+        let error =
+            handshake_timeout_error("COM283 (serial, 115200 baud 8N1)", Duration::from_secs(30));
         let text = error.to_string();
         assert!(text.contains("timed out"), "{text}");
         assert!(text.contains("30s"), "{text}");

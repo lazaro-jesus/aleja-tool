@@ -135,10 +135,7 @@ mod tests {
         // mapea por su cuenta. El NAK 25 decimal sí es "invalid
         // memory read".
         assert!(sahara_status_description(25).contains("invalid memory read"));
-        assert_eq!(
-            sahara_status_description(0x25),
-            "unknown Sahara status"
-        );
+        assert_eq!(sahara_status_description(0x25), "unknown Sahara status");
     }
 
     #[test]
@@ -150,18 +147,12 @@ mod tests {
                 "status {code} has no description"
             );
         }
-        assert_eq!(
-            sahara_status_description(0x99),
-            "unknown Sahara status"
-        );
+        assert_eq!(sahara_status_description(0x99), "unknown Sahara status");
     }
 
     #[test]
     fn image_id_names_cover_the_firehose_ids() {
-        assert_eq!(
-            sahara_image_id_name(13),
-            "EHOSTDL (Firehose programmer)"
-        );
+        assert_eq!(sahara_image_id_name(13), "EHOSTDL (Firehose programmer)");
         assert_eq!(sahara_image_id_name(14), "Firehose");
         assert_eq!(sahara_image_id_name(99), "unknown image id");
     }

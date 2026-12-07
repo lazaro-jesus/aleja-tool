@@ -1,8 +1,8 @@
+use super::DeviceInfo;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::device::{take_extra, take_field};
 use crate::core::usb_monitor::DeviceMode;
 use crate::samsung::MtpSession;
-use crate::core::device::{take_extra, take_field};
-use super::DeviceInfo;
 
 /// Información por MTP: envuelve el `device_info` que la sesión
 /// ya trae (leído al abrirla con GetDeviceInfo). No manda nada

@@ -70,6 +70,7 @@
 
 pub mod app;
 pub mod logos;
+mod logos_data;
 pub mod models_column;
 pub mod panels_adb;
 pub mod panels_apk_manager;
@@ -90,7 +91,6 @@ pub mod panels_xiaomi;
 pub mod pickers;
 pub mod settings;
 pub mod stepper;
-mod logos_data;
 mod theme;
 
 pub use app::run_gui;

@@ -65,9 +65,6 @@
 // maneja ustar, GNU longname y pax, y se detiene en los dos
 // bloques cero del final del tar.
 
-
-
-
 // Layout: los slots (slots.rs), el md5 de .tar.md5 (md5.rs),
 // el plan de flasheo y sus tipos (plan.rs), el mapeo contra
 // el PIT (mapping.rs), la inspección de tars (inspect.rs) y
@@ -94,9 +91,8 @@ pub use self::flash::flash_firmware_slots_with_plans;
 pub use self::inspect::inspect_firmware_file;
 #[allow(unused_imports)]
 pub use self::mapping::{
-    compare_pit_with_device, find_pit_entry_for, map_plan_to_pit,
-    partition_base_from_entry_name, read_firmware_entry_bytes, resolve_mapping_pit,
-    PitDiff, PitPartitionChange,
+    compare_pit_with_device, find_pit_entry_for, map_plan_to_pit, partition_base_from_entry_name,
+    read_firmware_entry_bytes, resolve_mapping_pit, PitDiff, PitPartitionChange,
 };
 #[allow(unused_imports)]
 pub use self::md5::{
@@ -105,8 +101,8 @@ pub use self::md5::{
 };
 #[allow(unused_imports)]
 pub use self::plan::{
-    FirmwareFlashReport, FlashSelection, FlashedEntry, MappedEntry, MappedPlan,
-    MappingPit, PlannedEntry, SkippedEntry, should_reboot_after_flash,
+    should_reboot_after_flash, FirmwareFlashReport, FlashSelection, FlashedEntry, MappedEntry,
+    MappedPlan, MappingPit, PlannedEntry, SkippedEntry,
 };
 #[allow(unused_imports)]
 pub(crate) use self::run::{

@@ -53,35 +53,35 @@ use eframe::egui;
 use crate::adb::device_apps::DeviceApp;
 use crate::core::tested_devices::TestedDevice;
 use crate::core::usb_monitor::{DeviceIdentity, DeviceMode, SelectionMemory, UsbDevice};
-use crate::gui::models_column::{self, SelectedModel};
 use crate::gui::logos::Brand;
-use crate::gui::panels_frp::FrpAtPhase;
-use crate::gui::panels_mtk::{SeccfgBackupRecord, SeccfgCurrentInfo};
-use crate::gui::panels_mtk_seccfg::{SECCFG_BACKUP_SENTINEL, SECCFG_CURRENT_SENTINEL};
-use crate::gui::settings::AppSettings;
-use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
-use crate::mtk::da_chain::MtkTableKind;
-use crate::mtk::devices::MtkDevice;
-use crate::samsung::PitEntry;
+use crate::gui::models_column::{self, SelectedModel};
 use crate::gui::panels_adb::AdbState;
 use crate::gui::panels_apk_manager::ApkManagerState;
 use crate::gui::panels_device_apps::DeviceAppsState;
 use crate::gui::panels_devices::DevicesState;
 use crate::gui::panels_edl::EdlState;
+use crate::gui::panels_frp::FrpAtPhase;
 use crate::gui::panels_frp::FrpState;
+use crate::gui::panels_iphone::IphoneState;
 use crate::gui::panels_mtk::MtkState;
+use crate::gui::panels_mtk::{SeccfgBackupRecord, SeccfgCurrentInfo};
+use crate::gui::panels_mtk_seccfg::{SECCFG_BACKUP_SENTINEL, SECCFG_CURRENT_SENTINEL};
 use crate::gui::panels_samsung::SamsungState;
 use crate::gui::panels_spd::SpdState;
 use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
-use crate::gui::panels_iphone::IphoneState;
+use crate::gui::settings::AppSettings;
+use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
 use crate::gui::{
     panels_adb, panels_apk_manager, panels_device_apps, panels_devices, panels_edl,
     panels_edl_firehose, panels_frp, panels_iphone, panels_mtk, panels_mtk_erase,
     panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd, panels_tested_devices,
     panels_xiaomi,
 };
+use crate::mtk::da_chain::MtkTableKind;
+use crate::mtk::devices::MtkDevice;
 use crate::navigation::Section;
+use crate::samsung::PitEntry;
 
 /// Equipo destino fijado al abrir una ventana de
 /// confirmación (revisión profunda, ítem 4, segunda
@@ -219,10 +219,7 @@ pub enum JobEvent {
     /// respuesta cruda del módem. El job ya registra las
     /// líneas en el log, así que este evento no deja línea:
     /// solo alimenta el historial del panel.
-    AtManualReply {
-        command: String,
-        reply: String,
-    },
+    AtManualReply { command: String, reply: String },
 }
 
 impl JobEvent {
@@ -248,9 +245,7 @@ impl JobEvent {
             JobEvent::MtkPartitions { .. } => None,
             JobEvent::DeviceApps(_) => None,
             JobEvent::AtManualReply { .. } => None,
-            JobEvent::PitAliasBackup(path) => {
-                Some(format!("PIT alias backup: {}", path.display()))
-            }
+            JobEvent::PitAliasBackup(path) => Some(format!("PIT alias backup: {}", path.display())),
             JobEvent::FrpAtPhase(phase) => Some(phase.log_line()),
             JobEvent::SeccfgBackup(record) => Some(format!(
                 "{SECCFG_BACKUP_SENTINEL} {} | sha256={} | {} | lock={} | at=0x{:x}",
@@ -324,7 +319,6 @@ pub enum JobOutput {
     IphoneRestore,
     IphoneDfu,
 }
-
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
@@ -470,7 +464,10 @@ pub(crate) fn summarize_job_output(
             if trimmed.chars().count() > LAST_JOB_DETAIL_MAX_CHARS {
                 format!(
                     "{}…",
-                    trimmed.chars().take(LAST_JOB_DETAIL_MAX_CHARS).collect::<String>()
+                    trimmed
+                        .chars()
+                        .take(LAST_JOB_DETAIL_MAX_CHARS)
+                        .collect::<String>()
                 )
             } else {
                 trimmed.to_string()
@@ -507,10 +504,9 @@ impl Panel {
     pub fn section(&self) -> Section {
         match self {
             Panel::Portada | Panel::TestedDevices | Panel::Info | Panel::Watch => Section::General,
-            Panel::AdbReboot
-            | Panel::FastbootReboot
-            | Panel::ApkManager
-            | Panel::DeviceApps => Section::AdbFastboot,
+            Panel::AdbReboot | Panel::FastbootReboot | Panel::ApkManager | Panel::DeviceApps => {
+                Section::AdbFastboot
+            }
             Panel::Mtp
             | Panel::OdinPit
             | Panel::OdinLz4
@@ -538,13 +534,10 @@ impl Panel {
             | Panel::MtkDa
             | Panel::MtkSeccfg
             | Panel::MtkErase => Section::Mtk,
-            Panel::XiaomiDeviceInfo
-            | Panel::XiaomiAnti
-            | Panel::XiaomiEdl => Section::Xiaomi,
-            Panel::IphoneInfo
-            | Panel::IphoneRecovery
-            | Panel::IphoneRestore
-            | Panel::IphoneDfu => Section::Iphone,
+            Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl => Section::Xiaomi,
+            Panel::IphoneInfo | Panel::IphoneRecovery | Panel::IphoneRestore | Panel::IphoneDfu => {
+                Section::Iphone
+            }
         }
     }
 
@@ -840,11 +833,9 @@ impl NavDestination {
                 Panel::MtkSeccfg,
                 Panel::MtkErase,
             ],
-            NavDestination::Xiaomi => &[
-                Panel::XiaomiDeviceInfo,
-                Panel::XiaomiAnti,
-                Panel::XiaomiEdl,
-            ],
+            NavDestination::Xiaomi => {
+                &[Panel::XiaomiDeviceInfo, Panel::XiaomiAnti, Panel::XiaomiEdl]
+            }
             NavDestination::Iphone => &[
                 Panel::IphoneInfo,
                 Panel::IphoneRecovery,
@@ -1034,8 +1025,7 @@ impl GuiApp {
             models_filter: String::new(),
             models_column_open: true,
             output_column_open: true,
-            tested_catalog: crate::core::tested_devices::load_embedded()
-                .unwrap_or_default(),
+            tested_catalog: crate::core::tested_devices::load_embedded().unwrap_or_default(),
             mtk_catalog: crate::mtk::devices::embedded_devices(),
             theme: Theme::default(),
             logos: HashMap::new(),
@@ -1099,8 +1089,7 @@ impl GuiApp {
         match &self.confirm_device {
             Some(pinned) => format!("Device: {}", pinned.display),
             None => {
-                "Device: none selected yet — the job waits for the device to appear."
-                    .to_string()
+                "Device: none selected yet — the job waits for the device to appear.".to_string()
             }
         }
     }
@@ -1113,10 +1102,7 @@ impl GuiApp {
     /// lo muestra en el panel y la operación se cancela.
     /// Sin equipo fijado se comporta como la resolución
     /// de siempre (solo exige equipo + modo).
-    pub fn resolve_pinned_device_in_mode(
-        &self,
-        mode: DeviceMode,
-    ) -> Result<UsbDevice, String> {
+    pub fn resolve_pinned_device_in_mode(&self, mode: DeviceMode) -> Result<UsbDevice, String> {
         match self.resolve_pinned_device_in_modes(&[mode])? {
             Some(device) => Ok(device),
             None => Err(
@@ -1157,8 +1143,7 @@ impl GuiApp {
         }
         if let Some(device) = &current {
             if !modes.contains(&device.mode) {
-                let wanted: Vec<&str> =
-                    modes.iter().map(|mode| mode.label()).collect();
+                let wanted: Vec<&str> = modes.iter().map(|mode| mode.label()).collect();
                 return Err(format!(
                     "Selected device is in mode {} ({}), expected one of {}.",
                     device.mode.label(),
@@ -1281,9 +1266,9 @@ impl GuiApp {
             JobOutput::MtkBrom => &mut self.mtk_state.brom_output,
             JobOutput::MtkSerial => &mut self.mtk_state.serial_output,
             JobOutput::MtkDa => &mut self.mtk_state.da_output,
-            JobOutput::MtkSeccfgRead
-            | JobOutput::MtkSeccfgWrite
-            | JobOutput::MtkSeccfgBackup => &mut self.mtk_state.seccfg_output,
+            JobOutput::MtkSeccfgRead | JobOutput::MtkSeccfgWrite | JobOutput::MtkSeccfgBackup => {
+                &mut self.mtk_state.seccfg_output
+            }
             JobOutput::MtkErase => &mut self.mtk_state.erase_output,
             JobOutput::MtkRestore => &mut self.mtk_state.restore_output,
             JobOutput::Frp14 => &mut self.frp_state.frp14_output,
@@ -1335,9 +1320,9 @@ impl GuiApp {
             JobOutput::MtkBrom => &self.mtk_state.brom_output,
             JobOutput::MtkSerial => &self.mtk_state.serial_output,
             JobOutput::MtkDa => &self.mtk_state.da_output,
-            JobOutput::MtkSeccfgRead
-            | JobOutput::MtkSeccfgWrite
-            | JobOutput::MtkSeccfgBackup => &self.mtk_state.seccfg_output,
+            JobOutput::MtkSeccfgRead | JobOutput::MtkSeccfgWrite | JobOutput::MtkSeccfgBackup => {
+                &self.mtk_state.seccfg_output
+            }
             JobOutput::MtkErase => &self.mtk_state.erase_output,
             JobOutput::MtkRestore => &self.mtk_state.restore_output,
             JobOutput::Frp14 => &self.frp_state.frp14_output,
@@ -1527,9 +1512,7 @@ impl GuiApp {
             Panel::OdinTar => panels_samsung::show_odin_tar(self, ui),
             Panel::OdinErase => panels_samsung::show_odin_erase_userdata(self, ui),
             Panel::OdinPitAlias => panels_samsung::show_odin_pit_alias(self, ui),
-            Panel::OdinZeroPartitions => {
-                panels_samsung::show_odin_zero_partitions(self, ui)
-            }
+            Panel::OdinZeroPartitions => panels_samsung::show_odin_zero_partitions(self, ui),
             Panel::EdlSahara => panels_edl::show_edl_sahara(self, ui),
             Panel::EdlGpt => panels_edl::show_edl_gpt(self, ui),
             Panel::EdlRead => panels_edl_firehose::show_edl_read(self, ui),
@@ -1548,9 +1531,7 @@ impl GuiApp {
             Panel::MtkSeccfg => panels_mtk_seccfg::show_mtk_seccfg(self, ui),
             Panel::MtkErase => panels_mtk_erase::show_mtk_erase(self, ui),
             Panel::Frp14 => panels_frp::show_frp14(self, ui),
-            Panel::SamsungDisableUpdates => {
-                panels_samsung::show_samsung_disable_updates(self, ui)
-            }
+            Panel::SamsungDisableUpdates => panels_samsung::show_samsung_disable_updates(self, ui),
             Panel::SamsungAdb => panels_samsung::show_samsung_adb(self, ui),
             Panel::Watch => panels_frp::show_watch(self, ui),
             Panel::XiaomiDeviceInfo => panels_xiaomi::show_xiaomi_device_info(self, ui),
@@ -1591,13 +1572,9 @@ impl GuiApp {
             // cambio o con la salida ya recortada.
             let target = self.last_seen_busy_target.take();
             let summary = match target {
-                Some(target) => {
-                    summarize_job_output(&label, Some(target), self.output_for(target))
-                }
+                Some(target) => summarize_job_output(&label, Some(target), self.output_for(target)),
                 None => match self.job_output_for_label(&label) {
-                    Some((target, lines)) => {
-                        summarize_job_output(&label, Some(target), lines)
-                    }
+                    Some((target, lines)) => summarize_job_output(&label, Some(target), lines),
                     None => summarize_job_output(&label, None, &[]),
                 },
             };
@@ -1927,7 +1904,10 @@ impl GuiApp {
                 .iter()
                 .find(|device| device.model_code.eq_ignore_ascii_case(code))
                 .map(|device| {
-                    format!("{} · {} · {}", device.model_code, device.model, device.chipset)
+                    format!(
+                        "{} · {} · {}",
+                        device.model_code, device.model, device.chipset
+                    )
                 }),
             SelectedModel::Mtk(_) => self
                 .mtk_catalog
@@ -2009,11 +1989,10 @@ fn nav_tab_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) -> 
 /// catálogo; la Portada muestra la lista en vivo. Pura
 /// para poder probarla sin GUI.
 fn models_column_visible(destination: NavDestination, open: bool) -> bool {
-    open
-        && !matches!(
-            destination,
-            NavDestination::QualcommEdl | NavDestination::Spreadtrum | NavDestination::AdbFastboot
-        )
+    open && !matches!(
+        destination,
+        NavDestination::QualcommEdl | NavDestination::Spreadtrum | NavDestination::AdbFastboot
+    )
 }
 
 /// Ancho de la columna de operaciones: lo que queda del
@@ -2094,8 +2073,7 @@ pub(crate) fn panel_button_enabled(
 ) -> egui::Response {
     ui.add_enabled(
         enabled,
-        egui::Button::new(label)
-            .min_size(egui::vec2(ui.available_width(), PANEL_BUTTON_HEIGHT)),
+        egui::Button::new(label).min_size(egui::vec2(ui.available_width(), PANEL_BUTTON_HEIGHT)),
     )
 }
 
@@ -2105,10 +2083,7 @@ pub(crate) fn panel_button_enabled(
 /// etiquetas (p. ej. los modos de reboot, los pares de
 /// confirmación "X for real"/"Cancel" o las marcas de paso
 /// "[x] done"/"[!] failed"/"[-] skip").
-pub(crate) fn row_button(
-    ui: &mut egui::Ui,
-    label: impl Into<egui::WidgetText>,
-) -> egui::Response {
+pub(crate) fn row_button(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>) -> egui::Response {
     ui.add(egui::Button::new(label).min_size(egui::vec2(0.0, PANEL_BUTTON_HEIGHT)))
 }
 
@@ -2324,11 +2299,7 @@ pub(crate) fn load_window_icon() -> Option<egui::IconData> {
 /// None si la cabecera no es ICO, no hay entradas
 /// válidas o la mayor no es ni PNG ni DIB 32bpp.
 fn decode_ico_largest(ico: &[u8]) -> Option<egui::IconData> {
-    if ico.len() < 6
-        || ico[0] != 0
-        || ico[1] != 0
-        || u16::from_le_bytes([ico[2], ico[3]]) != 1
-    {
+    if ico.len() < 6 || ico[0] != 0 || ico[1] != 0 || u16::from_le_bytes([ico[2], ico[3]]) != 1 {
         return None;
     }
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
@@ -2418,20 +2389,20 @@ fn decode_ico_dib(bytes: &[u8], width: u32, height: u32) -> Option<egui::IconDat
     })
 }
 
-    /// Abre la ventana principal (1100x700, mínimo 820x600,
-    /// renderer glow) y no vuelve hasta que se cierra.
-    pub fn run_gui() {
-        // El icono de la ventana NO viene del .exe (winres solo
-        // lo pone para el Explorador): se carga del .ico
-        // embebido y se pasa al viewport. Si falla, la ventana
-        // abre igual sin icono (ver load_window_icon).
-        // Mínimo 820x600: por debajo la columna de operaciones
-        // (mínimo 360) no cabe con modelos y salida, y el
-        // layout sacrifica primero modelos y luego salida.
-        let mut viewport = egui::ViewportBuilder::default()
-            .with_title("ALEJA Tool")
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([820.0, 600.0]);
+/// Abre la ventana principal (1100x700, mínimo 820x600,
+/// renderer glow) y no vuelve hasta que se cierra.
+pub fn run_gui() {
+    // El icono de la ventana NO viene del .exe (winres solo
+    // lo pone para el Explorador): se carga del .ico
+    // embebido y se pasa al viewport. Si falla, la ventana
+    // abre igual sin icono (ver load_window_icon).
+    // Mínimo 820x600: por debajo la columna de operaciones
+    // (mínimo 360) no cabe con modelos y salida, y el
+    // layout sacrifica primero modelos y luego salida.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ALEJA Tool")
+        .with_inner_size([1100.0, 700.0])
+        .with_min_inner_size([820.0, 600.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -2546,11 +2517,7 @@ mod tests {
         let xiaomi = panels_in(Section::Xiaomi);
         assert_eq!(
             xiaomi,
-            vec![
-                Panel::XiaomiDeviceInfo,
-                Panel::XiaomiAnti,
-                Panel::XiaomiEdl,
-            ]
+            vec![Panel::XiaomiDeviceInfo, Panel::XiaomiAnti, Panel::XiaomiEdl,]
         );
     }
 
@@ -2699,25 +2666,13 @@ mod tests {
     fn operations_width_subtracts_only_visible_columns() {
         // 1100 de ancho, item_spacing 8: con las dos
         // visibles, 1100 - 220 - 300 - 2*(16+6) = 536.
-        assert_eq!(
-            super::operations_width(1100.0, true, true, 8.0),
-            536.0
-        );
+        assert_eq!(super::operations_width(1100.0, true, true, 8.0), 536.0);
         // Solo modelos: 1100 - 220 - 22 = 858.
-        assert_eq!(
-            super::operations_width(1100.0, true, false, 8.0),
-            858.0
-        );
+        assert_eq!(super::operations_width(1100.0, true, false, 8.0), 858.0);
         // Solo salida: 1100 - 300 - 22 = 778.
-        assert_eq!(
-            super::operations_width(1100.0, false, true, 8.0),
-            778.0
-        );
+        assert_eq!(super::operations_width(1100.0, false, true, 8.0), 778.0);
         // Ninguna: todo el ancho.
-        assert_eq!(
-            super::operations_width(1100.0, false, false, 8.0),
-            1100.0
-        );
+        assert_eq!(super::operations_width(1100.0, false, false, 8.0), 1100.0);
     }
 
     /// Portada agrupa Portada, Información y Vigilar; el
@@ -2880,8 +2835,7 @@ mod tests {
     /// JobOutput::ALL enumera cada destino una sola vez.
     #[test]
     fn job_output_all_lists_every_target_once() {
-        let unique: HashSet<super::JobOutput> =
-            super::JobOutput::ALL.iter().copied().collect();
+        let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
         assert_eq!(super::JobOutput::ALL.len(), 43);
     }
@@ -3058,7 +3012,9 @@ mod tests {
 
         // PIT: begin vacía la lista (un reintento no duplica)
         // y cada partición se añade con su checkbox en false.
-        app.samsung_state.pit_partitions.push(pit_entry_for_test("old"));
+        app.samsung_state
+            .pit_partitions
+            .push(pit_entry_for_test("old"));
         app.apply_job_event(
             super::JobOutput::OdinZeroPartitions,
             &JobEvent::PitPartitionsBegin,
@@ -3098,7 +3054,10 @@ mod tests {
             }),
         );
         assert_eq!(
-            app.mtk_state.seccfg_backup.as_ref().map(|record| record.path.as_str()),
+            app.mtk_state
+                .seccfg_backup
+                .as_ref()
+                .map(|record| record.path.as_str()),
             Some("seccfg.bin")
         );
         app.apply_job_event(
@@ -3111,7 +3070,10 @@ mod tests {
             }),
         );
         assert_eq!(
-            app.mtk_state.seccfg_current.as_ref().map(|info| info.lock.as_str()),
+            app.mtk_state
+                .seccfg_current
+                .as_ref()
+                .map(|info| info.lock.as_str()),
             Some("unlock")
         );
 
@@ -3126,10 +3088,7 @@ mod tests {
             }]),
         );
         assert_eq!(app.device_apps_state.apps.len(), 1);
-        assert_eq!(
-            app.device_apps_state.apps[0].package,
-            "com.example.app"
-        );
+        assert_eq!(app.device_apps_state.apps[0].package, "com.example.app");
 
         // PIT alias FRP (7.6): la ruta del respaldo queda en
         // el estado del panel, para la verificación posterior.
@@ -3152,15 +3111,10 @@ mod tests {
             },
         );
         assert_eq!(app.samsung_state.at_manual_history.len(), 1);
-        assert_eq!(
-            app.samsung_state.at_manual_history[0].command,
-            "AT+CGMM"
-        );
-        assert!(
-            app.samsung_state.at_manual_history[0]
-                .reply
-                .contains("SM-A156U")
-        );
+        assert_eq!(app.samsung_state.at_manual_history[0].command, "AT+CGMM");
+        assert!(app.samsung_state.at_manual_history[0]
+            .reply
+            .contains("SM-A156U"));
     }
 
     /// Un evento fuera de su panel no toca el estado: la
@@ -3210,7 +3164,9 @@ mod tests {
             Some("[pit-partitions-begin]")
         );
         assert_eq!(
-            JobEvent::PitPartition(pit_entry_for_test("frp")).log_line().as_deref(),
+            JobEvent::PitPartition(pit_entry_for_test("frp"))
+                .log_line()
+                .as_deref(),
             Some("[pit-partition]\tfrp\t0\t2\t24\t0\t2048")
         );
         assert_eq!(

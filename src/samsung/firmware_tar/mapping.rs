@@ -2,16 +2,16 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::samsung::odin::{
-    is_userdata_partition, parse_pit, PitData, PitEntry, PIT_DEVICE_TYPE_MMC,
-    PIT_DEVICE_TYPE_UFS, PIT_MMC_BLOCK_SIZE_BYTES, PIT_UFS_BLOCK_SIZE_BYTES,
-};
 use super::inspect::{firmware_kind_of, FirmwareFileKind};
 use super::md5::firmware_tar_effective_len;
 use super::plan::{
     FlashSelection, MappedEntry, MappedPlan, MappingPit, PlannedEntry, SkippedEntry,
 };
 use super::slots::FirmwareSlot;
+use crate::samsung::odin::{
+    is_userdata_partition, parse_pit, PitData, PitEntry, PIT_DEVICE_TYPE_MMC, PIT_DEVICE_TYPE_UFS,
+    PIT_MMC_BLOCK_SIZE_BYTES, PIT_UFS_BLOCK_SIZE_BYTES,
+};
 
 /// Resuelve el PIT de mapeo para los ficheros dados (host-only,
 /// sin USB): si el borrado está encendido y algún tar trae un
@@ -238,7 +238,10 @@ fn join_limited(names: &[String]) -> String {
         .collect::<Vec<String>>()
         .join(", ");
     if names.len() > PIT_DIFF_LIST_LIMIT {
-        out.push_str(&format!(" … and {} more", names.len() - PIT_DIFF_LIST_LIMIT));
+        out.push_str(&format!(
+            " … and {} more",
+            names.len() - PIT_DIFF_LIST_LIMIT
+        ));
     }
     out
 }
@@ -350,10 +353,7 @@ pub fn compare_pit_with_device(csc_pit: &PitData, device_pit: &PitData) -> PitDi
 /// se lee con `entries_with_seek()`: si el .pit no es la
 /// primera entrada del CSC, las anteriores se SALTAN con seek
 /// en vez de leerse y descartarse (revisión profunda, ítem 6).
-pub fn read_firmware_entry_bytes(
-    path: &Path,
-    entry_name: &str,
-) -> Result<Vec<u8>, String> {
+pub fn read_firmware_entry_bytes(path: &Path, entry_name: &str) -> Result<Vec<u8>, String> {
     match firmware_kind_of(path) {
         FirmwareFileKind::Tar => {
             let effective = firmware_tar_effective_len(path)
@@ -382,11 +382,17 @@ pub fn read_firmware_entry_bytes(
                 }
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).map_err(|error| {
-                    format!("cannot read tar entry {entry_name} in {}: {error}", path.display())
+                    format!(
+                        "cannot read tar entry {entry_name} in {}: {error}",
+                        path.display()
+                    )
                 })?;
                 return Ok(data);
             }
-            Err(format!("entry {entry_name} not found in {}", path.display()))
+            Err(format!(
+                "entry {entry_name} not found in {}",
+                path.display()
+            ))
         }
         FirmwareFileKind::SingleImage => {
             let name = path
@@ -399,8 +405,7 @@ pub fn read_firmware_entry_bytes(
                     path.display()
                 ));
             }
-            std::fs::read(path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))
+            std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
         }
     }
 }

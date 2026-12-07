@@ -102,7 +102,8 @@ pub const VIP_STARTUP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const VIP_DIGEST_LEN: usize = 32;
 /// Tamaño de una tabla encadenada no final: 255 digests + hash de
 /// la siguiente tabla.
-const VIP_CHAINED_TABLE_FULL_LEN: usize = VIP_CHAINED_TABLE_FRAMES * VIP_DIGEST_LEN + VIP_DIGEST_LEN;
+const VIP_CHAINED_TABLE_FULL_LEN: usize =
+    VIP_CHAINED_TABLE_FRAMES * VIP_DIGEST_LEN + VIP_DIGEST_LEN;
 /// Nombre del fichero de la tabla firmada dentro de la carpeta.
 const VIP_SIGNED_TABLE_FILE: &str = "DigestsToSign.bin.mbn";
 /// Prefijo de los ficheros de tablas encadenadas.
@@ -339,10 +340,7 @@ impl VipSession {
     /// se envía (enviarlo sin digest lo rechazaría el equipo y
     /// la sesión quedaría desincronizada sin recuperación).
     /// No cuenta el paquete: eso lo hace after_packet().
-    pub fn before_packet(
-        &mut self,
-        transport: &mut dyn EdlChannel,
-    ) -> Result<(), ChannelError> {
+    pub fn before_packet(&mut self, transport: &mut dyn EdlChannel) -> Result<(), ChannelError> {
         match self.state {
             VipState::Disabled => Ok(()),
             VipState::TablesProvided => self.send_signed_table(transport),
@@ -413,10 +411,7 @@ impl VipSession {
     /// VIP_TABLE_ACK_TIMEOUT (qdl firehose_read(30000,
     /// firehose_generic_parser)). NAK o timeout: error, la
     /// tabla no fue aceptada y la sesión no puede seguir.
-    fn wait_table_ack(
-        &mut self,
-        transport: &mut dyn EdlChannel,
-    ) -> Result<(), ChannelError> {
+    fn wait_table_ack(&mut self, transport: &mut dyn EdlChannel) -> Result<(), ChannelError> {
         let deadline = Instant::now() + VIP_TABLE_ACK_TIMEOUT;
         let mut text = String::new();
         loop {
@@ -490,8 +485,7 @@ mod tests {
     }
 
     fn temp_vip_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("aleja-vip-test-{}-{tag}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aleja-vip-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp vip dir");
         dir
@@ -568,7 +562,10 @@ mod tests {
     fn load_rejects_a_missing_signed_table() {
         let dir = temp_vip_dir("no-signed");
         let error = VipTables::load(&dir).expect_err("no signed table must fail");
-        assert!(error.to_string().contains("DigestsToSign.bin.mbn"), "{error}");
+        assert!(
+            error.to_string().contains("DigestsToSign.bin.mbn"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -763,7 +760,9 @@ mod tests {
     fn before_packet_is_a_noop_when_disabled() {
         let mut session = VipSession::new(None);
         let mut fake = FakeEdlTransport::new(vec![], vec![]);
-        session.before_packet(&mut fake).expect("disabled is a no-op");
+        session
+            .before_packet(&mut fake)
+            .expect("disabled is a no-op");
         session.after_packet();
         assert_eq!(session.frames_sent(), 0);
         assert!(fake.written_handle().lock().expect("written").is_empty());
@@ -779,7 +778,9 @@ mod tests {
         session.demote();
         assert_eq!(session.state, VipState::Disabled);
         let mut fake = FakeEdlTransport::new(vec![], vec![]);
-        session.before_packet(&mut fake).expect("demoted is a no-op");
+        session
+            .before_packet(&mut fake)
+            .expect("demoted is a no-op");
         assert!(fake.written_handle().lock().expect("written").is_empty());
     }
 

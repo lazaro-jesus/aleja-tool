@@ -3,9 +3,6 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use crate::samsung::odin::{
-    is_userdata_partition, OdinSession, PitData, ODIN_LZ4_MAX_HEADER_LEN,
-};
 use super::inspect::{
     firmware_kind_of, inspect_firmware_file, planned_session_total_bytes_with_plans,
     FirmwareFileKind,
@@ -16,6 +13,7 @@ use super::plan::{
     FirmwareFlashReport, FlashSelection, FlashedEntry, MappedEntry, MappingPit, PlannedEntry,
 };
 use super::slots::FirmwareSlot;
+use crate::samsung::odin::{is_userdata_partition, OdinSession, PitData, ODIN_LZ4_MAX_HEADER_LEN};
 
 /// Nota de escritura parcial para `report.failed` (revisión
 /// Grok S4a, hallazgo 1): si el flasheo de una entrada falla
@@ -265,12 +263,13 @@ fn finish_nand_erase(
         log("  NandErase: erasing userdata (0x64/0x07) at the end of the flash — guaranteed wipe, even if neither CSC nor USERDATA was flashed.");
         match session.erase_userdata() {
             Ok(sectors) => {
-                log(&format!("  Userdata erased (NandErase, {sectors} sectors)."));
+                log(&format!(
+                    "  Userdata erased (NandErase, {sectors} sectors)."
+                ));
                 report.userdata_erased = true;
             }
             Err(error) => {
-                report.failed =
-                    Some(format!("erasing userdata (NandErase) failed: {error}"));
+                report.failed = Some(format!("erasing userdata (NandErase) failed: {error}"));
             }
         }
     }
@@ -316,9 +315,14 @@ fn flash_one_firmware_file(
         return Ok(());
     }
     match firmware_kind_of(path) {
-        FirmwareFileKind::Tar => {
-            flash_tar_data(session, path, &mapped.partitions, flashed_names, log, report)
-        }
+        FirmwareFileKind::Tar => flash_tar_data(
+            session,
+            path,
+            &mapped.partitions,
+            flashed_names,
+            log,
+            report,
+        ),
         FirmwareFileKind::SingleImage => {
             // Una imagen suelta es una sola entrada mapeada.
             // Se flashea por streaming desde el fichero (sin
@@ -334,8 +338,8 @@ fn flash_one_firmware_file(
                 ));
                 return Ok(());
             }
-            let mut file =
-                File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+            let mut file = File::open(path)
+                .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
             let total_len = file
                 .metadata()
                 .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
@@ -391,9 +395,9 @@ fn flash_tar_data(
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let entry_path = entry
-            .path()
-            .map_err(|error| format!("cannot read tar entry name in {}: {error}", path.display()))?;
+        let entry_path = entry.path().map_err(|error| {
+            format!("cannot read tar entry name in {}: {error}", path.display())
+        })?;
         let Some(file_name) = entry_path.file_name() else {
             continue;
         };
@@ -402,17 +406,21 @@ fn flash_tar_data(
             continue;
         };
         if !flashed_names.insert(name.clone()) {
-            log(&format!("  {name}: duplicate entry, already flashed, skipped"));
+            log(&format!(
+                "  {name}: duplicate entry, already flashed, skipped"
+            ));
             continue;
         }
         // La entrada se flashea por streaming desde el tar:
         // el lector es la entrada misma y solo vive en RAM
         // el slice en curso (30 MiB), nunca la imagen entera.
         // Antes era Vec::new() + read_to_end por entrada.
-        let size = entry
-            .header()
-            .entry_size()
-            .map_err(|error| format!("cannot read tar entry size of {name} in {}: {error}", path.display()))?;
+        let size = entry.header().entry_size().map_err(|error| {
+            format!(
+                "cannot read tar entry size of {name} in {}: {error}",
+                path.display()
+            )
+        })?;
         let flashed = flash_planned_entry(session, mapped_entry, &mut entry, size, log)?;
         report.flashed.push(flashed);
     }
@@ -446,7 +454,11 @@ fn flash_planned_entry(
         mapped.planned.entry_name,
         mapped.pit_name,
         total_len,
-        if mapped.planned.compressed { ", lz4" } else { "" },
+        if mapped.planned.compressed {
+            ", lz4"
+        } else {
+            ""
+        },
     ));
     let result = if mapped.planned.compressed {
         let mut header = Vec::new();

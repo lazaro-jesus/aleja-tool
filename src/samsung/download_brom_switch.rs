@@ -139,9 +139,7 @@ mod tests {
         let steps = brom_to_normal_steps();
         assert!(!steps.is_empty());
         assert!(steps.iter().all(|s| !s.unavailable));
-        assert!(steps[0]
-            .aleja_function
-            .contains("DaChainSession::finish"));
+        assert!(steps[0].aleja_function.contains("DaChainSession::finish"));
     }
 
     #[test]

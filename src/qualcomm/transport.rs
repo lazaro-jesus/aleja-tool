@@ -49,11 +49,7 @@ pub trait EdlChannel: Send {
     fn read_packet(&mut self, timeout: Duration) -> Result<Vec<u8>, ChannelError>;
     /// Lee exactamente `needed` bytes, juntando varios paquetes
     /// si hace falta.
-    fn read_exact(
-        &mut self,
-        needed: usize,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, ChannelError>;
+    fn read_exact(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError>;
     /// Devuelve bytes leídos antes a la cola, para que la próxima
     /// lectura los entregue primero (pushback de qdl usb.c).
     fn unread(&mut self, data: Vec<u8>);
@@ -180,11 +176,7 @@ impl EdlChannel for EdlTransport {
     /// falta. Los bytes sobrantes quedan en pending. Un timeout a mitad
     /// es error (short read); qdl acepta datos parciales en timeout,
     /// aquí no: quien llama pasa un timeout generoso por chunk.
-    fn read_exact(
-        &mut self,
-        needed: usize,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, ChannelError> {
+    fn read_exact(&mut self, needed: usize, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
         self.channel.read_exact_timeout(needed, timeout)
     }
 }
@@ -230,9 +222,7 @@ impl FakeEdlTransport {
 
     /// Bytes en pending (devueltos con unread() y aún no
     /// servidos), para comprobar el pushback.
-    pub(crate) fn pending_handle(
-        &self,
-    ) -> std::sync::Arc<std::sync::Mutex<VecDeque<u8>>> {
+    pub(crate) fn pending_handle(&self) -> std::sync::Arc<std::sync::Mutex<VecDeque<u8>>> {
         std::sync::Arc::clone(&self.pending)
     }
 }
@@ -265,11 +255,7 @@ impl EdlChannel for FakeEdlTransport {
         }
     }
 
-    fn read_exact(
-        &mut self,
-        needed: usize,
-        _timeout: Duration,
-    ) -> Result<Vec<u8>, ChannelError> {
+    fn read_exact(&mut self, needed: usize, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
         let mut out = Vec::with_capacity(needed);
         {
             let mut pending = self
@@ -333,7 +319,10 @@ mod tests {
     fn u64_le_reads_little_endian() {
         let value = 0x0807_0605_0403_0201u64;
         assert_eq!(u64_le(&value.to_le_bytes(), 0), value);
-        let bytes = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
+        // El byte 0x00 inicial es el hueco: la lectura con
+        // offset 1 tiene que ver los bytes 0x01..0x08 del
+        // valor, no 0x02..0x09.
+        let bytes = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
         assert_eq!(u64_le(&bytes, 1), value);
     }
 }

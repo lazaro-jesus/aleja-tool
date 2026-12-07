@@ -212,16 +212,10 @@ mod tests {
         let mut extended = extended_files();
         extended.sort_unstable();
         extended.dedup();
-        assert_eq!(
-            extended.len(),
-            RESTORE_TOOLS.len() + EXTENDED_DLLS.len()
-        );
+        assert_eq!(extended.len(), RESTORE_TOOLS.len() + EXTENDED_DLLS.len());
         // Ningún fichero en los dos grupos.
         for name in &base {
-            assert!(
-                !extended.contains(name),
-                "{name} está en los dos grupos"
-            );
+            assert!(!extended.contains(name), "{name} está en los dos grupos");
         }
     }
 
@@ -238,10 +232,7 @@ mod tests {
         write_file(&dir, "libplist-2.0.dll", b"");
         assert!(dir_with_all_files_in(&bases, &files).is_err());
         write_file(&dir, "libplist-2.0.dll", b"x");
-        assert_eq!(
-            dir_with_all_files_in(&bases, &files).unwrap(),
-            dir
-        );
+        assert_eq!(dir_with_all_files_in(&bases, &files).unwrap(), dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

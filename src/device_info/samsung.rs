@@ -1,11 +1,11 @@
+use super::at::read_at_info;
+use super::mtp::{merge_device_info, read_mtp_info};
+use super::DeviceInfo;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::device::{finish, warn_on_close_error};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::samsung::frp::FrpAtSession;
 use crate::samsung::{MtpSession, OdinOpener, OdinSession};
-use super::at::read_at_info;
-use crate::core::device::{finish, warn_on_close_error};
-use super::mtp::{merge_device_info, read_mtp_info};
-use super::DeviceInfo;
 
 /// Información de un Samsung en modo MTP/normal: intenta
 /// PRIMERO el puerto módem AT y fusiona con lo básico de MTP.

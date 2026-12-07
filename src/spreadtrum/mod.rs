@@ -165,9 +165,7 @@ mod transport;
 
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
-pub use self::chip::{
-    family_for_chip_id, fw_address, parse_chip_id, ram_address, ChipFamily,
-};
+pub use self::chip::{family_for_chip_id, fw_address, parse_chip_id, ram_address, ChipFamily};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::dhtb::{parse_dhtb_header, DhtbHeader, DHTB_HEADER_SIZE, DHTB_MAGIC};

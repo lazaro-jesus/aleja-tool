@@ -65,11 +65,10 @@ pub use self::mtp::{
 #[allow(unused_imports)]
 pub use self::odin::{
     find_devices, find_download_device, is_userdata_partition, parse_partition_selection,
-    parse_pit, validate_partition_zero_selection, wait_for_download_device,
-    zeroable_partitions, FlashProgress, FlashProgressCallback,
-    OdinOpener, OdinSession, OdinSessionSlot, PitData, PitEntry, ZeroOverwriteOutcome,
-    MAX_ZERO_OVERWRITE_BYTES, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
-    USERDATA_NOT_ZEROABLE_HERE, ZERO_OVERWRITE_NOT_AN_ERASE,
+    parse_pit, validate_partition_zero_selection, wait_for_download_device, zeroable_partitions,
+    FlashProgress, FlashProgressCallback, OdinOpener, OdinSession, OdinSessionSlot, PitData,
+    PitEntry, ZeroOverwriteOutcome, MAX_ZERO_OVERWRITE_BYTES, ODIN_OPEN_MAX_ATTEMPTS,
+    ODIN_REAPPEAR_TIMEOUT, USERDATA_NOT_ZEROABLE_HERE, ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 pub use self::scatter::{
     default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,

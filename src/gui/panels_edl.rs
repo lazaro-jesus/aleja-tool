@@ -27,20 +27,18 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput, panel_button_enabled};
 use super::logos::Brand;
 use super::theme::error_text_color;
+use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
+use crate::gui::app::{panel_button_enabled, GuiApp, JobEvent, JobOutput};
 use crate::gui::pickers;
 use crate::qualcomm::{
-    dump_memory_to_dir, loaders_for_soc, parse_image_map, resolve_loader, socs,
-    FirehoseConfig, FirehoseSession, SaharaMode, SaharaSession, VipTables,
+    dump_memory_to_dir, loaders_for_soc, parse_image_map, resolve_loader, socs, FirehoseConfig,
+    FirehoseSession, SaharaMode, SaharaSession, VipTables,
 };
 
 use super::panels_adb::{send_block, send_line};
-use super::panels_devices::{
-    selected_device_in_mode, selected_device_line, show_output,
-};
+use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use crate::core::parse::parse_u32;
 
 /// Estado propio de los paneles EDL. Vive en
@@ -323,12 +321,11 @@ pub(crate) fn open_firehose(
 /// pero leyendo además la identidad del chip cuando el equipo
 /// está en modo Command.
 pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Qualcomm, "EDL: Sahara handshake");
+    app.brand_header(ui, Brand::Qualcomm, "EDL: Sahara handshake");
     ui.label(selected_device_line(app));
     ui.label("Reads the Sahara HELLO of the device in EDL mode (9008).");
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Handshake Sahara").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Handshake Sahara").clicked() {
         match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => {
                 app.spawn_job("Sahara handshake", JobOutput::EdlSahara, move |tx| {
@@ -342,8 +339,7 @@ pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Ramdump (0x900e, Memory Debug mode): dumps the device memory regions to files.");
     ui.label("Output directory:");
     ui.text_edit_singleline(&mut app.edl_state.ramdump_dir);
-    if panel_button_enabled(ui, !busy, "Read ramdump").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Read ramdump").clicked() {
         match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => {
                 let dir = app.edl_state.ramdump_dir.trim().to_string();
@@ -471,7 +467,11 @@ pub(crate) fn firehose_fields(app: &mut GuiApp, ui: &mut egui::Ui) {
             app.edl_state.loader_soc.as_str()
         })
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut app.edl_state.loader_soc, String::new(), "All / choose by file");
+            ui.selectable_value(
+                &mut app.edl_state.loader_soc,
+                String::new(),
+                "All / choose by file",
+            );
             for soc in &socs {
                 ui.selectable_value(&mut app.edl_state.loader_soc, (*soc).to_string(), *soc);
             }
@@ -486,8 +486,7 @@ pub(crate) fn firehose_fields(app: &mut GuiApp, ui: &mut egui::Ui) {
                     if ui.selectable_label(false, label).clicked() {
                         match resolve_loader(loader.file) {
                             Ok(path) => {
-                                app.edl_state.loader_path =
-                                    path.to_string_lossy().into_owned();
+                                app.edl_state.loader_path = path.to_string_lossy().into_owned();
                                 app.edl_state.loader_error.clear();
                             }
                             Err(error) => {
@@ -520,15 +519,14 @@ pub(crate) fn firehose_fields(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// FirehoseSession::read_gpt. Necesita el loader (o el atajo
 /// del programmer ya corriendo).
 pub fn show_edl_gpt(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Qualcomm, "EDL: read GPT");
+    app.brand_header(ui, Brand::Qualcomm, "EDL: read GPT");
     ui.label(selected_device_line(app));
     ui.label("Uploads the loader, starts Firehose and reads the partition table of a LUN.");
     firehose_fields(app, ui);
     ui.label("LUN:");
     ui.text_edit_singleline(&mut app.edl_state.gpt_lun);
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Read GPT").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Read GPT").clicked() {
         let device = match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => device,
             Err(message) => {

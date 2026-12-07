@@ -56,8 +56,8 @@ use super::bcb::{build_bcb_wipe_data, BCB_LEN};
 use super::da::{erase_backup_plan, xf_user_area_params, EraseBackupPlan};
 use super::da_chain::DaChainSession;
 use super::procedures::{
-    backup_partition_before_erase, partition_range, write_partition_any,
-    BackupBeforeErase, BackupBeforeEraseError,
+    backup_partition_before_erase, partition_range, write_partition_any, BackupBeforeErase,
+    BackupBeforeEraseError,
 };
 
 /// Opciones del flujo Patch Misc.
@@ -189,10 +189,7 @@ fn misc_spelling(gpt: Option<&GptTable>, pmt: Option<&PmtTable>) -> String {
 /// tienen que coincidir byte a byte en los 1088 B. Función
 /// pura (se prueba sin hardware). Un readback corto es un
 /// fallo de lectura, no un mismatch: tampoco se reinicia.
-fn verify_readback(
-    written: &[u8; BCB_LEN],
-    read_back: &[u8],
-) -> Result<(), PatchMiscError> {
+fn verify_readback(written: &[u8; BCB_LEN], read_back: &[u8]) -> Result<(), PatchMiscError> {
     if read_back.len() != BCB_LEN {
         return Err(PatchMiscError::Aborted(format!(
             "readback of {MISC_PARTITION_NAME}: short read, got {} of {BCB_LEN} bytes; the BCB was not verified, do not reboot",
@@ -342,7 +339,9 @@ pub fn patch_misc_wipe_data(
             "BCB written and verified by readback, but the reboot failed: {error}. Reboot the phone by hand; it should enter recovery and wipe userdata. If you want to cancel the wipe instead, restore the misc backup first and then reboot"
         )));
     }
-    log.push("Rebooted in Normal mode; the phone should enter recovery and wipe userdata.".to_string());
+    log.push(
+        "Rebooted in Normal mode; the phone should enter recovery and wipe userdata.".to_string(),
+    );
     log.push("The wipe itself was NOT confirmed by this tool: the phone leaves DA mode on reboot and the format happens in recovery, unseen. Check that the phone enters recovery and formats userdata (first boot after a wipe takes a while). If it boots normally instead, restore the misc backup.".to_string());
     Ok(PatchMiscOutcome {
         backup_summary,
@@ -399,7 +398,8 @@ mod tests {
 
     #[test]
     fn plan_patch_misc_resolves_misc_from_gpt() {
-        let gpt = gpt_table_with_ranges(&[("misc", 0x100000, 0x100000), ("frp", 0x200000, 0x100000)]);
+        let gpt =
+            gpt_table_with_ranges(&[("misc", 0x100000, 0x100000), ("frp", 0x200000, 0x100000)]);
         let plan = plan_patch_misc(Some(&gpt), None).expect("misc debe resolverse en la GPT");
         assert_eq!(plan.partition, "misc");
         assert_eq!(plan.offset, 0x100000);
@@ -423,8 +423,7 @@ mod tests {
         // Sin misc en ninguna tabla no hay plan: se aborta
         // antes de tocar nada (ni backup ni escritura).
         let gpt = gpt_table_with_ranges(&[("frp", 0x100000, 0x100000)]);
-        let error =
-            plan_patch_misc(Some(&gpt), None).expect_err("misc no está en la tabla");
+        let error = plan_patch_misc(Some(&gpt), None).expect_err("misc no está en la tabla");
         assert!(
             matches!(error, PatchMiscError::Aborted(_)),
             "misc ausente debe ser Aborted: {error}"
@@ -439,8 +438,7 @@ mod tests {
     fn plan_patch_misc_misc_smaller_than_bcb_errors() {
         // Una misc de menos de 1088 B no admite el BCB.
         let gpt = gpt_table_with_ranges(&[("misc", 0x100000, 1024)]);
-        let error =
-            plan_patch_misc(Some(&gpt), None).expect_err("1024 B no admiten el BCB");
+        let error = plan_patch_misc(Some(&gpt), None).expect_err("1024 B no admiten el BCB");
         assert!(
             matches!(error, PatchMiscError::Aborted(_)),
             "misc pequeña debe ser Aborted: {error}"
@@ -495,7 +493,10 @@ mod tests {
             "debe ser ReadbackMismatch: {error}"
         );
         let message = error.to_string();
-        assert!(message.contains("byte 100"), "debe decir el byte: {message}");
+        assert!(
+            message.contains("byte 100"),
+            "debe decir el byte: {message}"
+        );
         assert!(
             message.contains("Restore the misc backup"),
             "debe pedir restaurar el backup: {message}"

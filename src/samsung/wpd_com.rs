@@ -53,8 +53,7 @@ use windows_sys::Win32::Foundation::PROPERTYKEY;
 pub const CLSID_PORTABLE_DEVICE_MANAGER: GUID =
     GUID::from_u128(0x0af10cec_2ecd_4b92_9581_34f6ae0637f3);
 /// CLSID_PortableDevice (windows-sys 0.52.0 y 0.59.0).
-pub const CLSID_PORTABLE_DEVICE: GUID =
-    GUID::from_u128(0x728a21c5_3d9e_48d7_9810_864848f0f404);
+pub const CLSID_PORTABLE_DEVICE: GUID = GUID::from_u128(0x728a21c5_3d9e_48d7_9810_864848f0f404);
 /// CLSID_PortableDeviceValues (windows-sys 0.52.0; coincide con
 /// MinGW portabledevicetypes.h).
 pub const CLSID_PORTABLE_DEVICE_VALUES: GUID =
@@ -74,8 +73,7 @@ pub const IID_PORTABLE_DEVICE_MANAGER: GUID =
 /// 2026-11-23 igual que el anterior: termina en 5f17775c, no
 /// en 2457621c; con el valor viejo, el open del equipo también
 /// habría fallado con E_NOINTERFACE.
-pub const IID_PORTABLE_DEVICE: GUID =
-    GUID::from_u128(0x625e2df8_6392_4cf0_9ad1_3cfa5f17775c);
+pub const IID_PORTABLE_DEVICE: GUID = GUID::from_u128(0x625e2df8_6392_4cf0_9ad1_3cfa5f17775c);
 /// IID_IPortableDeviceValues (MinGW portabledevicetypes.h).
 pub const IID_PORTABLE_DEVICE_VALUES: GUID =
     GUID::from_u128(0x6848f6f2_3155_4f86_b6f5_263eeeab3143);
@@ -179,9 +177,7 @@ pub struct PortableDeviceManagerVtbl {
         manufacturer: PWSTR,
         count: *mut u32,
     ) -> HRESULT,
-    pub refresh_device_list: unsafe extern "system" fn(
-        this: *mut PortableDeviceManager,
-    ) -> HRESULT,
+    pub refresh_device_list: unsafe extern "system" fn(this: *mut PortableDeviceManager) -> HRESULT,
 }
 
 // ---------------------------------------------------------------------
@@ -361,10 +357,8 @@ pub struct PortableDeviceValuesVtbl {
     ) -> HRESULT,
     pub add_ref: unsafe extern "system" fn(this: *mut PortableDeviceValues) -> u32,
     pub release: unsafe extern "system" fn(this: *mut PortableDeviceValues) -> u32,
-    pub get_count: unsafe extern "system" fn(
-        this: *mut PortableDeviceValues,
-        count: *mut u32,
-    ) -> HRESULT,
+    pub get_count:
+        unsafe extern "system" fn(this: *mut PortableDeviceValues, count: *mut u32) -> HRESULT,
     pub get_at: unsafe extern "system" fn(
         this: *mut PortableDeviceValues,
         index: u32,
@@ -581,8 +575,6 @@ pub struct PortableDeviceKeyCollectionVtbl {
         key: *const PROPERTYKEY,
     ) -> HRESULT,
     pub clear: unsafe extern "system" fn(this: *mut PortableDeviceKeyCollection) -> HRESULT,
-    pub remove_at: unsafe extern "system" fn(
-        this: *mut PortableDeviceKeyCollection,
-        index: u32,
-    ) -> HRESULT,
+    pub remove_at:
+        unsafe extern "system" fn(this: *mut PortableDeviceKeyCollection, index: u32) -> HRESULT,
 }

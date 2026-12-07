@@ -42,20 +42,19 @@ use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
 use crate::core::pmt::PmtTable;
 
+use super::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
+use super::da::backup::resolve_partition_range;
 use super::da::{
     backup_partition_to_file, backup_partition_to_sparse_file, erase_backup_plan,
     write_partition_backup_bytes, write_partition_backup_sparse_bytes,
-    write_partition_backup_sparse_stream, write_partition_backup_stream,
-    xf_user_area_params, EraseBackupPlan, FlashKind, XFlashSession,
-    BACKUP_WHOLE_READ_LIMIT,
+    write_partition_backup_sparse_stream, write_partition_backup_stream, xf_user_area_params,
+    EraseBackupPlan, FlashKind, XFlashSession, BACKUP_WHOLE_READ_LIMIT,
 };
-use super::da::backup::resolve_partition_range;
 use super::da_chain::DaChainSession;
-use super::da::assets::{default_da_path, default_da_x_path, default_da_xml_path};
+use super::devices::MtkDevice;
 use crate::core::partition_names::{
     is_userdata_name, FRP_PARTITION_NAME, USERDATA_PARTITION_NAME, USERDATA_PMT_ALIAS,
 };
-use super::devices::MtkDevice;
 
 /// Los procedimientos MTK, en el orden en que se ofrecen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,9 +102,7 @@ impl MtkProcedure {
     /// Descripción corta (para el panel de procedimientos).
     pub fn description(&self) -> &'static str {
         match self {
-            MtkProcedure::ReadInfo => {
-                "BROM handshake, chip info and device info. Read-only."
-            }
+            MtkProcedure::ReadInfo => "BROM handshake, chip info and device info. Read-only.",
             MtkProcedure::ReadPartitions => {
                 "Upload the DA and read flash info, GPT and PMT. Read-only."
             }
@@ -124,8 +121,8 @@ impl MtkProcedure {
 
     /// True si el procedimiento escribe o borra en el equipo
     /// (pide confirmación).
-// True si el procedimiento escribe o borra: se conserva para la confirmación.
-#[allow(dead_code)]
+    // True si el procedimiento escribe o borra: se conserva para la confirmación.
+    #[allow(dead_code)]
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,
@@ -197,11 +194,7 @@ impl MtkEraseMode {
                 let resolved = resolve_wipe_data(catalog_set, gpt, pmt);
                 let mut to_erase = vec![FRP_PARTITION_NAME.to_string()];
                 to_erase.extend(resolved.to_erase);
-                (
-                    to_erase,
-                    resolved.missing,
-                    resolved.confirmed_by_catalog,
-                )
+                (to_erase, resolved.missing, resolved.confirmed_by_catalog)
             }
         }
     }
@@ -301,7 +294,10 @@ pub fn resolve_wipe_data(
     pmt: Option<&PmtTable>,
 ) -> WipeDataResolution {
     let (candidates, confirmed_by_catalog) = match catalog_set {
-        Some(set) => (set.iter().map(|name| name.as_str()).collect::<Vec<&str>>(), true),
+        Some(set) => (
+            set.iter().map(|name| name.as_str()).collect::<Vec<&str>>(),
+            true,
+        ),
         None => (DEFAULT_WIPE_DATA_PARTITIONS.to_vec(), false),
     };
     let mut to_erase: Vec<String> = Vec::new();
@@ -730,9 +726,7 @@ fn backup_partition_xflash(
             )));
         }
         let written = match plan {
-            EraseBackupPlan::Raw => {
-                write_partition_backup_bytes(dir, name, offset, hw_code, &data)
-            }
+            EraseBackupPlan::Raw => write_partition_backup_bytes(dir, name, offset, hw_code, &data),
             EraseBackupPlan::Sparse => {
                 write_partition_backup_sparse_bytes(dir, name, offset, hw_code, &data)
             }
@@ -907,7 +901,11 @@ mod tests {
         // existe en la tabla; lo que falta se reporta y se
         // salta, nunca se inventa.
         let gpt = gpt_table(&["frp", "userdata", "cache", "system"]);
-        let set = vec!["userdata".to_string(), "cache".to_string(), "metadata".to_string()];
+        let set = vec![
+            "userdata".to_string(),
+            "cache".to_string(),
+            "metadata".to_string(),
+        ];
         let resolved = resolve_wipe_data(Some(&set), Some(&gpt), None);
         assert_eq!(
             resolved.to_erase,
@@ -1021,9 +1019,8 @@ mod tests {
     fn resolve_xflash_erase_uses_ufs_params() {
         // UFS: storage 0x30, parttype 3.
         let gpt = gpt_table_with_ranges(&[("userdata", 0x1000000, 0x10000000)]);
-        let plan =
-            resolve_xflash_erase("userdata", Some(&gpt), None, FlashKind::Ufs)
-                .expect("userdata debe resolverse en la GPT");
+        let plan = resolve_xflash_erase("userdata", Some(&gpt), None, FlashKind::Ufs)
+            .expect("userdata debe resolverse en la GPT");
         assert_eq!(plan.storage, 0x30);
         assert_eq!(plan.parttype, 3);
         assert_eq!(plan.address, 0x1000000);
@@ -1096,13 +1093,9 @@ mod tests {
         // aunque el catálogo la liste primera.
         let set = vec!["userdata".to_string(), "cache".to_string()];
         let (data_set, confirmed) = MtkEraseMode::Userdata.proposed_list(Some(&set));
-        assert_eq!(
-            data_set,
-            vec!["cache".to_string(), "userdata".to_string()]
-        );
+        assert_eq!(data_set, vec!["cache".to_string(), "userdata".to_string()]);
         assert!(confirmed);
-        let (combined, confirmed) =
-            MtkEraseMode::FrpAndUserdata.proposed_list(Some(&set));
+        let (combined, confirmed) = MtkEraseMode::FrpAndUserdata.proposed_list(Some(&set));
         assert_eq!(
             combined,
             vec![

@@ -1283,10 +1283,8 @@ mod tests {
     }
 
     fn write_temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "aleja-tool-test-ext-{name}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("aleja-tool-test-ext-{name}-{}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         path
     }

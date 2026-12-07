@@ -94,13 +94,20 @@ pub(crate) enum TarFlashMsg {
     /// rutina imágenes sin partición en el PIT (sboot, param,
     /// cm, modem, fota.zip...), así que esto NO aborta el
     /// trabajo (antes de b8093134 se saltaban en silencio).
-    UnknownPartitionWarn { names: Vec<String> },
-    NothingToFlash { repartition: bool },
+    UnknownPartitionWarn {
+        names: Vec<String>,
+    },
+    NothingToFlash {
+        repartition: bool,
+    },
     Cancelled,
     EraseLine(bool),
     RepartitionLine(bool),
     RepartitionEntry(String),
-    SkippedEntry { name: String, reason: String },
+    SkippedEntry {
+        name: String,
+        reason: String,
+    },
     Md5Line(bool),
     NoBackup,
     RepartitionWarning,
@@ -309,12 +316,7 @@ pub(crate) trait TarFlashUi {
     /// Instalar el callback de progreso de la sesión: cada UI construye el suyo
     /// (GUI cada 5% con total general y estado compartido;
     /// consola cada 10% por partición).
-    fn setup_progress(
-        &mut self,
-        session: &mut OdinSession,
-        total_bytes: u64,
-        total_mapped: usize,
-    );
+    fn setup_progress(&mut self, session: &mut OdinSession, total_bytes: u64, total_mapped: usize);
     /// ¿Reiniciar el equipo tras un éxito con trabajo? La
     /// GUI lo dice su casilla Reboot; la consola siempre.
     fn reboot_after_flash(&self) -> bool;
@@ -329,11 +331,7 @@ pub(crate) trait TarFlashUi {
 /// reiniciar, salvo el éxito con trabajo y reinicio
 /// permitido (finish(true)). No devuelve nada: todo el
 /// resultado sale por el log de la UI.
-pub(crate) fn run_tar_flash(
-    input: TarFlashInput,
-    lang: TarFlashLang,
-    ui: &mut dyn TarFlashUi,
-) {
+pub(crate) fn run_tar_flash(input: TarFlashInput, lang: TarFlashLang, ui: &mut dyn TarFlashUi) {
     let mut session = match input.opener.open() {
         Ok(session) => session,
         Err(error) => {
@@ -428,9 +426,7 @@ pub(crate) fn run_tar_flash(
             .sum::<u64>();
         ui.log(&format!("  [{}] {}:", slot.label(), path.display()));
         if let Some(pit_entry) = &mapped.pit {
-            ui.log(
-                &TarFlashMsg::RepartitionEntry(pit_entry.entry_name.clone()).render(lang),
-            );
+            ui.log(&TarFlashMsg::RepartitionEntry(pit_entry.entry_name.clone()).render(lang));
         }
         for entry in &mapped.partitions {
             flashable.push(FlashableEntry {
@@ -443,7 +439,11 @@ pub(crate) fn run_tar_flash(
                 entry.planned.entry_name,
                 entry.pit_name,
                 entry.planned.size_bytes,
-                if entry.planned.compressed { ", lz4" } else { "" }
+                if entry.planned.compressed {
+                    ", lz4"
+                } else {
+                    ""
+                }
             ));
         }
         for entry in &mapped.skipped {
@@ -466,9 +466,7 @@ pub(crate) fn run_tar_flash(
     // sigue flasheando el resto, como antes de b8093134.
     // La sesión NO se cierra por esto.
     if !unknown.is_empty() {
-        ui.log(
-            &TarFlashMsg::UnknownPartitionWarn { names: unknown }.render(lang),
-        );
+        ui.log(&TarFlashMsg::UnknownPartitionWarn { names: unknown }.render(lang));
     }
     // Si solo hay un .pit y nada más que flashear, igual hay
     // algo que hacer (la repartición): total_mapped no lo
@@ -545,10 +543,7 @@ pub(crate) fn run_tar_flash(
     } else {
         ui.log_block(&report.display());
         if report.is_success() {
-            if should_reboot_after_flash(
-                &report,
-                crate::core::cancel::cancel_requested(),
-            ) {
+            if should_reboot_after_flash(&report, crate::core::cancel::cancel_requested()) {
                 // Éxito con trabajo: cerrar (0x67/0x00) y pedir
                 // el reinicio (0x67/0x01) si la UI lo permite.
                 // El Ok solo dice que la orden se envió, no que
@@ -570,9 +565,9 @@ pub(crate) fn run_tar_flash(
                                 ui.log("WARNING: could not confirm the phone left Download Mode (the reboot order was sent; it may still be rebooting).");
                             }
                         }
-                        Err(error) => ui.log(
-                            &TarFlashMsg::RebootFailed(error.to_string()).render(lang),
-                        ),
+                        Err(error) => {
+                            ui.log(&TarFlashMsg::RebootFailed(error.to_string()).render(lang))
+                        }
                     }
                 } else {
                     let _ = session.end_session();

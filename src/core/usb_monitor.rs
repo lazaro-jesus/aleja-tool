@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 use nusb::hotplug::HotplugEvent;
 use nusb::{DeviceId, DeviceInfo, InterfaceInfo, MaybeFuture};
 
-use crate::iphone::modes::{IphoneMode, mode_for_usb};
+use crate::iphone::modes::{mode_for_usb, IphoneMode};
 
 /// Modo del dispositivo, según VID/PID e interfaces.
 /// La interfaz ADB/Fastboot (terna 0xFF/0x42/0x01/0x03) tiene
@@ -134,8 +134,8 @@ impl DeviceMode {
     }
 
     /// True para los modos que te interesan en desbloqueo.
-// Modos de desbloqueo: se conserva para la consola/GUI.
-#[allow(dead_code)]
+    // Modos de desbloqueo: se conserva para la consola/GUI.
+    #[allow(dead_code)]
     pub fn is_unlock_mode(&self) -> bool {
         matches!(
             self,

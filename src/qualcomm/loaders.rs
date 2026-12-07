@@ -159,7 +159,9 @@ pub fn loaders_for_soc(soc: &str) -> Vec<&'static LoaderAsset> {
 /// ninguna carpeta base.
 pub fn resolve_loader(file: &str) -> Result<PathBuf, String> {
     let Some(entry) = LOADERS.iter().find(|loader| loader.file == file) else {
-        return Err(format!("loader \"{file}\" no está en la tabla de loaders incluidos"));
+        return Err(format!(
+            "loader \"{file}\" no está en la tabla de loaders incluidos"
+        ));
     };
     resolve_in(
         &bundled_dirs("qualcomm-firehose"),
@@ -198,7 +200,11 @@ mod tests {
         let mut names: Vec<&str> = LOADERS.iter().map(|loader| loader.file).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 84, "hay nombres de fichero repetidos en la tabla");
+        assert_eq!(
+            names.len(),
+            84,
+            "hay nombres de fichero repetidos en la tabla"
+        );
         for loader in LOADERS {
             assert!(!loader.file.is_empty(), "fichero vacío en la tabla");
             assert!(!loader.soc.is_empty(), "SoC vacío en {}", loader.file);
@@ -223,7 +229,11 @@ mod tests {
         deduped.dedup();
         assert_eq!(socs, deduped, "socs() tiene repetidos");
         for loader in LOADERS {
-            assert!(socs.contains(&loader.soc), "SoC {} sin entrada en socs()", loader.soc);
+            assert!(
+                socs.contains(&loader.soc),
+                "SoC {} sin entrada en socs()",
+                loader.soc
+            );
         }
         // El SoC ambiguo del directorio msm8936_8939 se registra tal cual.
         assert!(socs.contains(&"MSM8936/MSM8939"));

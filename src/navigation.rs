@@ -264,18 +264,14 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("restaurar actualizaciones")));
-        assert!(items
-            .iter()
-            .any(|item| item.contains("PIT alias FRP (7.6")));
+        assert!(items.iter().any(|item| item.contains("PIT alias FRP (7.6")));
         assert!(items
             .iter()
             .any(|item| item.contains("verificar PIT contra respaldo")));
         assert!(items
             .iter()
             .any(|item| item.contains("enviar PIT original")));
-        assert!(items
-            .iter()
-            .any(|item| item.contains("solo a persistent")));
+        assert!(items.iter().any(|item| item.contains("solo a persistent")));
         assert!(items.iter().any(|item| item.contains("solo a frp")));
         assert!(items
             .iter()
@@ -332,7 +328,9 @@ mod tests {
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("entrar a Recovery")));
         assert!(items.iter().any(|item| item.contains("salir de Recovery")));
-        assert!(items.iter().any(|item| item.contains("actualizar/restaurar con IPSW")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("actualizar/restaurar con IPSW")));
         assert!(items.iter().any(|item| item.contains("consultar DFU")));
         assert!(items.iter().any(|item| item.contains("entrar a DFU")));
         // Sin bypass: nada de passcode, Activation Lock,
@@ -355,7 +353,9 @@ mod tests {
         assert!(items.iter().any(|item| item.contains("Apps: hacer backup")));
         assert!(items.iter().any(|item| item.contains("Apps: desinstalar")));
         assert!(items.iter().any(|item| item.contains("Fastboot: flashear")));
-        assert!(items.iter().any(|item| item.contains("Fastboot: ejecutar script")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("Fastboot: ejecutar script")));
         assert!(!items.iter().any(|item| item.contains("shell")));
         assert!(!items.iter().any(|item| item.contains("/sdcard")));
     }

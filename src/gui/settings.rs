@@ -87,10 +87,7 @@ mod tests {
 
     fn test_path() -> PathBuf {
         let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "aleja-settings-test-{id}-{}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("aleja-settings-test-{id}-{}", std::process::id()))
     }
 
     #[test]

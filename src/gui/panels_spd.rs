@@ -27,19 +27,17 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{
-    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
-};
 use super::logos::Brand;
 use super::theme::{error_text_color, warning_text_color};
+use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
+use crate::gui::app::{
+    panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
+};
 use crate::gui::pickers;
 use crate::spreadtrum::{SpdSession, SpdStage};
 
 use super::panels_adb::send_line;
-use super::panels_devices::{
-    selected_device_in_mode, selected_device_line, show_output,
-};
+use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use crate::core::parse::parse_u32;
 
 /// Lectura máxima de flash en un solo job (read_flash lee en
@@ -203,12 +201,11 @@ fn require_fdl(tx: &Sender<JobEvent>, session: &SpdSession) -> bool {
 /// Spreadtrum: conecta y pide la versión del BootROM/FDL,
 /// como menu.rs::spd_version.
 pub fn show_spd_version(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: version");
+    app.brand_header(ui, Brand::Unisoc, "Spreadtrum: version");
     ui.label(selected_device_line(app));
     ui.label("Connects and asks the BootROM/FDL version. Connect the device while it is off: the BootROM only answers for ~20 s after plug-in.");
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Get version").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Get version").clicked() {
         match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => {
                 app.spawn_job("Spreadtrum version", JobOutput::SpdVersion, move |tx| {
@@ -226,7 +223,7 @@ pub fn show_spd_version(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// chipset; un FDL o una dirección equivocados pueden dejar
 /// el equipo inservible.
 pub fn show_spd_fdl(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: upload FDL1 / FDL2");
+    app.brand_header(ui, Brand::Unisoc, "Spreadtrum: upload FDL1 / FDL2");
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -234,31 +231,19 @@ pub fn show_spd_fdl(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     ui.label("Upload FDL1 first: after it runs, the device re-enumerates and stays in FDL1. Then upload FDL2.");
     ui.label("FDL1 file:");
-    pickers::open_file_field(
-        ui,
-        &mut app.spd_state.fdl1_path,
-        pickers::BIN_FILTERS,
-        None,
-    );
+    pickers::open_file_field(ui, &mut app.spd_state.fdl1_path, pickers::BIN_FILTERS, None);
     ui.label("FDL1 load address (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.fdl1_address);
     ui.label("FDL2 file:");
-    pickers::open_file_field(
-        ui,
-        &mut app.spd_state.fdl2_path,
-        pickers::BIN_FILTERS,
-        None,
-    );
+    pickers::open_file_field(ui, &mut app.spd_state.fdl2_path, pickers::BIN_FILTERS, None);
     ui.label("FDL2 load address (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.fdl2_address);
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if row_button_enabled(ui, !busy, "Upload FDL1").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Upload FDL1").clicked() {
             upload_fdl_clicked(app, true);
         }
-        if row_button_enabled(ui, !busy, "Upload FDL2").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Upload FDL2").clicked() {
             upload_fdl_clicked(app, false);
         }
     });
@@ -314,7 +299,13 @@ fn upload_fdl_clicked(app: &mut GuiApp, first: bool) {
 /// Trabajo del job de subida de FDL (hilo de trabajo, nunca
 /// UI). Tras FDL1 el equipo se re-enumera y la sesión vuelve
 /// en FDL1; tras FDL2 no hay que reconectar.
-fn upload_fdl_job(tx: &Sender<JobEvent>, device: UsbDevice, path: String, address: u32, first: bool) {
+fn upload_fdl_job(
+    tx: &Sender<JobEvent>,
+    device: UsbDevice,
+    path: String,
+    address: u32,
+    first: bool,
+) {
     let data = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -359,12 +350,11 @@ fn upload_fdl_job(tx: &Sender<JobEvent>, device: UsbDevice, path: String, addres
 /// viene en sectores de 4 KiB según el FDL: contrasta con la
 /// GPT del equipo.
 pub fn show_spd_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: list partitions");
+    app.brand_header(ui, Brand::Unisoc, "Spreadtrum: list partitions");
     ui.label(selected_device_line(app));
     ui.label("Lists the partition table announced by FDL2. Needs FDL running (upload FDL1, then FDL2, first).");
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "List partitions").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "List partitions").clicked() {
         match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => {
                 app.spawn_job(
@@ -409,7 +399,7 @@ pub fn show_spd_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// (p. ej. 0x80000003 para leer flash en crudo en feature
 /// phones, o el ID de la partición en smartphones).
 pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: read flash");
+    app.brand_header(ui, Brand::Unisoc, "Spreadtrum: read flash");
     ui.label(selected_device_line(app));
     ui.label("Reads a flash area by address and saves it to a file. Needs FDL running (upload FDL1, then FDL2, first).");
     ui.label("Address (hex 0x... or decimal; partition ID or flash base):");
@@ -426,11 +416,13 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
         None,
     );
     if !app.spd_state.read_error.is_empty() {
-        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.read_error.clone());
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.spd_state.read_error.clone(),
+        );
     }
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Read flash").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Read flash").clicked() {
         app.spd_state.read_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Spreadtrum) {
             Ok(device) => device,
@@ -523,7 +515,7 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// no se borra nada. Tras borrar relee la zona y exige que esté
 /// a cero.
 pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: erase flash");
+    app.brand_header(ui, Brand::Unisoc, "Spreadtrum: erase flash");
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -534,7 +526,10 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("Size in bytes (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.erase_size);
     if !app.spd_state.erase_error.is_empty() {
-        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.erase_error.clone());
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.spd_state.erase_error.clone(),
+        );
     }
     let busy = app.is_busy();
     if panel_button_enabled(ui, !busy, "Erase").clicked() {
@@ -686,14 +681,19 @@ fn launch_erase_job(app: &mut GuiApp, device: UsbDevice, request: SpdEraseReques
 /// escribe nada. Tras escribir lee la zona de vuelta y la
 /// compara con lo escrito.
 pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Unisoc, "Spreadtrum: write flash");
+    app.brand_header(ui, Brand::Unisoc, "Spreadtrum: write flash");
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
         "Writing changes the device for real. A backup of the target area is saved first (<file>.bak). Confirmation is required. Never write the bootloader (splloader/uboot).",
     );
     ui.label("File to write:");
-    pickers::open_file_field(ui, &mut app.spd_state.write_path, pickers::BIN_FILTERS, None);
+    pickers::open_file_field(
+        ui,
+        &mut app.spd_state.write_path,
+        pickers::BIN_FILTERS,
+        None,
+    );
     ui.label("Address (hex 0x... or decimal):");
     ui.text_edit_singleline(&mut app.spd_state.write_address);
     ui.checkbox(
@@ -702,7 +702,10 @@ pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     ui.label("Only for feature-phone FDLs, where END_DATA can return 0xA4 even though the write landed. On any other chip 0xA4 is an error and the write is reported as failed.");
     if !app.spd_state.write_error.is_empty() {
-        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.spd_state.write_error.clone());
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.spd_state.write_error.clone(),
+        );
     }
     let busy = app.is_busy();
     if panel_button_enabled(ui, !busy, "Write flash").clicked() {

@@ -188,19 +188,14 @@ InternationalMobileEquipmentIdentity: 355339327616044
         assert_eq!(info.product_version.as_deref(), Some("27.0.1"));
         assert_eq!(info.build_version.as_deref(), Some("24A446"));
         assert_eq!(info.serial_number.as_deref(), Some("F2LX12345678"));
-        assert_eq!(
-            info.udid.as_deref(),
-            Some("00008110-001234567890001E")
-        );
+        assert_eq!(info.udid.as_deref(), Some("00008110-001234567890001E"));
         assert_eq!(info.device_class.as_deref(), Some("iPhone"));
         assert_eq!(info.hardware_model.as_deref(), Some("D83AP"));
         assert_eq!(info.activation_state.as_deref(), Some("Activated"));
         assert_eq!(info.baseband_version.as_deref(), Some("4.02.01"));
         // La clave no listada se guarda en `other`, no se pierde.
         assert_eq!(info.other.len(), 1);
-        assert_eq!(
-            info.other[0].0, "InternationalMobileEquipmentIdentity"
-        );
+        assert_eq!(info.other[0].0, "InternationalMobileEquipmentIdentity");
     }
 
     #[test]

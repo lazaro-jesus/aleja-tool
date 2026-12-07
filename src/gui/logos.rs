@@ -282,15 +282,11 @@ mod tests {
     #[test]
     fn every_embedded_logo_decodes() {
         for brand in Brand::ALL {
-            let bytes = brand.png_bytes().unwrap_or_else(|| {
-                panic!("la marca {} no tiene PNG embebido", brand.name())
-            });
+            let bytes = brand
+                .png_bytes()
+                .unwrap_or_else(|| panic!("la marca {} no tiene PNG embebido", brand.name()));
             let image = decode_logo(bytes);
-            assert!(
-                image.is_some(),
-                "el logo de {} no decodifica",
-                brand.name()
-            );
+            assert!(image.is_some(), "el logo de {} no decodifica", brand.name());
             let image = image.unwrap_or_else(egui::ColorImage::example);
             assert!(image.width() > 0 && image.height() > 0);
             // Ningún logo embebido es una imagen enana
@@ -383,12 +379,11 @@ mod tests {
         // cabe en 165×30 y el margen mínimo sigue siendo
         // 5 px.
         for (width, height) in [(160.0, 40.0), (185.0, 40.0)] {
-            let button =
-                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height));
+            let button = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height));
             for brand in Brand::ALL {
-                let bytes = brand.png_bytes().unwrap_or_else(|| {
-                    panic!("la marca {} no tiene PNG embebido", brand.name())
-                });
+                let bytes = brand
+                    .png_bytes()
+                    .unwrap_or_else(|| panic!("la marca {} no tiene PNG embebido", brand.name()));
                 let image = decode_logo(bytes)
                     .unwrap_or_else(|| panic!("el logo de {} no decodifica", brand.name()));
                 let texture_size = egui::vec2(image.width() as f32, image.height() as f32);

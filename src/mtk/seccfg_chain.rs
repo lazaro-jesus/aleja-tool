@@ -30,7 +30,6 @@
 // falla, la GUI cancela y la consola solo sigue con una
 // segunda confirmación explícita (anulación del operador,
 // que queda en el log).
-
 use crate::core::gpt::GptTable;
 use crate::core::pmt::PmtTable;
 
@@ -385,11 +384,7 @@ pub(crate) fn detect_seccfg(
 /// Lee los 16 primeros bytes por la dirección explícita
 /// (reintento cuando la tabla no resuelve, o único camino
 /// sin tabla): None tras mandar el motivo.
-fn read_at_explicit(
-    out: &mut SeccfgOut,
-    session: &mut DaSession,
-    address: u64,
-) -> Option<Vec<u8>> {
+fn read_at_explicit(out: &mut SeccfgOut, session: &mut DaSession, address: u64) -> Option<Vec<u8>> {
     match session.read_flash(address, 16) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
@@ -494,9 +489,14 @@ pub(crate) fn backup_current_seccfg(
     };
     // Leer y verificar el seccfg actual (mismo camino que la
     // lectura): si no verifica, no hay copia.
-    let Some(current) =
-        read_current_seccfg(out, session, gpt, explicit_address, format, SeccfgReadContext::Backup)
-    else {
+    let Some(current) = read_current_seccfg(
+        out,
+        session,
+        gpt,
+        explicit_address,
+        format,
+        SeccfgReadContext::Backup,
+    ) else {
         return None;
     };
     let timestamp = match timestamp_now() {
@@ -567,8 +567,7 @@ pub(crate) fn write_seccfg_op(
                 error: error.to_string(),
             }),
         },
-        SecCfgFormat::V4 => match write_seccfg(session, desired, critical, gpt, explicit_address)
-        {
+        SecCfgFormat::V4 => match write_seccfg(session, desired, critical, gpt, explicit_address) {
             Ok(report) => {
                 out.line(report.display());
             }
@@ -596,8 +595,7 @@ pub(crate) fn restore_seccfg_op(
     backup_bytes: &[u8],
 ) {
     match format {
-        SecCfgFormat::V3 => match restore_seccfg_v3(session, gpt, explicit_address, backup_bytes)
-        {
+        SecCfgFormat::V3 => match restore_seccfg_v3(session, gpt, explicit_address, backup_bytes) {
             Ok(report) => {
                 out.line(report.display());
             }

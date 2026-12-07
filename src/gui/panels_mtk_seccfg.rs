@@ -18,26 +18,23 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput, row_button, row_button_enabled};
 use super::logos::Brand;
+use super::panels_adb::{send_block, send_event, send_line};
+use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
+use super::panels_mtk::{
+    resolve_mtk_brom_session, run_da_chain, DaChain, MtkSeccfgRequest, MtkSeccfgRestoreRequest,
+    SeccfgBackupRecord, SeccfgCurrentInfo,
+};
 use super::theme::{error_text_color, warning_text_color};
+use crate::core::parse::parse_u64;
+use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+use crate::gui::app::{row_button, row_button_enabled, GuiApp, JobEvent, JobOutput};
 use crate::gui::pickers;
 use crate::mtk::da::{load_seccfg_backup, SeccfgLockState};
 use crate::mtk::da_chain::ChainLang;
 use crate::mtk::seccfg_chain::{
-    backup_current_seccfg, detect_seccfg, read_current_seccfg, restore_seccfg_op,
-    seccfg_address, write_seccfg_op, SeccfgBackup, SeccfgDetect, SeccfgMsg, SeccfgOut,
-    SeccfgReadContext,
-};
-use super::panels_adb::{send_block, send_event, send_line};
-use super::panels_devices::{
-    selected_device_in_modes, selected_device_line, show_output,
-};
-use crate::core::parse::parse_u64;
-use super::panels_mtk::{
-    resolve_mtk_brom_session, run_da_chain, DaChain, MtkSeccfgRequest,
-    MtkSeccfgRestoreRequest, SeccfgBackupRecord, SeccfgCurrentInfo,
+    backup_current_seccfg, detect_seccfg, read_current_seccfg, restore_seccfg_op, seccfg_address,
+    write_seccfg_op, SeccfgBackup, SeccfgDetect, SeccfgMsg, SeccfgOut, SeccfgReadContext,
 };
 
 /// Prefijo de la línea de log de una copia de seccfg
@@ -67,7 +64,7 @@ pub(crate) const SECCFG_CURRENT_SENTINEL: &str = "SECCFG-CURRENT:";
 /// verificar antes, no-op, readback + restauración. Pide
 /// confirmación en una ventana antes de escribir de verdad.
 pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::MediaTek, "MTK: seccfg (read / write)");
+    app.brand_header(ui, Brand::MediaTek, "MTK: seccfg (read / write)");
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -102,7 +99,10 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
         "Critical: also change dm-verity (V4 only; unlock + critical -> 1, lock + critical -> 0)",
     );
     if !app.mtk_state.seccfg_error.is_empty() {
-        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.mtk_state.seccfg_error.clone());
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.mtk_state.seccfg_error.clone(),
+        );
     }
     // Copia de seguridad: la escritura exige una copia tomada
     // en esta sesión, salvo anulación explícita. La copia se
@@ -136,24 +136,19 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     let busy = app.is_busy();
     // Write exige copia o anulación explícita.
-    let write_enabled = !busy
-        && (app.mtk_state.seccfg_backup.is_some()
-            || app.mtk_state.seccfg_backup_override);
+    let write_enabled =
+        !busy && (app.mtk_state.seccfg_backup.is_some() || app.mtk_state.seccfg_backup_override);
     ui.horizontal(|ui| {
-        if row_button_enabled(ui, !busy, "Read seccfg").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Read seccfg").clicked() {
             seccfg_read_clicked(app);
         }
-        if row_button_enabled(ui, !busy, "Backup seccfg").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Backup seccfg").clicked() {
             seccfg_backup_clicked(app);
         }
-        if row_button_enabled(ui, write_enabled, "Write seccfg").clicked()
-        {
+        if row_button_enabled(ui, write_enabled, "Write seccfg").clicked() {
             seccfg_write_clicked(app);
         }
-        if row_button_enabled(ui, !busy, "Restore seccfg from file").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Restore seccfg from file").clicked() {
             seccfg_restore_clicked(app);
         }
     });
@@ -324,9 +319,8 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     // así que no se puede cambiar de equipo ni de panel
     // detrás de la ventana. Esc o clic en el fondo la
     // cierran sin ejecutar nada.
-    let response = egui::Modal::new(egui::Id::unique("confirm-seccfg-write")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-seccfg-write")).show(ui.ctx(), |ui| {
             ui.heading("Confirm seccfg write");
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -356,7 +350,9 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     "Writing WITHOUT a seccfg backup (operator override).",
                 );
             } else {
-                ui.label("A fresh backup is taken before writing; the write aborts if the backup fails.");
+                ui.label(
+                    "A fresh backup is taken before writing; the write aborts if the backup fails.",
+                );
             }
             ui.horizontal(|ui| {
                 if row_button(ui, "Write for real").clicked() {
@@ -366,8 +362,7 @@ fn show_seccfg_write_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.mtk_state.confirm_seccfg_write = false;
@@ -422,9 +417,8 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     // así que no se puede cambiar de equipo ni de panel
     // detrás de la ventana. Esc o clic en el fondo la
     // cierran sin ejecutar nada.
-    let response = egui::Modal::new(egui::Id::unique("confirm-seccfg-restore")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-seccfg-restore")).show(ui.ctx(), |ui| {
             ui.heading("Confirm seccfg restore");
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -464,8 +458,7 @@ fn show_seccfg_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.mtk_state.confirm_seccfg_restore = false;
@@ -496,13 +489,9 @@ fn launch_seccfg_restore_job(
     request: MtkSeccfgRestoreRequest,
 ) {
     app.mtk_state.seccfg_restore_pending = None;
-    app.spawn_job(
-        "MTK restore seccfg",
-        JobOutput::MtkSeccfgWrite,
-        move |tx| {
-            seccfg_restore_job(&tx, device, request);
-        },
-    );
+    app.spawn_job("MTK restore seccfg", JobOutput::MtkSeccfgWrite, move |tx| {
+        seccfg_restore_job(&tx, device, request);
+    });
 }
 
 /// Emite el evento de una copia guardada: primero el evento
@@ -543,8 +532,16 @@ fn seccfg_read_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: 
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     // El seccfg solo existe en legacy: con una sesión
@@ -552,7 +549,10 @@ fn seccfg_read_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: 
     // (y se termina la sesión, para no dejar el equipo en
     // modo DA).
     let Some(legacy) = chain.session.as_legacy_mut() else {
-        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        send_line(
+            tx,
+            "seccfg is not supported on XFlash sessions (legacy DA only).",
+        );
         finish_chain(tx, chain);
         return;
     };
@@ -599,12 +599,24 @@ fn seccfg_read_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: 
 /// UI): cadena DA, detección de formato y copia a disco. Solo
 /// lectura del equipo + escritura en disco: no escribe nada
 /// en el equipo.
-fn seccfg_backup_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
+fn seccfg_backup_job(
+    tx: &Sender<JobEvent>,
+    selected: Option<UsbDevice>,
+    request: MtkSeccfgRequest,
+) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     // El seccfg solo existe en legacy: con una sesión
@@ -612,7 +624,10 @@ fn seccfg_backup_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request
     // (y se termina la sesión, para no dejar el equipo en
     // modo DA).
     let Some(legacy) = chain.session.as_legacy_mut() else {
-        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        send_line(
+            tx,
+            "seccfg is not supported on XFlash sessions (legacy DA only).",
+        );
         finish_chain(tx, chain);
         return;
     };
@@ -656,8 +671,16 @@ fn seccfg_restore_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     // El seccfg solo existe en legacy: con una sesión
@@ -665,7 +688,10 @@ fn seccfg_restore_job(
     // (y se termina la sesión, para no dejar el equipo en
     // modo DA).
     let Some(legacy) = chain.session.as_legacy_mut() else {
-        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        send_line(
+            tx,
+            "seccfg is not supported on XFlash sessions (legacy DA only).",
+        );
         finish_chain(tx, chain);
         return;
     };
@@ -689,16 +715,20 @@ fn seccfg_restore_job(
 /// readback + restauración). La copia se toma ANTES de
 /// escribir y la escritura se cancela si la copia falla
 /// (salvo anulación explícita del operador).
-fn seccfg_write_job(
-    tx: &Sender<JobEvent>,
-    selected: Option<UsbDevice>,
-    request: MtkSeccfgRequest,
-) {
+fn seccfg_write_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkSeccfgRequest) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     // El seccfg solo existe en legacy: con una sesión
@@ -706,7 +736,10 @@ fn seccfg_write_job(
     // (y se termina la sesión, para no dejar el equipo en
     // modo DA).
     let Some(legacy) = chain.session.as_legacy_mut() else {
-        send_line(tx, "seccfg is not supported on XFlash sessions (legacy DA only).");
+        send_line(
+            tx,
+            "seccfg is not supported on XFlash sessions (legacy DA only).",
+        );
         finish_chain(tx, chain);
         return;
     };

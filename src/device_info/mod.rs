@@ -124,16 +124,6 @@ mod spd;
 #[cfg(test)]
 mod tests;
 
-/// El tipo de datos vive en `core::device` (sin dependencias de
-/// protocolos); se re-exporta para que `crate::device_info::
-/// DeviceInfo` siga siendo la ruta pública.
-#[allow(unused_imports)]
-pub use crate::core::device::DeviceInfo;
-/// El lector de ADB vive en `adb::device_info` (ver su cabecera);
-/// se re-exporta para que `crate::device_info::read_adb_info`
-/// siga siendo la ruta pública.
-#[allow(unused_imports)]
-pub use crate::adb::device_info::read_adb_info;
 #[allow(unused_imports)]
 pub use self::at::read_at_info;
 #[allow(unused_imports)]
@@ -151,3 +141,13 @@ pub use self::samsung::{
 };
 #[allow(unused_imports)]
 pub use self::spd::read_spd_info;
+/// El lector de ADB vive en `adb::device_info` (ver su cabecera);
+/// se re-exporta para que `crate::device_info::read_adb_info`
+/// siga siendo la ruta pública.
+#[allow(unused_imports)]
+pub use crate::adb::device_info::read_adb_info;
+/// El tipo de datos vive en `core::device` (sin dependencias de
+/// protocolos); se re-exporta para que `crate::device_info::
+/// DeviceInfo` siga siendo la ruta pública.
+#[allow(unused_imports)]
+pub use crate::core::device::DeviceInfo;

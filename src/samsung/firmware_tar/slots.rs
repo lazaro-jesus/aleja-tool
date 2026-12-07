@@ -102,8 +102,7 @@ pub fn autofill_slots(dir: &Path) -> Vec<(FirmwareSlot, PathBuf)> {
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out: Vec<(FirmwareSlot, PathBuf)> = Vec::new();
     for slot in FirmwareSlot::ALL {
-        if let Some((_, _, path)) = found.iter().find(|(_, found_slot, _)| *found_slot == slot)
-        {
+        if let Some((_, _, path)) = found.iter().find(|(_, found_slot, _)| *found_slot == slot) {
             out.push((slot, path.clone()));
         }
     }

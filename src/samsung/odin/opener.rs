@@ -96,11 +96,7 @@ impl OdinOpener {
                 if self.attempts == 1 {
                     Self::open_by_id_on_port(id, self.port.as_deref())
                 } else {
-                    Self::open_by_id_with_retries_on_port(
-                        id,
-                        self.attempts,
-                        self.port.as_deref(),
-                    )
+                    Self::open_by_id_with_retries_on_port(id, self.attempts, self.port.as_deref())
                 }
             }
             None => Self::open_first_on_port(self.port.as_deref()),
@@ -229,7 +225,10 @@ impl OdinOpener {
     /// pierde sesiones que el segundo intento abre. Si todos
     /// fallan, el error dice cuántos intentos se hicieron y
     /// trae el último motivo.
-    pub(crate) fn open_with_retries<F>(mut open: F, attempts: u32) -> Result<OdinSession, ChannelError>
+    pub(crate) fn open_with_retries<F>(
+        mut open: F,
+        attempts: u32,
+    ) -> Result<OdinSession, ChannelError>
     where
         F: FnMut() -> Result<OdinSession, ChannelError>,
     {

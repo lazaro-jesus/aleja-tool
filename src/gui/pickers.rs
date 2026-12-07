@@ -28,23 +28,14 @@ pub type FileFilters<'a> = &'a [(&'a str, &'a [&'a str])];
 
 /// Ficheros binarios (.bin): DA, preloader, FDL, loader
 /// Firehose, imágenes a programar y salidas de lectura.
-pub const BIN_FILTERS: FileFilters<'static> = &[
-    ("Binary files", &["bin"]),
-    ("All files", &["*"]),
-];
+pub const BIN_FILTERS: FileFilters<'static> = &[("Binary files", &["bin"]), ("All files", &["*"])];
 
 /// Archivo de autenticación MTK (.auth): se envía con
 /// SEND_AUTH antes de la DA cuando el BROM tiene DAA activo.
-pub const AUTH_FILTERS: FileFilters<'static> = &[
-    ("Auth files", &["auth"]),
-    ("All files", &["*"]),
-];
+pub const AUTH_FILTERS: FileFilters<'static> = &[("Auth files", &["auth"]), ("All files", &["*"])];
 
 /// Firmware Samsung (.lz4).
-pub const LZ4_FILTERS: FileFilters<'static> = &[
-    ("LZ4 firmware", &["lz4"]),
-    ("All files", &["*"]),
-];
+pub const LZ4_FILTERS: FileFilters<'static> = &[("LZ4 firmware", &["lz4"]), ("All files", &["*"])];
 
 /// APK y XAPK para el gestor de APK (adb/apk_manager.rs).
 pub const APK_FILTERS: FileFilters<'static> = &[
@@ -60,10 +51,8 @@ pub const FASTBOOT_IMAGE_FILTERS: FileFilters<'static> = &[
 
 /// Scripts de flasheo por Fastboot: .bat estilo Xiaomi y .xml
 /// estilo Motorola (flashfile.xml / servicefile.xml).
-pub const SCRIPT_FILTERS: FileFilters<'static> = &[
-    ("Fastboot scripts", &["bat", "xml"]),
-    ("All files", &["*"]),
-];
+pub const SCRIPT_FILTERS: FileFilters<'static> =
+    &[("Fastboot scripts", &["bat", "xml"]), ("All files", &["*"])];
 
 /// Firmware Samsung en .tar/.tar.md5 (o imagen suelta
 /// .img/.img.lz4): el .tar.md5 se reconoce por la extensión
@@ -75,18 +64,14 @@ pub const TAR_FILTERS: FileFilters<'static> = &[
 
 /// Scatter de SP Flash Tool (.txt), generado desde el PIT
 /// del CSC (samsung/scatter.rs).
-pub const SCATTER_FILTERS: FileFilters<'static> = &[
-    ("Scatter files", &["txt"]),
-    ("All files", &["*"]),
-];
+pub const SCATTER_FILTERS: FileFilters<'static> =
+    &[("Scatter files", &["txt"]), ("All files", &["*"])];
 
 /// Firmware Apple (.ipsw) para el restore de iPhone
 /// (iphone/restore.rs): solo IPSW firmado por Apple para el
 /// modelo exacto.
-pub const IPSW_FILTERS: FileFilters<'static> = &[
-    ("iPhone firmware", &["ipsw"]),
-    ("All files", &["*"]),
-];
+pub const IPSW_FILTERS: FileFilters<'static> =
+    &[("iPhone firmware", &["ipsw"]), ("All files", &["*"])];
 
 /// Carpeta inicial del diálogo: el padre de la ruta que ya
 /// hay en el campo, si existe (o la propia ruta si es una
@@ -105,7 +90,9 @@ fn start_dir(current: &str, fallback_dir: Option<&Path>) -> Option<PathBuf> {
             return Some(dir);
         }
     }
-    fallback_dir.filter(|dir| dir.is_dir()).map(Path::to_path_buf)
+    fallback_dir
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
 }
 
 /// Abre el diálogo (abrir o guardar) con los filtros, la
@@ -291,8 +278,10 @@ mod tests {
     use super::*;
 
     fn test_dir(name: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!("aleja-tool-test-pickers-{name}-{}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "aleja-tool-test-pickers-{name}-{}",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -302,10 +291,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("da.bin");
         std::fs::write(&file, b"x").unwrap();
-        assert_eq!(
-            start_dir(file.to_str().unwrap(), None),
-            Some(dir.clone())
-        );
+        assert_eq!(start_dir(file.to_str().unwrap(), None), Some(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -314,10 +300,7 @@ mod tests {
         let dir = test_dir("itself");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(
-            start_dir(dir.to_str().unwrap(), None),
-            Some(dir.clone())
-        );
+        assert_eq!(start_dir(dir.to_str().unwrap(), None), Some(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

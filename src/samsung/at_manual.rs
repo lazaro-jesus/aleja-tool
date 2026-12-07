@@ -121,15 +121,9 @@ mod tests {
 
     #[test]
     fn normalize_keeps_command_with_at_prefix() {
-        assert_eq!(
-            normalize_command("AT+CGMM"),
-            Some("AT+CGMM".to_string())
-        );
+        assert_eq!(normalize_command("AT+CGMM"), Some("AT+CGMM".to_string()));
         // Minúsculas también valen: el prefijo está, no se toca.
-        assert_eq!(
-            normalize_command("at+cgmm"),
-            Some("at+cgmm".to_string())
-        );
+        assert_eq!(normalize_command("at+cgmm"), Some("at+cgmm".to_string()));
         // Espacios alrededor se recortan, el resto intacto.
         assert_eq!(
             normalize_command("  AT+CGMM  "),
@@ -141,10 +135,7 @@ mod tests {
     fn normalize_adds_at_prefix_when_missing() {
         assert_eq!(normalize_command("CGMM"), Some("ATCGMM".to_string()));
         assert_eq!(normalize_command("+CGMM"), Some("AT+CGMM".to_string()));
-        assert_eq!(
-            normalize_command("  +CGSN  "),
-            Some("AT+CGSN".to_string())
-        );
+        assert_eq!(normalize_command("  +CGSN  "), Some("AT+CGSN".to_string()));
     }
 
     #[test]

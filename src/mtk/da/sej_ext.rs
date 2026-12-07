@@ -75,7 +75,6 @@ use std::fmt;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
 
-use crate::core::partition_names::SECCFG_PARTITION_NAME;
 use super::seccfg::{
     build_seccfg_bytes_with_transport, parse_seccfg_with_transport, Seccfg, SeccfgAlgo,
     SeccfgError, SeccfgLockState, SeccfgWriteReport, SECCFG_READ_LEN,
@@ -86,6 +85,7 @@ use super::seccfg_v3::{
 };
 use super::xflash::XFlashSession;
 use super::xml::XmlSession;
+use crate::core::partition_names::SECCFG_PARTITION_NAME;
 
 /// Clave que usa el motor SEJ (Penumbra `SejKeyId`, repr u8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

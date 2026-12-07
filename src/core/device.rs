@@ -163,10 +163,12 @@ pub(crate) fn note_error(
 /// Añade el fallo de cierre de la sesión Odin como aviso a la
 /// info leída (si la hubo): un cierre que falla no debe dejar
 /// un resultado aparentemente limpio.
-pub(crate) fn warn_on_close_error(mut info: DeviceInfo, close: Result<(), ChannelError>) -> DeviceInfo {
+pub(crate) fn warn_on_close_error(
+    mut info: DeviceInfo,
+    close: Result<(), ChannelError>,
+) -> DeviceInfo {
     if let Err(error) = close {
-        info.warnings
-            .push(format!("Odin end_session: {error}"));
+        info.warnings.push(format!("Odin end_session: {error}"));
     }
     info
 }
@@ -174,7 +176,10 @@ pub(crate) fn warn_on_close_error(mut info: DeviceInfo, close: Result<(), Channe
 /// Cierre común de los lectores: si no se leyó nada y hay un error
 /// de transporte guardado, la lectura entera falla con ese error;
 /// en cualquier otro caso se devuelve lo leído, con sus avisos.
-pub(crate) fn finish(info: DeviceInfo, first_error: Option<ChannelError>) -> Result<DeviceInfo, ChannelError> {
+pub(crate) fn finish(
+    info: DeviceInfo,
+    first_error: Option<ChannelError>,
+) -> Result<DeviceInfo, ChannelError> {
     if info.is_empty() {
         if let Some(error) = first_error {
             return Err(error);

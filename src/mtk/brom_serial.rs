@@ -97,11 +97,11 @@ use crate::core::bulk_channel::{io_err, serial_err, ChannelError, DEFAULT_TIMEOU
 use crate::core::cancel::cancel_requested;
 use crate::core::usb_monitor::{is_phone_serial_port, DeviceMode};
 
+use super::da::DA_SYNC_CHAR;
 use super::{
     BromMode, BromProto, BromTransport, ChipInfo, HandshakeConfig, MtkChannel, MtkInfoSession,
-    TargetConfig, RSP_ACK, MTK_BROM_PIDS, MTK_PRELOADER_PIDS, MTK_VENDOR_ID,
+    TargetConfig, MTK_BROM_PIDS, MTK_PRELOADER_PIDS, MTK_VENDOR_ID, RSP_ACK,
 };
-use super::da::DA_SYNC_CHAR;
 
 /// Baud del puerto serie BROM/Preloader, como mtkclient
 /// (SerialClass.connect: baudrate=115200).
@@ -204,11 +204,7 @@ pub(crate) fn da_sync_echo_found(replies: &[u8]) -> bool {
 /// Sin prefijo "DA baud change failed: ": la línea de fallback
 /// de la cadena (DaBaudFallback) ya dice que el cambio falló
 /// y repetirlo tartamudea en el log.
-pub(crate) fn da_baud_failed_error(
-    cause: &str,
-    reverted: bool,
-    resynced: bool,
-) -> ChannelError {
+pub(crate) fn da_baud_failed_error(cause: &str, reverted: bool, resynced: bool) -> ChannelError {
     let revert = if reverted {
         "host reverted to 115200"
     } else {
@@ -423,8 +419,8 @@ impl SerialChannel {
     }
 
     /// Nombre del puerto abierto.
-// Nombre del puerto abierto: se conserva para diagnóstico.
-#[allow(dead_code)]
+    // Nombre del puerto abierto: se conserva para diagnóstico.
+    #[allow(dead_code)]
     pub fn port_name(&self) -> &str {
         &self.port_name
     }
@@ -567,9 +563,7 @@ impl SerialChannel {
         // la confirmación y (si sigue el protocolo de
         // mtkclient) no cambió la suya.
         self.write(&[RSP_ACK]).map_err(|error| {
-            ChannelError::Protocol(format!(
-                "DA baud change: could not send the ACK: {error}"
-            ))
+            ChannelError::Protocol(format!("DA baud change: could not send the ACK: {error}"))
         })?;
         // 4. Velocidad del host a 460800. Si falla, la DA
         // puede haber cambiado ya la suya: se reintenta el
@@ -619,9 +613,7 @@ impl SerialChannel {
         if let Err(error) = self.write(&[RSP_ACK]) {
             let (reverted, resynced) = self.revert_to_default_baud();
             return Err(da_baud_failed_error(
-                &format!(
-                    "sync at 460800 worked but the closing ACK could not be sent ({error})"
-                ),
+                &format!("sync at 460800 worked but the closing ACK could not be sent ({error})"),
                 reverted,
                 resynced,
             ));
@@ -1226,24 +1218,19 @@ mod tests {
         assert!(text.contains("answered the sync again"), "{text}");
         // Revertido pero sin re-sync: la DA puede seguir a
         // 460800; el mensaje tiene que decirlo.
-        let error =
-            da_baud_failed_error("the DA did not answer the sync at 460800", true, false);
+        let error = da_baud_failed_error("the DA did not answer the sync at 460800", true, false);
         let text = error.to_string();
         assert!(text.contains("may still be at 460800"), "{text}");
         // Ni siquiera se pudo volver a 115200: el estado del
         // puerto del host es desconocido y hay que decirlo.
         let error = da_baud_failed_error("could not set the host port", false, false);
         let text = error.to_string();
-        assert!(
-            text.contains("could not be set back to 115200"),
-            "{text}"
-        );
+        assert!(text.contains("could not be set back to 115200"), "{text}");
         // Sin prefijo "DA baud change failed: ": el mensaje
         // empieza por el motivo (tras el "protocol error: "
         // del Display de ChannelError), que es lo que la
         // línea de fallback de la cadena pone tras "failed, ...".
-        let error =
-            da_baud_failed_error("the DA did not answer the sync at 460800", true, true);
+        let error = da_baud_failed_error("the DA did not answer the sync at 460800", true, true);
         let text = error.to_string();
         assert!(
             text.contains("the DA did not answer the sync at 460800; host reverted to 115200"),

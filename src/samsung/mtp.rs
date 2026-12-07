@@ -720,7 +720,10 @@ impl MtpSession {
         if length > 12 {
             let rest = transport.read_exact(length - 12, DEFAULT_TIMEOUT)?;
             for chunk in rest.chunks_exact(4) {
-                response_params.push(u32::from_le_bytes(exact_array(chunk, "response parameter")?));
+                response_params.push(u32::from_le_bytes(exact_array(
+                    chunk,
+                    "response parameter",
+                )?));
             }
         }
         if code != MTP_RC_OK {
@@ -800,7 +803,9 @@ mod tests {
         // Un buffer corto no basta para el entero: error, no pánico.
         assert!(MtpReader::new(&[0x01]).read_u16().is_err());
         assert!(MtpReader::new(&[0x01, 0x02, 0x03]).read_u32().is_err());
-        assert!(MtpReader::new(&[0x01, 0x02, 0x03, 0x04]).read_u64().is_err());
+        assert!(MtpReader::new(&[0x01, 0x02, 0x03, 0x04])
+            .read_u64()
+            .is_err());
         // Y con la longitud exacta sí lee, little-endian.
         assert_eq!(MtpReader::new(&[0x34, 0x12]).read_u16().unwrap(), 0x1234);
         assert_eq!(

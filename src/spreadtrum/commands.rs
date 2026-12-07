@@ -20,9 +20,8 @@ use super::protocol::{
     BSL_CMD_CHANGE_BAUD, BSL_CMD_CONNECT, BSL_CMD_DISABLE_TRANSCODE, BSL_CMD_END_DATA,
     BSL_CMD_ERASE_FLASH, BSL_CMD_EXEC_DATA, BSL_CMD_KEEP_CHARGE, BSL_CMD_MIDST_DATA,
     BSL_CMD_NORMAL_RESET, BSL_CMD_READ_FLASH, BSL_CMD_READ_PARTITION, BSL_CMD_START_DATA,
-    BSL_FLASH_CFG_ERROR, BSL_REP_ACK, BSL_REP_DOWN_SIZE_ERROR,
-    BSL_REP_INCOMPATIBLE_PARTITION, BSL_REP_READ_FLASH, BSL_REP_READ_PARTITION, BSL_REP_VER,
-    HDLC_FLAG,
+    BSL_FLASH_CFG_ERROR, BSL_REP_ACK, BSL_REP_DOWN_SIZE_ERROR, BSL_REP_INCOMPATIBLE_PARTITION,
+    BSL_REP_READ_FLASH, BSL_REP_READ_PARTITION, BSL_REP_VER, HDLC_FLAG,
 };
 use super::transport::{SpdTransport, SPD_DEFAULT_TIMEOUT, SPD_DOWNLOAD_PRODUCT_ID, SPD_VENDOR_ID};
 
@@ -99,8 +98,7 @@ pub fn parse_partition_table(data: &[u8]) -> Vec<PartitionInfo> {
             .take_while(|&unit| unit != 0)
             .collect();
         let name = String::from_utf16_lossy(&units);
-        let size =
-            u32::from_le_bytes([entry[0x48], entry[0x49], entry[0x4a], entry[0x4b]]) as u64;
+        let size = u32::from_le_bytes([entry[0x48], entry[0x49], entry[0x4a], entry[0x4b]]) as u64;
         if !name.is_empty() {
             out.push(PartitionInfo { name, size });
         }
@@ -123,9 +121,7 @@ fn select_partition_packet(
     command: u16,
 ) -> Result<Vec<u8>, SpdError> {
     if name.is_empty() {
-        return Err(SpdError::Protocol(
-            "partition name is empty".to_string(),
-        ));
+        return Err(SpdError::Protocol("partition name is empty".to_string()));
     }
     if name.chars().count() > 35 {
         return Err(SpdError::Protocol(format!(
@@ -191,28 +187,26 @@ pub fn validate_erase_range(
     // tamaño no es múltiplo de 1024, la unidad no es el byte
     // (probablemente sectores de 4 KiB) y los offsets derivados no
     // valen nada.
-    let size_mask = partitions
-        .iter()
-        .fold(0u64, |mask, part| mask | part.size);
+    let size_mask = partitions.iter().fold(0u64, |mask, part| mask | part.size);
     if size_mask & 0x3ff != 0 {
         return Err(SpdError::Protocol(
             "partition table sizes are not multiples of 1024 bytes: the table may use 4K sectors (see partition_list_4k in spd_dump); refusing to validate the erase range".to_string(),
         ));
     }
     let range_start = u64::from(address);
-    let range_end = range_start.checked_add(u64::from(size)).ok_or_else(|| {
-        SpdError::Protocol("erase range overflows".to_string())
-    })?;
+    let range_end = range_start
+        .checked_add(u64::from(size))
+        .ok_or_else(|| SpdError::Protocol("erase range overflows".to_string()))?;
     // Layout contiguo desde 0, con aritmética comprobada.
     let mut part_start: u64 = 0;
     let mut total: u64 = 0;
     for part in partitions {
-        total = total.checked_add(part.size).ok_or_else(|| {
-            SpdError::Protocol("partition table sizes overflow".to_string())
-        })?;
-        let part_end = part_start.checked_add(part.size).ok_or_else(|| {
-            SpdError::Protocol("partition table sizes overflow".to_string())
-        })?;
+        total = total
+            .checked_add(part.size)
+            .ok_or_else(|| SpdError::Protocol("partition table sizes overflow".to_string()))?;
+        let part_end = part_start
+            .checked_add(part.size)
+            .ok_or_else(|| SpdError::Protocol("partition table sizes overflow".to_string()))?;
         if part_start < range_end && range_start < part_end {
             let name = part.name.to_ascii_lowercase();
             if SPD_CRITICAL_PARTITIONS.contains(&name.as_str()) {
@@ -661,9 +655,9 @@ impl SpdSession {
             }
             let nread = reply.data.len();
             out.extend_from_slice(&reply.data);
-            current_offset = current_offset.checked_add(nread as u32).ok_or_else(|| {
-                SpdError::Protocol("READ_FLASH offset overflow".to_string())
-            })?;
+            current_offset = current_offset
+                .checked_add(nread as u32)
+                .ok_or_else(|| SpdError::Protocol("READ_FLASH offset overflow".to_string()))?;
             remaining -= nread;
             if nread < chunk_len {
                 // Lectura parcial: spd_dump para aquí y devuelve lo
@@ -865,15 +859,12 @@ impl SpdSession {
         let mut done: u64 = 0;
         while done < u64::from(size) {
             let chunk = (u64::from(size) - done).min(ERASE_IO_CHUNK as u64);
-            let offset = u32::try_from(done).map_err(|_| {
-                SpdError::Protocol("erase offset does not fit in u32".to_string())
-            })?;
+            let offset = u32::try_from(done)
+                .map_err(|_| SpdError::Protocol("erase offset does not fit in u32".to_string()))?;
             let data = self
                 .read_flash(address, offset, chunk as usize)
                 .map_err(|error| {
-                    SpdError::Protocol(format!(
-                        "backup read failed, nothing erased: {error}"
-                    ))
+                    SpdError::Protocol(format!("backup read failed, nothing erased: {error}"))
                 })?;
             if data.len() as u64 != chunk {
                 return Err(SpdError::Protocol(format!(
@@ -904,9 +895,8 @@ impl SpdSession {
         let mut done: u64 = 0;
         while done < u64::from(size) {
             let chunk = (u64::from(size) - done).min(ERASE_IO_CHUNK as u64);
-            let offset = u32::try_from(done).map_err(|_| {
-                SpdError::Protocol("erase offset does not fit in u32".to_string())
-            })?;
+            let offset = u32::try_from(done)
+                .map_err(|_| SpdError::Protocol("erase offset does not fit in u32".to_string()))?;
             let data = self
                 .read_flash(address, offset, chunk as usize)
                 .map_err(|error| {
@@ -1226,15 +1216,14 @@ mod tests {
     fn select_partition_packet_layout_matches_spd_dump() {
         // Nombre UTF-16LE de 36 unidades + tamaño u32 LE: 76 bytes
         // en modo 32 bits (spd_dump select_partition).
-        let packet = select_partition_packet("system", 0x1234, false, BSL_CMD_ERASE_FLASH)
-            .expect("packet");
+        let packet =
+            select_partition_packet("system", 0x1234, false, BSL_CMD_ERASE_FLASH).expect("packet");
         assert_eq!(packet.len(), 4 + 76);
         assert_eq!(&packet[4..6], b"s\0");
         assert_eq!(&packet[4 + 72..4 + 76], 0x1234u32.to_le_bytes());
         // Modo 64 bits: palabra alta + 8 ceros, 88 bytes.
-        let packet64 =
-            select_partition_packet("system", 0x1_0000_1234, true, BSL_CMD_ERASE_FLASH)
-                .expect("packet64");
+        let packet64 = select_partition_packet("system", 0x1_0000_1234, true, BSL_CMD_ERASE_FLASH)
+            .expect("packet64");
         assert_eq!(packet64.len(), 4 + 88);
         assert_eq!(&packet64[4 + 72..4 + 76], 0x1234u32.to_le_bytes());
         assert_eq!(&packet64[4 + 76..4 + 80], 1u32.to_le_bytes());

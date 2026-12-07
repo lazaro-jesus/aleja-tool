@@ -265,11 +265,7 @@ pub struct XmlSession {
 /// disco. `total` es None cuando get_hw_info() no se llamó
 /// o no devolvió tamaño: entonces no se comprueba nada (la
 /// DA resuelve el nombre y decide).
-fn check_within_known_total(
-    total: Option<u64>,
-    name: &str,
-    len: u64,
-) -> Result<(), ChannelError> {
+fn check_within_known_total(total: Option<u64>, name: &str, len: u64) -> Result<(), ChannelError> {
     if let Some(total) = total {
         if len > total {
             return Err(ChannelError::Protocol(format!(

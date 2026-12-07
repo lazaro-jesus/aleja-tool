@@ -1,8 +1,8 @@
+use super::DeviceInfo;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::device::{finish, note_error};
 use crate::core::usb_monitor::DeviceMode;
 use crate::samsung::frp::{AtStatus, FrpAtSession};
-use crate::core::device::{finish, note_error};
-use super::DeviceInfo;
 
 /// Valor de una respuesta AT: quita el eco, los terminadores,
 /// errores y avisos asíncronos. Si la línea trae prefijo "+CMD: ",
@@ -93,9 +93,7 @@ fn at_query(
                 } else if result.status == AtStatus::Indeterminate {
                     let detail = last_reply_line(&result.reply, command)
                         .unwrap_or_else(|| result.reply.trim().to_string());
-                    warnings.push(format!(
-                        "{command} response was not confirmed: {detail}"
-                    ));
+                    warnings.push(format!("{command} response was not confirmed: {detail}"));
                 } else {
                     let detail = last_reply_line(&result.reply, command)
                         .unwrap_or_else(|| result.reply.trim().to_string());
@@ -203,9 +201,7 @@ pub(crate) fn parse_devconinfo(value: &str) -> Vec<(&'static str, String)> {
             continue;
         };
         let raw = raw.trim();
-        if raw.is_empty()
-            || raw.eq_ignore_ascii_case("unknown")
-            || raw.eq_ignore_ascii_case("null")
+        if raw.is_empty() || raw.eq_ignore_ascii_case("unknown") || raw.eq_ignore_ascii_case("null")
         {
             continue;
         }
@@ -248,8 +244,7 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
     // IMEI; si no, cada lectura sumaría un aviso falso en los
     // módems que no implementan AT+IMEINUM.
     if info.imei.is_none() {
-        if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+IMEINUM")
-        {
+        if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+IMEINUM") {
             info.imei = Some(value);
         }
     }
@@ -272,8 +267,7 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
                         info.imei = Some(field)
                     }
                     "model" | "serial" | "imei" => {}
-                    "software versions"
-                        if has_same_software_version(&info.extra, &field) => {}
+                    "software versions" if has_same_software_version(&info.extra, &field) => {}
                     _ => info.extra.push((label.to_string(), field)),
                 }
             }

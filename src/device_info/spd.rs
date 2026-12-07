@@ -1,7 +1,7 @@
+use super::DeviceInfo;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::usb_monitor::DeviceMode;
 use crate::spreadtrum::SpdSession;
-use super::DeviceInfo;
 
 /// Información por Spreadtrum: versión, fase y transcode, todo
 /// leído de la sesión sin mandar nada nuevo (el `version` viene

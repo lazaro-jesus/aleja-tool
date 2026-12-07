@@ -918,7 +918,11 @@ mod tests {
         fn read_packet(&mut self, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
             Ok(Vec::new())
         }
-        fn read_exact(&mut self, _needed: usize, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+        fn read_exact(
+            &mut self,
+            _needed: usize,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, ChannelError> {
             Ok(Vec::new())
         }
         fn zlp_after_commands(&self) -> bool {
@@ -997,9 +1001,7 @@ mod tests {
             })
             .unwrap();
         assert!(reopened);
-        transport
-            .write(b"ODIN", Duration::from_secs(1))
-            .unwrap();
+        transport.write(b"ODIN", Duration::from_secs(1)).unwrap();
         assert_eq!(
             written
                 .lock()

@@ -75,8 +75,7 @@ pub const BCB_RECOVERY: &[u8] = b"--wipe_data\n";
 /// tal cual en el offset 0 de `misc` (ver patch_misc.rs).
 pub fn build_bcb_wipe_data() -> [u8; BCB_LEN] {
     let mut bcb = [0u8; BCB_LEN];
-    bcb[BCB_COMMAND_OFFSET..BCB_COMMAND_OFFSET + BCB_COMMAND.len()]
-        .copy_from_slice(BCB_COMMAND);
+    bcb[BCB_COMMAND_OFFSET..BCB_COMMAND_OFFSET + BCB_COMMAND.len()].copy_from_slice(BCB_COMMAND);
     bcb[BCB_RECOVERY_OFFSET..BCB_RECOVERY_OFFSET + BCB_RECOVERY.len()]
         .copy_from_slice(BCB_RECOVERY);
     bcb
@@ -117,9 +116,11 @@ mod tests {
             &bcb[BCB_RECOVERY_OFFSET..BCB_RECOVERY_OFFSET + BCB_RECOVERY.len()],
             BCB_RECOVERY
         );
-        assert!(bcb[BCB_RECOVERY_OFFSET + BCB_RECOVERY.len()..BCB_STAGE_OFFSET]
-            .iter()
-            .all(|byte| *byte == 0));
+        assert!(
+            bcb[BCB_RECOVERY_OFFSET + BCB_RECOVERY.len()..BCB_STAGE_OFFSET]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
     }
 
     #[test]

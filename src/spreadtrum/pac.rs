@@ -114,7 +114,10 @@ pub fn fdl2_flags(data: &[u8]) -> Fdl2Flags {
 pub fn parse_pac_config(xml: &str) -> Result<PacConfig, String> {
     let root = parse_xml(xml)?;
     if root.name != "BMAConfig" {
-        return Err(format!("pac config root is '{}', expected BMAConfig", root.name));
+        return Err(format!(
+            "pac config root is '{}', expected BMAConfig",
+            root.name
+        ));
     }
     let product_list = root
         .children
@@ -144,9 +147,7 @@ pub fn parse_pac_config(xml: &str) -> Result<PacConfig, String> {
             .iter()
             .filter(|n| n.name == "Scheme")
             .find(|n| n.attr("name").is_some_and(|a| a == scheme))
-            .ok_or_else(|| {
-                format!("pac Product '{name}' references missing Scheme '{scheme}'")
-            })?;
+            .ok_or_else(|| format!("pac Product '{name}' references missing Scheme '{scheme}'"))?;
         let mut files = Vec::new();
         for file_node in scheme_node.children.iter().filter(|n| n.name == "File") {
             if let Some(file) = parse_pac_file(file_node)? {
@@ -228,7 +229,10 @@ fn parse_pac_file(node: &XmlNode) -> Result<Option<PacFile>, String> {
 /// sscanf "0x%x", que exige el prefijo; aquí se acepta también sin
 /// él, porque algunos XML lo traen pelado).
 fn parse_hex(text: &str) -> Result<u32, String> {
-    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    let text = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
     u32::from_str_radix(text, 16).map_err(|_| format!("'{text}' is not a hex number"))
 }
 
@@ -403,7 +407,14 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     let start = *pos;
     while *pos < bytes.len() {
         let c = bytes[*pos];
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b'/' || c == b'>' || c == b'=' {
+        if c == b' '
+            || c == b'\t'
+            || c == b'\n'
+            || c == b'\r'
+            || c == b'/'
+            || c == b'>'
+            || c == b'='
+        {
             break;
         }
         *pos += 1;

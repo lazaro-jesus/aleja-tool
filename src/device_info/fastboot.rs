@@ -1,8 +1,8 @@
+use super::DeviceInfo;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::device::{finish, note_error};
 use crate::core::usb_monitor::DeviceMode;
 use crate::fastboot::FastbootCli;
-use crate::core::device::{finish, note_error};
-use super::DeviceInfo;
 
 /// Lee una variable Fastboot con getvar: el valor si viene, None
 /// con aviso si viene vacío o el getvar falla.
@@ -72,8 +72,7 @@ pub fn read_fastboot_info(conn: &mut FastbootCli) -> Result<DeviceInfo, ChannelE
     // (Motorola): `getvar unlocked` contesta `not found` y queda
     // como aviso; el estado real se lee de `securestate`.
     let unlocked_value = fastboot_var(conn, &mut first_error, &mut info.warnings, "unlocked");
-    let securestate_value =
-        fastboot_var(conn, &mut first_error, &mut info.warnings, "securestate");
+    let securestate_value = fastboot_var(conn, &mut first_error, &mut info.warnings, "securestate");
     if let Some(value) = &securestate_value {
         info.extra.push(("securestate".to_string(), value.clone()));
     }
@@ -87,7 +86,8 @@ pub fn read_fastboot_info(conn: &mut FastbootCli) -> Result<DeviceInfo, ChannelE
                 .as_deref()
                 .and_then(unlocked_from_securestate)
             {
-                info.extra.push(("unlocked".to_string(), derived.to_string()));
+                info.extra
+                    .push(("unlocked".to_string(), derived.to_string()));
             }
         }
     }

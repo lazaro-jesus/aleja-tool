@@ -20,7 +20,7 @@ use crate::adb::cli::{self, CliShell};
 use crate::adb::device_apps::{self, DeviceApp};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 
-use super::app::{GuiApp, JobEvent, JobOutput, row_button};
+use super::app::{row_button, GuiApp, JobEvent, JobOutput};
 use super::panels_adb::{send_event, send_line};
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use super::pickers::pick_folder;
@@ -197,9 +197,7 @@ pub fn show_device_apps(app: &mut GuiApp, ui: &mut egui::Ui) {
             .apps
             .iter()
             .filter(|entry| filter.matches(entry))
-            .filter(|entry| {
-                query.is_empty() || entry.package.to_lowercase().contains(&query)
-            })
+            .filter(|entry| query.is_empty() || entry.package.to_lowercase().contains(&query))
             .cloned()
             .collect();
         if state.apps.is_empty() {
@@ -281,9 +279,8 @@ fn show_uninstall_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let keep_data = app.device_apps_state.keep_data;
     let mut confirmed = false;
     let mut cancelled = false;
-    let response = egui::Modal::new(egui::Id::unique("confirm-device-app-uninstall")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-device-app-uninstall")).show(ui.ctx(), |ui| {
             ui.heading("Confirmar desinstalación");
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -304,8 +301,7 @@ fn show_uninstall_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.device_apps_state.confirm_uninstall = false;
@@ -357,8 +353,7 @@ fn launch_backup_job(app: &mut GuiApp, device: UsbDevice, entry: DeviceApp) {
     let dest_dir = if app.device_apps_state.backup_dir.trim().is_empty() {
         device_apps::default_backup_dir(&serial, &entry.package)
     } else {
-        PathBuf::from(app.device_apps_state.backup_dir.trim())
-            .join(&entry.package)
+        PathBuf::from(app.device_apps_state.backup_dir.trim()).join(&entry.package)
     };
     // La shell necesita adb.exe: el plan se construye con
     // `pm path` (solo lectura, base + splits) y el pull corre

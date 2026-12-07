@@ -201,15 +201,15 @@ impl FileLog {
     }
 
     /// Path of the session file, if the log is enabled.
-// Ruta del fichero de log: se conserva para la consola/GUI.
-#[allow(dead_code)]
+    // Ruta del fichero de log: se conserva para la consola/GUI.
+    #[allow(dead_code)]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
     /// True when a file is open and lines are being recorded.
-// True si el log está activo: se conserva para la consola/GUI.
-#[allow(dead_code)]
+    // True si el log está activo: se conserva para la consola/GUI.
+    #[allow(dead_code)]
     pub fn is_enabled(&self) -> bool {
         self.file.is_some()
     }

@@ -91,11 +91,13 @@ pub struct MtkDevice {
 impl MtkDevice {
     /// HW code como u16 ("0x6765" -> 0x6765). None si el
     /// campo no es un hexadecimal válido.
-// HW code como u16: se conserva para la búsqueda por chip en el catálogo.
-#[allow(dead_code)]
+    // HW code como u16: se conserva para la búsqueda por chip en el catálogo.
+    #[allow(dead_code)]
     pub fn hw_code_u16(&self) -> Option<u16> {
         let text = self.hw_code.trim();
-        let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+        let hex = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))?;
         u16::from_str_radix(hex, 16).ok()
     }
 
@@ -253,7 +255,10 @@ mod tests {
     fn embedded_catalog_parses_with_all_devices() {
         let catalog = load_embedded().expect("el catálogo embebido debe parsear");
         assert_eq!(catalog.version, 1);
-        assert!(!catalog.guide.is_empty(), "el catálogo debe llevar su guía de curado");
+        assert!(
+            !catalog.guide.is_empty(),
+            "el catálogo debe llevar su guía de curado"
+        );
         assert_eq!(catalog.devices.len(), 40);
         let codes: Vec<&str> = catalog
             .devices
@@ -338,13 +343,15 @@ mod tests {
             assert!(
                 device.hw_code_u16().is_some(),
                 "{}: hw_code inválido: {:?}",
-                device.model_code, device.hw_code
+                device.model_code,
+                device.hw_code
             );
             if device.da.is_some() {
                 assert!(
                     device.da_asset().is_some(),
                     "{}: DA catalogada desconocida: {:?}",
-                    device.model_code, device.da
+                    device.model_code,
+                    device.da
                 );
             }
         }
@@ -372,10 +379,7 @@ mod tests {
         assert!(find_by_model_code(&catalog.devices, "").is_none());
         assert_eq!(find_by_hw_code(&catalog.devices, 0x6765).len(), 2);
         assert!(find_by_hw_code(&catalog.devices, 0x6789).is_empty());
-        assert_eq!(
-            a125u1.display(),
-            "Samsung Galaxy A12 (SM-A125U1 · MTK6765)"
-        );
+        assert_eq!(a125u1.display(), "Samsung Galaxy A12 (SM-A125U1 · MTK6765)");
     }
 
     #[test]

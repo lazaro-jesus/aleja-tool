@@ -125,7 +125,9 @@ pub fn resolve_in(
         }
     }
     if tried.is_empty() {
-        return Err(format!("no se encontró {rel}: sin carpetas base donde buscar"));
+        return Err(format!(
+            "no se encontró {rel}: sin carpetas base donde buscar"
+        ));
     }
     Err(format!(
         "no se encontró {rel} verificado en: {}",
@@ -162,7 +164,9 @@ pub fn resolve_present(bases: &[PathBuf], rel: &str) -> Result<PathBuf, String> 
         }
     }
     if tried.is_empty() {
-        return Err(format!("no se encontró {rel}: sin carpetas base donde buscar"));
+        return Err(format!(
+            "no se encontró {rel}: sin carpetas base donde buscar"
+        ));
     }
     Err(format!(
         "no se encontró {rel} presente en: {}",
@@ -191,8 +195,7 @@ mod tests {
     }
 
     // "abc": SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.
-    const ABC_SHA256: &str =
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
     #[test]
     fn sha256_known_vectors() {

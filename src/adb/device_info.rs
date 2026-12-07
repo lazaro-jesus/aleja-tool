@@ -163,10 +163,7 @@ fn patch_date_at_least(date: &str, threshold: &str) -> bool {
 /// ambas llegan, trae el parche; si alguna no llega o falta,
 /// dice cuál queda corta. Solo lee las fechas que reporta el
 /// teléfono, sin adivinar ninguna.
-pub(crate) fn november_2026_patch_verdict(
-    platform: Option<&str>,
-    vendor: Option<&str>,
-) -> String {
+pub(crate) fn november_2026_patch_verdict(platform: Option<&str>, vendor: Option<&str>) -> String {
     let mut short: Vec<String> = Vec::new();
     match platform {
         Some(date) if patch_date_at_least(date, "2026-11-01") => {}
@@ -321,11 +318,7 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
     // (p. ej. "NETWORK_LOCKED,ABSENT"), así que basta con que
     // un slot esté bloqueado por red.
     let sim_locked = prop(props, "gsm.sim.state")
-        .map(|state| {
-            state
-                .split(',')
-                .any(|part| part.trim() == "NETWORK_LOCKED")
-        })
+        .map(|state| state.split(',').any(|part| part.trim() == "NETWORK_LOCKED"))
         .unwrap_or(false);
     if sim_locked {
         let code = prop(props, "ro.csc.sales_code")
@@ -434,9 +427,7 @@ pub fn read_adb_info<S: AdbShell>(shell: &mut S) -> Result<DeviceInfo, ChannelEr
             let status = detect_root(&props, output.trim());
             info.extra.push(("root".to_string(), status));
         }
-        Err(error) => info
-            .warnings
-            .push(format!("root check failed: {error}")),
+        Err(error) => info.warnings.push(format!("root check failed: {error}")),
     }
     Ok(info)
 }

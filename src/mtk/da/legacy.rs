@@ -7,18 +7,18 @@ use std::io::Write;
 use std::time::Duration;
 
 use crate::core::bulk_channel::ChannelError;
-use crate::mtk::MtkChannel;
 use crate::core::gpt::{resolve_partition, GptTable};
 use crate::core::pmt::{parse_pmt, resolve_pmt_partition, PmtTable};
+use crate::mtk::MtkChannel;
 use crate::mtk::{RSP_ACK, RSP_CONT, RSP_NACK};
 
 use super::emi::{format_dram_id, DramConfig, EmiBlob};
 use super::flash_info::{FlashInfo, FlashKind};
-use crate::core::partition_names::{PRELOADER_PARTITION_NAME, USERDATA_PARTITION_NAME};
 use super::{
     DA_CMD_TIMEOUT, DA_FORMAT_TIMEOUT, DA_INFO_TIMEOUT, DA_PACKET_TIMEOUT, DA_SYNC_CHAR,
     DA_SYNC_TIMEOUT, LEGACY_PACKET_SIZE,
 };
+use crate::core::partition_names::{PRELOADER_PARTITION_NAME, USERDATA_PARTITION_NAME};
 
 // ---------------------------------------------------------------------
 // Protocolo Legacy (V3): caracteres de respuesta y comandos.
@@ -537,9 +537,9 @@ fn check_bounds_against_total(
             "write/erase address has no known flash size: call read_flash_info() first (or opt in explicitly with set_allow_unbounded(true))".to_string(),
         ));
     };
-    let end = address.checked_add(length).ok_or_else(|| {
-        ChannelError::Protocol("write address + length overflows".to_string())
-    })?;
+    let end = address
+        .checked_add(length)
+        .ok_or_else(|| ChannelError::Protocol("write address + length overflows".to_string()))?;
     if end > total {
         return Err(ChannelError::Protocol(format!(
             "write of {length} bytes at 0x{address:08x} exceeds known flash size {total} bytes (ends at {end})"
@@ -583,9 +583,7 @@ fn resolve_erase_range(
         }
     } else if let Some(table) = pmt {
         resolve_pmt_partition(name, table).map_err(|_| {
-            ChannelError::Protocol(format!(
-                "partition {name} not found in the PMT table"
-            ))
+            ChannelError::Protocol(format!("partition {name} not found in the PMT table"))
         })?
     } else {
         return Err(ChannelError::Protocol(
@@ -599,9 +597,7 @@ fn resolve_erase_range(
     }
     if let Some(total) = flash_total {
         let end = offset.checked_add(size).ok_or_else(|| {
-            ChannelError::Protocol(format!(
-                "partition {name} offset + size overflows"
-            ))
+            ChannelError::Protocol(format!("partition {name} offset + size overflows"))
         })?;
         if end > total {
             return Err(ChannelError::Protocol(format!(
@@ -625,9 +621,7 @@ fn check_preloader_header(name: &str, data: &[u8]) -> Result<(), ChannelError> {
     if !name.eq_ignore_ascii_case(PRELOADER_PARTITION_NAME) {
         return Ok(());
     }
-    if data.starts_with(PRELOADER_EMMC_BOOT_MAGIC)
-        || data.starts_with(PRELOADER_UFS_BOOT_MAGIC)
-    {
+    if data.starts_with(PRELOADER_EMMC_BOOT_MAGIC) || data.starts_with(PRELOADER_UFS_BOOT_MAGIC) {
         return Ok(());
     }
     Err(ChannelError::Protocol(
@@ -1287,9 +1281,7 @@ impl DaSession {
     /// read_flash_to_writer.
     pub fn read_flash(&mut self, address: u64, length: u64) -> Result<Vec<u8>, ChannelError> {
         let mut out = Vec::with_capacity(usize::try_from(length).map_err(|_| {
-            ChannelError::Protocol(format!(
-                "legacy read length {length} does not fit in usize"
-            ))
+            ChannelError::Protocol(format!("legacy read length {length} does not fit in usize"))
         })?);
         self.read_flash_to_writer(address, length, self.storage, self.part, &mut out)?;
         Ok(out)
@@ -1309,9 +1301,7 @@ impl DaSession {
         part: u8,
     ) -> Result<Vec<u8>, ChannelError> {
         let mut out = Vec::with_capacity(usize::try_from(length).map_err(|_| {
-            ChannelError::Protocol(format!(
-                "legacy read length {length} does not fit in usize"
-            ))
+            ChannelError::Protocol(format!("legacy read length {length} does not fit in usize"))
         })?);
         self.read_flash_to_writer(address, length, storage, part, &mut out)?;
         Ok(out)
@@ -1381,9 +1371,7 @@ impl DaSession {
             return Err(error);
         }
         let mut remaining = usize::try_from(length).map_err(|_| {
-            ChannelError::Protocol(format!(
-                "legacy read length {length} does not fit in usize"
-            ))
+            ChannelError::Protocol(format!("legacy read length {length} does not fit in usize"))
         })?;
         let mut total: u64 = 0;
         while remaining > 0 {
@@ -1559,9 +1547,7 @@ impl DaSession {
         // Límite de tamaño conocido (punto 7): se comprueba
         // antes de mandar nada al equipo.
         match bounds {
-            BoundsMode::Strict => {
-                self.check_write_bounds(self.part, address, size)?
-            }
+            BoundsMode::Strict => self.check_write_bounds(self.part, address, size)?,
             BoundsMode::PartitionResolved => {
                 self.check_partition_bounds(self.part, address, size)?
             }
@@ -1856,12 +1842,7 @@ impl DaSession {
     /// a read_flash_info() primero, o activar el opt-in explícito
     /// con set_allow_unbounded(true). Las vías por nombre de
     /// partición no pasan por aquí (ver check_partition_bounds).
-    fn check_write_bounds(
-        &self,
-        part: u8,
-        address: u64,
-        length: u64,
-    ) -> Result<(), ChannelError> {
+    fn check_write_bounds(&self, part: u8, address: u64, length: u64) -> Result<(), ChannelError> {
         check_bounds_against_total(
             part,
             address,
@@ -1883,9 +1864,7 @@ impl DaSession {
         length: u64,
     ) -> Result<(), ChannelError> {
         match self.flash_total() {
-            Some(total) => {
-                check_bounds_against_total(part, address, length, Some(total), true)
-            }
+            Some(total) => check_bounds_against_total(part, address, length, Some(total), true),
             None => Ok(()),
         }
     }
@@ -1930,7 +1909,13 @@ impl DaSession {
         let (offset, size) =
             resolve_partition(name, table).map_err(|e| ChannelError::Protocol(e.to_string()))?;
         let address = Self::partition_address(name, offset, size, data.len() as u64)?;
-        self.write_flash_in_checked(address, data, self.storage, self.part, BoundsMode::PartitionResolved)
+        self.write_flash_in_checked(
+            address,
+            data,
+            self.storage,
+            self.part,
+            BoundsMode::PartitionResolved,
+        )
     }
 
     /// Como write_partition, pero resuelve el nombre en una
@@ -1949,7 +1934,13 @@ impl DaSession {
         let (offset, size) = resolve_pmt_partition(name, table)
             .map_err(|e| ChannelError::Protocol(e.to_string()))?;
         let address = Self::partition_address(name, offset, size, data.len() as u64)?;
-        self.write_flash_in_checked(address, data, self.storage, self.part, BoundsMode::PartitionResolved)
+        self.write_flash_in_checked(
+            address,
+            data,
+            self.storage,
+            self.part,
+            BoundsMode::PartitionResolved,
+        )
     }
 
     /// Escribe datos en una partición por nombre, probando
@@ -2079,19 +2070,9 @@ impl DaSession {
     /// la GPT (FORMAT_CMD 0xD4, como erase): el rango es el de
     /// la partición entera, con las mismas comprobaciones que
     /// resolve_erase_range (nombre, tamaño 0, total conocido).
-    pub fn erase_partition(
-        &mut self,
-        name: &str,
-        table: &GptTable,
-    ) -> Result<(), ChannelError> {
-        let (address, size) =
-            resolve_erase_range(name, Some(table), None, self.flash_total())?;
-        self.erase_with_progress_checked(
-            address,
-            size,
-            &mut |_| {},
-            BoundsMode::PartitionResolved,
-        )
+    pub fn erase_partition(&mut self, name: &str, table: &GptTable) -> Result<(), ChannelError> {
+        let (address, size) = resolve_erase_range(name, Some(table), None, self.flash_total())?;
+        self.erase_with_progress_checked(address, size, &mut |_| {}, BoundsMode::PartitionResolved)
     }
 
     /// Como erase_partition, pero resuelve el nombre en una
@@ -2103,14 +2084,8 @@ impl DaSession {
         name: &str,
         table: &PmtTable,
     ) -> Result<(), ChannelError> {
-        let (address, size) =
-            resolve_erase_range(name, None, Some(table), self.flash_total())?;
-        self.erase_with_progress_checked(
-            address,
-            size,
-            &mut |_| {},
-            BoundsMode::PartitionResolved,
-        )
+        let (address, size) = resolve_erase_range(name, None, Some(table), self.flash_total())?;
+        self.erase_with_progress_checked(address, size, &mut |_| {}, BoundsMode::PartitionResolved)
     }
 
     /// Borra / formatea una partición por nombre, probando
@@ -2124,14 +2099,8 @@ impl DaSession {
         gpt: Option<&GptTable>,
         pmt: Option<&PmtTable>,
     ) -> Result<(), ChannelError> {
-        let (address, size) =
-            resolve_erase_range(name, gpt, pmt, self.flash_total())?;
-        self.erase_with_progress_checked(
-            address,
-            size,
-            &mut |_| {},
-            BoundsMode::PartitionResolved,
-        )
+        let (address, size) = resolve_erase_range(name, gpt, pmt, self.flash_total())?;
+        self.erase_with_progress_checked(address, size, &mut |_| {}, BoundsMode::PartitionResolved)
     }
 
     /// Borra la partición userdata por nombre (FORMAT_CMD 0xD4
@@ -2252,8 +2221,8 @@ mod tests {
             error.to_string().contains("GPT table"),
             "error must name the GPT table: {error}"
         );
-        let error = resolve_erase_range("frp", None, None, None)
-            .expect_err("no tables at all must error");
+        let error =
+            resolve_erase_range("frp", None, None, None).expect_err("no tables at all must error");
         assert!(
             error.to_string().contains("GPT table"),
             "error must ask for a table: {error}"
@@ -2339,10 +2308,14 @@ mod tests {
         );
         // Dirección grande + longitud que pasa del total:
         // error, aunque la suma quepa en u64.
-        assert!(
-            check_bounds_against_total(LEGACY_PART_USER, u32::MAX as u64, 2, Some(0xFFFF_FFFF), false)
-                .is_err()
-        );
+        assert!(check_bounds_against_total(
+            LEGACY_PART_USER,
+            u32::MAX as u64,
+            2,
+            Some(0xFFFF_FFFF),
+            false
+        )
+        .is_err());
         // Otras particiones hardware (boot1/rpmb) no se
         // limitan con el total del área de usuario.
         assert!(
@@ -2377,14 +2350,14 @@ mod tests {
         // con producto "GX6BAB" en 68..84.
         let mut block = vec![0u8; 0x5C];
         block[68..84].copy_from_slice(&[
-            0x15, 0x01, 0x00, b'G', b'X', b'6', b'B', b'A', b'B', 0x00, 0x01, 0x02, 0x03,
-            0x04, 0x89, 0x91,
+            0x15, 0x01, 0x00, b'G', b'X', b'6', b'B', b'A', b'B', 0x00, 0x01, 0x02, 0x03, 0x04,
+            0x89, 0x91,
         ]);
         assert_eq!(
             emmc_cid(&block),
             Some([
-                0x15, 0x01, 0x00, b'G', b'X', b'6', b'B', b'A', b'B', 0x00, 0x01, 0x02,
-                0x03, 0x04, 0x89, 0x91,
+                0x15, 0x01, 0x00, b'G', b'X', b'6', b'B', b'A', b'B', 0x00, 0x01, 0x02, 0x03, 0x04,
+                0x89, 0x91,
             ])
         );
         assert_eq!(emmc_cid(&vec![0u8; 0x5C]), None);

@@ -27,69 +27,69 @@ use crate::adb::device_apps::{self, DeviceApp};
 use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::clog;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::gpt::GptTable;
+use crate::core::parse::parse_u32;
+use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
+use crate::core::pmt::PmtTable;
+use crate::core::port_wait::PortAppearance;
+use crate::core::usb_monitor::{
+    find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
+};
 use crate::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
-use crate::core::parse::parse_u32;
-use crate::core::usb_monitor::{
-    find_device_info, format_table, list_devices, DeviceMode, UsbDevice,
-};
+use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootScript};
 use crate::iphone::{
-    apple_mobile_device_status, dfu_entry_steps, dfu_query, device_info as iphone_device_info,
-    enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery,
-    extended_ready, is_iphone_device, list_udids, missing_extended_files, restore as iphone_restore,
+    apple_mobile_device_status, device_info as iphone_device_info, dfu_entry_steps, dfu_query,
+    enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery, extended_ready,
+    is_iphone_device, list_udids, missing_extended_files, restore as iphone_restore,
     validate_cryptex_size_mib, AppleMobileDeviceStatus, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
 };
-use crate::fastboot::{FastbootCli, FastbootScript, diagnose_after_flash};
-use crate::core::gpt::GptTable;
-use crate::core::pmt::PmtTable;
+use crate::mtk::da::assets::{
+    default_da_path, default_da_status, verify_all_assets, DefaultAssetPath, ASSET_FILES,
+};
 use crate::mtk::da::{
     default_backup_dir, inspect_backup, restore_partition_backup, DaSession, SecCfgFormat,
     SeccfgLockState,
 };
-use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
-use crate::mtk::da::assets::{
-    verify_all_assets, ASSET_FILES, DefaultAssetPath, default_da_path, default_da_status,
-};
-use crate::core::port_wait::PortAppearance;
+use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang, DaChain};
 use crate::mtk::devices::{embedded_devices, MtkDevice};
-use crate::mtk::procedures::{backup_partition_before_erase, erase_partition_any,
-    partition_range, spot_check_partition, BackupBeforeErase, BackupBeforeEraseError,
-    MtkEraseMode, SpotCheck};
+use crate::mtk::procedures::{
+    backup_partition_before_erase, erase_partition_any, partition_range, spot_check_partition,
+    BackupBeforeErase, BackupBeforeEraseError, MtkEraseMode, SpotCheck,
+};
 use crate::mtk::seccfg_chain::{
     backup_current_seccfg, detect_seccfg, read_current_seccfg, write_seccfg_op, SeccfgDetect,
     SeccfgMsg, SeccfgOut, SeccfgReadContext,
 };
 use crate::mtk::{
     find_mediatek_devices, find_mtk_serial_port, open_mtk_brom, patch_misc_wipe_data,
-    plan_patch_misc, BromSerialSession, MtkBromSession, PatchMiscOptions, MTK_PORT_WAIT_TIMEOUT,
-    wait_for_mtk_port,
+    plan_patch_misc, wait_for_mtk_port, BromSerialSession, MtkBromSession, PatchMiscOptions,
+    MTK_PORT_WAIT_TIMEOUT,
 };
-use crate::mtk::da_chain::{run_da_chain as run_da_chain_shared, ChainLang, DaChain};
 use crate::navigation::Section;
 use crate::qualcomm::{
     dump_memory_to_dir, edl_critical_reason, is_critical_edl_partition_name, loaders_for_soc,
     parse_image_map, resolve_loader, socs, FirehoseConfig, FirehoseSession, SaharaMode,
     SaharaSession, VipTables,
 };
-use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
-use crate::samsung::scatter::{
-    default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,
-};
 use crate::samsung::firmware_tar::{
     run_tar_flash, FlashableEntry, TarFlashInput, TarFlashLang, TarFlashUi,
 };
-use crate::samsung::{
-    inspect_firmware_file, FirmwareSlot, FlashSelection, PlannedEntry, is_userdata_partition,
-    parse_partition_selection, progress_callback, ProgressCallbackConfig, zeroable_partitions,
-    OdinOpener, OdinSession, PitData, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
-    wait_for_download_device, ZERO_OVERWRITE_NOT_AN_ERASE,
-};
 use crate::samsung::odin::{
-    parse_pit, run_pit_alias_targets, send_original_pit, verify_pit_against_backup,
-    PitAliasTarget,
+    parse_pit, run_pit_alias_targets, send_original_pit, verify_pit_against_backup, PitAliasTarget,
 };
+use crate::samsung::scatter::{
+    default_scatter_dir, scatter_file_name, scatter_from_tars, DEFAULT_PLATFORM,
+};
+use crate::samsung::{
+    inspect_firmware_file, is_userdata_partition, parse_partition_selection, progress_callback,
+    wait_for_download_device, zeroable_partitions, FirmwareSlot, FlashSelection, OdinOpener,
+    OdinSession, PitData, PlannedEntry, ProgressCallbackConfig, ODIN_OPEN_MAX_ATTEMPTS,
+    ODIN_REAPPEAR_TIMEOUT, ZERO_OVERWRITE_NOT_AN_ERASE,
+};
+use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::spreadtrum::SpdSession;
 use crate::xiaomi::{
     anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb, enter_edl_via_fastboot,
@@ -191,11 +191,7 @@ fn run_section(section: Section, frp14_attempts: &mut Frp14AttemptLog) -> bool {
 /// el índice es la posición en Section::console_items(). Tras
 /// la acción se vuelve al submenú (salvo Vigilar, que no
 /// vuelve nunca: vigila hasta Ctrl+C).
-fn run_section_action(
-    section: Section,
-    index: usize,
-    frp14_attempts: &mut Frp14AttemptLog,
-) {
+fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14AttemptLog) {
     match (section, index) {
         (Section::General, 0) => list_usb_devices(),
         (Section::General, 1) => show_device_info(),
@@ -225,9 +221,7 @@ fn run_section_action(
         (Section::Samsung, 12) => odin_pit_alias_76(),
         (Section::Samsung, 13) => odin_pit_alias_verify(),
         (Section::Samsung, 14) => odin_send_original_pit(),
-        (Section::Samsung, 15) => {
-            odin_pit_alias_run(&[PitAliasTarget::Persistent])
-        }
+        (Section::Samsung, 15) => odin_pit_alias_run(&[PitAliasTarget::Persistent]),
         (Section::Samsung, 16) => odin_pit_alias_run(&[PitAliasTarget::Frp]),
         (Section::Samsung, 17) => samsung_at_manual(),
         (Section::Samsung, 18) => samsung_change_csc_via_at(),
@@ -725,8 +719,7 @@ fn apk_install() {
     // 0 = toda la lista, n >= 1 = solo la entrada n-1
     // (misma resolución que el botón "Instalar" por fila
     // de la GUI: una sola entrada con install_list).
-    let entries: Vec<ApkEntry> = match apk_manager::resolve_install_choice(&list.entries, choice)
-    {
+    let entries: Vec<ApkEntry> = match apk_manager::resolve_install_choice(&list.entries, choice) {
         Some(entries) => entries,
         // Inalcanzable: la elección sale del menú
         // construido con estas mismas entradas.
@@ -739,14 +732,11 @@ fn apk_install() {
             clog!("No hay adb.exe (ni incluido ni instalado).");
             return;
         }
-    }
-;
-    let (ok, failed) = apk_manager::install_list(
-        adb_path.as_deref(),
-        &serial,
-        &entries,
-        &mut |line| clog!("{line}"),
-    );
+    };
+    let (ok, failed) =
+        apk_manager::install_list(adb_path.as_deref(), &serial, &entries, &mut |line| {
+            clog!("{line}")
+        });
     clog!("Instalación terminada: {ok} ok, {failed} fallidas.");
 }
 
@@ -950,12 +940,7 @@ fn device_apps_list() {
     match device_apps::list_apps(&mut opened.shell, &mut log) {
         Ok(apps) => {
             for app in &apps {
-                clog!(
-                    "{} [{}] {}",
-                    app.package,
-                    app.kind_label(),
-                    app.apk_path()
-                );
+                clog!("{} [{}] {}", app.package, app.kind_label(), app.apk_path());
             }
         }
         Err(error) => clog!("No se pudo listar las apps: {error}"),
@@ -1013,10 +998,7 @@ fn device_app_backup() {
     };
     let serial = opened.serial.clone();
     let default_dir = device_apps::default_backup_dir(&serial, &app.package);
-    let dest = match ask_or_cancel(
-        "Carpeta de backup",
-        &default_dir.to_string_lossy(),
-    ) {
+    let dest = match ask_or_cancel("Carpeta de backup", &default_dir.to_string_lossy()) {
         Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
         Some(_) => default_dir,
         // Esc: volver sin bajar nada.
@@ -1029,8 +1011,7 @@ fn device_app_backup() {
             clog!("No hay adb.exe (ni incluido ni instalado).");
             return;
         }
-    }
-;
+    };
     match device_apps::backup_app(
         adb_path.as_deref(),
         &mut opened.shell,
@@ -1040,7 +1021,11 @@ fn device_app_backup() {
         &mut |line| clog!("{line}"),
     ) {
         Ok(count) => {
-            clog!("Backup de {} terminado: {count} APK en {}.", app.package, dest.display());
+            clog!(
+                "Backup de {} terminado: {count} APK en {}.",
+                app.package,
+                dest.display()
+            );
         }
         Err(error) => clog!("Backup falló: {error}"),
     }
@@ -1074,8 +1059,7 @@ fn device_app_uninstall() {
             clog!("No hay adb.exe (ni incluido ni instalado).");
             return;
         }
-    }
-;
+    };
     match device_apps::uninstall_app(
         adb_path.as_deref(),
         &mut opened.shell,
@@ -1101,7 +1085,9 @@ fn device_app_uninstall() {
 /// el equipo se reinicia. No toca la lectura de información ni el
 /// flujo FRP.
 fn samsung_reboot_download_suddlemod() {
-    clog!("AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research; verificado en A125U1, 2026-11-22).");
+    clog!(
+        "AT+SUDDLMOD=0,0 (fsinnes/Mobile-Diagnostics-Research; verificado en A125U1, 2026-11-22)."
+    );
     clog!("Si el comando funciona, el equipo se reinicia a Download Mode.");
     if !crate::ask_yes_no("¿Enviar AT+SUDDLMOD=0,0 al puerto módem?") {
         clog!("Cancelado.");
@@ -1152,10 +1138,7 @@ fn samsung_change_csc_via_at() {
     match crate::samsung::csc_at::change_csc_via_at(None, &csc) {
         Ok((port_name, outcome)) => {
             clog!("Puerto módem: {port_name}");
-            clog!(
-                "{}",
-                crate::samsung::csc_at::format_csc_outcome(&outcome)
-            );
+            clog!("{}", crate::samsung::csc_at::format_csc_outcome(&outcome));
         }
         Err(error) => clog!("No se pudo enviar la secuencia: {error}"),
     }
@@ -1270,12 +1253,7 @@ fn odin_export_scatter() {
     } else {
         Some(bl.as_str())
     };
-    match scatter_from_tars(
-        Path::new(&csc),
-        bl.map(Path::new),
-        &platform,
-        &platform,
-    ) {
+    match scatter_from_tars(Path::new(&csc), bl.map(Path::new), &platform, &platform) {
         Ok(doc) => match std::fs::write(&out, &doc.text) {
             Ok(()) => clog!(
                 "Scatter guardado: {} ({} particiones{}{})",
@@ -1429,10 +1407,7 @@ fn odin_flash_lz4() {
     if let Some(size) = expected_size {
         clog!("  tamaño descomprimido esperado: {size} bytes");
     }
-    clog!(
-        "  {}",
-        "ATENCIÓN: se flashea de verdad"
-    );
+    clog!("  {}", "ATENCIÓN: se flashea de verdad");
     let answer = ask("¿Flashear? (s para sí): ");
     if !matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí") {
         clog!("Cancelado.");
@@ -1589,8 +1564,7 @@ fn odin_flash_firmware() {
 /// PIT y la confirmación final. El reinicio tras un éxito
 /// con trabajo siempre se envía (la consola no tiene
 /// casilla Reboot).
-struct ConsoleTarFlashUi {
-}
+struct ConsoleTarFlashUi {}
 
 impl TarFlashUi for ConsoleTarFlashUi {
     fn log(&mut self, line: &str) {
@@ -1679,10 +1653,7 @@ impl TarFlashUi for ConsoleTarFlashUi {
     fn confirm_flash(&mut self) -> bool {
         // La línea de modo solo la tenía la consola: va justo
         // antes de la pregunta final, como antes.
-        clog!(
-            "  {}",
-            "ATENCIÓN: se flashea de verdad"
-        );
+        clog!("  {}", "ATENCIÓN: se flashea de verdad");
         let answer = ask("¿Flashear todo lo listado? (s para sí): ");
         matches!(answer.to_lowercase().as_str(), "s" | "si" | "sí")
     }
@@ -1980,7 +1951,8 @@ fn odin_zero_partitions() {
     let mut session = match OdinOpener::new()
         .by_id(device.id)
         .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
-        .open() {
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             clog!("No se pudo abrir Download/Odin: {error}");
@@ -2028,7 +2000,8 @@ fn odin_zero_partitions() {
     let mut session = match OdinOpener::new()
         .by_id(device.id)
         .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
-        .open() {
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             clog!("El equipo reapareció, pero no se pudo reabrir Download/Odin: {error}. Sin escribir nada.");
@@ -2239,7 +2212,9 @@ fn edl_read_info() {
                 match session.chip_id() {
                     Ok(chip) => clog!(
                         "  chip id: msm 0x{:08x}, oem 0x{:08x}, model 0x{:08x}",
-                        chip.msm_id, chip.oem_id, chip.model_id
+                        chip.msm_id,
+                        chip.oem_id,
+                        chip.model_id
                     ),
                     Err(error) => clog!("  chip id falló: {error}"),
                 }
@@ -2302,9 +2277,8 @@ fn pick_bundled_loader() -> Option<String> {
 /// Sahara + subida del loader + arranque. Devuelve None si
 /// algo falla (el motivo ya se imprimió).
 fn open_console_firehose(device: &UsbDevice) -> Option<FirehoseSession> {
-    let already_running = crate::ask_yes_no(
-        "¿El programmer Firehose ya está corriendo (saltar Sahara y la subida)?",
-    );
+    let already_running =
+        crate::ask_yes_no("¿El programmer Firehose ya está corriendo (saltar Sahara y la subida)?");
     let loader_path = if already_running {
         String::new()
     } else if let Some(bundled) = pick_bundled_loader() {
@@ -2317,8 +2291,7 @@ fn open_console_firehose(device: &UsbDevice) -> Option<FirehoseSession> {
         clog!("Ruta del loader vacía.");
         return None;
     }
-    let memory_name =
-        ask_or_cancel("Tipo de memoria para <configure> (emmc, ufs...): ", "emmc")?;
+    let memory_name = ask_or_cancel("Tipo de memoria para <configure> (emmc, ufs...): ", "emmc")?;
     let vip_tables_dir = ask(
         "Directorio con las tablas de digests VIP (DigestsToSign.bin.mbn + ChainedTableOfDigests<N>.bin; vacío = sin VIP): ",
     );
@@ -2391,9 +2364,8 @@ fn open_console_firehose(device: &UsbDevice) -> Option<FirehoseSession> {
             return None;
         }
     };
-    let extras_text = ask(
-        "Imágenes Sahara extra (id:ruta, separadas por comas; vacío = solo el loader): ",
-    );
+    let extras_text =
+        ask("Imágenes Sahara extra (id:ruta, separadas por comas; vacío = solo el loader): ");
     let extras = match parse_image_map(&extras_text) {
         Ok(pairs) => pairs,
         Err(error) => {
@@ -2572,7 +2544,9 @@ fn edl_program_partition() {
         "ATENCIÓN: esto escribe en la partición \"{partition}\" del equipo de verdad ({} bytes). Se toma copia de seguridad antes de escribir.",
         data.len()
     );
-    if !crate::ask_yes_no(&format!("¿Programar la partición \"{partition}\" con {path}?")) {
+    if !crate::ask_yes_no(&format!(
+        "¿Programar la partición \"{partition}\" con {path}?"
+    )) {
         clog!("Cancelado.");
         return;
     }
@@ -2640,7 +2614,9 @@ fn edl_erase_named(partition: &str, what: &str) {
     match result {
         Ok(()) => {
             edl_console_backup_line(&session);
-            clog!("Partición \"{partition}\" borrada OK. El equipo sigue en EDL: reinícialo a mano.");
+            clog!(
+                "Partición \"{partition}\" borrada OK. El equipo sigue en EDL: reinícialo a mano."
+            );
         }
         Err(error) => clog!("El borrado falló: {error}"),
     }
@@ -2859,13 +2835,9 @@ fn spd_write() {
             return;
         }
     };
-    let feature_answer = ask(
-        "¿FDL de feature phone (SC6531E), ignorar el error 0xA4 tras END_DATA? (s para sí): ",
-    );
-    let feature_phone = matches!(
-        feature_answer.to_lowercase().as_str(),
-        "s" | "si" | "sí"
-    );
+    let feature_answer =
+        ask("¿FDL de feature phone (SC6531E), ignorar el error 0xA4 tras END_DATA? (s para sí): ");
+    let feature_phone = matches!(feature_answer.to_lowercase().as_str(), "s" | "si" | "sí");
     clog!(
         "  escribir {} bytes en 0x{address:08x} (backup en {path}.bak) {}",
         data.len(),
@@ -2895,27 +2867,25 @@ fn spd_write() {
         }
     }
     match session.write_flash(address, &data) {
-        Ok(()) => {
-            match session.read_flash(address, 0, data.len()) {
-                Ok(back) => {
-                    if back == data {
-                        clog!(
-                            "Escritura OK ({} bytes en 0x{address:08x}), readback coincide.",
-                            data.len()
-                        );
-                    } else {
-                        clog!(
+        Ok(()) => match session.read_flash(address, 0, data.len()) {
+            Ok(back) => {
+                if back == data {
+                    clog!(
+                        "Escritura OK ({} bytes en 0x{address:08x}), readback coincide.",
+                        data.len()
+                    );
+                } else {
+                    clog!(
                             "Escritura hecha ({} bytes en 0x{address:08x}) pero el readback DIFIERE: no reinicies, restaura el backup.",
                             data.len()
                         );
-                    }
                 }
-                Err(error) => clog!(
-                    "Escritura OK ({} bytes en 0x{address:08x}), pero el readback falló: {error}",
-                    data.len()
-                ),
             }
-        }
+            Err(error) => clog!(
+                "Escritura OK ({} bytes en 0x{address:08x}), pero el readback falló: {error}",
+                data.len()
+            ),
+        },
         Err(error) => clog!("La escritura falló: {error}"),
     }
 }
@@ -2947,7 +2917,9 @@ fn pick_mtk_brom_session() -> Option<MtkBromSession> {
     match wait_for_mtk_port(MTK_PORT_WAIT_TIMEOUT) {
         Some(appearance) => {
             if let PortAppearance::Serial(port) = &appearance {
-                clog!("El puerto MTK apareció como {port} (driver VCOM): usando la conexión serie.");
+                clog!(
+                    "El puerto MTK apareció como {port} (driver VCOM): usando la conexión serie."
+                );
             }
             match open_mtk_brom(appearance) {
                 Ok(session) => Some(session),
@@ -3066,8 +3038,7 @@ fn mtk_verify_assets() {
 /// Some(Some(device)) = ese dispositivo.
 fn pick_mtk_catalog_device() -> Option<Option<MtkDevice>> {
     let devices = embedded_devices();
-    let mut items: Vec<String> =
-        vec!["(sin dispositivo: DA por defecto)".to_string()];
+    let mut items: Vec<String> = vec!["(sin dispositivo: DA por defecto)".to_string()];
     items.extend(devices.iter().map(|device| device.display()));
     let selection = Select::new()
         .with_prompt("Dispositivo del catálogo (flechas + Enter, Esc para cancelar)")
@@ -3103,13 +3074,11 @@ fn mtk_da_chain() -> Option<DaChain> {
     let Some(catalog_device) = pick_mtk_catalog_device() else {
         return None;
     };
-    let (default_da, using_catalog_da) = match catalog_device
-        .as_ref()
-        .and_then(|device| device.da_path())
-    {
-        Some(path) => (path.to_string_lossy().into_owned(), true),
-        None => (default_da_path(), false),
-    };
+    let (default_da, using_catalog_da) =
+        match catalog_device.as_ref().and_then(|device| device.da_path()) {
+            Some(path) => (path.to_string_lossy().into_owned(), true),
+            None => (default_da_path(), false),
+        };
     if !using_catalog_da {
         if let DefaultAssetPath::Missing(name) = default_da_status() {
             clog!("Aviso: el DA por defecto no está en disco ({name}): pon la ruta a mano.");
@@ -3262,13 +3231,10 @@ fn console_backup_partition(
             Ok(None)
         }
         Ok(BackupBeforeErase::Saved(info)) => Ok(Some(info)),
-        Err(BackupBeforeEraseError::NoDir) => {
-            Err("sin directorio de backup".to_string())
-        }
+        Err(BackupBeforeEraseError::NoDir) => Err("sin directorio de backup".to_string()),
         Err(BackupBeforeEraseError::Failed(error)) => Err(error),
     }
 }
-
 
 /// Comprobación puntual tras el borrado: relee los primeros
 /// 4 KiB y verifica que están a cero (sin relectura
@@ -3276,8 +3242,7 @@ fn console_backup_partition(
 /// Envoltorio de procedures::spot_check_partition, que hace
 /// la lectura; aquí solo se anota el resultado en español.
 fn console_spot_check(chain: &mut DaChain, name: &str) {
-    let Some((address, _size)) =
-        partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name)
+    let Some((address, _size)) = partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name)
     else {
         clog!("Spot-check omitido ({name}): partición no encontrada en las tablas.");
         return;
@@ -3297,7 +3262,6 @@ fn console_spot_check(chain: &mut DaChain, name: &str) {
         }
     }
 }
-
 
 /// MTK: borrado por modos (Wipe FRP / Wipe data / Wipe FRP
 /// and data) por la DA legacy. DESTRUCTIVO, en dos fases en
@@ -3327,10 +3291,7 @@ fn mtk_wipe_mode(mode: MtkEraseMode) {
     }
     if confirmed {
         clog!("Conjunto \"Wipe data\" confirmado por el catálogo del modelo (recovery).");
-    } else if matches!(
-        mode,
-        MtkEraseMode::Userdata | MtkEraseMode::FrpAndUserdata
-    ) {
+    } else if matches!(mode, MtkEraseMode::Userdata | MtkEraseMode::FrpAndUserdata) {
         clog!("Conjunto \"Wipe data\" por defecto (solo userdata): el modelo no tiene conjunto curado todavía.");
     }
     if !missing.is_empty() {
@@ -3370,15 +3331,9 @@ fn mtk_wipe_mode(mode: MtkEraseMode) {
             let _ = chain.session.finish();
             return;
         }
-    }
-;
+    };
     for name in &to_erase {
-        match console_backup_partition(
-            &mut chain,
-            name,
-            sparse_userdata,
-            backup_dir.as_deref(),
-        ) {
+        match console_backup_partition(&mut chain, name, sparse_userdata, backup_dir.as_deref()) {
             Ok(Some(info)) => clog!("Copia guardada: {info}"),
             Ok(None) => {}
             Err(error) => {
@@ -3443,9 +3398,7 @@ fn mtk_erase_partition(name: &str) {
     }
     if is_critical_partition_name(name) {
         clog!("ATENCIÓN: {name} es una partición crítica (sin arranque o sin IMEI si se pierde).");
-        if !crate::ask_yes_no(&format!(
-            "¿Borrar la partición crítica {name} de verdad?"
-        )) {
+        if !crate::ask_yes_no(&format!("¿Borrar la partición crítica {name} de verdad?")) {
             clog!("Cancelado.");
             let _ = chain.session.finish();
             return;
@@ -3473,14 +3426,8 @@ fn mtk_erase_partition(name: &str) {
             let _ = chain.session.finish();
             return;
         }
-    }
-;
-    match console_backup_partition(
-        &mut chain,
-        name,
-        sparse_userdata,
-        backup_dir.as_deref(),
-    ) {
+    };
+    match console_backup_partition(&mut chain, name, sparse_userdata, backup_dir.as_deref()) {
         Ok(Some(info)) => clog!("Copia guardada: {info}"),
         Ok(None) => {}
         Err(error) => {
@@ -3542,7 +3489,9 @@ fn mtk_patch_misc() {
         Ok(plan) => {
             clog!(
                 "Partición {}: offset 0x{:x}, {} bytes.",
-                plan.partition, plan.offset, plan.size
+                plan.partition,
+                plan.offset,
+                plan.size
             );
         }
         Err(error) => {
@@ -3564,8 +3513,7 @@ fn mtk_patch_misc() {
             let _ = chain.session.finish();
             return;
         }
-    }
-;
+    };
     match patch_misc_wipe_data(
         &mut chain.session,
         chain.gpt.as_ref(),
@@ -3630,7 +3578,9 @@ fn mtk_restore_partition_backup() {
     // DaSession): con una sesión XFlash se aborta con un
     // mensaje claro, sin escribir nada.
     let Some(legacy) = chain.session.as_legacy_mut() else {
-        clog!("La restauración de copias solo funciona con la DA legacy; la sesión activa es XFlash.");
+        clog!(
+            "La restauración de copias solo funciona con la DA legacy; la sesión activa es XFlash."
+        );
         let _ = chain.session.finish();
         return;
     };
@@ -3801,14 +3751,16 @@ fn mtk_write_seccfg() {
     if matches!(format, SecCfgFormat::V4) {
         critical = crate::ask_yes_no("¿Cambiar también dm-verity (solo V4)?");
     }
-    clog!("ATENCIÓN: esto cambia el estado de bloqueo del equipo ({}) de verdad.", desired.display());
+    clog!(
+        "ATENCIÓN: esto cambia el estado de bloqueo del equipo ({}) de verdad.",
+        desired.display()
+    );
     if !crate::ask_yes_no(&format!("¿Escribir seccfg ({})?", desired.display())) {
         clog!("Cancelado.");
         let _ = chain.session.finish();
         return;
     }
-    if !console_backup_seccfg(legacy, chain.gpt.as_ref(), chain.pmt.as_ref(), format)
-    {
+    if !console_backup_seccfg(legacy, chain.gpt.as_ref(), chain.pmt.as_ref(), format) {
         // Sin copia: solo con anulación explícita (segunda
         // confirmación, por defecto NO).
         clog!("ATENCIÓN: la copia de seguridad falló; sin copia no hay vuelta atrás si algo sale mal.");
@@ -4081,7 +4033,11 @@ fn iphone_restore_action() {
     }
     let erase = match Select::new()
         .with_prompt("¿Actualizar (preserva datos) o borrar todo (restaurar, DESTRUYE los datos)?")
-        .items(&["Actualizar (preserva datos)", "Borrar todo (-e)", "Cancelar"])
+        .items(&[
+            "Actualizar (preserva datos)",
+            "Borrar todo (-e)",
+            "Cancelar",
+        ])
         .default(0)
         .interact_opt()
     {
@@ -4135,7 +4091,10 @@ fn iphone_restore_action() {
         erase,
         cryptex_size_mib,
     };
-    clog!("Restaurando con {} (esto dura minutos; Ctrl+C o Stop lo paran)...", ipsw);
+    clog!(
+        "Restaurando con {} (esto dura minutos; Ctrl+C o Stop lo paran)...",
+        ipsw
+    );
     match iphone_restore(&options, &mut |line| clog!("{line}")) {
         Ok(report) => {
             if report.finished {
@@ -4144,7 +4103,9 @@ fn iphone_restore_action() {
                 clog!("El restore terminó sin «Status: Restore Finished»: revisa el registro de arriba.");
             }
             if let Some((declared, real)) = report.cryptex_override {
-                clog!("Override del cryptex confirmado: declarado {declared} MiB (real {real} MiB).");
+                clog!(
+                    "Override del cryptex confirmado: declarado {declared} MiB (real {real} MiB)."
+                );
             } else if cryptex_size_mib.is_some() {
                 clog!("El registro NO confirma el override: el idevicerestore no tiene el parche de 3SENN.");
             }
@@ -4206,7 +4167,9 @@ fn iphone_dfu_entry_action() {
             .iter()
             .any(|device| device.mode == DeviceMode::IphoneDfu)
         {
-            clog!("Equipo en DFU detectado (0x05ac:0x1227). Usa «consultar DFU» para ver su estado.");
+            clog!(
+                "Equipo en DFU detectado (0x05ac:0x1227). Usa «consultar DFU» para ver su estado."
+            );
             return;
         }
         if std::time::Instant::now() >= deadline {
@@ -4216,4 +4179,3 @@ fn iphone_dfu_entry_action() {
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
-

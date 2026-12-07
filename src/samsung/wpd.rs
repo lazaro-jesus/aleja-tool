@@ -151,11 +151,7 @@ pub fn parse_pnp_device_id(id: &str) -> Option<PnpId> {
     let upper = id.to_ascii_uppercase();
     let vendor_id = parse_hex_after(&upper, "VID_")?;
     let product_id = parse_hex_after(&upper, "PID_")?;
-    let instance = id
-        .split('#')
-        .nth(2)
-        .unwrap_or("")
-        .to_string();
+    let instance = id.split('#').nth(2).unwrap_or("").to_string();
     Some(PnpId {
         vendor_id,
         product_id,
@@ -224,7 +220,13 @@ pub fn read_wpd_info_for_usb_device(
     serial: Option<&str>,
 ) -> Option<MtpDeviceInfo> {
     let devices = list_wpd_devices().ok()?;
-    rescue_wpd_info(&devices, vendor_id, product_id, serial, read_wpd_device_info)
+    rescue_wpd_info(
+        &devices,
+        vendor_id,
+        product_id,
+        serial,
+        read_wpd_device_info,
+    )
 }
 
 /// Selección del rescate WPD con la lectura inyectada, para
@@ -292,12 +294,11 @@ use windows_sys::Win32::System::Com::{
 
 #[cfg(windows)]
 use super::wpd_com::{
-    ComPtr, PortableDevice, PortableDeviceContent, PortableDeviceKeyCollection,
-    PortableDeviceManager, PortableDeviceProperties, PortableDeviceValues,
-    CLSID_PORTABLE_DEVICE, CLSID_PORTABLE_DEVICE_KEY_COLLECTION,
-    CLSID_PORTABLE_DEVICE_MANAGER, CLSID_PORTABLE_DEVICE_VALUES, IID_PORTABLE_DEVICE,
-    IID_PORTABLE_DEVICE_KEY_COLLECTION, IID_PORTABLE_DEVICE_MANAGER, IID_PORTABLE_DEVICE_VALUES,
-    IUnknownVtbl,
+    ComPtr, IUnknownVtbl, PortableDevice, PortableDeviceContent, PortableDeviceKeyCollection,
+    PortableDeviceManager, PortableDeviceProperties, PortableDeviceValues, CLSID_PORTABLE_DEVICE,
+    CLSID_PORTABLE_DEVICE_KEY_COLLECTION, CLSID_PORTABLE_DEVICE_MANAGER,
+    CLSID_PORTABLE_DEVICE_VALUES, IID_PORTABLE_DEVICE, IID_PORTABLE_DEVICE_KEY_COLLECTION,
+    IID_PORTABLE_DEVICE_MANAGER, IID_PORTABLE_DEVICE_VALUES,
 };
 
 /// IID_IUnknown, universal en COM.
@@ -498,9 +499,7 @@ fn client_info() -> Result<ComPtr<PortableDeviceValues>, ChannelError> {
         "IPortableDeviceValues",
     )?;
     let values = ComPtr::<PortableDeviceValues>::new(ptr as *mut PortableDeviceValues)
-        .ok_or_else(|| {
-            ChannelError::Protocol("WPD: IPortableDeviceValues nulo".to_string())
-        })?;
+        .ok_or_else(|| ChannelError::Protocol("WPD: IPortableDeviceValues nulo".to_string()))?;
     unsafe {
         values_set_string(&values, &WPD_CLIENT_NAME, "ALEJA Tool")?;
         values_set_u32(&values, &WPD_CLIENT_MAJOR_VERSION, 0)?;
@@ -521,9 +520,7 @@ pub fn list_wpd_devices() -> Result<Vec<String>, ChannelError> {
         "IPortableDeviceManager",
     )?;
     let manager = ComPtr::<PortableDeviceManager>::new(ptr as *mut PortableDeviceManager)
-        .ok_or_else(|| {
-            ChannelError::Protocol("WPD: IPortableDeviceManager nulo".to_string())
-        })?;
+        .ok_or_else(|| ChannelError::Protocol("WPD: IPortableDeviceManager nulo".to_string()))?;
     unsafe {
         let vtbl = (*manager.as_ptr()).lpVtbl;
         if vtbl.is_null() {
@@ -533,22 +530,14 @@ pub fn list_wpd_devices() -> Result<Vec<String>, ChannelError> {
         }
         // Primera llamada: número de equipos.
         let mut count: u32 = 0;
-        let hr = ((*vtbl).get_devices)(
-            manager.as_ptr(),
-            std::ptr::null_mut(),
-            &mut count,
-        );
+        let hr = ((*vtbl).get_devices)(manager.as_ptr(), std::ptr::null_mut(), &mut count);
         check_hr(hr, "WPD GetDevices (contar)")?;
         if count == 0 {
             return Ok(Vec::new());
         }
         // Segunda llamada: los IDs (cada uno CoTaskMemAlloc).
         let mut ids: Vec<PWSTR> = vec![std::ptr::null_mut(); count as usize];
-        let hr = ((*vtbl).get_devices)(
-            manager.as_ptr(),
-            ids.as_mut_ptr(),
-            &mut count,
-        );
+        let hr = ((*vtbl).get_devices)(manager.as_ptr(), ids.as_mut_ptr(), &mut count);
         let mut out: Vec<String> = Vec::new();
         for raw in ids.iter() {
             if !raw.is_null() {
@@ -585,11 +574,7 @@ pub fn read_wpd_device_info(pnp_id: &str) -> Result<WpdDeviceInfo, ChannelError>
             ));
         }
         let wide_id = to_wide_null(pnp_id);
-        let hr = ((*vtbl).open)(
-            device.as_ptr(),
-            wide_id.as_ptr(),
-            client.as_ptr(),
-        );
+        let hr = ((*vtbl).open)(device.as_ptr(), wide_id.as_ptr(), client.as_ptr());
         check_hr(hr, &format!("WPD Open({pnp_id})"))?;
 
         let mut content_ptr: *mut PortableDeviceContent = std::ptr::null_mut();
@@ -651,9 +636,8 @@ pub fn read_wpd_device_info(pnp_id: &str) -> Result<WpdDeviceInfo, ChannelError>
             &mut values_ptr,
         );
         check_hr(hr, "WPD GetValues (DEVICE)")?;
-        let values = ComPtr::<PortableDeviceValues>::new(values_ptr).ok_or_else(|| {
-            ChannelError::Protocol("WPD: IPortableDeviceValues nulo".to_string())
-        })?;
+        let values = ComPtr::<PortableDeviceValues>::new(values_ptr)
+            .ok_or_else(|| ChannelError::Protocol("WPD: IPortableDeviceValues nulo".to_string()))?;
 
         let mut info = WpdDeviceInfo {
             pnp_id: pnp_id.to_string(),
@@ -741,10 +725,7 @@ mod tests {
         assert!(format_hresult(0).contains("S_OK"));
         assert!(format_hresult(0x80004002u32 as i32).contains("E_NOINTERFACE"));
         assert!(format_hresult(0x80040154u32 as i32).contains("REGDB_E_CLASSNOTREG"));
-        assert_eq!(
-            format_hresult(0x8000_1234u32 as i32),
-            "HRESULT 0x80001234"
-        );
+        assert_eq!(format_hresult(0x8000_1234u32 as i32), "HRESULT 0x80001234");
     }
 
     #[test]
@@ -821,11 +802,7 @@ mod tests {
             WpdInfoField::SerialNumber,
             "R58M1234567".to_string(),
         );
-        set_info_field(
-            &mut info,
-            WpdInfoField::FirmwareVersion,
-            "CWL1".to_string(),
-        );
+        set_info_field(&mut info, WpdInfoField::FirmwareVersion, "CWL1".to_string());
         set_info_field(
             &mut info,
             WpdInfoField::FriendlyName,
@@ -842,9 +819,7 @@ mod tests {
     fn rescue_returns_none_without_wpd() {
         // Sin WPD (Linux, o Windows sin dispositivos) el
         // rescate no encuentra nada y devuelve None.
-        assert!(
-            read_wpd_info_for_usb_device(0x04e8, 0x6860, Some("R58M1234567")).is_none()
-        );
+        assert!(read_wpd_info_for_usb_device(0x04e8, 0x6860, Some("R58M1234567")).is_none());
         assert!(read_wpd_info_for_usb_device(0x04e8, 0x6860, None).is_none());
     }
 

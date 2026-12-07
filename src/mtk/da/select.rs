@@ -212,8 +212,8 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("test-da.bin");
         std::fs::write(&path, synthetic_da_bytes(0x6765)).unwrap();
-        let selection = select_da_for_hw_code(0x0766, &path.to_string_lossy())
-            .expect("el hint cubre MT6765");
+        let selection =
+            select_da_for_hw_code(0x0766, &path.to_string_lossy()).expect("el hint cubre MT6765");
         assert!(!selection.auto_picked);
         assert_eq!(selection.path, path.to_string_lossy());
         let _ = std::fs::remove_file(&path);

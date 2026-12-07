@@ -77,10 +77,10 @@ pub(crate) use self::lz4::{
 // binario sin tests no existe y no avisa.
 #[cfg(test)]
 pub(crate) use self::lz4::Lz4FrameInfo;
+use self::pit::{le_u32, PIT_BLOCK_SIZE};
 pub(crate) use self::pit::{
     PIT_DEVICE_TYPE_MMC, PIT_DEVICE_TYPE_UFS, PIT_MMC_BLOCK_SIZE_BYTES, PIT_UFS_BLOCK_SIZE_BYTES,
 };
-use self::pit::{le_u32, PIT_BLOCK_SIZE};
 
 /// True si el texto es la respuesta LOKE del handshake:
 /// "LOKE" solo, o un "FAIL" viejo seguido de LOKE (en la
@@ -177,7 +177,6 @@ const ODIN_PACKET_SIZE_V2: usize = 0x100000;
 const ODIN_SLICE_TIMEOUT_V1: Duration = Duration::from_secs(30);
 /// Tiempo máximo de espera por trozo con protocolo >= 2 (120 s).
 const ODIN_SLICE_TIMEOUT_V2: Duration = Duration::from_secs(120);
-
 
 // =====================================================================
 // Download Mode: protocolo Odin (el mismo de Odin/Heimdall)
@@ -293,7 +292,6 @@ impl OdinResponse {
         self.value as i32
     }
 }
-
 
 /// Capacidad en bytes cuando se conoce el tamaño de bloque del dispositivo.
 /// En MMC cada bloque es de 512 bytes; en UFS, 4096. El campo block_size/offset
@@ -556,8 +554,8 @@ impl FlashProgress {
         if self.partition_total_bytes == 0 {
             0.0
         } else {
-            (self.partition_done_bytes as f64 / self.partition_total_bytes as f64)
-                .clamp(0.0, 1.0) as f32
+            (self.partition_done_bytes as f64 / self.partition_total_bytes as f64).clamp(0.0, 1.0)
+                as f32
         }
     }
 
@@ -566,8 +564,8 @@ impl FlashProgress {
         if self.overall_total_bytes == 0 {
             0.0
         } else {
-            (self.overall_done_bytes as f64 / self.overall_total_bytes as f64)
-                .clamp(0.0, 1.0) as f32
+            (self.overall_done_bytes as f64 / self.overall_total_bytes as f64).clamp(0.0, 1.0)
+                as f32
         }
     }
 }
@@ -624,12 +622,7 @@ pub(crate) fn progress_callback(config: ProgressCallbackConfig) -> FlashProgress
         sink,
         progress_state,
     } = config;
-    let logged = std::sync::Arc::new(std::sync::Mutex::new((
-        0u64,
-        String::new(),
-        0u64,
-        0u64,
-    )));
+    let logged = std::sync::Arc::new(std::sync::Mutex::new((0u64, String::new(), 0u64, 0u64)));
     std::sync::Arc::new(move |snapshot: &FlashProgress| {
         if let Some(state) = &progress_state {
             if let Ok(mut guard) = state.lock() {
@@ -973,7 +966,9 @@ impl OdinSession {
     /// y open_serial): intento DVIF (best-effort), handshake
     /// ODIN/LOKE, 0x64/0x00, pausa de 3 s y 0x64/0x05 si el
     /// protocolo es >= 2. Idéntico en los dos transportes.
-    pub(crate) fn begin_with_transport(mut transport: Box<dyn OdinTransport>) -> Result<Self, ChannelError> {
+    pub(crate) fn begin_with_transport(
+        mut transport: Box<dyn OdinTransport>,
+    ) -> Result<Self, ChannelError> {
         // Antes del handshake: intento best-effort de leer la
         // información del equipo por DVIF (ver probe_download_info).
         // Si el teléfono no contesta o contesta otra cosa, se
@@ -1179,10 +1174,7 @@ impl OdinSession {
     /// del reintento, se propaga sin más intentos; las demás
     /// escrituras del flasheo no pasan por aquí y no se
     /// reintentan.
-    fn set_total_bytes_with_reopen_retry(
-        &mut self,
-        total_bytes: u64,
-    ) -> Result<(), ChannelError> {
+    fn set_total_bytes_with_reopen_retry(&mut self, total_bytes: u64) -> Result<(), ChannelError> {
         match self.set_total_bytes(total_bytes) {
             Ok(()) => Ok(()),
             Err(error) if error.is_access_denied() => {
@@ -1208,10 +1200,7 @@ impl OdinSession {
     /// firmware size to be transferred". Un total 0 no se
     /// anuncia (no hay nada que flashear) y anunciar dos veces
     /// el mismo total no reenvía nada.
-    pub fn announce_session_total_bytes(
-        &mut self,
-        total_bytes: u64,
-    ) -> Result<(), ChannelError> {
+    pub fn announce_session_total_bytes(&mut self, total_bytes: u64) -> Result<(), ChannelError> {
         if total_bytes == 0 {
             return Ok(());
         }
@@ -1497,9 +1486,7 @@ impl OdinSession {
     /// 0x65/0x02. Con esto, el próximo log lo dice.
     fn pit_step_error(step: &str, error: ChannelError) -> ChannelError {
         match error {
-            ChannelError::Protocol(message) => {
-                ChannelError::Protocol(format!("{step}: {message}"))
-            }
+            ChannelError::Protocol(message) => ChannelError::Protocol(format!("{step}: {message}")),
             other => ChannelError::Protocol(format!("{step}: {other}")),
         }
     }
@@ -1525,9 +1512,7 @@ impl OdinSession {
         // volcado y el fin en la subida.
         let _ = self
             .request_and_response(ODIN_CMD_PIT, 0x01, &[size], ODIN_COMMAND_TIMEOUT)
-            .map_err(|error| {
-                Self::pit_step_error("send_pit 0x65/0x01 (PitSendStart)", error)
-            })?;
+            .map_err(|error| Self::pit_step_error("send_pit 0x65/0x01 (PitSendStart)", error))?;
 
         // Los datos van en UN SOLO write (odin4 odin_send_pit:
         // bulk_write_all con todo el PIT). La versión anterior
@@ -1548,9 +1533,7 @@ impl OdinSession {
         }
         self.transport
             .write(&pit.raw, ODIN_COMMAND_TIMEOUT)
-            .map_err(|error| {
-                Self::pit_step_error("send_pit PIT data (single write)", error)
-            })?;
+            .map_err(|error| Self::pit_step_error("send_pit PIT data (single write)", error))?;
         // Tras los datos, el equipo responde con un ACK de trozo
         // (tipo 0x00) o con una respuesta 0x65 (samloader acepta las dos).
         // La lectura usa el timeout largo (5 s, solo aquí): el
@@ -1578,9 +1561,7 @@ impl OdinSession {
         // el tamaño. No es 0x03: ese es el fin del volcado.
         let _ = self
             .request_and_response(ODIN_CMD_PIT, 0x02, &[size], ODIN_COMMAND_TIMEOUT)
-            .map_err(|error| {
-                Self::pit_step_error("send_pit 0x65/0x02 (PitSendComplete)", error)
-            })?;
+            .map_err(|error| Self::pit_step_error("send_pit 0x65/0x02 (PitSendComplete)", error))?;
         Ok(())
     }
 
@@ -1875,8 +1856,7 @@ impl OdinSession {
             // el fin del frame.
             let mut eof = false;
             while slice_buf.len() < ODIN_MAX_SLICE_SIZE {
-                let want =
-                    ODIN_LZ4_DECODE_CHUNK_SIZE.min(ODIN_MAX_SLICE_SIZE - slice_buf.len());
+                let want = ODIN_LZ4_DECODE_CHUNK_SIZE.min(ODIN_MAX_SLICE_SIZE - slice_buf.len());
                 // Un fallo de decodificación también puede
                 // llegar tras haber escrito slices (la cabecera
                 // que miente a la baja solo se descubre al final
@@ -2131,11 +2111,7 @@ impl OdinSession {
         }
         check_flash_bounds(entry, content_size)?;
         if let Some(tracker) = &mut self.flash_progress {
-            tracker.begin_partition(
-                &entry.name,
-                compressed_len,
-                compressed_len,
-            );
+            tracker.begin_partition(&entry.name, compressed_len, compressed_len);
         }
         if self.announced_session_total.is_none() {
             self.set_total_bytes_with_reopen_retry(content_size)?;
@@ -2236,9 +2212,7 @@ impl OdinSession {
         // EndMark: 4 bytes a cero tras el último bloque.
         let mut endmark = [0u8; 4];
         stream.read_exact(&mut endmark).map_err(|error| {
-            ChannelError::Protocol(format!(
-                "LZ4 frame truncated: missing EndMark: {error}"
-            ))
+            ChannelError::Protocol(format!("LZ4 frame truncated: missing EndMark: {error}"))
         })?;
         consumed += 4;
         if u32::from_le_bytes(endmark) != 0 {
@@ -2599,306 +2573,308 @@ pub(crate) mod fake_transport {
 
     use super::{ChannelError, OdinSession, OdinTransport};
 
-/// Registro de puertos "abiertos" compartido entre
-/// transportes falsos: modela la exclusividad del COM en
-/// Windows (CreateFile con share mode 0). Abrir un nombre que
-/// ya está abierto falla con acceso denegado, como en el
-/// equipo real. Es lo que la reapertura anterior no modelaba:
-/// abría el COM nuevo con el viejo en mano y fallaba siempre
-/// por nuestro propio handle (log 2026-11-20 13:06 UTC).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ExclusivePortRegistry {
-    open: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-}
-
-impl ExclusivePortRegistry {
-    /// Marca `name` como abierto si estaba libre y devuelve su
-    /// guarda; si ya estaba abierto, acceso denegado (el COM
-    /// ocupado, como en Windows).
-    pub(crate) fn acquire(&self, name: &str) -> Result<ExclusivePortGuard, ChannelError> {
-        let mut open = self
-            .open
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if open.contains(name) {
-            return Err(ChannelError::Usb(
-                "Access is denied. (os error 5)".to_string(),
-            ));
-        }
-        open.insert(name.to_string());
-        Ok(ExclusivePortGuard {
-            name: name.to_string(),
-            registry: self.clone(),
-        })
-    }
-}
-
-/// Guarda de un puerto "abierto": al soltarse libera el nombre
-/// en el registro, como cerrar el handle del COM.
-#[derive(Debug)]
-pub(crate) struct ExclusivePortGuard {
-    name: String,
-    registry: ExclusivePortRegistry,
-}
-
-impl Drop for ExclusivePortGuard {
-    fn drop(&mut self) {
-        self.registry
-            .open
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.name);
-    }
-}
-
-/// Transporte falso con respuestas enlatadas: lo escrito se
-/// guarda en un búfer compartido y las lecturas devuelven
-/// las respuestas en orden.
-pub(crate) struct FakeOdinTransport {
-    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    packet_replies: std::collections::VecDeque<Vec<u8>>,
-    exact_replies: std::collections::VecDeque<Vec<u8>>,
-    zlp_after_commands: bool,
-    /// Se pone a true al soltar el transporte: los tests
-    /// del slot comprueban que la sesión vieja se cierra
-    /// (se suelta el puerto) al reemplazarla o descartarla.
-    dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Controles de reapertura para los tests del lote de
-    /// reapertura del puerto (log 2026-11-20 12:19 UTC):
-    /// cuántas veces se reabrió, si la reapertura debe
-    /// fallar, cuántas escrituras iniciales deben fallar con
-    /// acceso denegado y qué escritura exacta (por índice)
-    /// debe fallar. Los tests los mueven con controls().
-    reopen_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
-    fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
-    write_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Puerto serie exclusivo que este fake mantiene abierto
-    /// (None = sin modelo de exclusividad, comportamiento de
-    /// antes). Con Some, reopen() suelta el handle viejo
-    /// ANTES de adquirir el nuevo, igual que
-    /// SerialTransport::reopen().
-    port_name: Option<String>,
-    port_registry: ExclusivePortRegistry,
-    port_handle: Option<ExclusivePortGuard>,
-}
-
-/// Controles del transporte falso: se clonan antes de mover
-/// el fake a la sesión y se conservan en el test para
-/// programar fallos y leer el contador de reaperturas.
-#[derive(Clone)]
-pub(crate) struct FakeTransportControls {
-    reopen_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
-    fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
-}
-
-impl FakeTransportControls {
-    /// Cuántas veces se llamó a reopen() desde que se creó el fake.
-    pub(crate) fn reopen_count(&self) -> usize {
-        self.reopen_count
-            .load(std::sync::atomic::Ordering::SeqCst)
+    /// Registro de puertos "abiertos" compartido entre
+    /// transportes falsos: modela la exclusividad del COM en
+    /// Windows (CreateFile con share mode 0). Abrir un nombre que
+    /// ya está abierto falla con acceso denegado, como en el
+    /// equipo real. Es lo que la reapertura anterior no modelaba:
+    /// abría el COM nuevo con el viejo en mano y fallaba siempre
+    /// por nuestro propio handle (log 2026-11-20 13:06 UTC).
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct ExclusivePortRegistry {
+        open: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     }
 
-    /// Si true, reopen() falla con acceso denegado (como un
-    /// COM ocupado por SamFw/Odin).
-    pub(crate) fn set_fail_reopen(&self, fail: bool) {
-        self.fail_reopen
-            .store(fail, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Las próximas `count` escrituras fallan con acceso
-    /// denegado, después de quedar registradas en `written`
-    /// (como un write_all real que falla).
-    pub(crate) fn set_fail_writes(&self, count: usize) {
-        *self.fail_writes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = count;
-    }
-
-    /// Falla solo la escritura con este índice (0 = primera
-    /// tras el inicio de sesión); None lo desactiva.
-    pub(crate) fn set_fail_write_index(&self, index: Option<usize>) {
-        *self
-            .fail_write_index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = index;
-    }
-}
-
-impl Drop for FakeOdinTransport {
-    fn drop(&mut self) {
-        self.dropped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl FakeOdinTransport {
-    pub(crate) fn new(packet_replies: Vec<Vec<u8>>, exact_replies: Vec<Vec<u8>>) -> Self {
-        Self {
-            written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            packet_replies: packet_replies.into(),
-            exact_replies: exact_replies.into(),
-            zlp_after_commands: false,
-            dropped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            reopen_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            fail_reopen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            fail_writes: std::sync::Arc::new(std::sync::Mutex::new(0)),
-            fail_write_index: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            write_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            port_name: None,
-            port_registry: ExclusivePortRegistry::default(),
-            port_handle: None,
+    impl ExclusivePortRegistry {
+        /// Marca `name` como abierto si estaba libre y devuelve su
+        /// guarda; si ya estaba abierto, acceso denegado (el COM
+        /// ocupado, como en Windows).
+        pub(crate) fn acquire(&self, name: &str) -> Result<ExclusivePortGuard, ChannelError> {
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if open.contains(name) {
+                return Err(ChannelError::Usb(
+                    "Access is denied. (os error 5)".to_string(),
+                ));
+            }
+            open.insert(name.to_string());
+            Ok(ExclusivePortGuard {
+                name: name.to_string(),
+                registry: self.clone(),
+            })
         }
     }
 
-    /// Fake con un puerto serie exclusivo (COM): adquiere el
-    /// nombre en el registro al construirse, como Self::open()
-    /// del puerto real. El reopen() del fake suelta el handle
-    /// viejo ANTES de adquirir el nuevo, igual que
-    /// SerialTransport::reopen().
-    pub(crate) fn with_exclusive_port(
-        packet_replies: Vec<Vec<u8>>,
-        exact_replies: Vec<Vec<u8>>,
-        port_name: &str,
+    /// Guarda de un puerto "abierto": al soltarse libera el nombre
+    /// en el registro, como cerrar el handle del COM.
+    #[derive(Debug)]
+    pub(crate) struct ExclusivePortGuard {
+        name: String,
         registry: ExclusivePortRegistry,
-    ) -> Self {
-        let handle = registry
-            .acquire(port_name)
-            .expect("test setup: exclusive port already held");
-        let mut fake = Self::new(packet_replies, exact_replies);
-        fake.port_name = Some(port_name.to_string());
-        fake.port_registry = registry;
-        fake.port_handle = Some(handle);
-        fake
     }
 
-    pub(crate) fn written_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
-        std::sync::Arc::clone(&self.written)
-    }
-
-    pub(crate) fn dropped_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        std::sync::Arc::clone(&self.dropped)
-    }
-
-    /// Controles de reapertura/fallos para los tests: se
-    /// clonan antes de mover el fake a la sesión.
-    pub(crate) fn controls(&self) -> FakeTransportControls {
-        FakeTransportControls {
-            reopen_count: std::sync::Arc::clone(&self.reopen_count),
-            fail_reopen: std::sync::Arc::clone(&self.fail_reopen),
-            fail_writes: std::sync::Arc::clone(&self.fail_writes),
-            fail_write_index: std::sync::Arc::clone(&self.fail_write_index),
-        }
-    }
-}
-
-impl OdinTransport for FakeOdinTransport {
-    fn write(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
-        let index = self
-            .write_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // La escritura queda registrada ANTES de fallar, como
-        // en un write_all real que falla: el búfer muestra
-        // la caja que se intentó mandar.
-        self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(data);
-        let mut fail_writes = self
-            .fail_writes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *fail_writes > 0 {
-            *fail_writes -= 1;
-            return Err(ChannelError::Usb(
-                "Access is denied. (os error 5)".to_string(),
-            ));
-        }
-        if *self
-            .fail_write_index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            == Some(index)
-        {
-            return Err(ChannelError::Usb(
-                "Access is denied. (os error 5)".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn write_empty(&mut self, _timeout: Duration) -> Result<(), ChannelError> {
-        Ok(())
-    }
-
-    fn read_packet(&mut self, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
-        Ok(self.packet_replies.pop_front().unwrap_or_default())
-    }
-
-    fn read_exact(
-        &mut self,
-        needed: usize,
-        _timeout: Duration,
-    ) -> Result<Vec<u8>, ChannelError> {
-        match self.exact_replies.pop_front() {
-            Some(reply) if reply.len() == needed => Ok(reply),
-            Some(reply) => Err(ChannelError::Protocol(format!(
-                "fake transport: canned reply has {} bytes, need {needed}",
-                reply.len()
-            ))),
-            None => Err(ChannelError::Protocol(
-                "fake transport: no canned reply left".to_string(),
-            )),
+    impl Drop for ExclusivePortGuard {
+        fn drop(&mut self) {
+            self.registry
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.name);
         }
     }
 
-    fn zlp_after_commands(&self) -> bool {
-        self.zlp_after_commands
+    /// Transporte falso con respuestas enlatadas: lo escrito se
+    /// guarda en un búfer compartido y las lecturas devuelven
+    /// las respuestas en orden.
+    pub(crate) struct FakeOdinTransport {
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        packet_replies: std::collections::VecDeque<Vec<u8>>,
+        exact_replies: std::collections::VecDeque<Vec<u8>>,
+        zlp_after_commands: bool,
+        /// Se pone a true al soltar el transporte: los tests
+        /// del slot comprueban que la sesión vieja se cierra
+        /// (se suelta el puerto) al reemplazarla o descartarla.
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Controles de reapertura para los tests del lote de
+        /// reapertura del puerto (log 2026-11-20 12:19 UTC):
+        /// cuántas veces se reabrió, si la reapertura debe
+        /// fallar, cuántas escrituras iniciales deben fallar con
+        /// acceso denegado y qué escritura exacta (por índice)
+        /// debe fallar. Los tests los mueven con controls().
+        reopen_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
+        fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
+        write_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Puerto serie exclusivo que este fake mantiene abierto
+        /// (None = sin modelo de exclusividad, comportamiento de
+        /// antes). Con Some, reopen() suelta el handle viejo
+        /// ANTES de adquirir el nuevo, igual que
+        /// SerialTransport::reopen().
+        port_name: Option<String>,
+        port_registry: ExclusivePortRegistry,
+        port_handle: Option<ExclusivePortGuard>,
     }
 
-    fn set_zlp_after_commands(&mut self, enabled: bool) {
-        self.zlp_after_commands = enabled;
+    /// Controles del transporte falso: se clonan antes de mover
+    /// el fake a la sesión y se conservan en el test para
+    /// programar fallos y leer el contador de reaperturas.
+    #[derive(Clone)]
+    pub(crate) struct FakeTransportControls {
+        reopen_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
+        fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
     }
 
-    fn reopen(&mut self) -> Result<bool, ChannelError> {
-        self.reopen_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // ORDEN (log 2026-11-20 13:06 UTC): soltar el handle
-        // viejo ANTES de cualquier intento de reapertura, igual
-        // que SerialTransport::reopen(). Si la reapertura falla,
-        // la sesión queda SIN puerto (handle soltado, como en
-        // el transporte real); el que llama lo dice claro.
-        self.port_handle = None;
-        if self
-            .fail_reopen
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            // El error crudo del transporte (como el io error
-            // de serialport al abrir un COM ocupado); es
-            // reopen_transport() quien lo envuelve en el aviso
-            // claro de puerto ocupado.
-            return Err(ChannelError::Usb(
-                "Access is denied. (os error 5)".to_string(),
-            ));
+    impl FakeTransportControls {
+        /// Cuántas veces se llamó a reopen() desde que se creó el fake.
+        pub(crate) fn reopen_count(&self) -> usize {
+            self.reopen_count.load(std::sync::atomic::Ordering::SeqCst)
         }
-        // Sin puerto exclusivo no hay nada que reabrir: el
-        // fake modela un bulk USB y el no-op del trait
-        // devuelve false. Antes devolvía true siempre y el
-        // outcome del overwrite afirmaba una reapertura que
-        // nunca ocurrió (LSP, informe SOLID L1).
-        let Some(name) = self.port_name.clone() else {
-            return Ok(false);
-        };
-        self.port_handle = Some(self.port_registry.acquire(&name)?);
-        Ok(true)
+
+        /// Si true, reopen() falla con acceso denegado (como un
+        /// COM ocupado por SamFw/Odin).
+        pub(crate) fn set_fail_reopen(&self, fail: bool) {
+            self.fail_reopen
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Las próximas `count` escrituras fallan con acceso
+        /// denegado, después de quedar registradas en `written`
+        /// (como un write_all real que falla).
+        pub(crate) fn set_fail_writes(&self, count: usize) {
+            *self
+                .fail_writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = count;
+        }
+
+        /// Falla solo la escritura con este índice (0 = primera
+        /// tras el inicio de sesión); None lo desactiva.
+        pub(crate) fn set_fail_write_index(&self, index: Option<usize>) {
+            *self
+                .fail_write_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = index;
+        }
     }
 
-    fn max_packet_size(&self) -> usize {
-        512
+    impl Drop for FakeOdinTransport {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
-    fn description(&self) -> String {
-        "fake".to_string()
+    impl FakeOdinTransport {
+        pub(crate) fn new(packet_replies: Vec<Vec<u8>>, exact_replies: Vec<Vec<u8>>) -> Self {
+            Self {
+                written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                packet_replies: packet_replies.into(),
+                exact_replies: exact_replies.into(),
+                zlp_after_commands: false,
+                dropped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                reopen_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_reopen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_writes: std::sync::Arc::new(std::sync::Mutex::new(0)),
+                fail_write_index: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                write_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                port_name: None,
+                port_registry: ExclusivePortRegistry::default(),
+                port_handle: None,
+            }
+        }
+
+        /// Fake con un puerto serie exclusivo (COM): adquiere el
+        /// nombre en el registro al construirse, como Self::open()
+        /// del puerto real. El reopen() del fake suelta el handle
+        /// viejo ANTES de adquirir el nuevo, igual que
+        /// SerialTransport::reopen().
+        pub(crate) fn with_exclusive_port(
+            packet_replies: Vec<Vec<u8>>,
+            exact_replies: Vec<Vec<u8>>,
+            port_name: &str,
+            registry: ExclusivePortRegistry,
+        ) -> Self {
+            let handle = registry
+                .acquire(port_name)
+                .expect("test setup: exclusive port already held");
+            let mut fake = Self::new(packet_replies, exact_replies);
+            fake.port_name = Some(port_name.to_string());
+            fake.port_registry = registry;
+            fake.port_handle = Some(handle);
+            fake
+        }
+
+        pub(crate) fn written_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+            std::sync::Arc::clone(&self.written)
+        }
+
+        pub(crate) fn dropped_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            std::sync::Arc::clone(&self.dropped)
+        }
+
+        /// Controles de reapertura/fallos para los tests: se
+        /// clonan antes de mover el fake a la sesión.
+        pub(crate) fn controls(&self) -> FakeTransportControls {
+            FakeTransportControls {
+                reopen_count: std::sync::Arc::clone(&self.reopen_count),
+                fail_reopen: std::sync::Arc::clone(&self.fail_reopen),
+                fail_writes: std::sync::Arc::clone(&self.fail_writes),
+                fail_write_index: std::sync::Arc::clone(&self.fail_write_index),
+            }
+        }
     }
-}
+
+    impl OdinTransport for FakeOdinTransport {
+        fn write(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
+            let index = self
+                .write_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // La escritura queda registrada ANTES de fallar, como
+            // en un write_all real que falla: el búfer muestra
+            // la caja que se intentó mandar.
+            self.written
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(data);
+            let mut fail_writes = self
+                .fail_writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *fail_writes > 0 {
+                *fail_writes -= 1;
+                return Err(ChannelError::Usb(
+                    "Access is denied. (os error 5)".to_string(),
+                ));
+            }
+            if *self
+                .fail_write_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                == Some(index)
+            {
+                return Err(ChannelError::Usb(
+                    "Access is denied. (os error 5)".to_string(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn write_empty(&mut self, _timeout: Duration) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        fn read_packet(&mut self, _timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+            Ok(self.packet_replies.pop_front().unwrap_or_default())
+        }
+
+        fn read_exact(
+            &mut self,
+            needed: usize,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, ChannelError> {
+            match self.exact_replies.pop_front() {
+                Some(reply) if reply.len() == needed => Ok(reply),
+                Some(reply) => Err(ChannelError::Protocol(format!(
+                    "fake transport: canned reply has {} bytes, need {needed}",
+                    reply.len()
+                ))),
+                None => Err(ChannelError::Protocol(
+                    "fake transport: no canned reply left".to_string(),
+                )),
+            }
+        }
+
+        fn zlp_after_commands(&self) -> bool {
+            self.zlp_after_commands
+        }
+
+        fn set_zlp_after_commands(&mut self, enabled: bool) {
+            self.zlp_after_commands = enabled;
+        }
+
+        fn reopen(&mut self) -> Result<bool, ChannelError> {
+            self.reopen_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // ORDEN (log 2026-11-20 13:06 UTC): soltar el handle
+            // viejo ANTES de cualquier intento de reapertura, igual
+            // que SerialTransport::reopen(). Si la reapertura falla,
+            // la sesión queda SIN puerto (handle soltado, como en
+            // el transporte real); el que llama lo dice claro.
+            self.port_handle = None;
+            if self.fail_reopen.load(std::sync::atomic::Ordering::SeqCst) {
+                // El error crudo del transporte (como el io error
+                // de serialport al abrir un COM ocupado); es
+                // reopen_transport() quien lo envuelve en el aviso
+                // claro de puerto ocupado.
+                return Err(ChannelError::Usb(
+                    "Access is denied. (os error 5)".to_string(),
+                ));
+            }
+            // Sin puerto exclusivo no hay nada que reabrir: el
+            // fake modela un bulk USB y el no-op del trait
+            // devuelve false. Antes devolvía true siempre y el
+            // outcome del overwrite afirmaba una reapertura que
+            // nunca ocurrió (LSP, informe SOLID L1).
+            let Some(name) = self.port_name.clone() else {
+                return Ok(false);
+            };
+            self.port_handle = Some(self.port_registry.acquire(&name)?);
+            Ok(true)
+        }
+
+        fn max_packet_size(&self) -> usize {
+            512
+        }
+
+        fn description(&self) -> String {
+            "fake".to_string()
+        }
+    }
 
     /// Sesión Odin sobre un transporte falso con respuestas
     /// enlatadas (handshake real: LOKE + inicio de sesión).

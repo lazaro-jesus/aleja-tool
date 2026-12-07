@@ -50,8 +50,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::core::bulk_channel::ChannelError;
-use crate::device_info::read_at_info;
 use crate::core::usb_monitor::{list_devices, DeviceMode, UsbDevice};
+use crate::device_info::read_at_info;
 use crate::samsung::frp::frp14::{
     probe_android_version, run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide,
     Frp14StepStatus, FRP14_NOTES,
@@ -63,10 +63,10 @@ use crate::samsung::frp::{
 
 use super::panels_adb::{open_adb_shell_for, send_block, send_event, send_line};
 use super::panels_devices::{selected_device, show_output};
-use crate::gui::app::{
-    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
-};
 use super::theme::{error_text_color, warning_text_color};
+use crate::gui::app::{
+    panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
+};
 
 /// Estado propio de los paneles FRP. Vive en GuiApp::frp_state.
 #[derive(Default)]
@@ -348,8 +348,7 @@ pub(crate) fn show_adb_bypass_section(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "FRP (ADB)").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "FRP (ADB)").clicked() {
         if let Some(device) = adb_devices.into_iter().next() {
             app.spawn_job("FRP (ADB)", JobOutput::SamsungAdb, move |tx| {
                 frp_at_adb_bypass_job(&tx, device);
@@ -420,9 +419,7 @@ pub(crate) fn apply_frp_at_phase(state: &mut FrpState, phase: &FrpAtPhase) {
             // aparezca o el flujo termine.
             state.at_waiting_for_adb = true;
         }
-        FrpAtPhase::AdbFound { .. }
-        | FrpAtPhase::AdbEnabled
-        | FrpAtPhase::SessionLost => {
+        FrpAtPhase::AdbFound { .. } | FrpAtPhase::AdbEnabled | FrpAtPhase::SessionLost => {
             // El flujo terminó sin bypass: se quita el aviso
             // de espera; el reintento es volver a pulsar el
             // botón.
@@ -525,10 +522,7 @@ fn frp_at_enable_adb_job(tx: &Sender<JobEvent>, port: Option<String>) {
         Err(error) => send_line(tx, &format!("device info failed: {error}")),
     }
     let mut session = Some(session);
-    send_event(
-        tx,
-        JobEvent::FrpAtPhase(FrpAtPhase::WaitingForAdb),
-    );
+    send_event(tx, JobEvent::FrpAtPhase(FrpAtPhase::WaitingForAdb));
     let mut rounds = RapidRounds::new();
     let mut adb_device = None;
     let mut stopped = false;
@@ -881,16 +875,13 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
         ui.horizontal(|ui| {
             let busy = app.is_busy();
-            if row_button_enabled(ui, !busy, "[x] done").clicked()
-            {
+            if row_button_enabled(ui, !busy, "[x] done").clicked() {
                 app.frp_state.guide.mark(id, Frp14StepStatus::Done);
             }
-            if row_button_enabled(ui, !busy, "[!] failed").clicked()
-            {
+            if row_button_enabled(ui, !busy, "[!] failed").clicked() {
                 app.frp_state.guide.mark(id, Frp14StepStatus::Failed);
             }
-            if row_button_enabled(ui, !busy, "[-] skip").clicked()
-            {
+            if row_button_enabled(ui, !busy, "[-] skip").clicked() {
                 app.frp_state.guide.mark(id, Frp14StepStatus::Skipped);
             }
             ui.label(summary);
@@ -909,8 +900,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.label("ADB half (needs USB debugging already enabled, e.g. by step 8):");
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if row_button_enabled(ui, !busy, "Check Android version").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Check Android version").clicked() {
             match selected_adb_device(app) {
                 Ok(device) => {
                     app.spawn_job("FRP 14/15 probe version", JobOutput::Frp14, move |tx| {
@@ -924,8 +914,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         // (máximo 3 por equipo y día), como en menu.rs.
         let bypass_blocked =
             app.frp_state.guide.diagnostic_failed() || app.frp_state.attempts.attempts_left() == 0;
-        if row_button_enabled(ui, !busy && !bypass_blocked, "Run ADB bypass").clicked()
-        {
+        if row_button_enabled(ui, !busy && !bypass_blocked, "Run ADB bypass").clicked() {
             match selected_adb_device(app) {
                 Ok(device) => match app.frp_state.attempts.record_attempt() {
                     Ok(()) => {
@@ -938,8 +927,7 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
                 Err(message) => app.log_line(message),
             }
         }
-        if row_button_enabled(ui, !busy, "Verify setup flags").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Verify setup flags").clicked() {
             match selected_adb_device(app) {
                 Ok(device) => {
                     app.spawn_job("FRP 14/15 verify flags", JobOutput::Frp14, move |tx| {

@@ -1,7 +1,7 @@
+use super::DeviceInfo;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::usb_monitor::DeviceMode;
 use crate::qualcomm::SaharaSession;
-use super::DeviceInfo;
 
 /// Información por EDL: lo que anunció el equipo en el HELLO de
 /// Sahara (versión, compatible, tamaño máximo de paquete y modo).

@@ -136,10 +136,7 @@ mod tests {
         assert!(dir_with_all_files_in(&bases, TEST_FILES).is_err());
         // Los dos con contenido: sirve.
         write_file(&dir, "fastboot.exe", b"x");
-        assert_eq!(
-            dir_with_all_files_in(&bases, TEST_FILES).unwrap(),
-            dir
-        );
+        assert_eq!(dir_with_all_files_in(&bases, TEST_FILES).unwrap(), dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -155,10 +152,7 @@ mod tests {
         write_file(&second, "adb.exe", b"abc");
         write_file(&second, "fastboot.exe", b"x");
         let bases = vec![first.clone(), second.clone()];
-        assert_eq!(
-            dir_with_all_files_in(&bases, TEST_FILES).unwrap(),
-            second
-        );
+        assert_eq!(dir_with_all_files_in(&bases, TEST_FILES).unwrap(), second);
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
     }

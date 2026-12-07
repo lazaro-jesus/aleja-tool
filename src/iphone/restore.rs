@@ -87,13 +87,9 @@ pub fn suggest_cryptex_size_mib(real_mib: u64) -> u64 {
 /// lleno que ni el override ayuda: no hay nada que
 /// declarar).
 #[allow(dead_code)]
-pub fn suggest_cryptex_size_from_log(
-    real_mib: u64,
-    free_mib: u64,
-    needed_mib: u64,
-) -> Option<u64> {
-    let declared = real_mib as i128 + free_mib as i128 - needed_mib as i128
-        + CRYPTEX_LOG_MARGIN_MIB as i128;
+pub fn suggest_cryptex_size_from_log(real_mib: u64, free_mib: u64, needed_mib: u64) -> Option<u64> {
+    let declared =
+        real_mib as i128 + free_mib as i128 - needed_mib as i128 + CRYPTEX_LOG_MARGIN_MIB as i128;
     if declared <= real_mib as i128 || declared <= 0 {
         return None;
     }
@@ -154,11 +150,7 @@ pub fn cryptex_override_confirmed(output: &str) -> Option<(u64, u64)> {
             let declared: u64 = parts.next()?.parse().ok()?;
             // "... MiB (real size M MiB)".
             let real_part = rest.split("(real size ").nth(1)?;
-            let real: u64 = real_part
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()?;
+            let real: u64 = real_part.split_whitespace().next()?.parse().ok()?;
             return Some((declared, real));
         }
     }
@@ -240,7 +232,10 @@ mod tests {
         options.ecid = None;
         let args = idevicerestore_args(&options);
         assert!(!args.iter().any(|arg| arg == "-i"));
-        assert_eq!(args.last().unwrap(), "iPhone16,1_27.0.1_24A446_Restore.ipsw");
+        assert_eq!(
+            args.last().unwrap(),
+            "iPhone16,1_27.0.1_24A446_Restore.ipsw"
+        );
     }
 
     #[test]
@@ -253,10 +248,7 @@ mod tests {
     fn suggest_from_log_matches_the_verified_case() {
         // Caso 3SENN: real 5752, libre 6634, necesario 6040
         // → 5752 + (6634 − 6040) + 150 = 6496.
-        assert_eq!(
-            suggest_cryptex_size_from_log(5752, 6634, 6040),
-            Some(6496)
-        );
+        assert_eq!(suggest_cryptex_size_from_log(5752, 6634, 6040), Some(6496));
     }
 
     #[test]
@@ -277,7 +269,8 @@ mod tests {
 
     #[test]
     fn override_confirmation_parses_the_log_line() {
-        let output = "22:47:29 Declaring Cryptex1,SystemOSSize as 6500 MiB (real size 5752 MiB) ...\n";
+        let output =
+            "22:47:29 Declaring Cryptex1,SystemOSSize as 6500 MiB (real size 5752 MiB) ...\n";
         assert_eq!(cryptex_override_confirmed(output), Some((6500, 5752)));
         assert_eq!(cryptex_override_confirmed("sin la línea\n"), None);
     }

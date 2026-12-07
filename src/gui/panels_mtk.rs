@@ -31,31 +31,31 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::device_info::read_mtk_info;
+use super::logos::Brand;
 use crate::core::port_wait::PortAppearance;
 use crate::core::usb_monitor::{find_device_info, DeviceMode, UsbDevice};
-use crate::gui::app::{GuiApp, JobEvent, JobOutput, Panel, panel_button_enabled, row_button_enabled};
-use super::logos::Brand;
+use crate::device_info::read_mtk_info;
+use crate::gui::app::{
+    panel_button_enabled, row_button_enabled, GuiApp, JobEvent, JobOutput, Panel,
+};
 use crate::gui::pickers;
 use crate::mtk::da::assets::{
-    verify_all_assets, DefaultAssetPath, default_da_path, default_da_status, default_da_x_path,
-    default_da_x_status, default_da_xml_path, default_da_xml_status,
+    default_da_path, default_da_status, default_da_x_path, default_da_x_status,
+    default_da_xml_path, default_da_xml_status, verify_all_assets, DefaultAssetPath,
 };
 use crate::mtk::da::extensions::{validate_extension_file, ExtensionKind};
 use crate::mtk::da::{BackupInspection, SecCfgFormat, SeccfgLockState};
+use crate::mtk::da_chain::{run_da_chain_with_table_sink as run_da_chain_shared, ChainLang};
 use crate::mtk::devices::{embedded_devices, MtkDevice};
-use crate::mtk::da_chain::{
-    run_da_chain_with_table_sink as run_da_chain_shared, ChainLang,
-};
 use crate::mtk::procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 use crate::mtk::{
-    find_mtk_serial_port, open_mtk_brom, wait_for_mtk_port, BromSerialSession,
-    MtkBromSession, MTK_PORT_WAIT_TIMEOUT,
+    find_mtk_serial_port, open_mtk_brom, wait_for_mtk_port, BromSerialSession, MtkBromSession,
+    MTK_PORT_WAIT_TIMEOUT,
 };
 
 use super::panels_adb::{send_block, send_event, send_line};
-use super::panels_mtk_erase::mtk_erase_modes_clicked;
 use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
+use super::panels_mtk_erase::mtk_erase_modes_clicked;
 use super::stepper;
 
 /// Etiqueta del job de la cadena DA (la compara el stepper
@@ -512,7 +512,7 @@ pub(crate) use crate::mtk::da_chain::{DaChain, DaChainSession};
 /// borrado, donde vive la ventana de confirmación y la
 /// salida del borrado.
 pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::MediaTek, "MTK: procedimientos");
+    app.brand_header(ui, Brand::MediaTek, "MTK: procedimientos");
     ui.label("Pick the device, then run a procedure. Read-only procedures run here; the erasing ones ask for confirmation in the Partition manager panel.");
     let devices = embedded_devices();
     let selected_label = match &app.mtk_state.catalog_device {
@@ -533,9 +533,11 @@ pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
                 app.mtk_state.catalog_device = None;
             }
             for device in &devices {
-                let selected = app.mtk_state.catalog_device.as_ref().is_some_and(
-                    |current| current.model_code == device.model_code,
-                );
+                let selected = app
+                    .mtk_state
+                    .catalog_device
+                    .as_ref()
+                    .is_some_and(|current| current.model_code == device.model_code);
                 if ui.selectable_label(selected, device.display()).clicked() {
                     // Pre-rellenar los ficheros que el
                     // catálogo sí conoce; lo que no conoce
@@ -631,8 +633,7 @@ pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(procedure.label());
             ui.label(procedure.description());
-            if row_button_enabled(ui, !busy, "Run").clicked()
-            {
+            if row_button_enabled(ui, !busy, "Run").clicked() {
                 run_procedure_from_hub(app, procedure);
             }
         });
@@ -669,31 +670,27 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
             let da_xml_path = app.mtk_state.da_xml_path.trim().to_string();
             let auth_path = app.mtk_state.auth_path.trim().to_string();
             let sla_key_path = app.mtk_state.sla_key_path.trim().to_string();
-            app.spawn_job(
-                "MTK Read partitions",
-                JobOutput::MtkProcedures,
-                move |tx| {
-                    let Some(session) = resolve_mtk_brom_session(&tx, selected) else {
-                        return;
-                    };
-                    let Some(mut chain) = run_da_chain(
-                        &tx,
-                        session,
-                        &da_path,
-                        &preloader_path,
-                        &da_x_path,
-                        &da_xml_path,
-                        &auth_path,
-                        &sla_key_path,
-                    ) else {
-                        return;
-                    };
-                    match chain.session.finish() {
-                        Ok(()) => send_line(&tx, "DA finished"),
-                        Err(error) => send_line(&tx, &format!("DA finish failed: {error}")),
-                    }
-                },
-            );
+            app.spawn_job("MTK Read partitions", JobOutput::MtkProcedures, move |tx| {
+                let Some(session) = resolve_mtk_brom_session(&tx, selected) else {
+                    return;
+                };
+                let Some(mut chain) = run_da_chain(
+                    &tx,
+                    session,
+                    &da_path,
+                    &preloader_path,
+                    &da_x_path,
+                    &da_xml_path,
+                    &auth_path,
+                    &sla_key_path,
+                ) else {
+                    return;
+                };
+                match chain.session.finish() {
+                    Ok(()) => send_line(&tx, "DA finished"),
+                    Err(error) => send_line(&tx, &format!("DA finish failed: {error}")),
+                }
+            });
         }
         MtkProcedure::PartitionManager => {
             app.panel = Panel::MtkErase;
@@ -711,14 +708,13 @@ fn run_procedure_from_hub(app: &mut GuiApp, procedure: MtkProcedure) {
 }
 
 pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::MediaTek, "MTK: BROM handshake + chip info");
+    app.brand_header(ui, Brand::MediaTek, "MTK: BROM handshake + chip info");
     ui.label(selected_device_line(app));
     ui.label(
         "Handshake with the BROM/Preloader, then chip info, target config, ME ID and device info.",
     );
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "BROM handshake + chip info").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "BROM handshake + chip info").clicked() {
         // Sin equipo seleccionado no se falla: el job espera a
         // que aparezca el puerto MTK (ver resolve_mtk_brom_session).
         let selected =
@@ -792,9 +788,7 @@ pub(crate) fn resolve_mtk_brom_session(
     if let PortAppearance::Serial(port) = &appearance {
         send_line(
             tx,
-            &format!(
-                "The MTK port appeared as {port} (VCOM driver): using the serial connection."
-            ),
+            &format!("The MTK port appeared as {port} (VCOM driver): using the serial connection."),
         );
     }
     match open_mtk_brom(appearance) {
@@ -862,13 +856,12 @@ fn print_mtk_brom_info(tx: &Sender<JobEvent>, session: &mut MtkBromSession) {
 /// tocar RTS/DTR. Al final lee el bloque DeviceInfo con
 /// read_mtk_info, igual que el flujo por USB.
 pub fn show_mtk_serial(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::MediaTek, "MTK: BROM over serial (COM)");
+    app.brand_header(ui, Brand::MediaTek, "MTK: BROM over serial (COM)");
     ui.label("Handshake with the BROM over a serial VCOM port. The auto-detection scores ports by VID/PID; if no port appears, type it by hand (e.g. COM3).");
     ui.label("Manual COM port (empty = auto-detect only):");
     ui.text_edit_singleline(&mut app.mtk_state.serial_port);
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "BROM handshake over COM").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "BROM handshake over COM").clicked() {
         let port = app.mtk_state.serial_port.trim().to_string();
         app.spawn_job("MTK BROM over COM", JobOutput::MtkSerial, move |tx| {
             mtk_serial_job(&tx, port);
@@ -976,11 +969,10 @@ pub(crate) fn run_da_chain(
     )
 }
 
-
 /// MTK: sube la DA y lee la flash info (con GPT/PMT), como
 /// menu.rs::mtk_list_partitions (Read partitions). Solo lectura.
 pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::MediaTek, "MTK: upload DA + read flash info");
+    app.brand_header(ui, Brand::MediaTek, "MTK: upload DA + read flash info");
     ui.label(selected_device_line(app));
     ui.label("Uploads the DA1 for this hw_code, runs the DA1 setup (with DRAM/EMI if the DA asks for it), boots DA2 and reads the flash info, GPT and PMT. Read-only.");
     ui.label("DA file:");
@@ -1025,8 +1017,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         let running = app.busy.as_deref() == Some(MTK_DA_JOB_LABEL);
         // Marcas de la cadena en un solo recorrido de la
         // salida (función pura testeada en stepper.rs).
-        let (saw_chip_info, saw_da, saw_da2, saw_finished) =
-            stepper::mtk_da_markers(output);
+        let (saw_chip_info, saw_da, saw_da2, saw_finished) = stepper::mtk_da_markers(output);
         let tables_ready = !app.mtk_state.gpt_partition_names.is_empty();
         stepper::mtk_da_stage(
             device_ready,
@@ -1045,8 +1036,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
         mtk_finished,
     );
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Upload DA + read flash info").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Upload DA + read flash info").clicked() {
         // Sin equipo seleccionado no se falla: el job espera a
         // que aparezca el puerto MTK (ver resolve_mtk_brom_session).
         let selected =
@@ -1088,8 +1078,7 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     // log de este panel (da_output), igual que la cadena DA;
     // no toca el stepper (sus marcas no aparecen en el
     // informe).
-    if panel_button_enabled(ui, !busy, "Verify all MTK DA assets (81)").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Verify all MTK DA assets (81)").clicked() {
         app.spawn_job("MTK verify DA assets", JobOutput::MtkDa, move |tx| {
             send_line(
                 &tx,
@@ -1104,4 +1093,3 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     show_output(ui, &app.mtk_state.da_output, app.is_busy());
 }
-

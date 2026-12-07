@@ -73,7 +73,10 @@ impl LkPatch {
                 replacement.len()
             ));
         }
-        Ok(Self { needle, replacement })
+        Ok(Self {
+            needle,
+            replacement,
+        })
     }
 
     /// Builds a patch from hex strings, as they appear in a lkpatcher JSON
@@ -81,8 +84,7 @@ impl LkPatch {
     /// lowercase/uppercase both accepted.
     pub fn from_hex(needle_hex: &str, replacement_hex: &str) -> Result<Self, String> {
         let needle = decode_hex(needle_hex).map_err(|e| format!("needle: {e}"))?;
-        let replacement =
-            decode_hex(replacement_hex).map_err(|e| format!("replacement: {e}"))?;
+        let replacement = decode_hex(replacement_hex).map_err(|e| format!("replacement: {e}"))?;
         Self::new(needle, replacement)
     }
 }
@@ -138,15 +140,13 @@ pub struct LkPatchSet {
 impl LkPatchSet {
     /// Builds a patch set from the JSON mapping shape
     /// `{ needle_hex: replacement_hex, ... }` (one category).
-    pub fn from_hex_map(
-        category: &str,
-        map: &BTreeMap<String, String>,
-    ) -> Result<Self, String> {
+    pub fn from_hex_map(category: &str, map: &BTreeMap<String, String>) -> Result<Self, String> {
         let mut patches = Vec::with_capacity(map.len());
         for (needle_hex, replacement_hex) in map {
-            patches.push(LkPatch::from_hex(needle_hex, replacement_hex).map_err(|e| {
-                format!("category {category:?}, needle {needle_hex:?}: {e}")
-            })?);
+            patches.push(
+                LkPatch::from_hex(needle_hex, replacement_hex)
+                    .map_err(|e| format!("category {category:?}, needle {needle_hex:?}: {e}"))?,
+            );
         }
         Ok(Self {
             category: category.to_string(),
@@ -303,7 +303,10 @@ pub fn apply_patches(
     let complete = outcomes
         .iter()
         .all(|o| matches!(o, LkPatchOutcome::Applied { .. }));
-    let unchanged = options.dry_run || outcomes.iter().all(|o| !matches!(o, LkPatchOutcome::Applied { .. }));
+    let unchanged = options.dry_run
+        || outcomes
+            .iter()
+            .all(|o| !matches!(o, LkPatchOutcome::Applied { .. }));
     Ok(LkPatchReport {
         category: set.category.clone(),
         outcomes,
@@ -358,8 +361,9 @@ mod tests {
         let mut image = image_with_needle();
         let set = LkPatchSet {
             category: "test".to_string(),
-            patches: vec![LkPatch::new(vec![0xDE, 0xAD, 0xBE, 0xEF], vec![0x00, 0x20, 0x70, 0x47])
-                .unwrap()],
+            patches: vec![
+                LkPatch::new(vec![0xDE, 0xAD, 0xBE, 0xEF], vec![0x00, 0x20, 0x70, 0x47]).unwrap(),
+            ],
             mode: None,
         };
         let report = apply_patches(&mut image, &set, &LkPatchOptions::default())
@@ -374,14 +378,18 @@ mod tests {
         let mut image = image_with_needle();
         let set = LkPatchSet {
             category: "test".to_string(),
-            patches: vec![LkPatch::new(vec![0xDE, 0xAD, 0xBE, 0xEF], vec![0x00, 0x20, 0x70, 0x47])
-                .unwrap()],
+            patches: vec![
+                LkPatch::new(vec![0xDE, 0xAD, 0xBE, 0xEF], vec![0x00, 0x20, 0x70, 0x47]).unwrap(),
+            ],
             mode: None,
         };
         let report = apply_patches(
             &mut image,
             &set,
-            &LkPatchOptions { dry_run: true, ..Default::default() },
+            &LkPatchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
         )
         .expect("dry run must report");
         assert!(report.unchanged);
@@ -408,7 +416,10 @@ mod tests {
         let report = apply_patches(
             &mut image,
             &set,
-            &LkPatchOptions { allow_incomplete: true, ..Default::default() },
+            &LkPatchOptions {
+                allow_incomplete: true,
+                ..Default::default()
+            },
         )
         .expect("allow_incomplete must report instead of failing");
         assert!(!report.complete);
@@ -427,14 +438,20 @@ mod tests {
         let report = apply_patches(
             &mut image,
             &set,
-            &LkPatchOptions { allow_incomplete: true, ..Default::default() },
+            &LkPatchOptions {
+                allow_incomplete: true,
+                ..Default::default()
+            },
         )
         .expect("allow_incomplete must report");
         assert!(matches!(
             report.outcomes[0],
             LkPatchOutcome::Ambiguous { occurrences } if occurrences > 1
         ));
-        assert!(image.iter().all(|b| *b == 0xAA), "ambiguous patch must not write");
+        assert!(
+            image.iter().all(|b| *b == 0xAA),
+            "ambiguous patch must not write"
+        );
     }
 
     #[test]

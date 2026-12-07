@@ -201,13 +201,13 @@ pub mod xml;
 
 pub use self::backup::{
     backup_partition_to_file, backup_partition_to_sparse_file, default_backup_dir,
-    erase_backup_plan, load_seccfg_backup, save_seccfg_backup, seccfg_backup_filename,
-    sha256_hex, timestamp_now, write_partition_backup_bytes,
-    write_partition_backup_sparse_bytes, write_partition_backup_sparse_stream,
-    write_partition_backup_stream, EraseBackupPlan, SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
+    erase_backup_plan, load_seccfg_backup, save_seccfg_backup, seccfg_backup_filename, sha256_hex,
+    timestamp_now, write_partition_backup_bytes, write_partition_backup_sparse_bytes,
+    write_partition_backup_sparse_stream, write_partition_backup_stream, EraseBackupPlan,
+    SeccfgBackupMeta, BACKUP_WHOLE_READ_LIMIT,
 };
 pub use self::chips::{chip_for_brom_hw_code, damode_for_brom_hw_code, DaMode};
-pub use self::emi::{extract_emi};
+pub use self::emi::extract_emi;
 pub use self::flash_info::FlashKind;
 pub use self::legacy::{DaBootMode, DaSession, LegacyFlashType};
 pub use self::restore::{inspect_backup, restore_partition_backup, BackupInspection};

@@ -20,7 +20,7 @@ use crate::adb::apk_manager::{self, ApkEntry, ApkManagerStore, DEFAULT_LIST_NAME
 use crate::adb::cli;
 use crate::core::usb_monitor::DeviceMode;
 
-use super::app::{GuiApp, JobOutput, panel_button, panel_button_enabled, row_button};
+use super::app::{panel_button, panel_button_enabled, row_button, GuiApp, JobOutput};
 use super::panels_adb::send_line;
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use super::pickers::{pick_file, pick_folder, APK_FILTERS};
@@ -306,13 +306,11 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 match state.selected_list.clone() {
                     Some(name) => {
                         if state.store.remove_list(&name) {
-                            state.selected_list =
-                                state.store.list_names().into_iter().next();
+                            state.selected_list = state.store.list_names().into_iter().next();
                             save_store(state);
                             state.status = format!("Listado {name} borrado.");
                         } else {
-                            state.status =
-                                format!("El listado {name} no se puede borrar.");
+                            state.status = format!("El listado {name} no se puede borrar.");
                         }
                     }
                     None => state.status = "No hay ningún listado seleccionado.".to_string(),
@@ -344,8 +342,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                     .iter()
                     .enumerate()
                     .filter(|(_, entry)| {
-                        query.is_empty()
-                            || entry.display_name().to_lowercase().contains(&query)
+                        query.is_empty() || entry.display_name().to_lowercase().contains(&query)
                     })
                     .collect();
                 ui.horizontal(|ui| {
@@ -367,7 +364,11 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                             .all(|(_, entry)| state.checked.contains(&entry.path));
                     if panel_button(
                         ui,
-                        if all_visible_checked { "Quitar selección" } else { "Seleccionar todas" },
+                        if all_visible_checked {
+                            "Quitar selección"
+                        } else {
+                            "Seleccionar todas"
+                        },
                     )
                     .clicked()
                     {
@@ -405,11 +406,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                             }
                             None => draw_icon_placeholder(ui),
                         }
-                        ui.label(format!(
-                            "{} [{}]",
-                            entry.display_name(),
-                            entry.kind.label()
-                        ));
+                        ui.label(format!("{} [{}]", entry.display_name(), entry.kind.label()));
                         if ui.small_button("Quitar").clicked() {
                             action = Some(EntryAction::Remove(index));
                         }
@@ -428,10 +425,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         // un trabajo en curso.
                         let can_install_one = !busy && device.is_ok();
                         if ui
-                            .add_enabled(
-                                can_install_one,
-                                egui::Button::new("Instalar").small(),
-                            )
+                            .add_enabled(can_install_one, egui::Button::new("Instalar").small())
                             .clicked()
                         {
                             install_single = Some(entry.clone());
@@ -575,8 +569,7 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                         .cloned()
                         .collect();
                     let can_install_checked = !busy && !checked_entries.is_empty();
-                    if panel_button_enabled(ui, can_install_list, "Instalar todas").clicked()
-                    {
+                    if panel_button_enabled(ui, can_install_list, "Instalar todas").clicked() {
                         install_request = Some((serial.clone(), list_entries));
                     }
                     if panel_button_enabled(
@@ -616,9 +609,9 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
                 });
             }
             None => {
-                app.apk_manager_state.output.push(
-                    "No hay adb.exe (ni incluido ni instalado).".to_string(),
-                );
+                app.apk_manager_state
+                    .output
+                    .push("No hay adb.exe (ni incluido ni instalado).".to_string());
             }
         }
     }

@@ -226,7 +226,10 @@ mod tests {
             (0, false)
         );
         // Ficheros sin inspeccionar: etapa Particiones.
-        assert_eq!(tar_flash_stage(true, false, false, false, false), (1, false));
+        assert_eq!(
+            tar_flash_stage(true, false, false, false, false),
+            (1, false)
+        );
         // Inspeccionados: etapa Plan (listo para FLASH).
         assert_eq!(tar_flash_stage(true, true, false, false, false), (2, false));
         // Petición validada: etapa Confirmar.
@@ -248,14 +251,29 @@ mod tests {
             (0, false)
         );
         // PIT listado: etapa Seleccionar.
-        assert_eq!(zero_overwrite_stage(true, false, false, false, false), (1, false));
+        assert_eq!(
+            zero_overwrite_stage(true, false, false, false, false),
+            (1, false)
+        );
         // Selección hecha: etapa Confirmar y escribir.
-        assert_eq!(zero_overwrite_stage(true, true, false, false, false), (2, false));
+        assert_eq!(
+            zero_overwrite_stage(true, true, false, false, false),
+            (2, false)
+        );
         // Ventana abierta o job en curso: misma etapa.
-        assert_eq!(zero_overwrite_stage(true, true, true, false, false), (2, false));
-        assert_eq!(zero_overwrite_stage(true, true, false, true, false), (2, false));
+        assert_eq!(
+            zero_overwrite_stage(true, true, true, false, false),
+            (2, false)
+        );
+        assert_eq!(
+            zero_overwrite_stage(true, true, false, true, false),
+            (2, false)
+        );
         // Terminado: todo hecho.
-        assert_eq!(zero_overwrite_stage(true, true, false, false, true), (2, true));
+        assert_eq!(
+            zero_overwrite_stage(true, true, false, false, true),
+            (2, true)
+        );
     }
 
     #[test]

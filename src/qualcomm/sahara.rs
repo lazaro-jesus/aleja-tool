@@ -433,10 +433,7 @@ impl SaharaSession {
     /// exactamente una imagen con id 13 — o un único fichero en
     /// modo single-file, que es el programmer — un DONE_RESP con
     /// status 0 se trata como completo.
-    pub fn upload_loader_multi(
-        &mut self,
-        images: &[(u32, &[u8])],
-    ) -> Result<(), ChannelError> {
+    pub fn upload_loader_multi(&mut self, images: &[(u32, &[u8])]) -> Result<(), ChannelError> {
         self.upload_images(images, false)
     }
 
@@ -493,8 +490,7 @@ impl SaharaSession {
         // aplica también ahí: antes la condición exigía
         // !single_file y el quirk era inalcanzable en el camino
         // normal upload_loader().
-        let msm8916_quirk =
-            images.len() == 1 && (single_file || images[0].0 == 13);
+        let msm8916_quirk = images.len() == 1 && (single_file || images[0].0 == 13);
         // Resuelve qué bytes servir para un image_id pedido.
         let resolve = |image_id: u32| -> Option<&[u8]> {
             if single_file {
@@ -745,7 +741,10 @@ impl SaharaSession {
     /// (solo aparece al entrar en modo comando) y NO se
     /// ensambla minidump.elf (seguimiento aparte).
     /// Antes hay que haber hecho hello_handshake() en modo 2.
-    pub fn dump_memory<F>(&mut self, mut on_chunk: F) -> Result<Vec<SaharaDebugRegion>, ChannelError>
+    pub fn dump_memory<F>(
+        &mut self,
+        mut on_chunk: F,
+    ) -> Result<Vec<SaharaDebugRegion>, ChannelError>
     where
         F: FnMut(&SaharaDebugRegion, &[u8]) -> Result<(), ChannelError>,
     {
@@ -825,8 +824,7 @@ impl SaharaSession {
             for region in &regions {
                 let mut offset = 0u64;
                 while offset < region.length {
-                    let chunk_len =
-                        (region.length - offset).min(SAHARA_DEBUG_BLOCK_SIZE as u64);
+                    let chunk_len = (region.length - offset).min(SAHARA_DEBUG_BLOCK_SIZE as u64);
                     let data = self.read_memory_raw(
                         region.addr.checked_add(offset).ok_or_else(|| {
                             ChannelError::Protocol("memory read address overflow".to_string())
@@ -895,9 +893,7 @@ impl SaharaSession {
             )));
         }
         self.send_packet(SAHARA_EXECUTE_DATA_CMD, &client_cmd.to_le_bytes())?;
-        let data = self
-            .transport
-            .read_exact(data_length, SAHARA_TIMEOUT)?;
+        let data = self.transport.read_exact(data_length, SAHARA_TIMEOUT)?;
         // Si el payload es múltiplo del MPS, el ZLP que sigue
         // envenenaría la próxima lectura Sahara: drenarlo.
         self.transport.drain_zlp()?;
@@ -942,9 +938,7 @@ impl SaharaSession {
             )));
         }
         self.send_packet(SAHARA_EXECUTE_DATA_CMD, &client_cmd.to_le_bytes())?;
-        let data = self
-            .transport
-            .read_exact(data_length, SAHARA_TIMEOUT)?;
+        let data = self.transport.read_exact(data_length, SAHARA_TIMEOUT)?;
         self.transport.drain_zlp()?;
         Ok(data)
     }
@@ -1113,10 +1107,7 @@ mod tests {
     }
 
     fn hello_packet(mode: u32) -> Vec<u8> {
-        build_sahara_packet(
-            SAHARA_HELLO_CMD,
-            &hello_payload(2, 1, 0x4000, mode),
-        )
+        build_sahara_packet(SAHARA_HELLO_CMD, &hello_payload(2, 1, 0x4000, mode))
     }
 
     /// Sesión con el handshake ya hecho (modo dado, versión 2),
@@ -1179,10 +1170,7 @@ mod tests {
         // HELLO_RESP: versión 2, compatible 1, status 0, mismo
         // modo, 24 ceros — construido con el propio builder
         // (round-trip, no un literal a mano).
-        let expected = build_sahara_packet(
-            SAHARA_HELLO_RESP_CMD,
-            &hello_payload(2, 1, 0, 0),
-        );
+        let expected = build_sahara_packet(SAHARA_HELLO_RESP_CMD, &hello_payload(2, 1, 0, 0));
         assert_eq!(*written.lock().expect("written"), expected);
     }
 
@@ -1194,7 +1182,10 @@ mod tests {
         let error = session
             .hello_handshake()
             .expect_err("a non-HELLO command must fail");
-        assert!(error.to_string().contains("expected Sahara HELLO"), "{error}");
+        assert!(
+            error.to_string().contains("expected Sahara HELLO"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1215,7 +1206,10 @@ mod tests {
         let error = session
             .hello_handshake()
             .expect_err("an unknown mode must fail");
-        assert!(error.to_string().contains("unknown Sahara mode 7"), "{error}");
+        assert!(
+            error.to_string().contains("unknown Sahara mode 7"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1228,17 +1222,14 @@ mod tests {
             .hello_handshake()
             .expect_err("a Firehose greeting is not a HELLO");
         assert!(
-            error.to_string().contains("already running a Firehose programmer"),
+            error
+                .to_string()
+                .contains("already running a Firehose programmer"),
             "{error}"
         );
         // Los 8 bytes leídos vuelven a pending para que
         // FirehoseSession::start() los lea.
-        let pending: Vec<u8> = pending
-            .lock()
-            .expect("pending")
-            .iter()
-            .copied()
-            .collect();
+        let pending: Vec<u8> = pending.lock().expect("pending").iter().copied().collect();
         assert_eq!(pending, greeting[..8].to_vec());
     }
 
@@ -1263,8 +1254,7 @@ mod tests {
             SAHARA_DONE_RESP_CMD,
             &1u32.to_le_bytes(),
         ));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session.upload_loader(&loader).expect("upload");
         // Los datos del loader van crudos, sin framing; al final
         // el DONE (0x05) sin payload.
@@ -1290,8 +1280,7 @@ mod tests {
             SAHARA_DONE_RESP_CMD,
             &1u32.to_le_bytes(),
         ));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session.upload_loader(&loader).expect("upload");
         let mut expected = loader[4..12].to_vec();
         expected.extend_from_slice(&build_sahara_packet(SAHARA_DONE_CMD, &[]));
@@ -1306,8 +1295,7 @@ mod tests {
         payload.extend_from_slice(&6u32.to_le_bytes());
         payload.extend_from_slice(&4u32.to_le_bytes());
         let exact = build_sahara_packet(SAHARA_READ_DATA_CMD, &payload);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         let error = session
             .upload_loader(&loader)
             .expect_err("offset 6 + len 4 overflows an 8-byte loader");
@@ -1325,13 +1313,14 @@ mod tests {
         eoi.extend_from_slice(&0u32.to_le_bytes());
         eoi.extend_from_slice(&3u32.to_le_bytes());
         let exact = build_sahara_packet(SAHARA_END_OF_IMAGE_CMD, &eoi);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         let error = session
             .upload_loader(&[0u8; 8])
             .expect_err("END_OF_IMAGE with status 3 must fail");
         assert!(
-            error.to_string().contains("END_OF_IMAGE failed with status 3"),
+            error
+                .to_string()
+                .contains("END_OF_IMAGE failed with status 3"),
             "{error}"
         );
         assert!(written.lock().expect("written").is_empty());
@@ -1360,10 +1349,11 @@ mod tests {
     fn upload_loader_requires_hello_first() {
         let fake = FakeEdlTransport::new(vec![], vec![]);
         let mut session = SaharaSession::from_transport(Box::new(fake));
-        let error = session
-            .upload_loader(&[0u8; 8])
-            .expect_err("no HELLO yet");
-        assert!(error.to_string().contains("hello_handshake() first"), "{error}");
+        let error = session.upload_loader(&[0u8; 8]).expect_err("no HELLO yet");
+        assert!(
+            error.to_string().contains("hello_handshake() first"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1372,13 +1362,14 @@ mod tests {
         let mut header = Vec::new();
         header.extend_from_slice(&SAHARA_READ_DATA_CMD.to_le_bytes());
         header.extend_from_slice(&0x10000u32.to_le_bytes());
-        let (mut session, _) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], header);
+        let (mut session, _) = session_with_hello(SaharaMode::ImageTxPending, vec![], header);
         let error = session
             .upload_loader(&[0u8; 8])
             .expect_err("a 64 KiB packet length must fail");
         assert!(
-            error.to_string().contains("invalid Sahara packet length 65536"),
+            error
+                .to_string()
+                .contains("invalid Sahara packet length 65536"),
             "{error}"
         );
     }
@@ -1463,8 +1454,7 @@ mod tests {
         exact.extend_from_slice(&eoi_packet(42, 0));
         // DONE_RESP status 1 = COMPLETE.
         exact.extend_from_slice(&done_resp_packet(1));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session
             .upload_loader_multi(&[(13, &img13), (42, &img42)])
             .expect("multi-image upload");
@@ -1495,8 +1485,7 @@ mod tests {
         exact.extend_from_slice(&read_data_packet(7, 4, 4));
         exact.extend_from_slice(&eoi_packet(7, 0));
         exact.extend_from_slice(&done_resp_packet(1));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session.upload_loader(&loader).expect("upload");
         let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
         let mut ordered = loader[0..4].to_vec();
@@ -1508,8 +1497,7 @@ mod tests {
     fn upload_loader_zero_length_read_data_fails() {
         let loader: Vec<u8> = (0..8).collect();
         let exact = read_data_packet(7, 0, 0);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         let error = session
             .upload_loader(&loader)
             .expect_err("zero-length READ_DATA must fail, not loop");
@@ -1533,16 +1521,12 @@ mod tests {
         exact.extend_from_slice(&read_data_packet(42, 0, 8));
         exact.extend_from_slice(&eoi_packet(42, 0));
         exact.extend_from_slice(&done_resp_packet(1));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session
             .upload_loader_multi(&[(13, &img13), (42, &img42)])
             .expect("multi-image upload with re-HELLO");
         let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
-        let hello_resp = build_sahara_packet(
-            SAHARA_HELLO_RESP_CMD,
-            &hello_payload(2, 1, 0, 0),
-        );
+        let hello_resp = build_sahara_packet(SAHARA_HELLO_RESP_CMD, &hello_payload(2, 1, 0, 0));
         let mut expected = img13.clone();
         expected.extend_from_slice(&done);
         expected.extend_from_slice(&hello_resp);
@@ -1555,15 +1539,11 @@ mod tests {
     fn upload_loader_multi_unknown_id_sends_reset_and_fails() {
         let img13: Vec<u8> = (0..8).collect();
         let exact = read_data_packet(99, 0, 4);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         let error = session
             .upload_loader_multi(&[(13, &img13)])
             .expect_err("unknown image id 99 must fail");
-        assert!(
-            error.to_string().contains("unknown image id 99"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("unknown image id 99"), "{error}");
         assert_eq!(
             *written.lock().expect("written"),
             build_sahara_packet(SAHARA_RESET_CMD, &[])
@@ -1577,8 +1557,7 @@ mod tests {
         exact.extend_from_slice(&read_data_packet(42, 2, 4));
         exact.extend_from_slice(&eoi_packet(42, 0));
         exact.extend_from_slice(&done_resp_packet(1));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session.upload_loader(&loader).expect("upload");
         let mut expected = loader[2..6].to_vec();
         expected.extend_from_slice(&build_sahara_packet(SAHARA_DONE_CMD, &[]));
@@ -1593,8 +1572,7 @@ mod tests {
         exact.extend_from_slice(&eoi_packet(13, 0));
         // DONE_RESP status 0, pero una sola imagen id 13: completa.
         exact.extend_from_slice(&done_resp_packet(0));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session
             .upload_loader_multi(&[(13, &img13)])
             .expect("MSM8916 quirk: single image 13 with DONE_RESP 0 is complete");
@@ -1611,9 +1589,10 @@ mod tests {
         exact.extend_from_slice(&read_data_packet(0, 0, 8));
         exact.extend_from_slice(&eoi_packet(0, 0));
         exact.extend_from_slice(&done_resp_packet(2));
-        let (mut session, _) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
-        session.upload_loader(&loader).expect("status 2 is complete");
+        let (mut session, _) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        session
+            .upload_loader(&loader)
+            .expect("status 2 is complete");
     }
 
     #[test]
@@ -1625,8 +1604,7 @@ mod tests {
             SAHARA_STATUS_AUTH_INIT_FAILED,
         ] {
             let exact = eoi_packet(0, status);
-            let (mut session, _) =
-                session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+            let (mut session, _) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
             let error = session
                 .upload_loader(&[0u8; 8])
                 .expect_err("auth failure must fail");
@@ -1648,8 +1626,7 @@ mod tests {
     #[test]
     fn end_of_image_status_0x25_is_elf_entry_error_not_auth() {
         let exact = eoi_packet(0, SAHARA_STATUS_NO_ELF_ENTRY);
-        let (mut session, _) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, _) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         let error = session
             .upload_loader(&[0u8; 8])
             .expect_err("status 0x25 must fail");
@@ -1678,8 +1655,7 @@ mod tests {
         exact.extend_from_slice(&table);
         exact.extend_from_slice(&region0);
         exact.extend_from_slice(&region1);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
         let mut chunks: Vec<(String, Vec<u8>)> = Vec::new();
         let regions = session
             .dump_memory(|region, data| {
@@ -1720,10 +1696,7 @@ mod tests {
             let mut payload = Vec::new();
             payload.extend_from_slice(&addr.to_le_bytes());
             payload.extend_from_slice(&len.to_le_bytes());
-            expected.extend_from_slice(&build_sahara_packet(
-                SAHARA_MEM_READ64_CMD,
-                &payload,
-            ));
+            expected.extend_from_slice(&build_sahara_packet(SAHARA_MEM_READ64_CMD, &payload));
         }
         expected.extend_from_slice(&build_sahara_packet(SAHARA_RESET_CMD, &[]));
         assert_eq!(*written.lock().expect("written"), expected);
@@ -1742,8 +1715,7 @@ mod tests {
         exact.extend_from_slice(&table);
         exact.extend_from_slice(&region0);
         exact.extend_from_slice(&region1);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
         let mut chunks: Vec<(String, Vec<u8>)> = Vec::new();
         let regions = session
             .dump_memory(|region, data| {
@@ -1768,10 +1740,7 @@ mod tests {
             let mut payload = Vec::new();
             payload.extend_from_slice(&addr.to_le_bytes());
             payload.extend_from_slice(&len.to_le_bytes());
-            expected.extend_from_slice(&build_sahara_packet(
-                SAHARA_MEM_READ_CMD,
-                &payload,
-            ));
+            expected.extend_from_slice(&build_sahara_packet(SAHARA_MEM_READ_CMD, &payload));
         }
         expected.extend_from_slice(&build_sahara_packet(SAHARA_RESET_CMD, &[]));
         assert_eq!(*written.lock().expect("written"), expected);
@@ -1782,12 +1751,14 @@ mod tests {
         let table = region64_entry(1, 0x2000, 16, "DDR", "a/b.bin");
         let mut exact = mem_debug64_packet(0x1000, table.len() as u64);
         exact.extend_from_slice(&table);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::MemoryDebug, vec![], exact);
         let error = session
             .dump_memory(|_, _| Ok(()))
             .expect_err("a filename with '/' must fail");
-        assert!(error.to_string().contains("unsafe memory debug filename"), "{error}");
+        assert!(
+            error.to_string().contains("unsafe memory debug filename"),
+            "{error}"
+        );
         // Al abortar se envía RESET (además del MEM_READ64 de la tabla).
         let written = written.lock().expect("written");
         assert!(
@@ -1798,27 +1769,25 @@ mod tests {
 
     #[test]
     fn dump_memory_requires_memory_debug_mode() {
-        let (mut session, _) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
+        let (mut session, _) = session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
         let error = session
             .dump_memory(|_, _| Ok(()))
             .expect_err("dump_memory needs mode 2");
-        assert!(
-            error.to_string().contains("Memory Debug mode"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("Memory Debug mode"), "{error}");
     }
 
     #[test]
     fn dump_memory_rejects_wrong_mem_debug_length() {
         // MEM_DEBUG64 con longitud 0x10 en vez de 0x18.
         let packet = build_sahara_packet(SAHARA_MEM_DEBUG64_CMD, &[0u8; 8]);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::MemoryDebug, vec![], packet);
+        let (mut session, written) = session_with_hello(SaharaMode::MemoryDebug, vec![], packet);
         let error = session
             .dump_memory(|_, _| Ok(()))
             .expect_err("a short MEM_DEBUG64 must fail");
-        assert!(error.to_string().contains("malformed MEM_DEBUG64"), "{error}");
+        assert!(
+            error.to_string().contains("malformed MEM_DEBUG64"),
+            "{error}"
+        );
         assert_eq!(
             *written.lock().expect("written"),
             build_sahara_packet(SAHARA_RESET_CMD, &[])
@@ -1887,10 +1856,12 @@ mod tests {
 
     #[test]
     fn chip_id_requires_command_mode() {
-        let (mut session, _) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
+        let (mut session, _) = session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
         let error = session.chip_id().expect_err("not Command mode");
-        assert!(error.to_string().contains("chip_id needs Command mode"), "{error}");
+        assert!(
+            error.to_string().contains("chip_id needs Command mode"),
+            "{error}"
+        );
     }
 
     /// Respuesta EXECUTE enlatada: EXECUTE_RESP (0x0e) con
@@ -1945,8 +1916,7 @@ mod tests {
         resp.extend_from_slice(&SAHARA_CMD_READ_DEBUG_DATA.to_le_bytes());
         resp.extend_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
         let packet = build_sahara_packet(SAHARA_EXECUTE_RESP_CMD, &resp);
-        let (mut session, written) =
-            session_with_hello(SaharaMode::Command, vec![], packet);
+        let (mut session, written) = session_with_hello(SaharaMode::Command, vec![], packet);
         let error = session
             .read_debug_data()
             .expect_err("data_length over 1 MiB must fail");
@@ -1996,8 +1966,7 @@ mod tests {
 
     #[test]
     fn execute_methods_require_command_mode() {
-        let (mut session, _) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
+        let (mut session, _) = session_with_hello(SaharaMode::ImageTxPending, vec![], vec![]);
         let error = session
             .sbl_software_version()
             .expect_err("not Command mode");
@@ -2049,8 +2018,7 @@ mod tests {
         exact.extend_from_slice(&read_data_packet(42, 0, 4));
         exact.extend_from_slice(&eoi_packet(42, 0));
         exact.extend_from_slice(&done_resp_packet(1));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session
             .upload_loader_with_extras(&loader, &[(42, &extra)])
             .expect("upload with extras");
@@ -2069,8 +2037,7 @@ mod tests {
         exact.extend_from_slice(&read_data_packet(7, 0, 4));
         exact.extend_from_slice(&eoi_packet(7, 0));
         exact.extend_from_slice(&done_resp_packet(1));
-        let (mut session, written) =
-            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let (mut session, written) = session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session
             .upload_loader_with_extras(&loader, &[])
             .expect("upload sin extras");

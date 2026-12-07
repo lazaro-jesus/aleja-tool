@@ -61,8 +61,8 @@ pub mod sahara_status;
 // parseo; el flujo expandir-a-temporal + program() es aparte).
 #[allow(dead_code)]
 pub mod sparse;
-pub mod vip;
 mod transport;
+pub mod vip;
 
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
@@ -85,9 +85,7 @@ pub use self::sahara::{
 };
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
-pub use self::sahara_status::{
-    sahara_image_id_name, sahara_status_description,
-};
+pub use self::sahara_status::{sahara_image_id_name, sahara_status_description};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::ramdump::dump_memory_to_dir;

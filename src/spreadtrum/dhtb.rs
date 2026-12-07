@@ -124,10 +124,10 @@ mod tests {
         data[0x30..0x34].copy_from_slice(&data_size.to_le_bytes());
         let sig_at = DHTB_HEADER_SIZE + data_size as usize;
         data[sig_at + 0x10..sig_at + 0x14].copy_from_slice(&data_size.to_le_bytes());
-        data[sig_at + 0x18..sig_at + 0x1c].copy_from_slice(&(DHTB_HEADER_SIZE as u32).to_le_bytes());
+        data[sig_at + 0x18..sig_at + 0x1c]
+            .copy_from_slice(&(DHTB_HEADER_SIZE as u32).to_le_bytes());
         data[sig_at + 0x20..sig_at + 0x24].copy_from_slice(&sign_size.to_le_bytes());
-        data[sig_at + 0x28..sig_at + 0x2c]
-            .copy_from_slice(&((sig_at + 0x60) as u32).to_le_bytes());
+        data[sig_at + 0x28..sig_at + 0x2c].copy_from_slice(&((sig_at + 0x60) as u32).to_le_bytes());
         data
     }
 

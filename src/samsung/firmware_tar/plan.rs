@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
+use super::slots::FirmwareSlot;
 use crate::core::partition_names::is_userdata_name;
 use crate::samsung::odin::{PitData, PitEntry};
-use super::slots::FirmwareSlot;
 
 /// Una entrada de firmware lista para flashear (host-only, sin USB).
 #[derive(Debug, Clone)]
@@ -72,7 +72,8 @@ impl FlashSelection {
     /// fichero de ese slot y las elecciones viejas ya no
     /// aplican a las entradas del fichero nuevo).
     pub fn clear_slot(&mut self, slot: FirmwareSlot) {
-        self.deselected.retain(|(entry_slot, _)| *entry_slot != slot);
+        self.deselected
+            .retain(|(entry_slot, _)| *entry_slot != slot);
     }
 
     /// True si la entrada se flashea (no está desmarcada).
@@ -215,10 +216,7 @@ impl FirmwareFlashReport {
 /// vacío (todo saltado) es "éxito" según is_success(), pero no
 /// cambió nada: no reinicia. Un NandErase garantizado ejecutado
 /// SÍ es trabajo: el teléfono cambió y debe reiniciar.
-pub fn should_reboot_after_flash(
-    report: &FirmwareFlashReport,
-    cancelled: bool,
-) -> bool {
+pub fn should_reboot_after_flash(report: &FirmwareFlashReport, cancelled: bool) -> bool {
     if cancelled || report.failed.is_some() {
         return false;
     }

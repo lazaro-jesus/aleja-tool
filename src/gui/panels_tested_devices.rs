@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+use super::theme::error_text_color;
 use crate::core::tested_devices::{self, TestMethod, TestedDevice};
 use crate::gui::app::{GuiApp, Panel};
-use super::theme::error_text_color;
 
 pub struct TestedDevicesState {
     devices: Vec<TestedDevice>,
@@ -44,7 +44,9 @@ impl Default for TestedDevicesState {
 
 pub fn show_tested_devices(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Dispositivos probados");
-    ui.label("Read-only lab catalog of tests that passed. Search and inspect verified device records.");
+    ui.label(
+        "Read-only lab catalog of tests that passed. Search and inspect verified device records.",
+    );
     ui.label("Same device and method: only the newest record is shown (highest security patch, then highest build). Same device, different method: both are listed.");
     ui.label("Method is a stable procedure id: its visible name may change, the procedure stays the same.");
     ui.label("To add or update entries, edit the JSON file manually and restart ALEJA Tool.");
@@ -172,9 +174,7 @@ fn method_row(app: &mut GuiApp, ui: &mut egui::Ui, method: &TestMethod) {
 /// los métodos que aún no tienen panel en la GUI.
 fn method_panel(method: &TestMethod) -> Option<Panel> {
     Some(match method {
-        TestMethod::SamsungFrpEnableAdbMtpTestMode | TestMethod::SamsungFrpAdbBypass => {
-            Panel::Mtp
-        }
+        TestMethod::SamsungFrpEnableAdbMtpTestMode | TestMethod::SamsungFrpAdbBypass => Panel::Mtp,
         TestMethod::Frp14TalkbackChrome => Panel::Frp14,
         TestMethod::OdinDumpPit => Panel::OdinPit,
         TestMethod::OdinEraseUserdata => Panel::OdinErase,

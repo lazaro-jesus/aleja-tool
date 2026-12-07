@@ -139,7 +139,14 @@ pub fn change_csc_via_at(
         }
         thread::sleep(CSC_COMMAND_DELAY);
     }
-    Ok((port_name, CscChangeOutcome { csc, steps, completed }))
+    Ok((
+        port_name,
+        CscChangeOutcome {
+            csc,
+            steps,
+            completed,
+        },
+    ))
 }
 
 /// Renders the outcome for the console/GUI log: the classified one-liner
@@ -159,7 +166,10 @@ pub fn format_csc_outcome(outcome: &CscChangeOutcome) -> String {
         } else {
             step.reply.trim_end().to_string()
         };
-        text.push_str(&format!("{} -> {status}\nraw reply:\n{raw}\n", step.command));
+        text.push_str(&format!(
+            "{} -> {status}\nraw reply:\n{raw}\n",
+            step.command
+        ));
     }
     if outcome.completed {
         text.push_str(

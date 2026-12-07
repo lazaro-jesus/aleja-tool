@@ -27,10 +27,10 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::core::usb_monitor::DeviceMode;
-use crate::gui::app::{GuiApp, JobOutput, panel_button_enabled, row_button};
+use crate::gui::app::{panel_button_enabled, row_button, GuiApp, JobOutput};
 use crate::iphone::{
-    apple_mobile_device_status, dfu_entry_steps, dfu_query, dfu_send_command, dfu_send_file,
-    device_info, enter_recovery, exit_recovery, extended_ready, is_iphone_device,
+    apple_mobile_device_status, device_info, dfu_entry_steps, dfu_query, dfu_send_command,
+    dfu_send_file, enter_recovery, exit_recovery, extended_ready, is_iphone_device,
     missing_extended_files, restore as iphone_restore, suggest_cryptex_size_mib,
     validate_cryptex_size_mib, AppleMobileDeviceStatus, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
 };
@@ -182,8 +182,10 @@ pub fn show_iphone_info(app: &mut GuiApp, ui: &mut egui::Ui) {
     let busy = app.is_busy();
     if panel_button_enabled(ui, !busy, "Leer información").clicked() {
         let udid = device.serial_number.clone();
-        app.spawn_job("iPhone info", JobOutput::IphoneInfo, move |tx| {
-            match device_info(udid.as_deref()) {
+        app.spawn_job(
+            "iPhone info",
+            JobOutput::IphoneInfo,
+            move |tx| match device_info(udid.as_deref()) {
                 Ok(info) => {
                     for line in info.display_lines() {
                         send_line(&tx, &line);
@@ -193,8 +195,8 @@ pub fn show_iphone_info(app: &mut GuiApp, ui: &mut egui::Ui) {
                     &tx,
                     &format!("No se pudo leer la información del iPhone: {error}"),
                 ),
-            }
-        });
+            },
+        );
     }
     if app.is_busy() {
         ui.label("Leyendo…");
@@ -306,8 +308,7 @@ pub fn show_iphone_restore(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     let busy = app.is_busy();
-    let can_restore =
-        extended_ready() && !app.iphone_state.ipsw_path.trim().is_empty();
+    let can_restore = extended_ready() && !app.iphone_state.ipsw_path.trim().is_empty();
     if panel_button_enabled(ui, !busy && can_restore, "Restaurar con este IPSW").clicked() {
         if app.iphone_state.erase {
             match selected_device_in_mode(app, DeviceMode::IphoneRecovery) {
@@ -398,9 +399,8 @@ fn show_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    let response = egui::Modal::new(egui::Id::unique("confirm-iphone-restore-erase")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-iphone-restore-erase")).show(ui.ctx(), |ui| {
             ui.heading("Confirmar borrado del iPhone");
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -416,8 +416,7 @@ fn show_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.iphone_state.confirm_restore = false;
@@ -502,9 +501,7 @@ pub fn show_iphone_dfu(app: &mut GuiApp, ui: &mut egui::Ui) {
                             }
                         }
                     }
-                    Err(error) => {
-                        send_line(&tx, &format!("No se pudo enviar el comando: {error}"))
-                    }
+                    Err(error) => send_line(&tx, &format!("No se pudo enviar el comando: {error}")),
                 }
             });
         }
@@ -525,8 +522,10 @@ pub fn show_iphone_dfu(app: &mut GuiApp, ui: &mut egui::Ui) {
         .clicked()
         {
             let file = PathBuf::from(app.iphone_state.dfu_file.trim());
-            app.spawn_job("iPhone DFU fichero", JobOutput::IphoneDfu, move |tx| {
-                match dfu_send_file(None, &file) {
+            app.spawn_job(
+                "iPhone DFU fichero",
+                JobOutput::IphoneDfu,
+                move |tx| match dfu_send_file(None, &file) {
                     Ok(output) => {
                         if output.trim().is_empty() {
                             send_line(&tx, "Fichero enviado (sin salida).");
@@ -536,11 +535,9 @@ pub fn show_iphone_dfu(app: &mut GuiApp, ui: &mut egui::Ui) {
                             }
                         }
                     }
-                    Err(error) => {
-                        send_line(&tx, &format!("No se pudo enviar el fichero: {error}"))
-                    }
-                }
-            });
+                    Err(error) => send_line(&tx, &format!("No se pudo enviar el fichero: {error}")),
+                },
+            );
         }
     });
     ui.separator();

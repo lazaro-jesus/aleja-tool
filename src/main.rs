@@ -49,15 +49,15 @@ use std::time::Duration;
 
 use adb::transport::{open_adb_shell, AdbShell};
 use core::bulk_channel::ChannelError;
-use device_info::{
-    read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
-    read_samsung_device_info, read_samsung_mtp_info, read_spd_info,
-};
+use core::port_wait::PortAppearance;
 use core::usb_monitor::{
     find_device_info, format_table, list_devices, spawn_usb_watcher, DeviceMode, UsbDevice,
     UsbEvent,
 };
-use core::port_wait::PortAppearance;
+use device_info::{
+    read_adb_info, read_at_info, read_edl_info, read_fastboot_info, read_mtk_info, read_odin_info,
+    read_samsung_device_info, read_samsung_mtp_info, read_spd_info,
+};
 use fastboot::FastbootCli;
 use mtk::da_chain::{run_da_chain_preconnected, ChainLang};
 use mtk::{open_mtk_brom, MtkBromSession};

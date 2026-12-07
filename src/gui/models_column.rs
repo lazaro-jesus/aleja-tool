@@ -100,11 +100,10 @@ pub fn models_for_destination(
             let mut rows: Vec<ModelRow> =
                 models_for_destination(NavDestination::TestedDevices, tested, mtk);
             for device in mtk.iter().filter(|device| device.brand == "Samsung") {
-                if tested.iter().any(|tested| {
-                    tested
-                        .model_code
-                        .eq_ignore_ascii_case(&device.model_code)
-                }) {
+                if tested
+                    .iter()
+                    .any(|tested| tested.model_code.eq_ignore_ascii_case(&device.model_code))
+                {
                     continue;
                 }
                 rows.push(mtk_row(device));
@@ -181,15 +180,16 @@ pub fn show_models_column(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.text_edit_singleline(&mut app.models_filter)
         .on_hover_text("Filtrar modelos por código, nombre o chipset");
     let query = app.models_filter.trim().to_lowercase();
-    let rows: Vec<ModelRow> = models_for_destination(destination, &app.tested_catalog, &app.mtk_catalog)
-        .into_iter()
-        .filter(|row| {
-            query.is_empty()
-                || row.code.to_lowercase().contains(&query)
-                || row.title.to_lowercase().contains(&query)
-                || row.detail.to_lowercase().contains(&query)
-        })
-        .collect();
+    let rows: Vec<ModelRow> =
+        models_for_destination(destination, &app.tested_catalog, &app.mtk_catalog)
+            .into_iter()
+            .filter(|row| {
+                query.is_empty()
+                    || row.code.to_lowercase().contains(&query)
+                    || row.title.to_lowercase().contains(&query)
+                    || row.detail.to_lowercase().contains(&query)
+            })
+            .collect();
     if rows.is_empty() {
         ui.label(empty_models_note(destination));
         return;
@@ -320,7 +320,10 @@ mod tests {
 
     #[test]
     fn samsung_lists_tested_first_then_mtk_without_duplicates() {
-        let tested_devices = vec![tested("SM-A505G", "Galaxy A50"), tested("SM-A125F", "Galaxy A12")];
+        let tested_devices = vec![
+            tested("SM-A505G", "Galaxy A50"),
+            tested("SM-A125F", "Galaxy A12"),
+        ];
         let mtk_devices = vec![
             mtk("Samsung", "SM-A125F", "Galaxy A12"),
             mtk("Samsung", "SM-A125U1", "Galaxy A12"),
@@ -368,11 +371,8 @@ mod tests {
             );
         }
         // TestedDevices lista solo los probados.
-        let rows = models_for_destination(
-            NavDestination::TestedDevices,
-            &tested_devices,
-            &mtk_devices,
-        );
+        let rows =
+            models_for_destination(NavDestination::TestedDevices, &tested_devices, &mtk_devices);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, ModelKind::Tested);
     }
@@ -381,13 +381,12 @@ mod tests {
     fn embedded_catalogs_parse_and_cover_samsung_and_xiaomi() {
         // Humo: los JSON embebidos parsean y Samsung/Xiaomi
         // tienen modelos reales que listar hoy.
-        let tested = crate::core::tested_devices::load_embedded()
-            .expect("tested-devices.json debe parsear");
+        let tested =
+            crate::core::tested_devices::load_embedded().expect("tested-devices.json debe parsear");
         assert!(!tested.is_empty());
         let mtk = crate::mtk::devices::embedded_devices();
         assert!(!mtk.is_empty());
-        let samsung =
-            models_for_destination(NavDestination::Samsung, &tested, &mtk);
+        let samsung = models_for_destination(NavDestination::Samsung, &tested, &mtk);
         assert!(samsung.len() > tested.len());
         assert!(samsung.iter().any(|row| row.code == "SM-A125F"));
         let xiaomi = models_for_destination(NavDestination::Xiaomi, &tested, &mtk);

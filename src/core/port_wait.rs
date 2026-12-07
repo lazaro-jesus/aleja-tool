@@ -190,7 +190,11 @@ mod tests {
     #[test]
     fn wait_for_usb_or_serial_timeout_returns_none() {
         // Sin ningún puerto que cumpla nada: timeout 0, None.
-        let found = wait_for_usb_or_serial_port(|_: &UsbDevice| false, |_: &SerialPortInfo| false, Duration::from_millis(0));
+        let found = wait_for_usb_or_serial_port(
+            |_: &UsbDevice| false,
+            |_: &SerialPortInfo| false,
+            Duration::from_millis(0),
+        );
         assert!(found.is_none());
     }
 

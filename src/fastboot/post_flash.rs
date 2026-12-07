@@ -62,9 +62,7 @@ impl PostFlashDiagnosis {
             ),
             format!(
                 "Kernel: {}",
-                self.kernel_release
-                    .as_deref()
-                    .unwrap_or("no se pudo leer")
+                self.kernel_release.as_deref().unwrap_or("no se pudo leer")
             ),
         ]
     }
@@ -246,11 +244,7 @@ fn read_diagnosis(adb: &Path, serial: &str, log: &mut dyn FnMut(&str)) -> PostFl
 /// el flash ya está hecho y el diagnóstico no lo invalida.
 /// `serial` es la serie Fastboot del equipo flasheado (la
 /// serie ADB tras el reinicio suele ser la misma).
-pub fn diagnose_after_flash(
-    connection: &mut FastbootCli,
-    serial: &str,
-    log: &mut dyn FnMut(&str),
-) {
+pub fn diagnose_after_flash(connection: &mut FastbootCli, serial: &str, log: &mut dyn FnMut(&str)) {
     log("Diagnóstico post-flash: reiniciando a sistema...");
     if let Err(error) = connection.reboot(FastbootRebootMode::System) {
         log(&format!(
@@ -301,10 +295,7 @@ mod tests {
             parse_post_flash_value("W1VKS36H.9-12-12-2-1\n"),
             Some("W1VKS36H.9-12-12-2-1".to_string())
         );
-        assert_eq!(
-            parse_post_flash_value("_b\r\n"),
-            Some("_b".to_string())
-        );
+        assert_eq!(parse_post_flash_value("_b\r\n"), Some("_b".to_string()));
         assert_eq!(
             parse_post_flash_value("5.15.189-android13-8-00018-g9c82b71884fd-ab14885418\n"),
             Some("5.15.189-android13-8-00018-g9c82b71884fd-ab14885418".to_string())

@@ -47,11 +47,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::legacy::DaSession;
-use crate::core::partition_names::is_userdata_name;
 use super::seccfg::{parse_seccfg, SECCFG_READ_LEN};
 use super::seccfg_v3::{parse_seccfg_v3, SECCFG_V3_READ_LEN};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::{resolve_partition, GptTable};
+use crate::core::partition_names::is_userdata_name;
 use crate::core::pmt::{resolve_pmt_partition, PmtTable};
 
 /// Particiones de hasta este tamaño se leen enteras en RAM
@@ -802,8 +802,7 @@ impl<W: Write + Seek> SparseEncoder<W> {
         self.bytes_seen += buf.len() as u64;
         while !buf.is_empty() {
             let take = (SPARSE_BLOCK_SIZE - self.staging_len).min(buf.len());
-            self.staging[self.staging_len..self.staging_len + take]
-                .copy_from_slice(&buf[..take]);
+            self.staging[self.staging_len..self.staging_len + take].copy_from_slice(&buf[..take]);
             self.staging_len += take;
             buf = &buf[take..];
             if self.staging_len == SPARSE_BLOCK_SIZE {
@@ -1147,10 +1146,7 @@ pub struct LoadedSeccfgBackup {
 /// Nombre de fichero con marca temporal para un backup de
 /// seccfg: `seccfg-v4-<YYYYMMDD-HHMMSS>.bin` o
 /// `seccfg-v3-<YYYYMMDD-HHMMSS>.bin`.
-pub fn seccfg_backup_filename(
-    format: super::seccfg_v3::SecCfgFormat,
-    timestamp: &str,
-) -> String {
+pub fn seccfg_backup_filename(format: super::seccfg_v3::SecCfgFormat, timestamp: &str) -> String {
     match format {
         super::seccfg_v3::SecCfgFormat::V3 => format!("seccfg-v3-{timestamp}.bin"),
         super::seccfg_v3::SecCfgFormat::V4 => format!("seccfg-v4-{timestamp}.bin"),
@@ -1326,13 +1322,12 @@ pub fn load_seccfg_backup(path: &Path) -> Result<LoadedSeccfgBackup, BackupError
     let mut address = None;
     let sidecar_path = path.with_extension("json");
     if let Ok(sidecar_text) = fs::read_to_string(&sidecar_path) {
-        let sidecar: serde_json::Value =
-            serde_json::from_str(&sidecar_text).map_err(|error| {
-                BackupError::InvalidBackup(format!(
-                    "seccfg backup sidecar {} is not valid JSON: {error}",
-                    sidecar_path.display()
-                ))
-            })?;
+        let sidecar: serde_json::Value = serde_json::from_str(&sidecar_text).map_err(|error| {
+            BackupError::InvalidBackup(format!(
+                "seccfg backup sidecar {} is not valid JSON: {error}",
+                sidecar_path.display()
+            ))
+        })?;
         if let Some(sidecar_sha) = sidecar.get("sha256").and_then(|value| value.as_str()) {
             if sidecar_sha != sha256 {
                 return Err(BackupError::InvalidBackup(format!(
@@ -1368,7 +1363,11 @@ mod tests {
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
             .join("aleja-tool-backup-tests")
-            .join(format!("{name}-{}-{}", std::process::id(), timestamp_now().unwrap_or_default()));
+            .join(format!(
+                "{name}-{}-{}",
+                std::process::id(),
+                timestamp_now().unwrap_or_default()
+            ));
         fs::create_dir_all(&dir).expect("test dir must be created");
         dir
     }
@@ -1411,10 +1410,9 @@ mod tests {
         let back = fs::read(&info.path).expect("backup must be readable");
         assert_eq!(back, data, "roundtrip bytes must match");
         let sidecar_path = info.path.with_extension("json");
-        let sidecar: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(&sidecar_path).expect("sidecar must exist"),
-        )
-        .expect("sidecar must be valid JSON");
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&sidecar_path).expect("sidecar must exist"))
+                .expect("sidecar must be valid JSON");
         assert_eq!(sidecar["partition"], "frp");
         assert_eq!(sidecar["format"], "raw");
         assert_eq!(sidecar["address"], 0x100000);
@@ -1451,9 +1449,15 @@ mod tests {
         let dir = test_dir("stream");
         let data: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
         let mut reader = Cursor::new(data.clone());
-        let info =
-            write_partition_backup_stream(&dir, "userdata", 0x1000000, None, &mut reader, data.len() as u64)
-                .expect("stream backup must be written");
+        let info = write_partition_backup_stream(
+            &dir,
+            "userdata",
+            0x1000000,
+            None,
+            &mut reader,
+            data.len() as u64,
+        )
+        .expect("stream backup must be written");
         assert_eq!(info.sha256, sha256_hex(&data));
         assert_eq!(fs::read(&info.path).expect("backup must be readable"), data);
         // Flujo corto: faltan bytes (otro nombre para no
@@ -1648,9 +1652,13 @@ mod tests {
         let mut sidecar: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&sidecar_path).expect("sidecar"))
                 .expect("sidecar JSON");
-        sidecar["sha256"] = json!("0000000000000000000000000000000000000000000000000000000000000000");
-        fs::write(&sidecar_path, serde_json::to_string_pretty(&sidecar).expect("sidecar JSON"))
-            .expect("sidecar rewrite");
+        sidecar["sha256"] =
+            json!("0000000000000000000000000000000000000000000000000000000000000000");
+        fs::write(
+            &sidecar_path,
+            serde_json::to_string_pretty(&sidecar).expect("sidecar JSON"),
+        )
+        .expect("sidecar rewrite");
         assert!(
             matches!(
                 load_seccfg_backup(&path),
@@ -1789,9 +1797,8 @@ mod tests {
         let dir = test_dir("sparse-bytes");
         let mut data = vec![0u8; 5 * SPARSE_BLOCK_SIZE];
         data[SPARSE_BLOCK_SIZE..2 * SPARSE_BLOCK_SIZE].fill(0x11);
-        let info =
-            write_partition_backup_sparse_bytes(&dir, "userdata", 0x1000000, None, &data)
-                .expect("sparse backup must be written");
+        let info = write_partition_backup_sparse_bytes(&dir, "userdata", 0x1000000, None, &data)
+            .expect("sparse backup must be written");
         assert_eq!(info.format, "sparse");
         assert_eq!(info.size, data.len() as u64);
         assert_eq!(info.sha256, sha256_hex(&data));
@@ -1862,10 +1869,19 @@ mod tests {
         let dir = test_dir("precheck-raw-fail");
         // 10 000 bytes de cuerpo + 4096 de reserva del sidecar
         // = 14 096 necesarios; solo hay 100 libres.
-        let error = write_backup_file(&dir, "frp", 0x100000, 10_000, None, "raw", Some(|_| Some(100)), |file| {
-            file.write_all(b"must never be written")?;
-            Ok(sha256_hex(b"must never be written"))
-        })
+        let error = write_backup_file(
+            &dir,
+            "frp",
+            0x100000,
+            10_000,
+            None,
+            "raw",
+            Some(|_| Some(100)),
+            |file| {
+                file.write_all(b"must never be written")?;
+                Ok(sha256_hex(b"must never be written"))
+            },
+        )
         .expect_err("backup without free space must fail");
         match &error {
             BackupError::InsufficientDiskSpace {
@@ -1873,7 +1889,11 @@ mod tests {
                 available,
                 path,
             } => {
-                assert_eq!(*needed, 10_000 + 4096, "needed must be size + sidecar reserve");
+                assert_eq!(
+                    *needed,
+                    10_000 + 4096,
+                    "needed must be size + sidecar reserve"
+                );
                 assert_eq!(*available, 100);
                 let file_name = path
                     .file_name()
@@ -1929,7 +1949,10 @@ mod tests {
         )
         .expect("backup with exactly enough space must be written");
         assert_eq!(fs::read(&info.path).expect("backup must be readable"), data);
-        assert!(info.path.with_extension("json").exists(), "sidecar must exist");
+        assert!(
+            info.path.with_extension("json").exists(),
+            "sidecar must exist"
+        );
         // Espacio desconocido (la consulta devuelve None): el
         // chequeo se salta y el backup sigue adelante.
         let info = write_backup_file(
@@ -2081,7 +2104,10 @@ mod tests {
                         "a failed sidecar must not leave the .bin behind: {entries:?}"
                     );
                     assert_eq!(
-                        entries.iter().filter(|name| name.ends_with(".json")).count(),
+                        entries
+                            .iter()
+                            .filter(|name| name.ends_with(".json"))
+                            .count(),
                         3,
                         "the pre-existing sidecars must not be deleted: {entries:?}"
                     );

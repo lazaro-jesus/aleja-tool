@@ -97,8 +97,8 @@ pub enum SpdError {
     Protocol(String),
     Checksum,
     Timeout,
-// Error de comando no soportado: variante del protocolo SPD que se conserva.
-#[allow(dead_code)]
+    // Error de comando no soportado: variante del protocolo SPD que se conserva.
+    #[allow(dead_code)]
     Unsupported(String),
     WrongStage(String),
 }
@@ -193,7 +193,7 @@ fn crc16_xmodem(data: &[u8]) -> u16 {
 /// Checksum de FDL1/FDL2: suma de palabras de 16 bits en
 /// little-endian (el último byte suelto se suma tal cual), se
 /// pliegan los acarreos, se complementa a uno y, si la longitud
-/// es par, se intercambian los bytes. Es spd_checksum(..., 
+/// es par, se intercambian los bytes. Es spd_checksum(...,
 /// CHK_FIXZERO) de spd_dump (spd_dump.c L537-568), portado tal
 /// cual: la versión anterior sumaba palabras big-endian sin
 /// byte-swap final, que solo coincide en longitudes pares (el

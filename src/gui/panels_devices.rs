@@ -16,18 +16,18 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::core::port_wait::PortAppearance;
+use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 use crate::device_info::{
     read_adb_info, read_at_only_info, read_edl_info, read_fastboot_info, read_mtk_info,
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
-use crate::core::usb_monitor::{find_device_info, list_devices, DeviceMode, UsbDevice};
 use crate::fastboot::FastbootCli;
-use crate::core::port_wait::PortAppearance;
 use crate::mtk::open_mtk_brom;
 use crate::qualcomm::SaharaSession;
 use crate::spreadtrum::SpdSession;
 
-use super::app::{GuiApp, JobEvent, JobOutput, panel_button_enabled};
+use super::app::{panel_button_enabled, GuiApp, JobEvent, JobOutput};
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
 
 /// Estado propio de los paneles de dispositivos (lo guarda
@@ -178,11 +178,7 @@ pub(crate) fn output_line_class(line: &str) -> OutputLineClass {
         && !lower.contains("failed: 0")
         && !lower.contains("failures: 0")
         && !lower.contains("failed count: 0");
-    if has_error
-        || has_failed
-        || lower.contains("could not")
-        || lower.contains("no se pudo")
-    {
+    if has_error || has_failed || lower.contains("could not") || lower.contains("no se pudo") {
         OutputLineClass::Error
     } else if (lower.contains("warning")
         && !lower.contains("0 warning")
@@ -201,8 +197,7 @@ pub(crate) fn output_line_class(line: &str) -> OutputLineClass {
         || lower.contains("check ok")
     {
         OutputLineClass::Ok
-    } else if lower.contains("skipped") || lower.contains("omitido") || lower.contains("omitted")
-    {
+    } else if lower.contains("skipped") || lower.contains("omitido") || lower.contains("omitted") {
         OutputLineClass::Skipped
     } else {
         OutputLineClass::Plain
@@ -229,10 +224,7 @@ pub(crate) fn output_line_color(line: &str) -> Option<egui::Color32> {
 /// aviso ~5.8:1, omitido ~6.3:1 sobre blanco; sobre el gris 248
 /// del panel claro: 9.4:1, 7.0:1, 5.5:1, 5.9:1). En tema oscuro
 /// se mantienen los colores originales.
-pub(crate) fn output_line_color_for_theme(
-    line: &str,
-    dark_mode: bool,
-) -> Option<egui::Color32> {
+pub(crate) fn output_line_color_for_theme(line: &str, dark_mode: bool) -> Option<egui::Color32> {
     if dark_mode {
         return output_line_color(line);
     }
@@ -593,8 +585,7 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         return;
     };
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Leer información").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Leer información").clicked() {
         launch_read_info(app, device);
     }
     if app.is_busy() {
@@ -708,9 +699,7 @@ mod tests {
             Some(egui::Color32::LIGHT_GREEN)
         );
         assert_eq!(
-            output_line_color(
-                "  WARNING: flashing USERDATA (factory image) erases all user data."
-            ),
+            output_line_color("  WARNING: flashing USERDATA (factory image) erases all user data."),
             Some(egui::Color32::YELLOW)
         );
         assert_eq!(
@@ -759,10 +748,7 @@ mod tests {
         );
         // "not skipped" sale gris: aceptado (raro, no merece
         // un caso especial).
-        assert_eq!(
-            output_line_color("not skipped"),
-            Some(egui::Color32::GRAY)
-        );
+        assert_eq!(output_line_color("not skipped"), Some(egui::Color32::GRAY));
     }
 
     #[test]
@@ -864,14 +850,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            output_line_color_for_theme("  progress: x", true),
-            None
-        );
-        assert_eq!(
-            output_line_color_for_theme("  progress: x", false),
-            None
-        );
+        assert_eq!(output_line_color_for_theme("  progress: x", true), None);
+        assert_eq!(output_line_color_for_theme("  progress: x", false), None);
         // output_line_color sigue siendo el tema oscuro (compat).
         assert_eq!(
             output_line_color("Flash OK."),

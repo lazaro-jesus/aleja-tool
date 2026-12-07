@@ -27,9 +27,8 @@ pub fn dump_memory_to_dir(
 ) -> Result<Vec<(SaharaDebugRegion, u64)>, ChannelError> {
     let dir = dir.trim();
     let dir = if dir.is_empty() { "ramdump" } else { dir };
-    std::fs::create_dir_all(dir).map_err(|error| {
-        ChannelError::Protocol(format!("could not create {dir}: {error}"))
-    })?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| ChannelError::Protocol(format!("could not create {dir}: {error}")))?;
     let dir_path = PathBuf::from(dir);
     let mut files: HashMap<String, std::fs::File> = HashMap::new();
     let mut sizes: HashMap<String, u64> = HashMap::new();
@@ -63,7 +62,7 @@ pub fn dump_memory_to_dir(
 #[cfg(test)]
 mod tests {
     use super::super::sahara::{
-        SaharaHello, SaharaMode, SAHARA_MEM_DEBUG64_CMD, SAHARA_DEBUG_REGION64_SIZE,
+        SaharaHello, SaharaMode, SAHARA_DEBUG_REGION64_SIZE, SAHARA_MEM_DEBUG64_CMD,
     };
     use super::super::transport::FakeEdlTransport;
     use super::*;
@@ -121,8 +120,7 @@ mod tests {
             max_length: 0x4000,
             mode: SaharaMode::MemoryDebug,
         });
-        let dir = std::env::temp_dir()
-            .join(format!("aleja-ramdump-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aleja-ramdump-test-{}", std::process::id()));
         let dir_text = dir.to_string_lossy().into_owned();
         let regions = dump_memory_to_dir(&mut session, &dir_text).expect("ramdump to dir");
         assert_eq!(regions.len(), 2);

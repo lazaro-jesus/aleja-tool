@@ -321,10 +321,7 @@ pub fn xf_user_parttype(kind: FlashKind) -> Result<u32, ChannelError> {
 /// para borrar/escribir frp o userdata. Atajo de
 /// xf_storage_for_flash_kind + xf_user_parttype.
 pub fn xf_user_area_params(kind: FlashKind) -> Result<(u32, u32), ChannelError> {
-    Ok((
-        xf_storage_for_flash_kind(kind)?,
-        xf_user_parttype(kind)?,
-    ))
+    Ok((xf_storage_for_flash_kind(kind)?, xf_user_parttype(kind)?))
 }
 
 /// Límite de escritura/borrado contra un tamaño total
@@ -351,9 +348,9 @@ fn xf_check_write_bounds(
             "XFlash write/erase address has no known flash size: call get_storage_info() first (or opt in explicitly with set_allow_unbounded(true))".to_string(),
         ));
     };
-    let end = address.checked_add(length).ok_or_else(|| {
-        ChannelError::Protocol("write address + length overflows".to_string())
-    })?;
+    let end = address
+        .checked_add(length)
+        .ok_or_else(|| ChannelError::Protocol("write address + length overflows".to_string()))?;
     if end > total {
         return Err(ChannelError::Protocol(format!(
             "write of {length} bytes at 0x{address:x} exceeds known flash size {total} bytes (ends at {end})"
@@ -1724,9 +1721,9 @@ impl XFlashSession {
     }
 
     /// Carga la DA2 usando el exploit Carbonara para saltar la verificación de firma/hash.
-    /// 
+    ///
     /// Funciona enviando un pequeño payload ARM (específico del chip) a una dirección
-    /// de memoria de la DA1 para que sobrescriba el hash esperado de la DA2. 
+    /// de memoria de la DA1 para que sobrescriba el hash esperado de la DA2.
     /// Luego, se envía la DA2 normal, la DA1 calcula su hash, lo compara con el
     /// modificado y la ejecuta sin quejarse.
     pub fn boot_to_da2_carbonara(
@@ -1735,25 +1732,32 @@ impl XFlashSession {
         da2: &[u8],
         da2_addr: u32,
     ) -> Result<(), ChannelError> {
-        
         // 1. Obtener el payload para este chip
         let payload: CarbonaraPayload = get_carbonara_payload(hw_code)?;
 
         // 2. PRIMER BOOT_TO: Inyectar el payload de Carbonara
-        println!("[Carbonara] Inyectando payload en 0x{:08x} ({} bytes)...", payload.address, payload.data.len());
-        
+        println!(
+            "[Carbonara] Inyectando payload en 0x{:08x} ({} bytes)...",
+            payload.address,
+            payload.data.len()
+        );
+
         match self.boot_to_da2(payload.data, payload.address) {
             Ok(_) => println!("[Carbonara] Payload aceptado."),
             Err(e) => {
-                // Es MUY probable que el payload NO devuelva el XF_SYNC_SIGNAL (0x434E5953) 
-                // porque no es una DA completa, solo un parcheador. 
+                // Es MUY probable que el payload NO devuelva el XF_SYNC_SIGNAL (0x434E5953)
+                // porque no es una DA completa, solo un parcheador.
                 // Ignoramos el error del status final y continuamos.
                 println!("[Carbonara] Aviso (normal si no hay SyncSignal): {:?}", e);
             }
         }
 
         // 3. SEGUNDO BOOT_TO: Enviar la DA2 real sin firmar o modificada
-        println!("[Carbonara] Enviando DA2 en 0x{:08x} ({} bytes)...", da2_addr, da2.len());
+        println!(
+            "[Carbonara] Enviando DA2 en 0x{:08x} ({} bytes)...",
+            da2_addr,
+            da2.len()
+        );
         self.boot_to_da2(da2, da2_addr)?;
 
         println!("[Carbonara] ¡DA2 cargada con éxito!");
@@ -1880,11 +1884,7 @@ mod tests {
         assert_eq!(info.total_size_bytes, Some(0x1dcd800000));
         assert_eq!(info.boot1_size_bytes, Some(0x400000));
         assert_eq!(info.boot2_size_bytes, Some(0x400000));
-        assert!(XFlashSession::ufs_flash_info(&XFlashUfsInfo {
-            lu0_size: 0,
-            ..ufs
-        })
-        .is_none());
+        assert!(XFlashSession::ufs_flash_info(&XFlashUfsInfo { lu0_size: 0, ..ufs }).is_none());
     }
 
     #[test]
@@ -1956,8 +1956,7 @@ mod tests {
         assert!(validate_sla_signature(&[0x01; 255]).is_err());
         assert!(validate_sla_signature(&[0x01; 257]).is_err());
         assert!(validate_sla_signature(&[]).is_err());
-        let error = validate_sla_signature(&[0x01; 100])
-            .expect_err("100 bytes must fail");
+        let error = validate_sla_signature(&[0x01; 100]).expect_err("100 bytes must fail");
         assert!(
             error.to_string().contains("256"),
             "error must say the expected length: {error}"
@@ -1994,8 +1993,8 @@ mod tests {
         assert_eq!(
             challenge,
             [
-                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C,
-                0x1D, 0x1E, 0x1F
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+                0x1E, 0x1F
             ]
         );
         // Con menos de 20 bytes no hay reto: error claro,

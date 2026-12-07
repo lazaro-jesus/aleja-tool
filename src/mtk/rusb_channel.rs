@@ -76,9 +76,7 @@ impl RusbChannel {
         let (interface_number, in_endpoint, out_endpoint, max_packet) =
             find_bulk_interface(&device)?;
         let handle = device.open().map_err(rusb_err)?;
-        handle
-            .claim_interface(interface_number)
-            .map_err(rusb_err)?;
+        handle.claim_interface(interface_number).map_err(rusb_err)?;
         Ok(Self {
             handle,
             in_endpoint,
@@ -101,14 +99,15 @@ fn find_bulk_interface(
     for want_cdc in [true, false] {
         for interface in config.interfaces() {
             for descriptor in interface.descriptors() {
-                let is_cdc = (descriptor.class_code(), descriptor.sub_class_code(), descriptor.protocol_code())
-                    == (0x0a, 0x00, 0x00);
+                let is_cdc = (
+                    descriptor.class_code(),
+                    descriptor.sub_class_code(),
+                    descriptor.protocol_code(),
+                ) == (0x0a, 0x00, 0x00);
                 if want_cdc && !is_cdc {
                     continue;
                 }
-                if let Some((in_endpoint, out_endpoint, max_packet)) =
-                    bulk_pair(&descriptor)
-                {
+                if let Some((in_endpoint, out_endpoint, max_packet)) = bulk_pair(&descriptor) {
                     return Ok((
                         descriptor.interface_number(),
                         in_endpoint,
@@ -180,7 +179,9 @@ impl BromTransport for RusbChannel {
         let start = Instant::now();
         let mut written = 0;
         while written < data.len() {
-            let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(timeout_error)?;
+            let remaining = timeout
+                .checked_sub(start.elapsed())
+                .ok_or_else(timeout_error)?;
             let count = self
                 .handle
                 .write_bulk(self.out_endpoint, &data[written..], remaining)
@@ -223,7 +224,9 @@ impl BromTransport for RusbChannel {
         let mut chunk = vec![0u8; self.max_packet.max(1)];
         let start = Instant::now();
         while out.len() < needed {
-            let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(timeout_error)?;
+            let remaining = timeout
+                .checked_sub(start.elapsed())
+                .ok_or_else(timeout_error)?;
             let want = (needed - out.len()).min(chunk.len());
             match self
                 .handle

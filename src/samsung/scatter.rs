@@ -216,12 +216,8 @@ pub fn generate_scatter(entries: &[PitEntry], options: &ScatterOptions) -> Scatt
             "# UFS: el preloader sale con region EMMC_BOOT_1 (valor eMMC); si SP Flash Tool lo rechaza, revisa la región del preloader para UFS.\n",
         );
     }
-    text.push_str(
-        "# Verifica las direcciones contra la GPT leída por DA (MTK Read partitions):\n",
-    );
-    text.push_str(
-        "# el PIT es el mapa de Odin y puede no coincidir con la GPT del chip.\n",
-    );
+    text.push_str("# Verifica las direcciones contra la GPT leída por DA (MTK Read partitions):\n");
+    text.push_str("# el PIT es el mapa de Odin y puede no coincidir con la GPT del chip.\n");
     if skipped.is_empty() {
         text.push_str("# Particiones saltadas: ninguna.\n");
     } else {

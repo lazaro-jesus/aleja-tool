@@ -3,11 +3,11 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
-use crate::samsung::odin::{lz4_frame_content_size, PitData};
 use super::mapping::{map_plan_to_pit, partition_base_from_entry_name};
 use super::md5::firmware_tar_effective_len;
 use super::plan::{FlashSelection, MappedEntry, PlannedEntry};
 use super::slots::FirmwareSlot;
+use crate::samsung::odin::{lz4_frame_content_size, PitData};
 
 /// ¿Es este fichero un tar (.tar o .tar.md5) o una imagen suelta?
 pub(crate) fn firmware_kind_of(path: &Path) -> FirmwareFileKind {
@@ -31,10 +31,7 @@ pub(crate) enum FirmwareFileKind {
 /// sin USB): .tar/.tar.md5 -> una entrada por fichero regular
 /// del tar; .img/.img.lz4/.pit suelto -> una sola entrada con el
 /// nombre del fichero. El md5 del .tar.md5 se quita, no se verifica.
-pub fn inspect_firmware_file(
-    slot: FirmwareSlot,
-    path: &Path,
-) -> Result<Vec<PlannedEntry>, String> {
+pub fn inspect_firmware_file(slot: FirmwareSlot, path: &Path) -> Result<Vec<PlannedEntry>, String> {
     match firmware_kind_of(path) {
         FirmwareFileKind::Tar => inspect_tar(slot, path),
         FirmwareFileKind::SingleImage => {
@@ -106,8 +103,8 @@ pub(crate) fn inspect_tar_with_reader<R: Read + Seek>(
         .entries_with_seek()
         .map_err(|error| format!("cannot read tar {source_file}: {error}"))?;
     for entry in entries {
-        let mut entry = entry
-            .map_err(|error| format!("cannot read tar entry in {source_file}: {error}"))?;
+        let mut entry =
+            entry.map_err(|error| format!("cannot read tar entry in {source_file}: {error}"))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -150,9 +147,7 @@ pub(crate) fn inspect_tar_with_reader<R: Read + Seek>(
         });
     }
     if planned.is_empty() {
-        return Err(format!(
-            "no flashable files inside tar {source_file}"
-        ));
+        return Err(format!("no flashable files inside tar {source_file}"));
     }
     Ok(planned)
 }

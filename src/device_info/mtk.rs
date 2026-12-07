@@ -1,7 +1,7 @@
-use crate::core::bulk_channel::ChannelError;
-use crate::mtk::{chip_name, MtkInfoSession};
-use crate::core::device::{finish, note_error};
 use super::DeviceInfo;
+use crate::core::bulk_channel::ChannelError;
+use crate::core::device::{finish, note_error};
+use crate::mtk::{chip_name, MtkInfoSession};
 
 /// Rellena lo que `chip_info` ya trae (hw code, sub code, versiones
 /// hw/sw, target config y versiones del BROM/Preloader) en la
@@ -71,20 +71,16 @@ pub fn read_mtk_info(session: &mut impl MtkInfoSession) -> Result<DeviceInfo, Ch
                             .push(("chip pid".to_string(), details.pid.to_string()));
                         info.extra
                             .push(("chip uid".to_string(), details.uid.to_string()));
-                        info.extra.push((
-                            "chip version".to_string(),
-                            details.ver.to_string(),
-                        ));
+                        info.extra
+                            .push(("chip version".to_string(), details.ver.to_string()));
                     }
                 }
                 Err(error) => note_error(&mut first_error, &mut info.warnings, "hw_code", error),
             }
             match session.hw_sw_ver() {
                 Ok((sub, ver, sw)) => {
-                    info.extra.push((
-                        "hw_sw_ver sub code".to_string(),
-                        format!("0x{sub:04x}"),
-                    ));
+                    info.extra
+                        .push(("hw_sw_ver sub code".to_string(), format!("0x{sub:04x}")));
                     info.extra
                         .push(("hw version".to_string(), format!("0x{ver:04x}")));
                     info.extra

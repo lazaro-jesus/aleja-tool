@@ -17,32 +17,26 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 
 use crate::core::format::human_size;
-use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::core::partition_names::is_critical_partition_name;
+use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+use crate::samsung::at_manual::{format_manual_outcome, normalize_command, AtManualEntry};
 use crate::samsung::firmware_tar::{
     run_tar_flash, verify_tar_md5_with_progress, FlashableEntry, TarFlashInput, TarFlashLang,
     TarFlashUi,
 };
-use crate::samsung::at_manual::{format_manual_outcome, normalize_command, AtManualEntry};
 use crate::samsung::odin::{
-    parse_pit, run_pit_alias_targets, send_original_pit, verify_pit_against_backup,
-    PitAliasTarget,
+    parse_pit, run_pit_alias_targets, send_original_pit, verify_pit_against_backup, PitAliasTarget,
 };
 use crate::samsung::{
     autofill_slots, collect_enabled_slots, default_scatter_dir, disable_system_updates,
-    inspect_firmware_file, restore_system_updates, scatter_file_name, scatter_from_tars,
-    FirmwareSlot, FlashProgress, FlashSelection, PlannedEntry, progress_callback,
-    ProgressCallbackConfig, is_userdata_partition, OdinOpener, OdinSession, OdinSessionSlot,
-    PitData, PitEntry, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT, wait_for_download_device,
-    ZERO_OVERWRITE_NOT_AN_ERASE, DEFAULT_PLATFORM,
+    inspect_firmware_file, is_userdata_partition, progress_callback, restore_system_updates,
+    scatter_file_name, scatter_from_tars, wait_for_download_device, FirmwareSlot, FlashProgress,
+    FlashSelection, OdinOpener, OdinSession, OdinSessionSlot, PitData, PitEntry, PlannedEntry,
+    ProgressCallbackConfig, DEFAULT_PLATFORM, ODIN_OPEN_MAX_ATTEMPTS, ODIN_REAPPEAR_TIMEOUT,
+    ZERO_OVERWRITE_NOT_AN_ERASE,
 };
 
-use crate::gui::app::{
-    GuiApp, JobEvent, JobOutput, panel_button, panel_button_enabled, row_button, row_button_enabled,
-};
 use super::logos::Brand;
-use super::theme::{error_text_color, ok_text_color, warning_text_color};
-use crate::gui::pickers;
 use super::panels_adb::{open_adb_shell_for, send_block, send_event, send_line};
 use super::panels_devices::{
     read_device_info_job, selected_device, selected_device_in_mode, selected_device_line,
@@ -51,8 +45,13 @@ use super::panels_devices::{
 use super::panels_frp::{
     refresh_adb_scan, reset_frp_at, show_adb_bypass_section, show_test_mode_popup,
 };
-use std::time::Duration;
 use super::stepper;
+use super::theme::{error_text_color, ok_text_color, warning_text_color};
+use crate::gui::app::{
+    panel_button, panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
+};
+use crate::gui::pickers;
+use std::time::Duration;
 
 /// Estado propio de los paneles Samsung. Vive en
 /// GuiApp::samsung_state.
@@ -370,24 +369,24 @@ pub struct TarFlashRequest {
 /// MTP: el GetDeviceInfo de MTP (0x1001) solo da fabricante,
 /// modelo, versión y serie.
 pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "MTP");
+    app.brand_header(ui, Brand::Samsung, "MTP");
     ui.label(selected_device_line(app));
     ui.label("Reads the device information through the Samsung modem (AT), completed with MTP.");
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Read Info").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Read Info").clicked() {
         match selected_device(app) {
             Some(device) => {
                 app.spawn_job("Read info", JobOutput::Mtp, move |tx| {
                     read_device_info_job(&device, &tx);
                 });
             }
-            None => app.log_line("No device selected: pick one in the device list first.".to_string()),
+            None => {
+                app.log_line("No device selected: pick one in the device list first.".to_string())
+            }
         }
     }
     ui.label("AT: reboot the phone from normal/MTP mode into Download mode with AT+SUDDLMOD=0,0 over the modem serial port (fsinnes/Mobile-Diagnostics-Research; verified on A125U1, 2026-11-22). The reply is shown as received; it does not confirm the reboot.");
-    if panel_button_enabled(ui, !busy, "Reboot to Download").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Reboot to Download").clicked() {
         let port = app.selected_samsung_port();
         app.spawn_job(
             "AT SUDDLMOD reboot to Download",
@@ -460,9 +459,9 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
                     app.log_line("Write an AT command first.".to_string());
                 }
             }
-            None => app.log_line(
-                "No device selected: pick one in the device list first.".to_string(),
-            ),
+            None => {
+                app.log_line("No device selected: pick one in the device list first.".to_string())
+            }
         }
     }
     // Historial de la sesión: comando enviado + respuesta
@@ -516,8 +515,7 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
             reset_frp_at(app);
         }
     }
-    if panel_button_enabled(ui, !busy, "Enable ADB (MTP) (Test Mode)").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Enable ADB (MTP) (Test Mode)").clicked() {
         // El botón no lanza el trabajo: abre la ventana
         // emergente con la instrucción *#0*#, y es el botón
         // Continuar de esa ventana el que lanza el job.
@@ -609,14 +607,13 @@ fn at_manual_command_job(tx: &Sender<JobEvent>, command: String, port: Option<St
 /// Download/Odin: descarga y respalda exclusivamente el archivo PIT
 /// del dispositivo seleccionado, como menu.rs::odin_backup_pit.
 pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Download / Odin: backup PIT file");
+    app.brand_header(ui, Brand::Samsung, "Download / Odin: backup PIT file");
     ui.label(selected_device_line(app));
     ui.label("Reads only the PIT table and saves its original binary to a local backup file.");
     ui.label("This does not read or back up the content of any partition.");
     ui.label("%LOCALAPPDATA%\\ALEJA Tool\\pit-backups");
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Dump PIT").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Dump PIT").clicked() {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 let port = app.selected_samsung_port();
@@ -640,8 +637,7 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Reboot to Download");
     ui.label("Reboots the phone back into Download Mode (it does NOT reboot to the system). Confirm it by seeing the phone re-enumerate in Download Mode (PIT read).");
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Reboot to Download").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Reboot to Download").clicked() {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 let port = app.selected_samsung_port();
@@ -656,26 +652,22 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
             Err(message) => app.log_line(message),
         }
     }
-    show_output(
-        ui,
-        &app.samsung_state.reboot_download_output,
-        app.is_busy(),
-    );
+    show_output(ui, &app.samsung_state.reboot_download_output, app.is_busy());
 }
 
 /// Trabajo del job de reinicio a Download desde Download:
 /// termina la sesión Odin y pide el reinicio a Download
 /// (0x67/0x02). El equipo vuelve a Download, no al sistema.
-fn odin_reboot_to_download_job(
-    tx: &Sender<JobEvent>,
-    device: UsbDevice,
-    port: Option<String>,
-) {
+fn odin_reboot_to_download_job(tx: &Sender<JobEvent>, device: UsbDevice, port: Option<String>) {
     send_line(
         tx,
         &format!("Odin: rebooting {} to Download Mode", device.display()),
     );
-    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .on_port(port.as_deref())
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -711,7 +703,11 @@ fn odin_dump_pit_job(tx: &Sender<JobEvent>, device: UsbDevice, port: Option<Stri
         tx,
         &format!("Odin: backing up PIT file of {}", device.display()),
     );
-    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .on_port(port.as_deref())
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -760,7 +756,7 @@ fn odin_dump_pit_job(tx: &Sender<JobEvent>, device: UsbDevice, port: Option<Stri
 /// en una ventana antes de borrar de verdad. Tras un borrado real, el
 /// equipo se reinicia solo al sistema.
 pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Download / Odin: erase userdata");
+    app.brand_header(ui, Brand::Samsung, "Download / Odin: erase userdata");
     ui.label(selected_device_line(app));
     ui.colored_label(
         error_text_color(ui.visuals().dark_mode),
@@ -771,8 +767,7 @@ pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
         "This erases the device for real. Confirmation is required.",
     );
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Erase userdata").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Erase userdata").clicked() {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 app.pin_confirm_device(Some(&device));
@@ -800,9 +795,8 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     // así que no se puede cambiar de equipo ni de panel
     // detrás de la ventana. Esc o clic en el fondo la
     // cierran sin ejecutar nada.
-    let response = egui::Modal::new(egui::Id::unique("confirm-erase-userdata")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-erase-userdata")).show(ui.ctx(), |ui| {
             ui.heading("Confirm erase userdata");
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -819,8 +813,7 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.samsung_state.confirm_erase = false;
@@ -851,16 +844,16 @@ fn show_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// sesión Odin, borra, cierra la
 /// sesión y reinicia el equipo al sistema si el borrado fue
 /// real. Si el borrado falla, no se reinicia.
-fn odin_erase_userdata_job(
-    tx: &Sender<JobEvent>,
-    device: UsbDevice,
-    port: Option<String>,
-) {
+fn odin_erase_userdata_job(tx: &Sender<JobEvent>, device: UsbDevice, port: Option<String>) {
     send_line(
         tx,
         &format!("Odin: erasing userdata of {}", device.display()),
     );
-    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .on_port(port.as_deref())
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -1017,7 +1010,7 @@ impl PitAliasJobKind {
 /// y luego verificar que el PIT sigue intacto con el botón
 /// de abajo (el teléfono tiene que volver a Download a mano).
 pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Download / Odin: PIT alias FRP (7.6)");
+    app.brand_header(ui, Brand::Samsung, "Download / Odin: PIT alias FRP (7.6)");
     ui.label(selected_device_line(app));
     ui.colored_label(
         error_text_color(ui.visuals().dark_mode),
@@ -1028,8 +1021,7 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
         "This erases frp and persistent for real. Confirmation is required.",
     );
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Run PIT alias FRP (7.6)").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Run PIT alias FRP (7.6)").clicked() {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
                 app.pin_confirm_device(Some(&device));
@@ -1058,8 +1050,7 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
             PitAliasJobKind::OriginalPit,
         ),
     ] {
-        if panel_button_enabled(ui, !busy, label).clicked()
-        {
+        if panel_button_enabled(ui, !busy, label).clicked() {
             match selected_device_in_mode(app, DeviceMode::DownloadMode) {
                 Ok(device) => {
                     app.pin_confirm_device(Some(&device));
@@ -1090,8 +1081,7 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     let busy = app.is_busy();
     let backup = app.samsung_state.pit_alias_backup.clone();
-    if panel_button_enabled(ui, !busy && backup.is_some(), "Verify PIT against backup").clicked()
-    {
+    if panel_button_enabled(ui, !busy && backup.is_some(), "Verify PIT against backup").clicked() {
         let Some(backup_path) = backup else {
             return;
         };
@@ -1129,9 +1119,8 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     // así que no se puede cambiar de equipo ni de panel
     // detrás de la ventana. Esc o clic en el fondo la
     // cierran sin ejecutar nada.
-    let response = egui::Modal::new(egui::Id::unique("confirm-pit-alias-76")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-pit-alias-76")).show(ui.ctx(), |ui| {
             ui.heading(kind.confirm_title());
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -1149,8 +1138,7 @@ fn show_pit_alias_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.samsung_state.confirm_pit_alias = false;
@@ -1198,7 +1186,11 @@ fn odin_pit_alias_job(
         tx,
         &format!("Odin: {} on {}", kind.job_label(), device.display()),
     );
-    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .on_port(port.as_deref())
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -1225,28 +1217,25 @@ fn odin_pit_alias_job(
                     Some(path) => {
                         send_event(tx, JobEvent::PitAliasBackup(path.clone()));
                     }
-                    None => send_line(
-                        tx,
-                        "No PIT backup path was returned by the flow.",
-                    ),
+                    None => send_line(tx, "No PIT backup path was returned by the flow."),
                 }
                 send_line(tx, kind.next_steps_line());
             }
             Err(error) => send_line(tx, &format!("Send original PIT failed: {error}")),
         }
     } else {
-        match run_pit_alias_targets(&mut session, &mut |line| send_line(tx, line), kind.targets())
-        {
+        match run_pit_alias_targets(
+            &mut session,
+            &mut |line| send_line(tx, line),
+            kind.targets(),
+        ) {
             Ok(outcome) => {
                 session_closed = true;
                 match &outcome.backup_path {
                     Some(path) => {
                         send_event(tx, JobEvent::PitAliasBackup(path.clone()));
                     }
-                    None => send_line(
-                        tx,
-                        "No PIT backup path was returned by the flow.",
-                    ),
+                    None => send_line(tx, "No PIT backup path was returned by the flow."),
                 }
                 if outcome.reboot_sent {
                     send_line(tx, "Reboot sent: the phone restarts to the system.");
@@ -1313,7 +1302,11 @@ fn odin_pit_alias_verify_job(
             return;
         }
     };
-    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .on_port(port.as_deref())
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -1363,7 +1356,7 @@ fn odin_pit_alias_verify_job(
 /// en una ventana antes de flashear de verdad: nunca se escribe
 /// en el equipo sin confirmar.
 pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Download / Odin: flash .lz4");
+    app.brand_header(ui, Brand::Samsung, "Download / Odin: flash .lz4");
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -1536,7 +1529,11 @@ fn odin_flash_lz4_job(
             return;
         }
     };
-    let mut session = match OdinOpener::new().by_id(device.id).on_port(port.as_deref()).open() {
+    let mut session = match OdinOpener::new()
+        .by_id(device.id)
+        .on_port(port.as_deref())
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -1733,11 +1730,12 @@ fn tar_slot_inspected_ok(state: &SamsungState, slot: FirmwareSlot) -> bool {
     // La caché guarda la ruta recortada (ver
     // refresh_tar_slot_plan): se compara recortada también.
     let path = tar_slot_path(state, slot).trim();
-    state.tar_slot_plan.iter().any(
-        |(cached_slot, cached_path, _, _, result)| {
+    state
+        .tar_slot_plan
+        .iter()
+        .any(|(cached_slot, cached_path, _, _, result)| {
             *cached_slot == slot && cached_path == path && result.is_ok()
-        },
-    )
+        })
 }
 
 /// Huella (tamaño, fecha de modificación) del fichero de un
@@ -1750,16 +1748,17 @@ fn tar_slot_fingerprint(
     slot: FirmwareSlot,
     path: &str,
 ) -> Option<(u64, std::time::SystemTime)> {
-    if let Some((_, _, len, mtime, _)) = state.tar_slot_plan.iter().find(
-        |(cached_slot, cached_path, _, _, _)| *cached_slot == slot && cached_path == path,
-    ) {
+    if let Some((_, _, len, mtime, _)) = state
+        .tar_slot_plan
+        .iter()
+        .find(|(cached_slot, cached_path, _, _, _)| *cached_slot == slot && cached_path == path)
+    {
         return Some((*len, *mtime));
     }
     let meta = std::fs::metadata(path).ok()?;
     Some((
         meta.len(),
-        meta.modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
     ))
 }
 
@@ -1798,9 +1797,7 @@ fn cached_tar_slot_entries(
     state
         .tar_slot_plan
         .iter()
-        .find(|(cached_slot, cached_path, _, _, _)| {
-            *cached_slot == slot && cached_path == path
-        })
+        .find(|(cached_slot, cached_path, _, _, _)| *cached_slot == slot && cached_path == path)
         .map(|(_, _, _, _, result)| result.clone())
 }
 
@@ -1978,7 +1975,9 @@ fn apply_autofill(state: &mut SamsungState, dir: &std::path::Path) {
     }
     let dir_text = dir.to_string_lossy().into_owned();
     state.tar_autofill_folder = dir_text.clone();
-    state.tar_autofill_folders.retain(|folder| folder != &dir_text);
+    state
+        .tar_autofill_folders
+        .retain(|folder| folder != &dir_text);
     state.tar_autofill_folders.insert(0, dir_text);
     state.tar_autofill_folders.truncate(10);
 }
@@ -2005,7 +2004,11 @@ const TAR_FLASH_JOB_LABEL: &str = "Odin flash firmware .tar";
 const ZERO_WRITE_JOB_LABEL: &str = "Odin overwrite partitions with zeros";
 
 pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Download / Odin: flash firmware .tar/.tar.md5");
+    app.brand_header(
+        ui,
+        Brand::Samsung,
+        "Download / Odin: flash firmware .tar/.tar.md5",
+    );
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -2100,7 +2103,13 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             .last_job_summary
             .as_ref()
             .is_some_and(|summary| summary.label == TAR_FLASH_JOB_LABEL);
-        stepper::tar_flash_stage(has_files, partitions_resolved, plan_ready, running, finished)
+        stepper::tar_flash_stage(
+            has_files,
+            partitions_resolved,
+            plan_ready,
+            running,
+            finished,
+        )
     };
     stepper::show_stepper(
         ui,
@@ -2124,9 +2133,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
         // si cambió el valor, así que se detecta por
         // comparación (tecleo y Browse pasan por el mismo
         // String).
-        let path_before = tar_slot_path(&app.samsung_state, slot)
-            .trim()
-            .to_string();
+        let path_before = tar_slot_path(&app.samsung_state, slot).trim().to_string();
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut app.samsung_state.tar_slot_enabled[slot.order()],
@@ -2142,9 +2149,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
         // Solo si cambió la ruta se toca la casilla: un slot
         // sin fichero sí se puede marcar a mano (el plan solo
         // incluye slots activados CON fichero).
-        let path_after = tar_slot_path(&app.samsung_state, slot)
-            .trim()
-            .to_string();
+        let path_after = tar_slot_path(&app.samsung_state, slot).trim().to_string();
         let enabled = app.samsung_state.tar_slot_enabled[slot.order()];
         app.samsung_state.tar_slot_enabled[slot.order()] =
             slot_enabled_after_path_change(enabled, &path_before, &path_after);
@@ -2351,9 +2356,7 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
             ) {
                 Ok(doc) => {
                     let default_name = scatter_file_name(&platform);
-                    let fallback_dir = default_scatter_dir(std::path::Path::new(
-                        csc_path.as_str(),
-                    ));
+                    let fallback_dir = default_scatter_dir(std::path::Path::new(csc_path.as_str()));
                     match pickers::pick_save_file(
                         pickers::SCATTER_FILTERS,
                         fallback_dir,
@@ -2378,10 +2381,8 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
                                 )];
                             }
                             Err(error) => {
-                                app.samsung_state.tar_error = format!(
-                                    "No se pudo guardar {}: {error}",
-                                    out.display()
-                                );
+                                app.samsung_state.tar_error =
+                                    format!("No se pudo guardar {}: {error}", out.display());
                             }
                         },
                         None => {
@@ -2461,9 +2462,10 @@ fn show_tar_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         .plan
         .iter()
         .any(|(_, _, entries)| entries.iter().any(|entry| entry.is_pit));
-    let has_userdata_image = request.plan.iter().any(|(_, _, entries)| {
-        entries.iter().any(|entry| entry.is_userdata_image())
-    });
+    let has_userdata_image = request
+        .plan
+        .iter()
+        .any(|(_, _, entries)| entries.iter().any(|entry| entry.is_userdata_image()));
     // Modal (revisión profunda, ítem 4): mientras la
     // confirmación está abierta el fondo no recibe entrada,
     // así que no se puede cambiar de equipo ni de panel
@@ -2719,10 +2721,7 @@ fn verify_tar_md5_step(
             !crate::core::cancel::cancel_requested()
         };
         match verify_tar_md5_with_progress(std::path::Path::new(path), Some(&mut progress)) {
-            Ok(()) => send_line(
-                tx,
-                &format!("  MD5 [{}] {name}: OK", slot.label()),
-            ),
+            Ok(()) => send_line(tx, &format!("  MD5 [{}] {name}: OK", slot.label())),
             Err(error) => return Err(error),
         }
     }
@@ -2794,10 +2793,7 @@ fn odin_flash_firmware_tar_job(
                 *plan = entries;
             }
             Err(error) => {
-                send_line(
-                    tx,
-                    &format!("ABORTED: could not re-read {file}: {error}"),
-                );
+                send_line(tx, &format!("ABORTED: could not re-read {file}: {error}"));
                 return;
             }
         }
@@ -2912,12 +2908,7 @@ impl TarFlashUi for GuiTarFlashUi {
         true
     }
 
-    fn setup_progress(
-        &mut self,
-        session: &mut OdinSession,
-        total_bytes: u64,
-        total_mapped: usize,
-    ) {
+    fn setup_progress(&mut self, session: &mut OdinSession, total_bytes: u64, total_mapped: usize) {
         // Barra de progreso: el callback actualiza el estado compartido que lee el panel
         // y escribe una línea de progreso cada 5% del total. Sin
         // esto, un super de 2,5 GB no muestra nada durante minutos
@@ -2976,7 +2967,11 @@ impl TarFlashUi for GuiTarFlashUi {
 ///      lista con el checkbox deshabilitado: solo se borra
 ///      con su botón propio (NandErase 0x64/0x07).
 pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Download / Odin: overwrite partitions with zeros");
+    app.brand_header(
+        ui,
+        Brand::Samsung,
+        "Download / Odin: overwrite partitions with zeros",
+    );
     ui.label(selected_device_line(app));
     ui.colored_label(
         error_text_color(ui.visuals().dark_mode),
@@ -3022,7 +3017,12 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
             "Sin sesión Odin guardada: la escritura abrirá una sesión nueva."
         });
     }
-    if panel_button_enabled(ui, !busy, "Read PIT, reboot to Download and list partitions").clicked()
+    if panel_button_enabled(
+        ui,
+        !busy,
+        "Read PIT, reboot to Download and list partitions",
+    )
+    .clicked()
     {
         match selected_device_in_mode(app, DeviceMode::DownloadMode) {
             Ok(device) => {
@@ -3058,9 +3058,7 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
                         // userdata no se puede marcar: su
                         // checkbox iría deshabilitado y sin
                         // estado; se muestra como texto fijo.
-                        ui.label(format!(
-                            "[ ] {label} — userdata: use its own erase button"
-                        ));
+                        ui.label(format!("[ ] {label} — userdata: use its own erase button"));
                     } else if is_critical_partition_name(&entry.name) {
                         // Crítica tampoco: a cero es brick o
                         // IMEI perdido, y Odin no puede
@@ -3222,7 +3220,8 @@ fn odin_zero_partitions_read_job(
         .by_id(device.id)
         .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
         .on_port(port.as_deref())
-        .open() {
+        .open()
+    {
         Ok(session) => session,
         Err(error) => {
             send_line(tx, &format!("Could not open Download/Odin: {error}"));
@@ -3292,7 +3291,8 @@ fn odin_zero_partitions_read_job(
         .by_id(device.id)
         .with_retries(ODIN_OPEN_MAX_ATTEMPTS)
         .on_port(port.as_deref())
-        .open() {
+        .open()
+    {
         Ok(reopened) => {
             send_line(
                 tx,
@@ -3448,7 +3448,7 @@ fn run_zero_overwrite_with_session(
 /// propio destino (JobOutput::SamsungAdb), no a la del MTP:
 /// el flujo FRP por AT sigue en el panel MTP con la suya.
 pub fn show_samsung_adb(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Samsung: ADB");
+    app.brand_header(ui, Brand::Samsung, "Samsung: ADB");
     ui.label(selected_device_line(app));
     ui.label("FRP bypass over ADB and system-update control, both over ADB.");
     refresh_adb_scan(app);
@@ -3467,13 +3467,16 @@ pub fn show_samsung_adb(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// (`pm install-existing`). El equipo tiene que estar en modo
 /// ADB y autorizado.
 pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Samsung, "Samsung: desactivar actualizaciones del sistema");
+    app.brand_header(
+        ui,
+        Brand::Samsung,
+        "Samsung: desactivar actualizaciones del sistema",
+    );
     ui.label(selected_device_line(app));
     ui.label("Quita las actualizaciones del sistema (OTA) desinstalando para el usuario 0 los paquetes com.sec.android.soagent y com.wssyncmldm, con sus datos conservados (-k). Sin root y reversible: el botón de restaurar los vuelve a instalar.");
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if row_button_enabled(ui, !busy, "Desactivar actualizaciones").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Desactivar actualizaciones").clicked() {
             match selected_device_in_mode(app, DeviceMode::Adb) {
                 Ok(device) => {
                     app.spawn_job(
@@ -3487,8 +3490,7 @@ pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
                 Err(message) => app.log_line(message),
             }
         }
-        if row_button_enabled(ui, !busy, "Restaurar actualizaciones").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Restaurar actualizaciones").clicked() {
             match selected_device_in_mode(app, DeviceMode::Adb) {
                 Ok(device) => {
                     app.spawn_job(
@@ -3544,15 +3546,14 @@ mod tests {
     /// Tarda ~3 s por la pausa de inicio. Devuelve la sesión
     /// y el búfer de lo escrito.
     fn fake_session() -> (OdinSession, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
-        let (session, written, _) =
-            crate::samsung::odin::fake_transport::session_with_replies(
-                vec![b"LOKE".to_vec()],
-                vec![
-                    odin_response(0x64, (2 << 16) | 0x8000),
-                    odin_response(0x64, 0),
-                    odin_response(0x67, 0),
-                ],
-            );
+        let (session, written, _) = crate::samsung::odin::fake_transport::session_with_replies(
+            vec![b"LOKE".to_vec()],
+            vec![
+                odin_response(0x64, (2 << 16) | 0x8000),
+                odin_response(0x64, 0),
+                odin_response(0x67, 0),
+            ],
+        );
         (session, written)
     }
 
@@ -3622,11 +3623,15 @@ mod tests {
         // mientras la ruta no cambia (ver
         // slot_checkbox_follows_path_changes_only); un
         // Autocompletar nuevo reescribe rutas y casillas.
-        let dir = std::env::temp_dir()
-            .join(format!("aleja-autofill-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aleja-autofill-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        for name in ["BL_X.tar.md5", "AP_X.tar.md5", "CP_X.tar.md5", "CSC_X.tar.md5"] {
+        for name in [
+            "BL_X.tar.md5",
+            "AP_X.tar.md5",
+            "CP_X.tar.md5",
+            "CSC_X.tar.md5",
+        ] {
             std::fs::write(dir.join(name), b"").expect("temp file");
         }
         let mut state = SamsungState::default();
@@ -3641,12 +3646,7 @@ mod tests {
         let paths = collect_enabled_slots(
             FirmwareSlot::ALL
                 .iter()
-                .map(|slot| {
-                    (
-                        *slot,
-                        tar_slot_path(&state, *slot).trim().to_string(),
-                    )
-                })
+                .map(|slot| (*slot, tar_slot_path(&state, *slot).trim().to_string()))
                 .collect::<Vec<_>>(),
             state.tar_slot_enabled,
         );
@@ -3713,11 +3713,7 @@ mod tests {
         // nada y la sesión tomada se cierra igual.
         let (session, written) = fake_session();
         let (tx, rx) = mpsc::channel();
-        run_zero_overwrite_with_session(
-            &tx,
-            vec![pit_entry("userdata", 50, 0)],
-            session,
-        );
+        run_zero_overwrite_with_session(&tx, vec![pit_entry("userdata", 50, 0)], session);
         let lines = drain_lines(&rx);
         assert!(
             lines

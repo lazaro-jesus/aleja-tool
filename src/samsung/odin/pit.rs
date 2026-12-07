@@ -134,9 +134,7 @@ pub fn is_userdata_partition(entry: &PitEntry) -> bool {
 pub fn zeroable_partitions(pit: &PitData) -> Vec<&PitEntry> {
     pit.entries
         .iter()
-        .filter(|entry| {
-            !is_userdata_partition(entry) && !is_critical_partition_name(&entry.name)
-        })
+        .filter(|entry| !is_userdata_partition(entry) && !is_critical_partition_name(&entry.name))
         .collect()
 }
 
@@ -171,7 +169,10 @@ pub fn validate_partition_zero_selection<'a>(
                 entry.name, entry.partition_id
             )));
         }
-        if !selected.iter().any(|e| e.partition_id == entry.partition_id) {
+        if !selected
+            .iter()
+            .any(|e| e.partition_id == entry.partition_id)
+        {
             selected.push(entry);
         }
     }

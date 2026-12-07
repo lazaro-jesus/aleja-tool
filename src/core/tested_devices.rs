@@ -85,9 +85,7 @@ impl TestMethod {
             | "Samsung FRP Enable ADB (MTP) (Test Mode)"
             | "Manual lab procedure" => Self::SamsungFrpEnableAdbMtpTestMode,
             "samsung_frp_adb_bypass" | "Samsung FRP (ADB)" => Self::SamsungFrpAdbBypass,
-            "frp14_talkback_chrome" | "FRP 14/15 TalkBack → Chrome" => {
-                Self::Frp14TalkbackChrome
-            }
+            "frp14_talkback_chrome" | "FRP 14/15 TalkBack → Chrome" => Self::Frp14TalkbackChrome,
             "odin_dump_pit" | "Odin: dump PIT" => Self::OdinDumpPit,
             "odin_erase_userdata" | "Odin: erase userdata" => Self::OdinEraseUserdata,
             "odin_zero_fill_partitions" | "Odin: overwrite partitions with zeros" => {
@@ -239,8 +237,7 @@ fn upsert_newest(devices: &mut Vec<TestedDevice>, device: TestedDevice) {
 /// de cualquier valor.
 fn is_newer_than(candidate: &TestedDevice, existing: &TestedDevice) -> bool {
     candidate.security_patch > existing.security_patch
-        || (candidate.security_patch == existing.security_patch
-            && candidate.build > existing.build)
+        || (candidate.security_patch == existing.security_patch && candidate.build > existing.build)
 }
 
 fn parse_store(bytes: &[u8]) -> Result<Vec<TestedDevice>, String> {
@@ -356,8 +353,7 @@ mod tests {
         let from_label: TestMethod =
             serde_json::from_str("\"Samsung FRP Enable ADB (MTP) (Test Mode)\"").unwrap();
         assert_eq!(from_label, TestMethod::SamsungFrpEnableAdbMtpTestMode);
-        let from_old_label: TestMethod =
-            serde_json::from_str("\"Manual lab procedure\"").unwrap();
+        let from_old_label: TestMethod = serde_json::from_str("\"Manual lab procedure\"").unwrap();
         assert_eq!(from_old_label, TestMethod::SamsungFrpEnableAdbMtpTestMode);
         // "Manual" names no procedure: it is kept verbatim, never lost.
         let manual: TestMethod = serde_json::from_str("\"Manual\"").unwrap();

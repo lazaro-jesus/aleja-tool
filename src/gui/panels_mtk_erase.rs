@@ -27,32 +27,31 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
+use super::logos::Brand;
+use super::theme::{error_text_color, warning_text_color};
 use crate::core::gpt::GptTable;
+use crate::core::partition_names::is_userdata_name;
 use crate::core::pmt::PmtTable;
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 use crate::gui::app::{
-    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
+    panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
 };
-use super::logos::Brand;
-use super::theme::{error_text_color, warning_text_color};
 use crate::gui::pickers;
 use crate::mtk::da::{
     default_backup_dir, erase_backup_plan, inspect_backup, restore_partition_backup,
     EraseBackupPlan,
 };
-use crate::core::partition_names::is_userdata_name;
-use crate::mtk::procedures::{backup_partition_before_erase, erase_partition_any,
-    partition_range, spot_check_partition, BackupBeforeErase, BackupBeforeEraseError,
-    MtkEraseMode, SpotCheck};
+use crate::mtk::procedures::{
+    backup_partition_before_erase, erase_partition_any, partition_range, spot_check_partition,
+    BackupBeforeErase, BackupBeforeEraseError, MtkEraseMode, SpotCheck,
+};
 use crate::mtk::{patch_misc_wipe_data, PatchMiscError, PatchMiscOptions};
 
 use super::panels_adb::send_line;
-use super::panels_devices::{
-    selected_device_in_modes, selected_device_line, show_output,
-};
+use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
 use super::panels_mtk::{
-    resolve_mtk_brom_session, run_da_chain, DaChain, DaChainSession,
-    MtkEraseModesRequest, MtkEraseRequest, MtkPatchMiscRequest, MtkRestoreRequest,
+    resolve_mtk_brom_session, run_da_chain, DaChain, DaChainSession, MtkEraseModesRequest,
+    MtkEraseRequest, MtkPatchMiscRequest, MtkRestoreRequest,
 };
 
 /// MTK: Partition manager — borra una partición por nombre
@@ -68,7 +67,11 @@ use super::panels_mtk::{
 /// comparte el patrón de job/salida del borrado (JobOutput::
 /// MtkErase, mismo buffer de salida del panel).
 pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::MediaTek, "MTK: Partition manager — erase partition");
+    app.brand_header(
+        ui,
+        Brand::MediaTek,
+        "MTK: Partition manager — erase partition",
+    );
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -111,28 +114,26 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         ui.label("Without it, userdata is erased with no backup. The sparse backup is small on disk, but the read still streams the whole partition.");
     }
     if !app.mtk_state.erase_error.is_empty() {
-        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.mtk_state.erase_error.clone());
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.mtk_state.erase_error.clone(),
+        );
     }
     let busy = app.is_busy();
     ui.horizontal(|ui| {
-        if row_button_enabled(ui, !busy, "Erase partition").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Erase partition").clicked() {
             mtk_erase_clicked(app);
         }
-        if row_button_enabled(ui, !busy, "Wipe FRP").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Wipe FRP").clicked() {
             mtk_erase_modes_clicked(app, MtkEraseMode::Frp);
         }
-        if row_button_enabled(ui, !busy, "Wipe data").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Wipe data").clicked() {
             mtk_erase_modes_clicked(app, MtkEraseMode::Userdata);
         }
-        if row_button_enabled(ui, !busy, "Wipe FRP and data").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Wipe FRP and data").clicked() {
             mtk_erase_modes_clicked(app, MtkEraseMode::FrpAndUserdata);
         }
-        if row_button_enabled(ui, !busy, "Patch Misc (recovery wipe)").clicked()
-        {
+        if row_button_enabled(ui, !busy, "Patch Misc (recovery wipe)").clicked() {
             mtk_patch_misc_clicked(app);
         }
     });
@@ -165,11 +166,13 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
     );
     ui.label("Target partition: from the backup's sidecar (.json next to the .bin); without a sidecar, the partition name above is used.");
     if !app.mtk_state.restore_error.is_empty() {
-        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.mtk_state.restore_error.clone());
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.mtk_state.restore_error.clone(),
+        );
     }
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Restore backup").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Restore backup").clicked() {
         mtk_restore_clicked(app);
     }
     show_mtk_restore_confirm_window(app, ui);
@@ -307,29 +310,29 @@ fn show_mtk_restore_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Lanza el job de restauración MTK (hilo de trabajo, nunca UI).
 fn launch_mtk_restore_job(app: &mut GuiApp, device: Option<UsbDevice>, request: MtkRestoreRequest) {
     app.mtk_state.restore_pending = None;
-    app.spawn_job(
-        "MTK restore partition",
-        JobOutput::MtkRestore,
-        move |tx| {
-            mtk_restore_job(&tx, device, request);
-        },
-    );
+    app.spawn_job("MTK restore partition", JobOutput::MtkRestore, move |tx| {
+        mtk_restore_job(&tx, device, request);
+    });
 }
 
 /// Trabajo del job de restauración MTK (hilo de trabajo,
 /// nunca UI): cadena DA y restauración por
 /// restore_partition_backup (verificación previa en el host,
 /// escritura por tramos con readback por tramo).
-fn mtk_restore_job(
-    tx: &Sender<JobEvent>,
-    selected: Option<UsbDevice>,
-    request: MtkRestoreRequest,
-) {
+fn mtk_restore_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: MtkRestoreRequest) {
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     // La restauración solo existe en legacy (escribe por
@@ -635,14 +638,25 @@ fn mtk_patch_misc_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     let backup_dir = match default_backup_dir("partition-backups") {
         Ok(dir) => Some(dir),
         Err(error) => {
-            send_line(tx, &format!("Patch Misc aborted: cannot locate backup dir: {error}"));
+            send_line(
+                tx,
+                &format!("Patch Misc aborted: cannot locate backup dir: {error}"),
+            );
             finish_chain(tx, chain);
             return;
         }
@@ -746,9 +760,7 @@ fn show_mtk_erase_modes_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.clear_confirm_device();
         return;
     };
-    let (proposed, confirmed) = request
-        .mode
-        .proposed_list(request.catalog_set.as_deref());
+    let (proposed, confirmed) = request.mode.proposed_list(request.catalog_set.as_deref());
     let has_userdata = proposed.iter().any(|name| is_userdata_name(name));
     let device_line = app.confirm_device_label();
     let mut confirmed_button = false;
@@ -882,9 +894,7 @@ fn backup_partition_for_erase(
     dir: Option<&Path>,
     hw_code: Option<u16>,
 ) -> Result<Option<String>, String> {
-    match backup_partition_before_erase(
-        session, name, sparse_userdata, gpt, pmt, dir, hw_code,
-    ) {
+    match backup_partition_before_erase(session, name, sparse_userdata, gpt, pmt, dir, hw_code) {
         Ok(BackupBeforeErase::Skipped) => {
             send_line(
                 tx,
@@ -947,12 +957,21 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     let name = request.partition_name.as_str();
-    let Some((address, size)) = partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name) else {
+    let Some((address, size)) = partition_range(chain.gpt.as_ref(), chain.pmt.as_ref(), name)
+    else {
         send_line(
             tx,
             &format!("Partition {name} not found in the GPT/PMT tables."),
@@ -970,7 +989,10 @@ fn mtk_erase_job(tx: &Sender<JobEvent>, selected: Option<UsbDevice>, request: Mt
     let backup_dir = match default_backup_dir("partition-backups") {
         Ok(dir) => Some(dir),
         Err(error) => {
-            send_line(tx, &format!("Erase aborted: cannot locate backup dir: {error}"));
+            send_line(
+                tx,
+                &format!("Erase aborted: cannot locate backup dir: {error}"),
+            );
             finish_chain(tx, chain);
             return;
         }
@@ -1026,8 +1048,16 @@ fn mtk_erase_modes_job(
     let Some(session) = resolve_mtk_brom_session(tx, selected) else {
         return;
     };
-    let Some(mut chain) = run_da_chain(tx, session, &request.da_path, &request.preloader_path, "", "", &request.auth_path, &request.sla_key_path)
-    else {
+    let Some(mut chain) = run_da_chain(
+        tx,
+        session,
+        &request.da_path,
+        &request.preloader_path,
+        "",
+        "",
+        &request.auth_path,
+        &request.sla_key_path,
+    ) else {
         return;
     };
     // El plan: modo + conjunto del modelo, resuelto contra
@@ -1079,7 +1109,10 @@ fn mtk_erase_modes_job(
     let backup_dir = match default_backup_dir("partition-backups") {
         Ok(dir) => Some(dir),
         Err(error) => {
-            send_line(tx, &format!("Erase aborted: cannot locate backup dir: {error}"));
+            send_line(
+                tx,
+                &format!("Erase aborted: cannot locate backup dir: {error}"),
+            );
             finish_chain(tx, chain);
             return;
         }
@@ -1137,7 +1170,9 @@ fn mtk_erase_modes_job(
         ) {
             send_line(
                 tx,
-                &format!("Could not erase partition {name}: {error}. Stopping the rest of the plan."),
+                &format!(
+                    "Could not erase partition {name}: {error}. Stopping the rest of the plan."
+                ),
             );
             finish_chain(tx, chain);
             return;

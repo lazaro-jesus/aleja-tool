@@ -487,9 +487,7 @@ impl MtkAsset {
             MtkAsset::DaV5 => "da/MTK_DA_V5.bin",
             MtkAsset::DaV6 => "da/MTK_DA_V6.bin",
             MtkAsset::OppoAllInOneDa => "da/oppo_2_MTK_AllInOne_DA.bin",
-            MtkAsset::XiaomiAllInOneDa => {
-                "da/xiaomi_9_DA_6765_6785_6768_6873_6885_6853.bin"
-            }
+            MtkAsset::XiaomiAllInOneDa => "da/xiaomi_9_DA_6765_6785_6768_6873_6885_6853.bin",
             MtkAsset::DaX => "payloads/da_x.bin",
             MtkAsset::DaXml => "payloads/da_xml.bin",
             MtkAsset::ExtloaderV5 => "payloads/extloader_v5.bin",
@@ -644,10 +642,7 @@ impl AssetVerificationReport {
 
     /// Los assets con problema, en el orden de la tabla.
     pub fn problems(&self) -> Vec<&AssetCheck> {
-        self.checks
-            .iter()
-            .filter(|check| !check.is_ok())
-            .collect()
+        self.checks.iter().filter(|check| !check.is_ok()).collect()
     }
 
     /// Resumen en una línea, p. ej. "81 assets: 81
@@ -822,10 +817,7 @@ pub fn classify_default_path(
 
 /// Estado de la ruta por defecto del fichero DA.
 pub fn default_da_status() -> DefaultAssetPath {
-    classify_default_path(
-        asset_path(MtkAsset::DaV5),
-        LEGACY_DEFAULT_DA_FILE,
-    )
+    classify_default_path(asset_path(MtkAsset::DaV5), LEGACY_DEFAULT_DA_FILE)
 }
 
 /// Estado de la ruta por defecto de la extensión XFlash.
@@ -901,7 +893,9 @@ mod tests {
             assert!(*size > 0, "{rel} sin tamaño");
             assert_eq!(sha256.len(), 64, "{rel} sin hash de 64 hex");
             assert!(
-                sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
                 "{rel} con hash no-hex o en mayúsculas"
             );
         }
@@ -1001,11 +995,9 @@ mod tests {
     }
 
     // "abc": SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.
-    const ABC_SHA256: &str =
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     // "xyz": SHA-256 3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbfe7e906a9e3f8217.
-    const XYZ_SHA256: &str =
-        "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbfe7e906a9e3f8217";
+    const XYZ_SHA256: &str = "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbfe7e906a9e3f8217";
 
     fn verify_test_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -1064,7 +1056,9 @@ mod tests {
         );
         // Las líneas del informe nombran el asset y su estado.
         assert!(report.checks[0].line().starts_with("OK da/ok.bin: "));
-        assert!(report.checks[1].line().starts_with("FALTA da/missing.bin: "));
+        assert!(report.checks[1]
+            .line()
+            .starts_with("FALTA da/missing.bin: "));
         assert!(report.checks[2]
             .line()
             .starts_with("TAMAÑO DISTINTO da/size.bin: "));
@@ -1091,7 +1085,9 @@ mod tests {
         let report = verify_all_assets_in(&dirs, &[("da/ok.bin", 3, ABC_SHA256)]);
         assert!(report.is_ok());
         assert_eq!(report.checks[0].status, AssetStatus::Ok);
-        assert!(report.checks[0].detail.contains(&second.display().to_string()));
+        assert!(report.checks[0]
+            .detail
+            .contains(&second.display().to_string()));
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
     }

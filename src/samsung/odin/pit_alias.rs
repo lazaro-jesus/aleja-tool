@@ -202,7 +202,8 @@ pub fn verify_pit_against_backup(
 /// que falla diga qué se hizo antes (p. ej. "persistent alias:
 /// 3 SetPit, 2 erase done; failed at frp alias, send_pit #2").
 #[derive(Default)]
-struct StepTracker {    done: Vec<String>,
+struct StepTracker {
+    done: Vec<String>,
 }
 
 impl StepTracker {
@@ -211,7 +212,9 @@ impl StepTracker {
     fn summary(&self, current: Option<(&str, u32, u32)>) -> String {
         let mut parts = self.done.clone();
         if let Some((name, set_pit, erase)) = current {
-            parts.push(format!("{name} alias: {set_pit} SetPit, {erase} erase done"));
+            parts.push(format!(
+                "{name} alias: {set_pit} SetPit, {erase} erase done"
+            ));
         }
         if parts.is_empty() {
             "nothing".to_string()
@@ -496,12 +499,12 @@ pub fn send_original_pit(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::fake_transport;
+    use super::super::pit::{PIT_ENTRY_SIZE, PIT_HEADER_SIZE, PIT_MAGIC};
     use super::super::{
         parse_pit, serialize_pit, OdinSession, PitData, PitEntry, ODIN_CMD_PIT, ODIN_CMD_SESSION,
     };
-    use super::super::fake_transport;
-    use super::super::pit::{PIT_ENTRY_SIZE, PIT_HEADER_SIZE, PIT_MAGIC};
+    use super::*;
 
     /// Respuesta Odin de 8 bytes (id + valor, little-endian).
     fn response(id: u32, value: u32) -> Vec<u8> {
@@ -558,10 +561,7 @@ mod tests {
     /// bloques de 500 bytes, en orden) tras el handshake.
     fn fake_session_with_pit(
         pit: &[u8],
-    ) -> (
-        OdinSession,
-        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    ) {
+    ) -> (OdinSession, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
         let mut exact = vec![
             response(ODIN_CMD_SESSION, (2 << 16) | 0x8000),
             response(ODIN_CMD_SESSION, 0),
@@ -583,10 +583,7 @@ mod tests {
             PitAliasTarget::from_name("PERSISTENT"),
             Some(PitAliasTarget::Persistent)
         );
-        assert_eq!(
-            PitAliasTarget::from_name("Frp"),
-            Some(PitAliasTarget::Frp)
-        );
+        assert_eq!(PitAliasTarget::from_name("Frp"), Some(PitAliasTarget::Frp));
         assert_eq!(PitAliasTarget::from_name("userdata"), None);
         assert_eq!(PitAliasTarget::from_name(""), None);
     }
@@ -619,9 +616,8 @@ mod tests {
         assert_eq!(pit.entries[0].block_count, 5000);
         // Round-trip: serializar y parsear da la entrada
         // modificada y el resto idéntico.
-        let reparsed =
-            parse_pit(&serialize_pit(&aliased).expect("aliased PIT must serialize"))
-                .expect("serialized alias must parse");
+        let reparsed = parse_pit(&serialize_pit(&aliased).expect("aliased PIT must serialize"))
+            .expect("serialized alias must parse");
         assert_eq!(reparsed.entries.len(), pit.entries.len());
         let reparsed_userdata = reparsed
             .entries
@@ -632,12 +628,7 @@ mod tests {
         assert_eq!(reparsed_userdata.block_count, 128);
         // Byte a byte, solo cambia la entrada userdata.
         assert_eq!(&aliased.raw[..PIT_HEADER_SIZE], &pit.raw[..PIT_HEADER_SIZE]);
-        for (i, (before, after)) in pit
-            .entries
-            .iter()
-            .zip(reparsed.entries.iter())
-            .enumerate()
-        {
+        for (i, (before, after)) in pit.entries.iter().zip(reparsed.entries.iter()).enumerate() {
             if is_userdata_partition(before) {
                 continue;
             }
@@ -654,8 +645,7 @@ mod tests {
     #[test]
     fn alias_to_frp_only_changes_userdata() {
         let pit = sample_pit();
-        let aliased =
-            build_aliased_pit(&pit, PitAliasTarget::Frp).expect("frp alias must build");
+        let aliased = build_aliased_pit(&pit, PitAliasTarget::Frp).expect("frp alias must build");
         let userdata = aliased
             .entries
             .iter()
@@ -666,9 +656,8 @@ mod tests {
         // El alias a frp NO encadena el de persistent: parte
         // del PIT original (bloque inicial 3000, no 2000).
         assert_ne!(userdata.block_size, 2000);
-        let reparsed =
-            parse_pit(&serialize_pit(&aliased).expect("aliased PIT must serialize"))
-                .expect("serialized alias must parse");
+        let reparsed = parse_pit(&serialize_pit(&aliased).expect("aliased PIT must serialize"))
+            .expect("serialized alias must parse");
         let reparsed_userdata = reparsed
             .entries
             .iter()
@@ -704,8 +693,8 @@ mod tests {
                 entry("persistent", 2, 2000, 128),
             ],
         };
-        let error = build_aliased_pit(&pit, PitAliasTarget::Frp)
-            .expect_err("alias without frp must fail");
+        let error =
+            build_aliased_pit(&pit, PitAliasTarget::Frp).expect_err("alias without frp must fail");
         assert!(
             error.to_string().contains("no frp"),
             "error must name the missing target, got: {error}"
@@ -735,10 +724,7 @@ mod tests {
         // sería userdata apuntándose a sí misma.
         let pit = PitData {
             raw: Vec::new(),
-            entries: vec![
-                entry("userdata", 1, 1000, 5000),
-                entry("frp", 1, 3000, 256),
-            ],
+            entries: vec![entry("userdata", 1, 1000, 5000), entry("frp", 1, 3000, 256)],
         };
         let error = build_aliased_pit(&pit, PitAliasTarget::Frp)
             .expect_err("alias of userdata to itself must fail");
@@ -818,8 +804,7 @@ mod tests {
         let pit = sample_pit();
         let same = sample_pit();
         assert!(pit_matches_backup(&pit, &same));
-        let aliased = build_aliased_pit(&pit, PitAliasTarget::Frp)
-            .expect("frp alias must build");
+        let aliased = build_aliased_pit(&pit, PitAliasTarget::Frp).expect("frp alias must build");
         assert!(!pit_matches_backup(&aliased, &pit));
         assert!(!pit_matches_backup(&pit, &aliased));
     }
@@ -959,8 +944,7 @@ mod tests {
         assert!(intact);
         // Con un PIT distinto en el equipo, la verificación
         // dice que cambió.
-        let aliased = build_aliased_pit(&pit, PitAliasTarget::Frp)
-            .expect("frp alias must build");
+        let aliased = build_aliased_pit(&pit, PitAliasTarget::Frp).expect("frp alias must build");
         let (mut session, _written) = fake_session_with_pit(&aliased.raw);
         let intact = verify_pit_against_backup(&mut session, &pit)
             .expect("verify must succeed with a differing dump");

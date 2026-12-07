@@ -153,7 +153,10 @@ pub fn inspect_backup(path: &Path) -> Result<BackupInspection, BackupError> {
     } else {
         BackupFormat::Raw
     };
-    if let Some(expected) = sidecar.as_ref().and_then(|sidecar| sidecar.format.as_deref()) {
+    if let Some(expected) = sidecar
+        .as_ref()
+        .and_then(|sidecar| sidecar.format.as_deref())
+    {
         if expected != format.as_str() {
             return Err(BackupError::InvalidBackup(format!(
                 "backup format mismatch: sidecar says {expected}, file looks {}",
@@ -170,7 +173,9 @@ pub fn inspect_backup(path: &Path) -> Result<BackupInspection, BackupError> {
         // (hash) la hace verify_backup_contents, no la inspección.
     }
     Ok(BackupInspection {
-        partition: sidecar.as_ref().and_then(|sidecar| sidecar.partition.clone()),
+        partition: sidecar
+            .as_ref()
+            .and_then(|sidecar| sidecar.partition.clone()),
         format,
         size: sidecar.as_ref().and_then(|sidecar| sidecar.size),
         sha256: sidecar.as_ref().and_then(|sidecar| sidecar.sha256.clone()),
@@ -450,10 +455,7 @@ fn hash_stream_limited<R: Read>(
         }
     }
     let digest = hasher.finalize();
-    let hex: String = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok((hex, total))
 }
 
@@ -717,9 +719,13 @@ mod tests {
             .read_to_end(&mut decoded)
             .expect("sparse image must decode");
         assert_eq!(decoded.len(), 4 * SPARSE_BLOCK_SIZE as usize);
-        assert!(decoded[..SPARSE_BLOCK_SIZE as usize].iter().all(|&b| b == 0xAB));
+        assert!(decoded[..SPARSE_BLOCK_SIZE as usize]
+            .iter()
+            .all(|&b| b == 0xAB));
         let fill = &decoded[SPARSE_BLOCK_SIZE as usize..2 * SPARSE_BLOCK_SIZE as usize];
-        assert!(fill.chunks_exact(4).all(|word| word == [0x44, 0x33, 0x22, 0x11]));
+        assert!(fill
+            .chunks_exact(4)
+            .all(|word| word == [0x44, 0x33, 0x22, 0x11]));
         assert!(decoded[2 * SPARSE_BLOCK_SIZE as usize..]
             .iter()
             .all(|&b| b == 0));
@@ -825,7 +831,10 @@ mod tests {
         assert_eq!(inspection.format, BackupFormat::Sparse);
         assert_eq!(inspection.partition.as_deref(), Some("userdata"));
         assert_eq!(inspection.size, Some(data.len() as u64));
-        assert_eq!(inspection.sha256.as_deref(), Some(sha256_hex(&data).as_str()));
+        assert_eq!(
+            inspection.sha256.as_deref(),
+            Some(sha256_hex(&data).as_str())
+        );
         assert_eq!(inspection.sparse_total_blocks, Some(3));
         let verified = verify_backup_contents(&info.path).expect("verification must pass");
         assert_eq!(verified.format, BackupFormat::Sparse);
@@ -853,7 +862,10 @@ mod tests {
         assert_eq!(inspection.format, BackupFormat::Raw);
         assert_eq!(inspection.partition.as_deref(), Some("frp"));
         assert_eq!(inspection.size, Some(data.len() as u64));
-        assert_eq!(inspection.sha256.as_deref(), Some(sha256_hex(&data).as_str()));
+        assert_eq!(
+            inspection.sha256.as_deref(),
+            Some(sha256_hex(&data).as_str())
+        );
         assert_eq!(inspection.sparse_total_blocks, None);
         let verified = verify_backup_contents(&info.path).expect("verification must pass");
         assert_eq!(verified.format, BackupFormat::Raw);

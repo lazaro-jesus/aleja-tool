@@ -21,13 +21,13 @@
 
 use eframe::egui;
 
+use super::logos::Brand;
 use crate::core::usb_monitor::DeviceMode;
 use crate::fastboot::FastbootCli;
-use crate::gui::app::{GuiApp, JobOutput, panel_button_enabled};
-use super::logos::Brand;
+use crate::gui::app::{panel_button_enabled, GuiApp, JobOutput};
 use crate::xiaomi::{
-    anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb,
-    enter_edl_via_fastboot, is_xiaomi_device,
+    anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb, enter_edl_via_fastboot,
+    is_xiaomi_device,
 };
 
 use super::panels_adb::{open_adb_shell_for, send_line};
@@ -72,7 +72,7 @@ fn xiaomi_warning(app: &GuiApp, ui: &mut egui::Ui) {
 /// Panel de estado del bootloader: `fastboot oem device-info`
 /// (solo lectura). El equipo tiene que estar en Fastboot.
 pub fn show_xiaomi_device_info(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Xiaomi, "Xiaomi: estado del bootloader");
+    app.brand_header(ui, Brand::Xiaomi, "Xiaomi: estado del bootloader");
     ui.label(selected_device_line(app));
     xiaomi_warning(app, ui);
     let device = match selected_device_in_mode(app, DeviceMode::Fastboot) {
@@ -84,8 +84,7 @@ pub fn show_xiaomi_device_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     };
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Leer estado del bootloader").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Leer estado del bootloader").clicked() {
         let serial = device.serial_number.clone().unwrap_or_default();
         app.spawn_job(
             "Xiaomi device-info",
@@ -111,7 +110,7 @@ pub fn show_xiaomi_device_info(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Panel de anti-rollback: `fastboot getvar anti` (solo
 /// lectura). El equipo tiene que estar en Fastboot.
 pub fn show_xiaomi_anti(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Xiaomi, "Xiaomi: anti-rollback");
+    app.brand_header(ui, Brand::Xiaomi, "Xiaomi: anti-rollback");
     ui.label(selected_device_line(app));
     xiaomi_warning(app, ui);
     let device = match selected_device_in_mode(app, DeviceMode::Fastboot) {
@@ -123,8 +122,7 @@ pub fn show_xiaomi_anti(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     };
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Leer anti-rollback").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Leer anti-rollback").clicked() {
         let serial = device.serial_number.clone().unwrap_or_default();
         app.spawn_job("Xiaomi anti-rollback", JobOutput::XiaomiAnti, move |tx| {
             match FastbootCli::connect(&serial) {
@@ -153,7 +151,7 @@ pub fn show_xiaomi_anti(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// el que habla es la sección Qualcomm (EDL) con Sahara +
 /// Firehose.
 pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Xiaomi, "Xiaomi: entrar a EDL");
+    app.brand_header(ui, Brand::Xiaomi, "Xiaomi: entrar a EDL");
     ui.label(selected_device_line(app));
     xiaomi_warning(app, ui);
     ui.label(

@@ -24,16 +24,14 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
-use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::gui::app::{
-    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
-};
-use crate::qualcomm::{
-    edl_critical_reason, is_critical_edl_partition_name, FirehoseSession,
-};
 use super::logos::Brand;
 use super::theme::{error_text_color, warning_text_color};
+use crate::core::usb_monitor::{DeviceMode, UsbDevice};
+use crate::gui::app::{
+    panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
+};
 use crate::gui::pickers;
+use crate::qualcomm::{edl_critical_reason, is_critical_edl_partition_name, FirehoseSession};
 
 use super::panels_adb::send_line;
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
@@ -50,7 +48,7 @@ const MAX_READ_PARTITION_BYTES: u64 = 512 * 1024 * 1024;
 /// La partición entera queda en RAM: vale para boot o modem,
 /// no para userdata (el panel se niega por encima de 512 MiB).
 pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Qualcomm, "EDL: read partition");
+    app.brand_header(ui, Brand::Qualcomm, "EDL: read partition");
     ui.label(selected_device_line(app));
     ui.label("Reads a whole partition (GPT label) and saves it to a file.");
     firehose_fields(app, ui);
@@ -64,8 +62,7 @@ pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
         None,
     );
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Read partition").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Read partition").clicked() {
         let device = match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => device,
             Err(message) => {
@@ -192,7 +189,7 @@ fn send_backup_line(tx: &Sender<JobEvent>, session: &FirehoseSession) {
 /// FirehoseSession::program. Pide confirmación en una ventana
 /// antes de escribir de verdad.
 pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Qualcomm, "EDL: program partition");
+    app.brand_header(ui, Brand::Qualcomm, "EDL: program partition");
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -223,8 +220,7 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     let busy = app.is_busy();
-    if panel_button_enabled(ui, !busy, "Program").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Program").clicked() {
         app.edl_state.program_error.clear();
         let device = match selected_device_in_mode(app, DeviceMode::Edl) {
             Ok(device) => device,
@@ -409,7 +405,7 @@ fn edl_program_job(
 /// de borrar de verdad. Nunca borres particiones de arranque
 /// sin saber lo que haces: el equipo puede no volver a arrancar.
 pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
-        app.brand_header(ui, Brand::Qualcomm, "EDL: erase partition");
+    app.brand_header(ui, Brand::Qualcomm, "EDL: erase partition");
     ui.label(selected_device_line(app));
     ui.colored_label(
         warning_text_color(ui.visuals().dark_mode),
@@ -427,7 +423,10 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         );
     }
     if !app.edl_state.erase_error.is_empty() {
-        ui.colored_label(error_text_color(ui.visuals().dark_mode), app.edl_state.erase_error.clone());
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.edl_state.erase_error.clone(),
+        );
     }
     let busy = app.is_busy();
     if panel_button_enabled(ui, !busy, "Erase").clicked() {

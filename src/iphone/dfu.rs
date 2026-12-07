@@ -237,19 +237,13 @@ BDID: 0x02
 
     #[test]
     fn irecovery_args_for_each_command() {
-        assert_eq!(
-            irecovery_args(&IrecoveryCommand::Query, None),
-            vec!["-q"]
-        );
+        assert_eq!(irecovery_args(&IrecoveryCommand::Query, None), vec!["-q"]);
         assert_eq!(
             irecovery_args(&IrecoveryCommand::RebootToNormal, Some("0x1234")),
             vec!["-i", "0x1234", "-n"]
         );
         assert_eq!(
-            irecovery_args(
-                &IrecoveryCommand::SendCommand("reboot".to_string()),
-                None
-            ),
+            irecovery_args(&IrecoveryCommand::SendCommand("reboot".to_string()), None),
             vec!["-c", "reboot"]
         );
         assert_eq!(

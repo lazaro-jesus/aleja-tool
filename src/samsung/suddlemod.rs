@@ -27,9 +27,7 @@ pub const AT_SUDDLMOD_DOWNLOAD: &str = "AT+SUDDLMOD=0,0";
 /// never a blind first pick). The reply status only classifies the
 /// reply text (OK / ERROR / no terminal): it does NOT prove the
 /// phone rebooted into Download mode.
-pub fn reboot_to_download_via_at(
-    port: Option<&str>,
-) -> Result<(String, AtResult), ChannelError> {
+pub fn reboot_to_download_via_at(port: Option<&str>) -> Result<(String, AtResult), ChannelError> {
     let mut session = match port {
         Some(name) => FrpAtSession::open_named(name),
         None => FrpAtSession::open(),
@@ -78,10 +76,8 @@ mod tests {
 
     #[test]
     fn format_ok_reply_shows_raw_reply_and_warning() {
-        let text = format_suddlemod_outcome(&result(
-            "AT+SUDDLMOD=0,0\r\nOK\r\n",
-            AtStatus::Success,
-        ));
+        let text =
+            format_suddlemod_outcome(&result("AT+SUDDLMOD=0,0\r\nOK\r\n", AtStatus::Success));
         assert!(text.contains("OK"));
         assert!(text.contains("AT+SUDDLMOD=0,0"));
         assert!(text.contains("NOT confirm a reboot into Download mode"));
@@ -89,10 +85,8 @@ mod tests {
 
     #[test]
     fn format_error_reply_shows_raw_reply_and_warning() {
-        let text = format_suddlemod_outcome(&result(
-            "AT+SUDDLMOD=0,0\r\nERROR\r\n",
-            AtStatus::Failure,
-        ));
+        let text =
+            format_suddlemod_outcome(&result("AT+SUDDLMOD=0,0\r\nERROR\r\n", AtStatus::Failure));
         assert!(text.contains("ERROR"));
         assert!(text.contains("NOT confirm a reboot into Download mode"));
     }

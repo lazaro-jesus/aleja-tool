@@ -113,11 +113,11 @@ pub use devices::{embedded_devices, find_by_hw_code, find_by_model_code, MtkDevi
 #[allow(unused_imports)]
 pub use procedures::{MtkEraseMode, MtkProcedure, ProcedureFiles};
 pub use rusb_channel::RusbChannel;
+use transport_detect::gather_driver_facts;
 pub use transport_detect::{
     detect_mtk_transport, find_mtk_serial_port, wait_for_mtk_port, MtkTransport,
     MTK_PORT_WAIT_TIMEOUT,
 };
-use transport_detect::gather_driver_facts;
 
 use std::time::{Duration, Instant};
 
@@ -571,9 +571,7 @@ impl MtkChannel {
         match self {
             MtkChannel::Nusb(channel) => BulkChannel::write_timeout(channel, data, timeout),
             MtkChannel::Rusb(channel) => BromTransport::write_timeout(channel, data, timeout),
-            MtkChannel::Serial(channel) => {
-                BromTransport::write_timeout(channel, data, timeout)
-            }
+            MtkChannel::Serial(channel) => BromTransport::write_timeout(channel, data, timeout),
         }
     }
 
@@ -599,9 +597,7 @@ impl MtkChannel {
         timeout: Duration,
     ) -> Result<Vec<u8>, ChannelError> {
         match self {
-            MtkChannel::Nusb(channel) => {
-                BulkChannel::read_exact_timeout(channel, needed, timeout)
-            }
+            MtkChannel::Nusb(channel) => BulkChannel::read_exact_timeout(channel, needed, timeout),
             MtkChannel::Rusb(channel) => {
                 BromTransport::read_exact_timeout(channel, needed, timeout)
             }
@@ -790,18 +786,15 @@ const MAX_AUTH_FILE_BYTES: u64 = 1_048_576;
 /// de consola antes de send_auth().
 pub(crate) fn read_auth_file(path: &str) -> Result<Vec<u8>, ChannelError> {
     let size = std::fs::metadata(path)
-        .map_err(|error| {
-            ChannelError::Protocol(format!("cannot stat auth file {path}: {error}"))
-        })?
+        .map_err(|error| ChannelError::Protocol(format!("cannot stat auth file {path}: {error}")))?
         .len();
     if size > MAX_AUTH_FILE_BYTES {
         return Err(ChannelError::Protocol(format!(
             "auth file too large: {size} bytes (max {MAX_AUTH_FILE_BYTES})"
         )));
     }
-    std::fs::read(path).map_err(|error| {
-        ChannelError::Protocol(format!("cannot read auth file {path}: {error}"))
-    })
+    std::fs::read(path)
+        .map_err(|error| ChannelError::Protocol(format!("cannot read auth file {path}: {error}")))
 }
 
 impl<'a> BromProto<'a> {
@@ -850,16 +843,11 @@ impl<'a> BromProto<'a> {
                     if cancel_requested() {
                         return Err(ChannelError::Cancelled);
                     }
-                    check_handshake_deadline(
-                        started,
-                        config.overall_timeout,
-                        &config.port_label,
-                    )?;
+                    check_handshake_deadline(started, config.overall_timeout, &config.port_label)?;
                     // Pausa en trozos cortos (como wait_for en
                     // core/port_wait.rs): el Stop no espera a que
                     // acabe la pausa entera.
-                    if !config.retry_delay.is_zero() && sleep_or_cancel(config.retry_delay)
-                    {
+                    if !config.retry_delay.is_zero() && sleep_or_cancel(config.retry_delay) {
                         return Err(ChannelError::Cancelled);
                     }
                 }
@@ -1128,8 +1116,8 @@ impl<'a> BromProto<'a> {
     /// revisar. El flujo mínimo anterior (sin eco de parámetros
     /// ni status, tomado de da-boot) leía los ecos como si fueran
     /// datos y por eso no podía funcionar en serie.
-// Lectura de 32 bits por BROM (protocolo MTK): sin verificar en hardware; se conserva.
-#[allow(dead_code)]
+    // Lectura de 32 bits por BROM (protocolo MTK): sin verificar en hardware; se conserva.
+    #[allow(dead_code)]
     pub(crate) fn read32(&mut self, address: u32, dwords: u32) -> Result<Vec<u32>, ChannelError> {
         if dwords == 0 {
             return Ok(Vec::new());
@@ -1178,10 +1166,7 @@ impl<'a> BromProto<'a> {
         }
         self.send_opcode(CMD_SEND_AUTH)?;
         let len = u32::try_from(data.len()).map_err(|_| {
-            ChannelError::Protocol(format!(
-                "auth file too large: {} bytes",
-                data.len()
-            ))
+            ChannelError::Protocol(format!("auth file too large: {} bytes", data.len()))
         })?;
         self.write_u32_be_echo(len)?;
         // Status intermedio: el BROM lo manda antes de recibir
@@ -1693,9 +1678,7 @@ impl MtkInfoSession for MtkBromSession {
 
     fn hw_code(&mut self) -> Result<u16, ChannelError> {
         match self {
-            MtkBromSession::Usb(session) => {
-                <BromSession as MtkInfoSession>::hw_code(session)
-            }
+            MtkBromSession::Usb(session) => <BromSession as MtkInfoSession>::hw_code(session),
             MtkBromSession::Serial(session) => {
                 <BromSerialSession as MtkInfoSession>::hw_code(session)
             }
@@ -1704,9 +1687,7 @@ impl MtkInfoSession for MtkBromSession {
 
     fn hw_sw_ver(&mut self) -> Result<(u16, u16, u16), ChannelError> {
         match self {
-            MtkBromSession::Usb(session) => {
-                <BromSession as MtkInfoSession>::hw_sw_ver(session)
-            }
+            MtkBromSession::Usb(session) => <BromSession as MtkInfoSession>::hw_sw_ver(session),
             MtkBromSession::Serial(session) => {
                 <BromSerialSession as MtkInfoSession>::hw_sw_ver(session)
             }
@@ -1745,13 +1726,11 @@ pub fn open_mtk_brom(port: PortAppearance) -> Result<MtkBromSession, ChannelErro
         PortAppearance::Usb(device) => {
             let transport = detect_mtk_transport(device.vendor_id, device.product_id)?;
             match transport {
-                MtkTransport::Serial => Ok(MtkBromSession::Serial(open_serial_for_device(
-                    &device,
-                )?)),
+                MtkTransport::Serial => {
+                    Ok(MtkBromSession::Serial(open_serial_for_device(&device)?))
+                }
                 _ => {
-                    let Some(info) =
-                        crate::core::usb_monitor::find_device_info(device.id)
-                    else {
+                    let Some(info) = crate::core::usb_monitor::find_device_info(device.id) else {
                         return Err(ChannelError::NotFound(format!(
                             "MTK device {} disconnected",
                             device.display()
@@ -1761,9 +1740,9 @@ pub fn open_mtk_brom(port: PortAppearance) -> Result<MtkBromSession, ChannelErro
                 }
             }
         }
-        PortAppearance::Serial(port) => Ok(MtkBromSession::Serial(
-            BromSerialSession::open_named(&port)?,
-        )),
+        PortAppearance::Serial(port) => Ok(MtkBromSession::Serial(BromSerialSession::open_named(
+            &port,
+        )?)),
     }
 }
 
@@ -1878,15 +1857,15 @@ mod tests {
 
     /// ME ID de 16 bytes del equipo falso.
     const FAKE_ME_ID: [u8; 16] = [
-        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
-        0x1E, 0x1F,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
+        0x1F,
     ];
 
     /// SOC ID de 32 bytes del equipo falso.
     const FAKE_SOC_ID: [u8; 32] = [
-        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
-        0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B,
-        0x3C, 0x3D, 0x3E, 0x3F,
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E,
+        0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
+        0x3E, 0x3F,
     ];
 
     /// Transporte falso que imita un BROM serie (MT6765) que ecoa
@@ -1955,15 +1934,14 @@ mod tests {
                 CMD_GET_PRELOADER_VER => &[0xFE],
                 // longitud 16 + ME ID + status 0.
                 CMD_GET_ME_ID => &[
-                    0x00, 0x00, 0x00, 0x10, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-                    0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x10, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+                    0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x00, 0x00,
                 ],
                 // longitud 32 + SOC ID + status 0.
                 CMD_GET_SOC_ID => &[
-                    0x00, 0x00, 0x00, 0x20, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
-                    0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33,
-                    0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
-                    0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x20, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+                    0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35,
+                    0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x00, 0x00,
                 ],
                 _ => &[],
             }
@@ -2000,9 +1978,7 @@ mod tests {
                 // o el forzado por el test). La próxima
                 // escritura son los datos.
                 assert_eq!(data.len(), 4, "la longitud son 4 bytes BE");
-                self.last_auth_len = Some(u32::from_be_bytes([
-                    data[0], data[1], data[2], data[3],
-                ]));
+                self.last_auth_len = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
                 self.rx.extend(data);
                 let mid = self.auth_mid_status.unwrap_or(0);
                 self.rx.extend(mid.to_be_bytes());
@@ -2025,8 +2001,7 @@ mod tests {
                     // Segunda palabra de parámetros (cantidad):
                     // tras su eco van status, datos y status final.
                     self.read32_stage = 0;
-                    let dwords =
-                        u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    let dwords = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                     self.rx.extend([0x00, 0x00]);
                     for i in 0..dwords {
                         self.rx.extend((0x1000_0000u32 + i).to_be_bytes());
@@ -2037,11 +2012,7 @@ mod tests {
             Ok(())
         }
 
-        fn write_timeout(
-            &mut self,
-            data: &[u8],
-            _timeout: Duration,
-        ) -> Result<(), ChannelError> {
+        fn write_timeout(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
             self.write(data)
         }
 
@@ -2271,11 +2242,7 @@ mod tests {
             Ok(())
         }
 
-        fn write_timeout(
-            &mut self,
-            data: &[u8],
-            _timeout: Duration,
-        ) -> Result<(), ChannelError> {
+        fn write_timeout(&mut self, data: &[u8], _timeout: Duration) -> Result<(), ChannelError> {
             self.write(data)
         }
 
@@ -2350,7 +2317,10 @@ mod tests {
         let elapsed = started.elapsed();
         let text = error.to_string();
         assert!(text.contains("timed out"), "error inesperado: {text}");
-        assert!(text.contains("COM283"), "el error debe decir el puerto: {text}");
+        assert!(
+            text.contains("COM283"),
+            "el error debe decir el puerto: {text}"
+        );
         assert!(text.contains("did not answer"), "error inesperado: {text}");
         assert!(
             elapsed < Duration::from_secs(2),
@@ -2412,7 +2382,10 @@ mod tests {
         let elapsed = started.elapsed();
         let text = error.to_string();
         assert!(text.contains("3 attempts"), "error inesperado: {text}");
-        assert!(text.contains("COM283"), "el error debe decir el puerto: {text}");
+        assert!(
+            text.contains("COM283"),
+            "el error debe decir el puerto: {text}"
+        );
         assert!(text.contains("did not answer"), "error inesperado: {text}");
         assert!(
             text.contains("BROM/Preloader mode"),

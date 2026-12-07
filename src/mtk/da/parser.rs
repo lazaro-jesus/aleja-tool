@@ -238,10 +238,8 @@ fn detect_entry_layout(data: &[u8], entry: &[u8], entry_size: usize) -> EntryLay
             if rbase + DA_REGION_SIZE > entry_size {
                 return -1;
             }
-            let (Ok(off), Ok(len)) = (
-                read_u32_le(entry, rbase),
-                read_u32_le(entry, rbase + 4),
-            ) else {
+            let (Ok(off), Ok(len)) = (read_u32_le(entry, rbase), read_u32_le(entry, rbase + 4))
+            else {
                 return -1;
             };
             if off == 0 || len == 0 {
@@ -588,8 +586,7 @@ mod tests {
         // El layout viejo (regiones en 0x10) se prueba con el
         // sintético de abajo: hw_sub_code y hw_ver van en el
         // mismo sitio en los dos layouts; solo falta sw_version.
-        let data =
-            synthetic_da_file_with("DA_PL_X", DA_ENTRY_SIZE_LEGACY, &[0x6768, 0x6765]);
+        let data = synthetic_da_file_with("DA_PL_X", DA_ENTRY_SIZE_LEGACY, &[0x6768, 0x6765]);
         let parsed = parse_da_file(&data).expect("V3 parsea");
         assert_eq!(parsed.entries.len(), 2);
         assert_eq!(parsed.entries[0].hw_code, 0x6768);
@@ -646,14 +643,14 @@ mod tests {
     /// magia `99 88 66 22` en 0x64, soc_count 7. Solo la
     /// cabecera: el DA entero no se embebe.
     const REAL_DA_V6_HEADER: [u8; 0x6c] = [
-        0x4d, 0x54, 0x4b, 0x5f, 0x44, 0x4f, 0x57, 0x4e, 0x4c, 0x4f, 0x41, 0x44, 0x5f, 0x41,
-        0x47, 0x45, 0x4e, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x4d, 0x54, 0x4b, 0x5f, 0x44, 0x41, 0x5f, 0x76, 0x36, 0x5f,
-        0x32, 0x30, 0x32, 0x31, 0x2d, 0x31, 0x31, 0x2d, 0x30, 0x33, 0x20, 0x31, 0x39, 0x3a,
-        0x30, 0x34, 0x3a, 0x30, 0x39, 0x5f, 0x76, 0x69, 0x70, 0x65, 0x72, 0x62, 0x6a, 0x6b,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
-        0x00, 0x00, 0x99, 0x88, 0x66, 0x22, 0x07, 0x00, 0x00, 0x00,
+        0x4d, 0x54, 0x4b, 0x5f, 0x44, 0x4f, 0x57, 0x4e, 0x4c, 0x4f, 0x41, 0x44, 0x5f, 0x41, 0x47,
+        0x45, 0x4e, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x4d, 0x54, 0x4b, 0x5f, 0x44, 0x41, 0x5f, 0x76, 0x36, 0x5f, 0x32, 0x30, 0x32,
+        0x31, 0x2d, 0x31, 0x31, 0x2d, 0x30, 0x33, 0x20, 0x31, 0x39, 0x3a, 0x30, 0x34, 0x3a, 0x30,
+        0x39, 0x5f, 0x76, 0x69, 0x70, 0x65, 0x72, 0x62, 0x6a, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x99, 0x88, 0x66, 0x22, 0x07,
+        0x00, 0x00, 0x00,
     ];
 
     #[test]
@@ -755,7 +752,8 @@ mod tests {
             return;
         };
         let dir = std::path::PathBuf::from(dir);
-        let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let read =
+            |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         // MTK_DA_V5: 50 entradas, cubre MT6765.
         let parsed = parse_da_file(&read("MTK_DA_V5.bin")).expect("MTK_DA_V5.bin parsea");
         assert_eq!(parsed.entries.len(), 50);
@@ -772,8 +770,8 @@ mod tests {
         assert_eq!(entry.regions[1].sig_len, 256);
         assert_eq!(entry.regions[1].load_address, 0x00200000);
         // oppo AllInOne: 1 entrada, solo MT6779, NO MT6765.
-        let parsed = parse_da_file(&read("oppo_2_MTK_AllInOne_DA.bin"))
-            .expect("oppo AllInOne parsea");
+        let parsed =
+            parse_da_file(&read("oppo_2_MTK_AllInOne_DA.bin")).expect("oppo AllInOne parsea");
         assert_eq!(parsed.entries.len(), 1);
         assert_eq!(parsed.entries[0].hw_code, 0x6779);
         assert!(
@@ -781,10 +779,8 @@ mod tests {
             "oppo AllInOne NO cubre MT6765"
         );
         // xiaomi 9 DA: 6 entradas, cubre MT6765.
-        let parsed = parse_da_file(&read(
-            "xiaomi_9_DA_6765_6785_6768_6873_6885_6853.bin",
-        ))
-        .expect("xiaomi 9 DA parsea");
+        let parsed = parse_da_file(&read("xiaomi_9_DA_6765_6785_6768_6873_6885_6853.bin"))
+            .expect("xiaomi 9 DA parsea");
         assert_eq!(parsed.entries.len(), 6);
         assert!(
             parsed.find_entry_for_brom_hw_code(0x0766).is_some(),
@@ -799,8 +795,8 @@ mod tests {
         // Cubre chips viejos (MT6575, MT6577, MT6572, MT6582,
         // MT6592, MT6595, MT6735, MT8127, MT8163...).
         if dir.join("MTK_AllInOne_DA_SP.bin").exists() {
-            let parsed = parse_da_file(&read("MTK_AllInOne_DA_SP.bin"))
-                .expect("MDC Optima DA parsea");
+            let parsed =
+                parse_da_file(&read("MTK_AllInOne_DA_SP.bin")).expect("MDC Optima DA parsea");
             assert_eq!(parsed.entries.len(), 17);
             assert_eq!(parsed.entries[0].hw_code, 0x6575);
             assert_eq!(parsed.entries[1].hw_code, 0x6575);
@@ -811,8 +807,7 @@ mod tests {
         // nuevo (regiones en 0x14): la DA1 empieza por "MMM".
         if dir.join("DA_PL_M6768_HONOR.bin").exists() {
             let bytes = read("DA_PL_M6768_HONOR.bin");
-            let parsed =
-                parse_da_file(&bytes).expect("DA_PL_M6768_HONOR.bin parsea");
+            let parsed = parse_da_file(&bytes).expect("DA_PL_M6768_HONOR.bin parsea");
             assert_eq!(parsed.entries.len(), 1);
             assert_eq!(parsed.entries[0].hw_code, 0x6768);
             assert_eq!(parsed.entries[0].regions.len(), 3);
@@ -821,8 +816,7 @@ mod tests {
             assert_eq!(&da1[..3], b"MMM", "la DA1 empieza por el magic MMM");
         }
         if dir.join("DA_fogorow.bin").exists() {
-            let parsed =
-                parse_da_file(&read("DA_fogorow.bin")).expect("DA_fogorow.bin parsea");
+            let parsed = parse_da_file(&read("DA_fogorow.bin")).expect("DA_fogorow.bin parsea");
             assert_eq!(parsed.entries.len(), 1);
             assert!(!parsed.entries[0].regions.is_empty());
         }
@@ -844,8 +838,8 @@ mod tests {
             ("MT6768_Redmi_14C.bin", 0x6768u16),
             ("MT6765_Redmi_A3.bin", 0x6765u16),
         ] {
-            let bytes = std::fs::read(base.join(name))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let bytes =
+                std::fs::read(base.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
             let parsed = parse_da_file(&bytes).expect("el DA de Telegram parsea");
             assert_eq!(parsed.entries.len(), 1, "{name}: 1 entrada");
             assert_eq!(parsed.entries[0].hw_code, dacode, "{name}: dacode");
@@ -856,12 +850,9 @@ mod tests {
                 .expect("loader del DA de Telegram");
             assert_eq!(&loader[..3], b"MMM", "{name}: el loader empieza por MMM");
             assert!(
-                parsed.find_entry_for_brom_hw_code(if dacode == 0x6768 {
-                    0x0707
-                } else {
-                    0x0766
-                })
-                .is_some(),
+                parsed
+                    .find_entry_for_brom_hw_code(if dacode == 0x6768 { 0x0707 } else { 0x0766 })
+                    .is_some(),
                 "{name}: la entrada cubre su chip por hw_code BROM"
             );
         }

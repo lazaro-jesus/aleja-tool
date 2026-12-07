@@ -19,16 +19,16 @@ use eframe::egui;
 use crate::adb::cli::{self, AdbRebootMode};
 use crate::adb::transport::{open_adb_shell, OpenedAdbShell};
 use crate::core::bulk_channel::ChannelError;
-use crate::device_info::{read_adb_info, read_fastboot_info};
 use crate::core::usb_monitor::{DeviceMode, UsbDevice};
-use crate::fastboot::{FastbootCli, FastbootRebootMode, FastbootScript, diagnose_after_flash};
+use crate::device_info::{read_adb_info, read_fastboot_info};
+use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootRebootMode, FastbootScript};
 
 use super::app::{
-    GuiApp, JobEvent, JobOutput, panel_button_enabled, row_button, row_button_enabled,
+    panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
 };
+use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 use super::pickers;
 use super::theme::{error_text_color, warning_text_color};
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
 
 /// Estado propio de los paneles ADB/Fastboot (lo guarda GuiApp
 /// en `adb_state`).
@@ -154,8 +154,7 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     });
     ui.separator();
     ui.label("Información del equipo por ADB (solo lectura, sin campos en blanco):");
-    if panel_button_enabled(ui, !busy, "Leer información").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Leer información").clicked() {
         app.spawn_job(
             "ADB info",
             JobOutput::AdbReboot,
@@ -236,8 +235,7 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     });
     ui.separator();
-    if panel_button_enabled(ui, !busy, "Leer información").clicked()
-    {
+    if panel_button_enabled(ui, !busy, "Leer información").clicked() {
         let serial = serial.clone();
         app.spawn_job("Fastboot info", JobOutput::FastbootReboot, move |tx| {
             match FastbootCli::connect(&serial) {
@@ -287,8 +285,7 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
             if file.is_empty() {
                 app.adb_state.fastboot_error = "Image file is empty.".to_string();
             } else if !Path::new(&file).is_file() {
-                app.adb_state.fastboot_error =
-                    format!("No existe el fichero: {file}");
+                app.adb_state.fastboot_error = format!("No existe el fichero: {file}");
             } else {
                 app.pin_confirm_device(Some(&device));
                 app.adb_state.fastboot_flash_pending = Some(FastbootFlashRequest {
@@ -307,8 +304,7 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.adb_state.fastboot_error.clear();
         let partition = app.adb_state.fastboot_erase_partition.trim().to_string();
         if partition.is_empty() {
-            app.adb_state.fastboot_error =
-                "Partition name is empty (e.g. userdata).".to_string();
+            app.adb_state.fastboot_error = "Partition name is empty (e.g. userdata).".to_string();
         } else {
             app.pin_confirm_device(Some(&device));
             app.adb_state.fastboot_erase_pending = Some(partition);
@@ -373,7 +369,12 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_output(ui, &app.adb_state.fastboot_reboot_output, app.is_busy());
 }
 
-fn fastboot_reboot_job(tx: &Sender<JobEvent>, display: &str, serial: &str, mode: FastbootRebootMode) {
+fn fastboot_reboot_job(
+    tx: &Sender<JobEvent>,
+    display: &str,
+    serial: &str,
+    mode: FastbootRebootMode,
+) {
     send_line(
         tx,
         &format!(
@@ -449,12 +450,7 @@ fn fastboot_erase_job(tx: &Sender<JobEvent>, display: &str, serial: &str, partit
 /// Trabajo del job de script de flasheo: corre los pasos en
 /// orden y aborta en el primero que falle (lo dice el
 /// ejecutor del script).
-fn fastboot_script_job(
-    tx: &Sender<JobEvent>,
-    display: &str,
-    serial: &str,
-    script: FastbootScript,
-) {
+fn fastboot_script_job(tx: &Sender<JobEvent>, display: &str, serial: &str, script: FastbootScript) {
     send_line(
         tx,
         &format!(
@@ -474,47 +470,35 @@ fn fastboot_script_job(
     }
 }
 
-fn launch_fastboot_flash_job(
-    app: &mut GuiApp,
-    device: UsbDevice,
-    request: FastbootFlashRequest,
-) {
+fn launch_fastboot_flash_job(app: &mut GuiApp, device: UsbDevice, request: FastbootFlashRequest) {
     let serial = device.serial_number.clone().unwrap_or_default();
     let display = device.display();
-    app.spawn_job(
-        "Fastboot flash",
-        JobOutput::FastbootReboot,
-        move |tx| {
-            fastboot_flash_job(
-                &tx,
-                &display,
-                &serial,
-                &request.partition,
-                &request.file,
-                request.diagnose,
-            )
-        },
-    );
+    app.spawn_job("Fastboot flash", JobOutput::FastbootReboot, move |tx| {
+        fastboot_flash_job(
+            &tx,
+            &display,
+            &serial,
+            &request.partition,
+            &request.file,
+            request.diagnose,
+        )
+    });
 }
 
 fn launch_fastboot_erase_job(app: &mut GuiApp, device: UsbDevice, partition: String) {
     let serial = device.serial_number.clone().unwrap_or_default();
     let display = device.display();
-    app.spawn_job(
-        "Fastboot erase",
-        JobOutput::FastbootReboot,
-        move |tx| fastboot_erase_job(&tx, &display, &serial, &partition),
-    );
+    app.spawn_job("Fastboot erase", JobOutput::FastbootReboot, move |tx| {
+        fastboot_erase_job(&tx, &display, &serial, &partition)
+    });
 }
 
 fn launch_fastboot_script_job(app: &mut GuiApp, device: UsbDevice, script: FastbootScript) {
     let serial = device.serial_number.clone().unwrap_or_default();
     let display = device.display();
-    app.spawn_job(
-        "Fastboot script",
-        JobOutput::FastbootReboot,
-        move |tx| fastboot_script_job(&tx, &display, &serial, script),
-    );
+    app.spawn_job("Fastboot script", JobOutput::FastbootReboot, move |tx| {
+        fastboot_script_job(&tx, &display, &serial, script)
+    });
 }
 
 /// Ventana de confirmación del flasheo por Fastboot. Mismo
@@ -532,9 +516,8 @@ fn show_fastboot_flash_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    let response = egui::Modal::new(egui::Id::unique("confirm-fastboot-flash")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-fastboot-flash")).show(ui.ctx(), |ui| {
             ui.heading("Confirm Fastboot flash");
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -559,8 +542,7 @@ fn show_fastboot_flash_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.adb_state.fastboot_confirm_flash = false;
@@ -593,9 +575,8 @@ fn show_fastboot_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     let device_line = app.confirm_device_label();
     let mut confirmed = false;
     let mut cancelled = false;
-    let response = egui::Modal::new(egui::Id::unique("confirm-fastboot-erase")).show(
-        ui.ctx(),
-        |ui| {
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-fastboot-erase")).show(ui.ctx(), |ui| {
             ui.heading("Confirm Fastboot erase");
             ui.label(device_line.as_str());
             ui.colored_label(
@@ -611,8 +592,7 @@ fn show_fastboot_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     cancelled = true;
                 }
             });
-        },
-    );
+        });
     let closing = confirmed || cancelled || response.should_close();
     if closing {
         app.adb_state.fastboot_confirm_erase = false;

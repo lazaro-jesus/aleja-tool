@@ -2,15 +2,15 @@ use crate::core::bulk_channel::ChannelError;
 use crate::core::usb_monitor::DeviceMode;
 use crate::mtk::MtkInfoSession;
 
+use super::at::{
+    at_value, has_same_software_version, is_valid_imei, last_reply_line, parse_devconinfo,
+    parse_svcifpgm, parse_sysscope, parse_versname,
+};
 use crate::adb::device_info::{
     csc_carrier, detect_root, fill_adb_info, november_2026_patch_verdict, parse_getprop,
     parse_iphonesubinfo_parcel, read_adb_info,
 };
 use crate::adb::transport::AdbShell;
-use super::at::{
-    at_value, has_same_software_version, is_valid_imei, last_reply_line,
-    parse_devconinfo, parse_svcifpgm, parse_sysscope, parse_versname,
-};
 use crate::core::device::warn_on_close_error;
 
 use super::*;
@@ -266,12 +266,8 @@ fn read_odin_info_reads_no_pit_and_sends_no_reboot() {
         odin_response(0x64, 0),
     ];
     let (mut session, written, _) =
-        crate::samsung::odin::fake_transport::session_with_replies(
-            vec![b"LOKE".to_vec()],
-            replies,
-        );
-    let info =
-        super::read_odin_info(&mut session).expect("fake Odin info must succeed");
+        crate::samsung::odin::fake_transport::session_with_replies(vec![b"LOKE".to_vec()], replies);
+    let info = super::read_odin_info(&mut session).expect("fake Odin info must succeed");
     // Sin PIT: ni número de particiones ni sus nombres.
     assert!(
         !info.extra.iter().any(|(key, _)| key == "partitions"),
@@ -279,9 +275,7 @@ fn read_odin_info_reads_no_pit_and_sends_no_reboot() {
         info.extra
     );
     assert!(
-        !info.extra
-            .iter()
-            .any(|(key, _)| key == "partition names"),
+        !info.extra.iter().any(|(key, _)| key == "partition names"),
         "extras: {:?}",
         info.extra
     );
@@ -554,10 +548,7 @@ fn new_at_parsers_read_a125u1_replies() {
     assert_eq!(parse_versname(""), None);
     // Con el prefijo +VERSNAME que at_value deja pasar.
     assert_eq!(parse_versname("+VERSNAME:3,12").as_deref(), Some("12"));
-    assert_eq!(
-        parse_svcifpgm("1,4,UNLOCK,OK").as_deref(),
-        Some("UNLOCK")
-    );
+    assert_eq!(parse_svcifpgm("1,4,UNLOCK,OK").as_deref(), Some("UNLOCK"));
     assert_eq!(parse_svcifpgm("1,4,LOCK,OK").as_deref(), Some("LOCK"));
     assert_eq!(parse_svcifpgm("1,4"), None);
     assert_eq!(
@@ -858,8 +849,7 @@ fn adb_info_missing_props_warn_each_field() {
 
 #[test]
 fn adb_info_operator_falls_back_to_numeric() {
-    let props =
-        parse_getprop("[gsm.operator.numeric]: [310260]\n[ro.product.model]: [SM-A205U]\n");
+    let props = parse_getprop("[gsm.operator.numeric]: [310260]\n[ro.product.model]: [SM-A205U]\n");
     let mut info = DeviceInfo::new(DeviceMode::Adb);
     fill_adb_info(&mut info, &props);
     let operator = info
@@ -967,7 +957,10 @@ fn adb_info_dual_sim_locked_slot_shows_network_lock_note() {
             .find(|(name, _)| name == "network lock")
             .map(|(_, value)| value.as_str())
             .expect("network lock note");
-        assert!(note.contains("AT&T (EE. UU.)"), "state {state}, note: {note}");
+        assert!(
+            note.contains("AT&T (EE. UU.)"),
+            "state {state}, note: {note}"
+        );
     }
 }
 
@@ -1029,7 +1022,9 @@ fn read_adb_info_root_check_reports_not_detected_without_warning() {
         Some("not detected")
     );
     assert!(
-        info.warnings.iter().all(|warning| !warning.contains("root check")),
+        info.warnings
+            .iter()
+            .all(|warning| !warning.contains("root check")),
         "avisos: {:?}",
         info.warnings
     );
@@ -1238,13 +1233,13 @@ impl FakeInfoSession {
                 preloader_version: Some(0xFE),
             },
             me_id: vec![
-                0x0c, 0xcc, 0x6a, 0x3c, 0x94, 0xc1, 0xb4, 0xd4, 0x7e, 0xd9, 0x41, 0xeb,
-                0x9e, 0x9d, 0x31, 0xd0,
+                0x0c, 0xcc, 0x6a, 0x3c, 0x94, 0xc1, 0xb4, 0xd4, 0x7e, 0xd9, 0x41, 0xeb, 0x9e, 0x9d,
+                0x31, 0xd0,
             ],
             soc_id: [
-                0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b,
-                0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
-                0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+                0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
+                0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b,
+                0x3c, 0x3d, 0x3e, 0x3f,
             ],
             fail_chip_info: false,
         }
@@ -1326,9 +1321,7 @@ fn read_mtk_info_builds_device_info_block() {
         "display:\n{shown}"
     );
     assert!(
-        shown.contains(
-            "soc id: 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
-        ),
+        shown.contains("soc id: 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"),
         "display:\n{shown}"
     );
     assert!(

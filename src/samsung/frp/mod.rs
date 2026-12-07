@@ -299,8 +299,8 @@ fn friendly_names_by_port() -> std::collections::HashMap<String, String> {
 fn friendly_names_by_port_windows() -> std::collections::HashMap<String, String> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-        SetupDiGetDeviceRegistryPropertyW, DIGCF_PRESENT, GUID_DEVCLASS_PORTS,
-        SPDRP_FRIENDLYNAME, SP_DEVINFO_DATA,
+        SetupDiGetDeviceRegistryPropertyW, DIGCF_PRESENT, GUID_DEVCLASS_PORTS, SPDRP_FRIENDLYNAME,
+        SP_DEVINFO_DATA,
     };
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 
@@ -1529,10 +1529,7 @@ mod tests {
             friendly_name: Some("SAMSUNG Mobile USB Modem #4 (COM6)".to_string()),
             score: 4,
         };
-        assert_eq!(
-            candidate.display(),
-            "SAMSUNG Mobile USB Modem #4 (COM6)"
-        );
+        assert_eq!(candidate.display(), "SAMSUNG Mobile USB Modem #4 (COM6)");
     }
 
     /// Sin nombre amistoso (fuera de Windows o SetupAPI sin

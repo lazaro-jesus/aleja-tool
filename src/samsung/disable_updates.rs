@@ -14,8 +14,7 @@ use crate::adb::transport::AdbShell;
 
 /// Paquetes del sistema de actualizaciones de Samsung: el agente
 /// de actualización (soagent) y el servicio OTA (wssyncmldm).
-pub const DISABLE_UPDATES_PACKAGES: [&str; 2] =
-    ["com.sec.android.soagent", "com.wssyncmldm"];
+pub const DISABLE_UPDATES_PACKAGES: [&str; 2] = ["com.sec.android.soagent", "com.wssyncmldm"];
 
 /// Quita las actualizaciones del sistema: `pm uninstall -k
 /// --user 0 <paquete>` por cada paquete. Cada resultado queda en
@@ -120,7 +119,9 @@ mod tests {
             self.commands.borrow_mut().push(command.to_string());
             if let Some(package) = self.fail_on {
                 if command.contains(package) {
-                    return Err(ChannelError::Usb("Failure [DELETE_FAILED_INTERNAL_ERROR]".to_string()));
+                    return Err(ChannelError::Usb(
+                        "Failure [DELETE_FAILED_INTERNAL_ERROR]".to_string(),
+                    ));
                 }
             }
             if let Some(package) = self.fail_output_on {
@@ -158,11 +159,13 @@ mod tests {
                 "pm uninstall -k --user 0 com.wssyncmldm".to_string(),
             ]
         );
-        assert!(lines.iter().any(|line| line.contains("com.sec.android.soagent")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("com.sec.android.soagent")));
         assert!(lines.iter().any(|line| line.contains("com.wssyncmldm")));
-        assert!(lines.iter().any(
-            |line| line.contains("com.sec.android.soagent") && line.contains("Success")
-        ));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("com.sec.android.soagent") && line.contains("Success")));
         assert!(lines
             .iter()
             .any(|line| line.contains("com.wssyncmldm") && line.contains("Success")));
@@ -182,9 +185,16 @@ mod tests {
         );
         // La salida real de un restore con éxito NO es "Success"
         // sino "Package ... installed for user: 0", y debe
-        // registrarse como éxito, no como fallo.
-        assert!(lines.iter().all(|line| line.contains("installed for user: 0")));
-        assert!(lines.iter().all(|line| !line.contains("no se pudo restaurar")));
+        // registrarse como éxito, no como fallo. La primera
+        // línea es la cabecera ("Restaurando ..."), así que
+        // solo las dos líneas de resultado llevan la salida.
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1..]
+            .iter()
+            .all(|line| line.contains("installed for user: 0")));
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains("no se pudo restaurar")));
     }
 
     #[test]
@@ -208,9 +218,11 @@ mod tests {
         let mut lines = Vec::new();
         disable_system_updates(&mut shell, &mut |line| lines.push(line.to_string()));
         assert_eq!(shell.commands().len(), 2);
-        assert!(lines.iter().any(|line| line.contains("com.sec.android.soagent")
-            && line.contains("no se pudo desinstalar")
-            && line.contains("Failure [not installed for 0]")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("com.sec.android.soagent")
+                && line.contains("no se pudo desinstalar")
+                && line.contains("Failure [not installed for 0]")));
         assert!(lines
             .iter()
             .any(|line| line.contains("com.wssyncmldm") && line.contains("Success")));
@@ -222,8 +234,10 @@ mod tests {
         let mut lines = Vec::new();
         restore_system_updates(&mut shell, &mut |line| lines.push(line.to_string()));
         assert_eq!(shell.commands().len(), 2);
-        assert!(lines.iter().any(|line| line.contains("com.sec.android.soagent")
-            && line.contains("installed for user: 0")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("com.sec.android.soagent")
+                && line.contains("installed for user: 0")));
         assert!(lines.iter().any(|line| line.contains("com.wssyncmldm")
             && line.contains("no se pudo restaurar")
             && line.contains("Failure [not installed for 0]")));

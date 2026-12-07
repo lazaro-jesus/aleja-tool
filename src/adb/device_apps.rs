@@ -264,10 +264,7 @@ pub fn backup_app(
         ));
     };
     std::fs::create_dir_all(dest_dir).map_err(|error| {
-        ChannelError::Usb(format!(
-            "no se pudo crear {}: {error}",
-            dest_dir.display()
-        ))
+        ChannelError::Usb(format!("no se pudo crear {}: {error}", dest_dir.display()))
     })?;
     let mut pulled = 0;
     for file in &plan {
@@ -553,8 +550,10 @@ mod tests {
     #[test]
     fn default_backup_dir_is_app_backups_by_serial_and_package() {
         let dir = default_backup_dir("R28M326Z4AB", "com.example.app");
-        assert!(dir.ends_with("app-backups/R28M326Z4AB/com.example.app")
-            || dir.ends_with("app-backups\\R28M326Z4AB\\com.example.app"));
+        assert!(
+            dir.ends_with("app-backups/R28M326Z4AB/com.example.app")
+                || dir.ends_with("app-backups\\R28M326Z4AB\\com.example.app")
+        );
     }
 
     #[test]
@@ -575,8 +574,12 @@ mod tests {
 
     #[test]
     fn backup_plan_skips_paths_without_a_file_name() {
+        // Rutas que de verdad no tienen nombre de fichero:
+        // "/data/app/x/" NO vale como fixture — Path normaliza
+        // la barra final y su file_name es "x" (por eso este
+        // test fallaba: el plan tenía una entrada).
         let dest = Path::new("dest");
-        let plan = backup_plan(&["/data/app/x/".to_string()], dest);
+        let plan = backup_plan(&["/".to_string(), "".to_string(), "..".to_string()], dest);
         assert!(plan.is_empty());
     }
 
@@ -589,22 +592,15 @@ mod tests {
             system: true,
         };
         let mut lines = Vec::new();
-        uninstall_app(
-            None,
-            &mut shell,
-            "R28",
-            &app,
-            true,
-            &mut |line| lines.push(line.to_string()),
-        )
+        uninstall_app(None, &mut shell, "R28", &app, true, &mut |line| {
+            lines.push(line.to_string())
+        })
         .expect("desinstalar por usuario 0 no debería fallar");
         assert_eq!(
             shell.commands(),
             vec!["pm uninstall -k --user 0 com.sec.android.soagent".to_string()]
         );
-        assert!(lines
-            .iter()
-            .any(|line| line.contains("usuario 0")));
+        assert!(lines.iter().any(|line| line.contains("usuario 0")));
     }
 
     #[test]
@@ -616,14 +612,9 @@ mod tests {
             system: true,
         };
         let mut lines = Vec::new();
-        uninstall_app(
-            None,
-            &mut shell,
-            "R28",
-            &app,
-            false,
-            &mut |line| lines.push(line.to_string()),
-        )
+        uninstall_app(None, &mut shell, "R28", &app, false, &mut |line| {
+            lines.push(line.to_string())
+        })
         .expect("desinstalar por usuario 0 no debería fallar");
         assert_eq!(
             shell.commands(),
@@ -640,10 +631,12 @@ mod tests {
             system: false,
         };
         let mut lines = Vec::new();
-        assert!(uninstall_app(None, &mut shell, "R28", &app, false, &mut |line| {
-            lines.push(line.to_string())
-        })
-        .is_err());
+        assert!(
+            uninstall_app(None, &mut shell, "R28", &app, false, &mut |line| {
+                lines.push(line.to_string())
+            })
+            .is_err()
+        );
         assert!(shell.commands().is_empty());
     }
 

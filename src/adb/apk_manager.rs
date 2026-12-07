@@ -75,12 +75,23 @@ pub struct ApkEntry {
 
 impl ApkEntry {
     /// Nombre de fichero para mostrar (o la ruta completa
-    /// si no se puede extraer el nombre).
+    /// si no se puede extraer el nombre). Se parte a mano
+    /// por `/` y `\`: file_name() de std::path usa el
+    /// separador del SO que compila, y en el host Linux una
+    /// ruta Windows ("C:\apks\a.apk") no tiene `/` y
+    /// devolvería la ruta entera. En Windows el resultado
+    /// es el mismo que antes.
     pub fn display_name(&self) -> String {
-        Path::new(&self.path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.path.clone())
+        let name = self
+            .path
+            .rsplit(|c| c == '/' || c == '\\')
+            .next()
+            .unwrap_or("");
+        if name.is_empty() {
+            self.path.clone()
+        } else {
+            name.to_string()
+        }
     }
 }
 
@@ -218,7 +229,11 @@ impl ApkManagerStore {
         let Some(list) = self.get_list_mut(list_name) else {
             return Err(format!("no existe el listado {list_name}"));
         };
-        if list.entries.iter().any(|entry| dedup_key(&entry.path) == key) {
+        if list
+            .entries
+            .iter()
+            .any(|entry| dedup_key(&entry.path) == key)
+        {
             return Err(format!("{path} ya está en el listado {list_name}"));
         }
         list.entries.push(ApkEntry {
@@ -511,9 +526,7 @@ fn is_safe_entry_name(name: &str) -> bool {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return false;
     }
-    !name
-        .split(['/', '\\'])
-        .any(|component| component == "..")
+    !name.split(['/', '\\']).any(|component| component == "..")
 }
 
 /// Nombre de fichero (sin directorios) de una entrada del zip.
@@ -542,9 +555,7 @@ fn check_no_duplicate_basenames(entries: &[String], kind: &str) -> Result<(), St
 }
 
 /// Lee manifest.json de un XAPK abierto.
-fn read_xapk_manifest(
-    archive: &mut zip::ZipArchive<File>,
-) -> Result<XapkManifest, String> {
+fn read_xapk_manifest(archive: &mut zip::ZipArchive<File>) -> Result<XapkManifest, String> {
     let manifest_file = archive
         .by_name("manifest.json")
         .map_err(|error| format!("el XAPK no trae manifest.json: {error}"))?;
@@ -704,10 +715,8 @@ impl TempDirGuard {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let n = TEMP_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{stamp}-{n}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("{prefix}-{}-{stamp}-{n}", std::process::id()));
         std::fs::create_dir_all(&path)
             .map_err(|error| format!("no se pudo crear {}: {error}", path.display()))?;
         Ok(Self { path })
@@ -742,7 +751,10 @@ pub fn install_entry(
     match ApkKind::from_path(path) {
         Some(ApkKind::Apk) => install_apk(adb, serial, path, log),
         Some(ApkKind::Xapk) => install_xapk(adb, serial, path, log),
-        None => Err(format!("solo se pueden instalar .apk y .xapk: {}", entry.path)),
+        None => Err(format!(
+            "solo se pueden instalar .apk y .xapk: {}",
+            entry.path
+        )),
     }
 }
 
@@ -920,9 +932,7 @@ mod tests {
     fn sample_store() -> ApkManagerStore {
         let mut store = ApkManagerStore::new();
         store.add_list("Juegos").unwrap();
-        store
-            .add_entry("Juegos", "C:\\apks\\juego.apk")
-            .unwrap();
+        store.add_entry("Juegos", "C:\\apks\\juego.apk").unwrap();
         store
     }
 
@@ -1043,7 +1053,12 @@ mod tests {
         assert!(store.rename_list("Juegos", "").is_err());
         assert!(store.rename_list("NoExiste", "Otro").is_err());
         assert!(store.rename_list("Juegos", "Apps").is_ok());
-        assert_eq!(store.list_names(), vec!["Apps".to_string()]);
+        // "All" es el listado por defecto y siempre existe
+        // (new() lo crea); el renombre no lo toca.
+        assert_eq!(
+            store.list_names(),
+            vec!["All".to_string(), "Apps".to_string()]
+        );
         assert!(store.remove_list("Apps"));
         assert!(!store.remove_list("Apps"));
         assert_eq!(store.list_names(), vec!["All".to_string()]);
@@ -1183,16 +1198,12 @@ mod tests {
     }
 
     /// Escribe un XAPK de prueba con ZipWriter.
-    fn write_test_xapk(
-        dir: &Path,
-        manifest: &str,
-        files: &[(&str, &[u8])],
-    ) -> PathBuf {
+    fn write_test_xapk(dir: &Path, manifest: &str, files: &[(&str, &[u8])]) -> PathBuf {
         let path = dir.join("test.xapk");
         let file = File::create(&path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
-        let options =
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
         writer.start_file("manifest.json", options).unwrap();
         writer.write_all(manifest.as_bytes()).unwrap();
         for (name, data) in files {
@@ -1248,11 +1259,7 @@ mod tests {
     fn parse_xapk_rejects_ambiguous_base() {
         let dir = test_dir();
         let manifest = r#"{"package_name": "com.example.amb", "split_apks": []}"#;
-        let path = write_test_xapk(
-            &dir,
-            manifest,
-            &[("uno.apk", b"1"), ("dos.apk", b"2")],
-        );
+        let path = write_test_xapk(&dir, manifest, &[("uno.apk", b"1"), ("dos.apk", b"2")]);
         assert!(parse_xapk(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1296,8 +1303,8 @@ mod tests {
         let path = dir.join("sin-manifiesto.xapk");
         let file = File::create(&path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
-        let options =
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
         writer.start_file("base.apk", options).unwrap();
         writer.write_all(b"fake").unwrap();
         writer.finish().unwrap();

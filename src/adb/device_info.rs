@@ -1,6 +1,6 @@
 //! Información del equipo por ADB (`adb.exe shell getprop` y
 //! parseo de las líneas `[clave]: [valor]`, `service call
-//! iphonesubinfo 1` para el IMEI y `which su` para la detección
+//! iphonesubinfo 1` para el IMEI y `command -v su` para la detección
 //! de root).
 //!
 //! Este lector vive en `adb/` y no en `crate::device_info`:
@@ -100,14 +100,14 @@ pub(crate) fn parse_iphonesubinfo_parcel(output: &str) -> Option<String> {
     found
 }
 
-/// Detección de root, solo lectura: la salida de `which su`
+/// Detección de root, solo lectura: la salida de `command -v su`
 /// (vacía = no encontrado) y ro.build.tags (test-keys). No
 /// ejecuta nada como root ni intenta elevar privilegios: esto
 /// solo dice si se encontró alguna señal, no prueba que el
 /// equipo no tenga root por otro camino.
-pub(crate) fn detect_root(props: &[(String, String)], which_su_output: &str) -> String {
+pub(crate) fn detect_root(props: &[(String, String)], su_output: &str) -> String {
     let mut signals: Vec<String> = Vec::new();
-    if let Some(path) = which_su_output
+    if let Some(path) = su_output
         .lines()
         .next()
         .map(|line| line.trim())
@@ -317,7 +317,17 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
     // Bloqueo de red: si la SIM está bloqueada por red y el CSC
     // identifica la operadora, se muestra en la info del equipo
     // (GUI y consola la enseñan vía display()).
-    if prop(props, "gsm.sim.state") == Some("NETWORK_LOCKED") {
+    // Dual-SIM: la propiedad es una lista por slot
+    // (p. ej. "NETWORK_LOCKED,ABSENT"), así que basta con que
+    // un slot esté bloqueado por red.
+    let sim_locked = prop(props, "gsm.sim.state")
+        .map(|state| {
+            state
+                .split(',')
+                .any(|part| part.trim() == "NETWORK_LOCKED")
+        })
+        .unwrap_or(false);
+    if sim_locked {
         let code = prop(props, "ro.csc.sales_code")
             .map(str::trim)
             .filter(|code| !code.is_empty());
@@ -367,11 +377,13 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
 /// build, SIM, operadora, hardware, baseband, versión de Android,
 /// flavor, parches de plataforma y fabricante con el veredicto
 /// de noviembre de 2026, bloqueo y arranque verificado, CSC y
-/// bloqueo de red), `service call iphonesubinfo 1` para el IMEI y `which su` para la detección
-/// de root. La shell v1 no da código de salida: una respuesta
-/// vacía es un aviso, no un fallo. Solo un error de transporte
-/// en el `getprop` devuelve Err; los dos comandos extra que
-/// fallen quedan en aviso y el resto se lee igual.
+/// bloqueo de red), `service call iphonesubinfo 1` para el IMEI y `command -v su` para la detección
+/// de root. El adb moderno (shell v2, platform-tools >= 24)
+/// propaga el código de salida del comando remoto, así que los
+/// sondeos cuyo fallo es el resultado esperado llevan `|| true`
+/// y una respuesta vacía es un aviso, no un fallo. Solo un error
+/// de transporte en el `getprop` devuelve Err; los dos comandos
+/// extra que fallen quedan en aviso y el resto se lee igual.
 ///
 /// Genérica sobre el transporte (USB propio o adb.exe): el
 /// llamador abre la shell con transport::open_adb_shell.
@@ -408,17 +420,23 @@ pub fn read_adb_info<S: AdbShell>(shell: &mut S) -> Result<DeviceInfo, ChannelEr
             "imei lookup (service call iphonesubinfo) failed: {error}"
         )),
     }
-    // Root: solo detección. `which su` vacío = no encontrado;
+    // Root: solo detección. `command -v su` vacío = no encontrado;
     // ro.build.tags con test-keys es la otra señal (ver
-    // detect_root). Un fallo del comando queda en aviso.
-    match shell.shell("which su") {
+    // detect_root). `command -v` es un builtin de la shell y no
+    // imprime nada al fallar (a diferencia de `which`, cuyo
+    // "not found" iría a la salida y parecería una ruta); el
+    // `|| true` es porque el adb moderno (shell v2,
+    // platform-tools >= 24) propaga el código de salida del
+    // comando remoto y que no haya `su` es el resultado
+    // esperado, no un error. Un fallo del comando queda en aviso.
+    match shell.shell("command -v su || true") {
         Ok(output) => {
             let status = detect_root(&props, output.trim());
             info.extra.push(("root".to_string(), status));
         }
         Err(error) => info
             .warnings
-            .push(format!("root check (which su) failed: {error}")),
+            .push(format!("root check failed: {error}")),
     }
     Ok(info)
 }

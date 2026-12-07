@@ -22,7 +22,7 @@
 //! - ADB (`adb::device_info::read_adb_info`, re-exportado aquí:
 //!   `adb.exe shell getprop` y parseo de las
 //!   líneas `[clave]: [valor]`, `service call iphonesubinfo 1`
-//!   para el IMEI y `which su` para la detección de root).
+//!   para el IMEI y `command -v su` para la detección de root).
 //! - Fastboot (`fastboot.exe getvar`, un getvar por variable).
 //! - MTP (campo `MtpSession.device_info`, ya leído al abrir la
 //!   sesión; aquí no se manda nada nuevo).
@@ -96,7 +96,7 @@
 //!   contestó AT+CGMI/CGMM/CGMR pero no AT+CGSN; en ese caso el
 //!   IMEI queda en None con su aviso y el resto se lee igual.
 //! - La detección de root por ADB es solo eso, detección:
-//!   `which su` y ro.build.tags (test-keys). No ejecuta nada
+//!   `command -v su` y ro.build.tags (test-keys). No ejecuta nada
 //!   como root ni intenta elevar privilegios.
 //! - En EDL, el chip id (`SaharaSession::chip_id`) necesita el
 //!   modo comando de Sahara y queda fuera de este lector: el HELLO

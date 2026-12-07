@@ -19,7 +19,9 @@ pub(crate) fn at_value(reply: &str, command: &str) -> Option<String> {
             continue;
         }
         if line.starts_with('+') {
-            if let Some((_, value)) = line.split_once(": ") {
+            // El módem puede contestar sin espacio tras los dos
+            // puntos (+CGSN:3544...): partir por ':' y recortar.
+            if let Some((_, value)) = line.split_once(':') {
                 let value = value.trim();
                 if !value.is_empty() {
                     return Some(value.to_string());
@@ -54,7 +56,9 @@ fn is_at_error_or_notification(line: &str) -> bool {
 }
 
 pub(crate) fn is_valid_imei(value: &str) -> bool {
-    (value.len() == 15 || value.len() == 16) && value.bytes().all(|byte| byte.is_ascii_digit())
+    // 14-16 dígitos, igual que el Parcel de ADB: algunos
+    // módems devuelven el IMEI sin el dígito de control (14).
+    (14..=16).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Última línea con contenido de una respuesta AT, sin el eco
@@ -240,8 +244,12 @@ pub fn read_at_info(session: &mut FrpAtSession) -> Result<DeviceInfo, ChannelErr
     if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+CGSN") {
         info.imei = Some(value);
     }
-    if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+IMEINUM") {
-        if info.imei.is_none() {
+    // IMEI alternativo: solo se pregunta si AT+CGSN no dio
+    // IMEI; si no, cada lectura sumaría un aviso falso en los
+    // módems que no implementan AT+IMEINUM.
+    if info.imei.is_none() {
+        if let Some(value) = at_query(session, &mut first_error, &mut info.warnings, "AT+IMEINUM")
+        {
             info.imei = Some(value);
         }
     }

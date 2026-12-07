@@ -4,8 +4,9 @@ use crate::mtk::MtkInfoSession;
 
 use crate::adb::device_info::{
     csc_carrier, detect_root, fill_adb_info, november_2026_patch_verdict, parse_getprop,
-    parse_iphonesubinfo_parcel,
+    parse_iphonesubinfo_parcel, read_adb_info,
 };
+use crate::adb::transport::AdbShell;
 use super::at::{
     at_value, has_same_software_version, is_valid_imei, last_reply_line,
     parse_devconinfo, parse_svcifpgm, parse_sysscope, parse_versname,
@@ -491,16 +492,17 @@ fn at_value_parses_probe_commands() {
 fn at_value_parses_new_at_commands() {
     // Las tres sondas nuevas de read_at_info, con el eco
     // del módem y la respuesta real de un SM-A125U1. Estas
-    // respuestas no llevan ": " tras el prefijo, así que
-    // at_value devuelve la línea entera y son los parsers
-    // (parse_versname, etc.) los que quitan el prefijo.
+    // respuestas no llevan espacio tras los dos puntos, así
+    // que at_value parte por ':' y devuelve solo el valor
+    // ("3,12", no la línea entera); los parsers toleran
+    // ambas formas.
     assert_eq!(
         at_value(
             "AT+VERSNAME=3,2,3\r\n+VERSNAME:3,12\r\nOK\r\n",
             "AT+VERSNAME=3,2,3"
         )
         .as_deref(),
-        Some("+VERSNAME:3,12")
+        Some("3,12")
     );
     assert_eq!(
         at_value(
@@ -508,7 +510,7 @@ fn at_value_parses_new_at_commands() {
             "AT+SVCIFPGM=1,4"
         )
         .as_deref(),
-        Some("+SVCIFPGM:1,4,UNLOCK,OK")
+        Some("1,4,UNLOCK,OK")
     );
     assert_eq!(
         at_value(
@@ -516,8 +518,32 @@ fn at_value_parses_new_at_commands() {
             "AT+SYSSCOPE=1,0"
         )
         .as_deref(),
-        Some("+SYSSCOPE:1,NORMAL")
+        Some("1,NORMAL")
     );
+}
+
+#[test]
+fn at_value_parses_prefixed_line_without_space() {
+    // Un módem que contesta sin espacio tras los dos puntos:
+    // el valor es el IMEI, no la línea entera.
+    assert_eq!(
+        at_value("AT+CGSN\r\n+CGSN:354462102486010\r\nOK\r\n", "AT+CGSN").as_deref(),
+        Some("354462102486010")
+    );
+    assert_eq!(
+        at_value("AT+CGSN\r\n+CGSN: 354462102486010\r\nOK\r\n", "AT+CGSN").as_deref(),
+        Some("354462102486010")
+    );
+}
+
+#[test]
+fn is_valid_imei_accepts_14_to_16_digits() {
+    assert!(is_valid_imei("35446210248601"));
+    assert!(is_valid_imei("354462102486010"));
+    assert!(is_valid_imei("3544621024860101"));
+    assert!(!is_valid_imei("3544621024860"));
+    assert!(!is_valid_imei("35446210248601012"));
+    assert!(!is_valid_imei("35446210248601A"));
 }
 
 #[test]
@@ -630,11 +656,16 @@ fn at_value_discards_modem_errors_and_async_status_lines() {
 }
 
 #[test]
-fn imei_values_must_be_15_or_16_ascii_digits() {
+fn imei_values_must_be_14_to_16_ascii_digits() {
+    // 14 dígitos: IMEI sin el dígito de control, que algunos
+    // módems devuelven por AT+CGSN (el Parcel de ADB también
+    // acepta 14-16).
+    assert!(is_valid_imei("35446210248601"));
     assert!(is_valid_imei("354462102486010"));
     assert!(is_valid_imei("3544621024860101"));
     assert!(!is_valid_imei("+CME Error:PACM(AP),NOT_ALLOWED_CRO"));
-    assert!(!is_valid_imei("35446210248601"));
+    assert!(!is_valid_imei("3544621024860"));
+    assert!(!is_valid_imei("35446210248601012"));
 }
 
 /// Fixture getprop: lo que contestaría un SM-A205U (Android
@@ -916,6 +947,91 @@ fn adb_info_ready_sim_has_no_network_lock_note() {
         !info.extra.iter().any(|(name, _)| name == "network lock"),
         "extras: {:?}",
         info.extra
+    );
+}
+
+#[test]
+fn adb_info_dual_sim_locked_slot_shows_network_lock_note() {
+    // Dual-SIM: la primera SIM bloqueada por red y la segunda
+    // ausente; la comparación exacta con "NETWORK_LOCKED" no
+    // lo vería.
+    for state in ["NETWORK_LOCKED,ABSENT", "READY,NETWORK_LOCKED"] {
+        let props = parse_getprop(&format!(
+            "[gsm.sim.state]: [{state}]\n[ro.csc.sales_code]: [XAU]\n[ro.product.model]: [SM-A156U]\n",
+        ));
+        let mut info = DeviceInfo::new(DeviceMode::Adb);
+        fill_adb_info(&mut info, &props);
+        let note = info
+            .extra
+            .iter()
+            .find(|(name, _)| name == "network lock")
+            .map(|(_, value)| value.as_str())
+            .expect("network lock note");
+        assert!(note.contains("AT&T (EE. UU.)"), "state {state}, note: {note}");
+    }
+}
+
+/// Shell falsa para read_adb_info: contesta getprop, el
+/// iphonesubinfo vacío y el sondeo de root con salida vacía.
+struct StubShell {
+    commands: Vec<String>,
+}
+
+impl AdbShell for StubShell {
+    fn shell(&mut self, command: &str) -> Result<String, ChannelError> {
+        self.commands.push(command.to_string());
+        match command {
+            "getprop" => Ok("[ro.build.tags]: [release-keys]\n".to_string()),
+            "service call iphonesubinfo 1" => Ok(String::new()),
+            "command -v su || true" => Ok(String::new()),
+            other => Err(ChannelError::Protocol(format!(
+                "comando no esperado en el stub: {other}"
+            ))),
+        }
+    }
+
+    fn shell_with_timeout(
+        &mut self,
+        command: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<String, ChannelError> {
+        self.shell(command)
+    }
+}
+
+#[test]
+fn read_adb_info_root_check_reports_not_detected_without_warning() {
+    // Sin su, el sondeo no debe fallar (el adb moderno propaga
+    // el código de salida): la salida vacía es "not detected",
+    // no un aviso de "root check failed".
+    let mut shell = StubShell {
+        commands: Vec::new(),
+    };
+    let info = read_adb_info(&mut shell).unwrap();
+    assert!(
+        shell
+            .commands
+            .iter()
+            .any(|command| command == "command -v su || true"),
+        "comandos: {:?}",
+        shell.commands
+    );
+    assert!(
+        !shell.commands.iter().any(|command| command == "which su"),
+        "comandos: {:?}",
+        shell.commands
+    );
+    assert_eq!(
+        info.extra
+            .iter()
+            .find(|(name, _)| name == "root")
+            .map(|(_, value)| value.as_str()),
+        Some("not detected")
+    );
+    assert!(
+        info.warnings.iter().all(|warning| !warning.contains("root check")),
+        "avisos: {:?}",
+        info.warnings
     );
 }
 

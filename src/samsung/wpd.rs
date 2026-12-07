@@ -211,38 +211,61 @@ pub fn to_wide_null(text: &str) -> Vec<u16> {
 /// "incompatible" sin WinUSB), busca el equipo entre los
 /// dispositivos WPD por VID/PID y devuelve su información como
 /// MtpDeviceInfo, la misma representación que GetDeviceInfo.
-/// Prefiere el PnP cuya instancia es la serie del equipo y si
-/// no la hay toma el primer VID/PID que coincida. None = no hay
-/// ningún WPD que corresponda al equipo. No toca archivos.
+/// Prefiere el equipo cuya serie coincide —por la instancia PnP
+/// o por la serie que el propio equipo reporta (en dispositivos
+/// compuestos la instancia es ruta de bus, no la serie)— y si
+/// no hay coincidencia toma el primer VID/PID que se lea. Una
+/// lectura que falla (equipo ocupado) no devuelve None: se
+/// sigue con el resto de candidatos. None = no hay ningún WPD
+/// que corresponda al equipo. No toca archivos.
 pub fn read_wpd_info_for_usb_device(
     vendor_id: u16,
     product_id: u16,
     serial: Option<&str>,
 ) -> Option<MtpDeviceInfo> {
     let devices = list_wpd_devices().ok()?;
-    let mut first_match: Option<String> = None;
-    for pnp_id in &devices {
+    rescue_wpd_info(&devices, vendor_id, product_id, serial, read_wpd_device_info)
+}
+
+/// Selección del rescate WPD con la lectura inyectada, para
+/// poder testearla sin dispositivos reales: recorre los
+/// candidatos con el mismo VID/PID y devuelve el primero cuya
+/// serie coincide (instancia PnP o serie reportada por el
+/// equipo); sin serie pedida, el primero que se lea; si
+/// ninguno coincide, el primero que se lea.
+fn rescue_wpd_info(
+    devices: &[String],
+    vendor_id: u16,
+    product_id: u16,
+    serial: Option<&str>,
+    read: impl Fn(&str) -> Result<WpdDeviceInfo, ChannelError>,
+) -> Option<MtpDeviceInfo> {
+    let wanted = serial.filter(|s| !s.is_empty());
+    let mut first_ok: Option<MtpDeviceInfo> = None;
+    for pnp_id in devices {
         let Some(pnp) = parse_pnp_device_id(pnp_id) else {
             continue;
         };
         if pnp.vendor_id != vendor_id || pnp.product_id != product_id {
             continue;
         }
-        if let Some(serial) = serial.filter(|s| !s.is_empty()) {
-            if pnp.instance == serial {
-                return read_wpd_device_info(pnp_id)
-                    .ok()
-                    .map(|info| info.to_mtp_device_info());
+        let Ok(info) = read(pnp_id) else {
+            continue;
+        };
+        let info = info.to_mtp_device_info();
+        match wanted {
+            Some(serial) => {
+                if pnp.instance == serial || info.serial_number == serial {
+                    return Some(info);
+                }
             }
+            None => return Some(info),
         }
-        if first_match.is_none() {
-            first_match = Some(pnp_id.clone());
+        if first_ok.is_none() {
+            first_ok = Some(info);
         }
     }
-    let pnp_id = first_match?;
-    read_wpd_device_info(&pnp_id)
-        .ok()
-        .map(|info| info.to_mtp_device_info())
+    first_ok
 }
 
 // ---------------------------------------------------------------------
@@ -663,17 +686,18 @@ pub fn read_wpd_device_info(pnp_id: &str) -> Result<WpdDeviceInfo, ChannelError>
 // ---------------------------------------------------------------------
 
 #[cfg(not(windows))]
+fn wpd_not_available() -> ChannelError {
+    ChannelError::Protocol("WPD solo está disponible en Windows".to_string())
+}
+
+#[cfg(not(windows))]
 pub fn list_wpd_devices() -> Result<Vec<String>, ChannelError> {
-    Err(ChannelError::Protocol(
-        "WPD solo está disponible en Windows".to_string(),
-    ))
+    Err(wpd_not_available())
 }
 
 #[cfg(not(windows))]
 pub fn read_wpd_device_info(_pnp_id: &str) -> Result<WpdDeviceInfo, ChannelError> {
-    Err(ChannelError::Protocol(
-        "WPD solo está disponible en Windows".to_string(),
-    ))
+    Err(wpd_not_available())
 }
 
 #[cfg(test)]
@@ -822,5 +846,121 @@ mod tests {
             read_wpd_info_for_usb_device(0x04e8, 0x6860, Some("R58M1234567")).is_none()
         );
         assert!(read_wpd_info_for_usb_device(0x04e8, 0x6860, None).is_none());
+    }
+
+    fn wpd_info_with_serial(pnp_id: &str, serial: &str) -> WpdDeviceInfo {
+        WpdDeviceInfo {
+            pnp_id: pnp_id.to_string(),
+            manufacturer: "Samsung".to_string(),
+            model: "SM-A125U1".to_string(),
+            serial_number: serial.to_string(),
+            firmware_version: String::new(),
+            friendly_name: String::new(),
+        }
+    }
+
+    fn rescue_two_devices() -> Vec<String> {
+        vec![
+            r"\\?\USB#VID_04E8&PID_6860#R58M1111111#{6AC27878-A6FA-4155-BA85-F98F491D4F33}"
+                .to_string(),
+            r"\\?\USB#VID_04E8&PID_6860#R58M2222222#{6AC27878-A6FA-4155-BA85-F98F491D4F33}"
+                .to_string(),
+        ]
+    }
+
+    fn rescue_two_composites() -> Vec<String> {
+        vec![
+            r"\\?\usb#vid_04e8&pid_6860&mi_00#6&11111111&0&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+                .to_string(),
+            r"\\?\usb#vid_04e8&pid_6860&mi_00#6&22222222&0&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+                .to_string(),
+        ]
+    }
+
+    #[test]
+    fn rescue_prefers_serial_match_over_first() {
+        let devices = rescue_two_devices();
+        let got = rescue_wpd_info(&devices, 0x04e8, 0x6860, Some("R58M2222222"), |id| {
+            let serial = if id.contains("R58M2222222") {
+                "R58M2222222"
+            } else {
+                "R58M1111111"
+            };
+            Ok(wpd_info_with_serial(id, serial))
+        });
+        assert_eq!(got.unwrap().serial_number, "R58M2222222");
+    }
+
+    #[test]
+    fn rescue_falls_back_when_serial_match_read_fails() {
+        // La lectura del equipo que coincide por serie falla
+        // (ocupado): no devuelve None, cae al otro candidato.
+        let devices = rescue_two_devices();
+        let got = rescue_wpd_info(&devices, 0x04e8, 0x6860, Some("R58M2222222"), |id| {
+            if id.contains("R58M2222222") {
+                Err(ChannelError::Protocol("ocupado".to_string()))
+            } else {
+                Ok(wpd_info_with_serial(id, "R58M1111111"))
+            }
+        });
+        assert_eq!(got.unwrap().serial_number, "R58M1111111");
+    }
+
+    #[test]
+    fn rescue_matches_reported_serial_on_composite() {
+        // En compuestos la instancia PnP es ruta de bus, no la
+        // serie: el segundo equipo es el pedido aunque el
+        // primero también se lea.
+        let devices = rescue_two_composites();
+        let got = rescue_wpd_info(&devices, 0x04e8, 0x6860, Some("R58M2222222"), |id| {
+            let serial = if id.contains("22222222") {
+                "R58M2222222"
+            } else {
+                "R58M1111111"
+            };
+            Ok(wpd_info_with_serial(id, serial))
+        });
+        assert_eq!(got.unwrap().serial_number, "R58M2222222");
+    }
+
+    #[test]
+    fn rescue_without_serial_returns_first_readable() {
+        let devices = rescue_two_devices();
+        let got = rescue_wpd_info(&devices, 0x04e8, 0x6860, None, |id| {
+            if id.contains("R58M1111111") {
+                Err(ChannelError::Protocol("ocupado".to_string()))
+            } else {
+                Ok(wpd_info_with_serial(id, "R58M2222222"))
+            }
+        });
+        assert_eq!(got.unwrap().serial_number, "R58M2222222");
+    }
+
+    #[test]
+    fn rescue_serial_without_match_returns_first_readable() {
+        let devices = rescue_two_devices();
+        let got = rescue_wpd_info(&devices, 0x04e8, 0x6860, Some("R58M9999999"), |id| {
+            let serial = if id.contains("R58M2222222") {
+                "R58M2222222"
+            } else {
+                "R58M1111111"
+            };
+            Ok(wpd_info_with_serial(id, serial))
+        });
+        assert_eq!(got.unwrap().serial_number, "R58M1111111");
+    }
+
+    #[test]
+    fn rescue_skips_wrong_vid_pid_and_failed_reads() {
+        let mut devices = rescue_two_devices();
+        devices.insert(
+            0,
+            r"\\?\USB#VID_04E8&PID_6861#R58M0000000#{6AC27878-A6FA-4155-BA85-F98F491D4F33}"
+                .to_string(),
+        );
+        let got = rescue_wpd_info(&devices, 0x04e8, 0x6860, Some("R58M2222222"), |_| {
+            Err(ChannelError::Protocol("ocupado".to_string()))
+        });
+        assert!(got.is_none());
     }
 }

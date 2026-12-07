@@ -1,7 +1,7 @@
 // core/gpt.rs — Tabla de particiones GPT (UEFI), pura: sin I/O,
 // sin abrir dispositivos, sin escribir nada.
 //
-// Punto 8 de la §13.6 de learning-resources.md. La tabla se
+// Punto 8 de la §13.6 de docs/learning-resources.md. La tabla se
 // parsea a partir de bytes ya leídos del equipo (por ejemplo,
 // los primeros 34 sectores con DaSession::read_flash) y sirve
 // para resolver una partición por nombre antes de escribir
@@ -12,7 +12,7 @@
 // "EFI PART", 92 bytes; entrada de 128 bytes: GUID de tipo,
 // GUID único, first_lba, last_lba, atributos, nombre UTF-16LE
 // de 36 unidades) y contra Penumbra (core/src/storage/gpt.rs,
-// vía §12.2 de learning-resources.md): GPT_SIZE 32 KiB,
+// vía §12.2 de docs/learning-resources.md): GPT_SIZE 32 KiB,
 // MAX_GPT_PARTS 128, la detección prueba la SGPT (último
 // sector) con tamaños de sector [512, 1024, 2048, 4096, 8192]
 // y luego la PGPT en LBA1, entry_size 0 o > 32 KiB es error,
@@ -101,15 +101,23 @@ const fn make_crc32_table() -> [u32; 256] {
 
 const CRC32_TABLE: [u32; 256] = make_crc32_table();
 
+/// Actualiza un CRC-32 IEEE en curso: `state` es el estado
+/// crudo (empieza en 0xFFFF_FFFF); el CRC final es
+/// `state ^ 0xFFFF_FFFF`. Para verificar un CRC por tramos
+/// (p. ej. los chunks CRC32 de una imagen sparse) sin
+/// cargar todo en RAM.
+pub fn crc32_update(mut state: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        let index = ((state ^ byte as u32) & 0xFF) as usize;
+        state = (state >> 8) ^ CRC32_TABLE[index];
+    }
+    state
+}
+
 /// CRC-32 IEEE (init 0xFFFFFFFF, xorout 0xFFFFFFFF), el que
 /// usa la GPT para la cabecera y para el array de entradas.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        let index = ((crc ^ byte as u32) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[index];
-    }
-    crc ^ 0xFFFF_FFFF
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
 }
 
 /// Errores del parseo de GPT.
@@ -147,8 +155,8 @@ pub enum GptError {
     /// No hay ninguna partición con ese nombre.
     PartitionNotFound(String),
     /// La partición es más pequeña que los datos a escribir.
-// Error de partición pequeña: variante del protocolo GPT que se conserva.
-#[allow(dead_code)]
+    // Error de partición pequeña: variante del protocolo GPT que se conserva.
+    #[allow(dead_code)]
     PartitionTooSmall {
         name: String,
         needed: u64,
@@ -378,7 +386,10 @@ pub enum GptReadEvent {
     /// el siguiente.
     ParseFailed { sector_size: usize, error: GptError },
     /// La lectura falló con este tamaño de sector: se para.
-    ReadFailed { sector_size: usize, error: super::bulk_channel::ChannelError },
+    ReadFailed {
+        sector_size: usize,
+        error: super::bulk_channel::ChannelError,
+    },
 }
 
 /// Núcleo único de lectura GPT (P0-6): prueba los tamaños de
@@ -726,14 +737,23 @@ mod tests {
 
     #[test]
     fn safe_backup_name_accepts_plain_partition_names() {
-        for name in ["frp", "boot_a", "persist", "userdata", "PERSISTENT", "modem-1"] {
+        for name in [
+            "frp",
+            "boot_a",
+            "persist",
+            "userdata",
+            "PERSISTENT",
+            "modem-1",
+        ] {
             assert!(is_safe_backup_name(name), "{name:?} debe aceptarse");
         }
     }
 
     #[test]
     fn safe_backup_name_rejects_separators_and_dot_components() {
-        for name in ["", ".", "..", "../evil", "a/b", "a\\b", "..\\evil", "a/../b"] {
+        for name in [
+            "", ".", "..", "../evil", "a/b", "a\\b", "..\\evil", "a/../b",
+        ] {
             assert!(!is_safe_backup_name(name), "{name:?} debe rechazarse");
         }
     }

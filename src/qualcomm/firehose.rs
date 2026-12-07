@@ -14,8 +14,8 @@ use crate::core::bulk_channel::ChannelError;
 use crate::core::gpt::parse_gpt_lenient;
 use crate::core::partition_names::{is_critical_partition_name, is_userdata_name};
 use crate::mtk::da::{
-    default_backup_dir, sha256_hex, write_partition_backup_bytes,
-    write_partition_backup_stream, BACKUP_WHOLE_READ_LIMIT,
+    default_backup_dir, sha256_hex, write_partition_backup_bytes, write_partition_backup_stream,
+    BACKUP_WHOLE_READ_LIMIT,
 };
 
 use super::transport::{EdlChannel, EdlTransport};
@@ -27,6 +27,10 @@ const FIREHOSE_SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const FIREHOSE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const FIREHOSE_FINAL_TIMEOUT: Duration = Duration::from_secs(30);
 const FIREHOSE_DATA_TIMEOUT: Duration = Duration::from_secs(30);
+/// ACK final de <program>: el programador solo lo manda cuando
+/// termina de escribir en flash, y una partición grande tarda
+/// minutos; qdl espera 120 s (program.c) y no 30 s.
+const FIREHOSE_PROGRAM_FINAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Texto que devuelve un programmer Firehose que exige autenticación
 /// EDL antes de aceptar comandos (SharpEDLClient usb.cs, `edlAuthErr`;
@@ -71,15 +75,8 @@ const FIREHOSE_ERASE_SPOT_CHECK_BYTES: usize = 4 * 1024;
 /// son el objetivo rutinario de un flasheo EDL, así que no
 /// se prohíben del todo, pero nunca se tocan con solo la
 /// confirmación genérica.
-pub const CRITICAL_EDL_PARTITION_NAMES: &[&str] = &[
-    "xbl",
-    "xbl_config",
-    "abl",
-    "boot",
-    "modem",
-    "fsg",
-    "fsc",
-];
+pub const CRITICAL_EDL_PARTITION_NAMES: &[&str] =
+    &["xbl", "xbl_config", "abl", "boot", "modem", "fsg", "fsc"];
 
 /// `true` si `name` es una partición crítica para EDL: una
 /// de CRITICAL_EDL_PARTITION_NAMES o una de la lista genérica
@@ -174,7 +171,9 @@ fn check_readback(
                 info.path.display(),
                 info.sha256
             ),
-            None => " No backup was taken (userdata is excluded from automatic backups).".to_string(),
+            None => {
+                " No backup was taken (userdata is excluded from automatic backups).".to_string()
+            }
         };
         return Err(ChannelError::Protocol(format!(
             "program verification failed: read back {actual_len} bytes with sha256 {actual_sha256}, expected {expected_len} bytes with sha256 {expected_sha256}.{restore}"
@@ -229,17 +228,19 @@ impl Read for PartitionChunkReader<'_> {
             if self.sectors_left == 0 {
                 return Ok(0);
             }
-            let chunk_sectors =
-                ((FIREHOSE_STREAM_CHUNK_BYTES / self.sector_size).max(1)) as u64;
+            let chunk_sectors = ((FIREHOSE_STREAM_CHUNK_BYTES / self.sector_size).max(1)) as u64;
             let take = self.sectors_left.min(chunk_sectors);
-            let data = self.session.read_raw_sectors(
-                self.physical_partition_number,
-                self.next_sector,
-                take,
-                self.sector_size,
-            ).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
-            })?;
+            let data = self
+                .session
+                .read_raw_sectors(
+                    self.physical_partition_number,
+                    self.next_sector,
+                    take,
+                    self.sector_size,
+                )
+                .map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+                })?;
             let want = take as usize * self.sector_size;
             if data.len() != want {
                 return Err(std::io::Error::new(
@@ -508,7 +509,10 @@ impl FirehoseSession {
     ///   vip_warning, VIP desactivado, se sigue sin tablas.
     /// - tablas + anuncio -> la tabla firmada va en crudo antes
     ///   del primer <configure> (VipSession::send_signed_table).
-    pub fn start(transport: Box<dyn EdlChannel>, config: FirehoseConfig) -> Result<Self, ChannelError> {
+    pub fn start(
+        transport: Box<dyn EdlChannel>,
+        config: FirehoseConfig,
+    ) -> Result<Self, ChannelError> {
         let mut session = Self {
             transport,
             memory_name: config.memory_name.clone(),
@@ -554,7 +558,18 @@ impl FirehoseSession {
                 "programmer requires VIP, but no VIP digest tables were provided".to_string(),
             ));
         }
-        if session.sector_size == 0 && !session.vip.is_active() {
+        if session.sector_size == 0 {
+            if session.vip.is_active() {
+                // Con VIP activo no hay sondeo: el probe no forma
+                // parte de la tabla de digests y dejar el sector
+                // en 0 haría dividir por cero en el primer
+                // program()/read (sector_size 0 en el divisor).
+                // Fallar aquí, antes de escribir nada, con el
+                // mensaje que dice qué poner en la configuración.
+                return Err(ChannelError::Protocol(
+                    "FirehoseConfig.sector_size is 0 (auto-detect) but VIP is active: the sector-size probe is not part of the VIP digest table; set sector_size to the generation-time value (512 or 4096)".to_string(),
+                ));
+            }
             session.sector_size = session.probe_sector_size()?;
         }
         Ok(session)
@@ -638,8 +653,9 @@ impl FirehoseSession {
                 info.path.display(),
                 info.sha256
             ),
-            None => " No backup was taken (userdata is excluded from automatic backups)."
-                .to_string(),
+            None => {
+                " No backup was taken (userdata is excluded from automatic backups).".to_string()
+            }
         }
     }
 
@@ -667,12 +683,15 @@ impl FirehoseSession {
             ));
         }
         let size = part.size_bytes(self.sector_size);
-        let address = part.start_sector.checked_mul(self.sector_size as u64).ok_or_else(|| {
-            ChannelError::Protocol(format!(
-                "partition \"{}\" start sector {} overflows with sector size {}",
-                part.label, part.start_sector, self.sector_size
-            ))
-        })?;
+        let address = part
+            .start_sector
+            .checked_mul(self.sector_size as u64)
+            .ok_or_else(|| {
+                ChannelError::Protocol(format!(
+                    "partition \"{}\" start sector {} overflows with sector size {}",
+                    part.label, part.start_sector, self.sector_size
+                ))
+            })?;
         match edl_backup_plan(&part.label, size) {
             EdlBackupPlan::SkipUserdata => Ok(None),
             EdlBackupPlan::WholeRead => {
@@ -705,7 +724,12 @@ impl FirehoseSession {
                 })?;
                 let mut reader = PartitionChunkReader::new(self, part, self.sector_size);
                 let info = write_partition_backup_stream(
-                    &dir, &part.label, address, None, &mut reader, size,
+                    &dir,
+                    &part.label,
+                    address,
+                    None,
+                    &mut reader,
+                    size,
                 )
                 .map_err(|error| {
                     ChannelError::Protocol(format!(
@@ -873,9 +897,10 @@ impl FirehoseSession {
                             return Ok(text);
                         }
                         let logs = extract_logs(&text);
-                        if logs.iter().any(|log| {
-                            log.to_lowercase().contains(FIREHOSE_PRE_AUTH_NAK)
-                        }) {
+                        if logs
+                            .iter()
+                            .any(|log| log.to_lowercase().contains(FIREHOSE_PRE_AUTH_NAK))
+                        {
                             return Err(ChannelError::Protocol(
                                 "programmer requires EDL authentication: it only accepts nop/sig before auth — this loader needs a server-signed auth (Xiaomi/OPPO EDL auth), which has no public protocol; supply an authorized loader or programmer"
                                     .to_string(),
@@ -1071,7 +1096,7 @@ impl FirehoseSession {
 
     /// Lee sectores crudos del almacenamiento: envía <read>, espera
     /// ACK (10 s), lee los datos en chunks y espera el ACK final
-    /// (10 s). Tras cada chunk se consume el ZLP que envía el equipo
+    /// (30 s). Tras cada chunk se consume el ZLP que envía el equipo
     /// (ver EdlTransport::drain_zlp).
     pub fn read_raw_sectors(
         &mut self,
@@ -1080,6 +1105,15 @@ impl FirehoseSession {
         num_sectors: u64,
         sector_size: usize,
     ) -> Result<Vec<u8>, ChannelError> {
+        // El sector 0 dividiría por cero al calcular los
+        // trozos (max_payload_size / sector_size); start()
+        // ya garantiza sector_size != 0, pero esta función
+        // es pública y el guarda cubre el uso directo.
+        if sector_size == 0 {
+            return Err(ChannelError::Protocol(
+                "read_raw_sectors: sector_size must not be 0".to_string(),
+            ));
+        }
         let xml = format!(
             "<read SECTOR_SIZE_IN_BYTES=\"{}\" num_partition_sectors=\"{}\" physical_partition_number=\"{}\" start_sector=\"{}\" />",
             sector_size, num_sectors, physical_partition_number, start_sector
@@ -1121,7 +1155,9 @@ impl FirehoseSession {
             ));
         }
         if size == 0 {
-            return Err(ChannelError::Protocol("peek size must not be 0".to_string()));
+            return Err(ChannelError::Protocol(
+                "peek size must not be 0".to_string(),
+            ));
         }
         let xml = format!(
             "<peek address64=\"{}\" size_in_bytes=\"{}\" />",
@@ -1131,7 +1167,9 @@ impl FirehoseSession {
         self.transport.write(wrap_xml(&xml).as_bytes())?;
         self.vip.after_packet();
         self.read_xml_response(FIREHOSE_SETUP_TIMEOUT)?;
-        let chunk = self.transport.read_exact(size as usize, FIREHOSE_DATA_TIMEOUT)?;
+        let chunk = self
+            .transport
+            .read_exact(size as usize, FIREHOSE_DATA_TIMEOUT)?;
         self.transport.drain_zlp()?;
         self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
         Ok(chunk)
@@ -1269,8 +1307,7 @@ impl FirehoseSession {
         // Datos con relleno de ceros hasta un número entero de sectores.
         let total = num_sectors as usize * sector_size;
         if !critical_confirmed && is_critical_edl_partition_name(&part.label) {
-            let reason = edl_critical_reason(&part.label)
-                .unwrap_or("critical partition");
+            let reason = edl_critical_reason(&part.label).unwrap_or("critical partition");
             return Err(ChannelError::Protocol(format!(
                 "refusing to program critical partition \"{}\": {reason} Confirm it explicitly (program_critical) after double confirmation.",
                 part.label
@@ -1311,7 +1348,7 @@ impl FirehoseSession {
             self.vip.after_packet();
             offset += chunk;
         }
-        self.read_xml_response(FIREHOSE_FINAL_TIMEOUT)?;
+        self.read_xml_response(FIREHOSE_PROGRAM_FINAL_TIMEOUT)?;
         // Verificación: releer y comparar SHA-256/longitud con
         // la imagen programada (con su relleno a sector). Con VIP
         // activo no se hace (prohibida, mismo motivo que la copia).
@@ -1380,8 +1417,7 @@ impl FirehoseSession {
         }
         let part = self.find_partition(partition_label)?;
         if !critical_confirmed && is_critical_edl_partition_name(&part.label) {
-            let reason = edl_critical_reason(&part.label)
-                .unwrap_or("critical partition");
+            let reason = edl_critical_reason(&part.label).unwrap_or("critical partition");
             return Err(ChannelError::Protocol(format!(
                 "refusing to erase critical partition \"{}\": {reason} Confirm it explicitly (erase_critical) after double confirmation.",
                 part.label
@@ -1521,10 +1557,7 @@ impl FirehoseSession {
     /// de referencia (Firehose.cs: Reset_To_Edl es un stub); es la
     /// forma habitual de Firehose. Verificar en hardware antes de usar.
     pub fn power_reset_to_edl(&mut self) -> Result<(), ChannelError> {
-        self.send_xml_timeout(
-            "<power value=\"reset_to_edl\" />",
-            FIREHOSE_SHORT_TIMEOUT,
-        )?;
+        self.send_xml_timeout("<power value=\"reset_to_edl\" />", FIREHOSE_SHORT_TIMEOUT)?;
         let _ = self.read_xml_text(Duration::from_secs(1));
         Ok(())
     }
@@ -1537,10 +1570,7 @@ impl FirehoseSession {
     /// está en el fuente público de referencia (stub); verificar en
     /// hardware antes de usar.
     pub fn power_partial_reset(&mut self) -> Result<(), ChannelError> {
-        self.send_xml_timeout(
-            "<power value=\"partial_reset\" />",
-            FIREHOSE_SHORT_TIMEOUT,
-        )?;
+        self.send_xml_timeout("<power value=\"partial_reset\" />", FIREHOSE_SHORT_TIMEOUT)?;
         let _ = self.read_xml_text(Duration::from_secs(1));
         Ok(())
     }
@@ -1591,7 +1621,9 @@ mod tests {
 
     #[test]
     fn critical_edl_check_rejects_non_critical_names() {
-        for name in ["system", "vendor", "super", "frp", "userdata", "persist", ""] {
+        for name in [
+            "system", "vendor", "super", "frp", "userdata", "persist", "",
+        ] {
             assert!(
                 !is_critical_edl_partition_name(name),
                 "{name:?} must not be critical"
@@ -1614,10 +1646,7 @@ mod tests {
 
     #[test]
     fn backup_plan_skips_userdata_at_any_size() {
-        assert_eq!(
-            edl_backup_plan("userdata", 0),
-            EdlBackupPlan::SkipUserdata
-        );
+        assert_eq!(edl_backup_plan("userdata", 0), EdlBackupPlan::SkipUserdata);
         assert_eq!(
             edl_backup_plan("userdata", 64 * 1024 * 1024 * 1024),
             EdlBackupPlan::SkipUserdata
@@ -1630,10 +1659,7 @@ mod tests {
 
     #[test]
     fn backup_plan_reads_small_partitions_whole_and_streams_large_ones() {
-        assert_eq!(
-            edl_backup_plan("boot", 1024),
-            EdlBackupPlan::WholeRead
-        );
+        assert_eq!(edl_backup_plan("boot", 1024), EdlBackupPlan::WholeRead);
         assert_eq!(
             edl_backup_plan("boot", BACKUP_WHOLE_READ_LIMIT),
             EdlBackupPlan::WholeRead
@@ -1672,10 +1698,7 @@ mod tests {
         .expect_err("a different hash must fail verification");
         let message = error.to_string();
         assert!(message.contains("verification failed"), "{message}");
-        assert!(
-            message.contains("boot-20261126-120000.bin"),
-            "{message}"
-        );
+        assert!(message.contains("boot-20261126-120000.bin"), "{message}");
     }
 
     #[test]
@@ -1688,14 +1711,8 @@ mod tests {
 
     #[test]
     fn readback_check_without_backup_says_there_is_none() {
-        let error = check_readback(
-            &sha256_hex(b"expected"),
-            8,
-            &sha256_hex(b"actual"),
-            8,
-            None,
-        )
-        .expect_err("a different hash must fail verification");
+        let error = check_readback(&sha256_hex(b"expected"), 8, &sha256_hex(b"actual"), 8, None)
+            .expect_err("a different hash must fail verification");
         assert!(error.to_string().contains("No backup was taken"));
     }
 
@@ -1841,8 +1858,7 @@ mod tests {
         data[header + 12..header + 16].copy_from_slice(&92u32.to_le_bytes());
         data[header + 24..header + 32].copy_from_slice(&1u64.to_le_bytes());
         data[header + 72..header + 80].copy_from_slice(&2u64.to_le_bytes());
-        data[header + 80..header + 84]
-            .copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        data[header + 80..header + 84].copy_from_slice(&(entries.len() as u32).to_le_bytes());
         data[header + 84..header + 88].copy_from_slice(&128u32.to_le_bytes());
         for (index, (name, first_lba, num_sectors)) in entries.iter().enumerate() {
             let entry = 2 * SECTOR + index * 128;
@@ -1851,8 +1867,7 @@ mod tests {
             data[entry + 40..entry + 48]
                 .copy_from_slice(&(first_lba + num_sectors - 1).to_le_bytes());
             for (i, unit) in name.encode_utf16().enumerate() {
-                data[entry + 56 + i * 2..entry + 58 + i * 2]
-                    .copy_from_slice(&unit.to_le_bytes());
+                data[entry + 56 + i * 2..entry + 58 + i * 2].copy_from_slice(&unit.to_le_bytes());
             }
         }
         data
@@ -1894,15 +1909,10 @@ mod tests {
         }
     }
 
-    fn session_from_script(
-        script: Script,
-    ) -> (FirehoseSession, Arc<Mutex<Vec<u8>>>) {
+    fn session_from_script(script: Script) -> (FirehoseSession, Arc<Mutex<Vec<u8>>>) {
         let fake = script.fake();
         let written = fake.written_handle();
-        (
-            FirehoseSession::from_transport(Box::new(fake)),
-            written,
-        )
+        (FirehoseSession::from_transport(Box::new(fake)), written)
     }
 
     fn written_text(written: &Arc<Mutex<Vec<u8>>>) -> String {
@@ -1914,10 +1924,7 @@ mod tests {
     /// para no escribir en la carpeta real de backups. Se
     /// borra al final de cada test que la usa.
     fn temp_backup_root(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "aleja-edl-test-{}-{tag}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("aleja-edl-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("LOCALAPPDATA", &dir);
         dir
@@ -1970,10 +1977,7 @@ mod tests {
         assert_eq!(session.max_payload_size, 512 * 1024);
         // El configure se reenvía una vez con el tamaño negociado.
         assert_eq!(written_text(&written).matches("<configure").count(), 2);
-        assert!(
-            written_text(&written)
-                .contains("MaxPayloadSizeToTargetInBytes=\"524288\"")
-        );
+        assert!(written_text(&written).contains("MaxPayloadSizeToTargetInBytes=\"524288\""));
     }
 
     #[test]
@@ -2007,7 +2011,9 @@ mod tests {
             .err()
             .expect("no greeting must fail");
         assert!(
-            error.to_string().contains("timed out waiting for Firehose XML"),
+            error
+                .to_string()
+                .contains("timed out waiting for Firehose XML"),
             "{error}"
         );
     }
@@ -2029,9 +2035,7 @@ mod tests {
     fn send_xml_reports_nak_with_logs() {
         let script = Script::new().packet(nak_packet("sector 5 is bad"));
         let (mut session, _) = session_from_script(script);
-        let error = session
-            .send_xml("<nop />")
-            .expect_err("NAK must fail");
+        let error = session.send_xml("<nop />").expect_err("NAK must fail");
         assert!(
             error.to_string().contains("firehose NAK: sector 5 is bad"),
             "{error}"
@@ -2043,9 +2047,7 @@ mod tests {
         let data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
         let script = Script::new().raw_read(&data);
         let (mut session, written) = session_from_script(script);
-        let out = session
-            .read_raw_sectors(0, 100, 2, 512)
-            .expect("read");
+        let out = session.read_raw_sectors(0, 100, 2, 512).expect("read");
         assert_eq!(out, data);
         let text = written_text(&written);
         assert!(text.contains("<read"));
@@ -2060,7 +2062,10 @@ mod tests {
         let error = session
             .read_raw_sectors(0, 0, 2, 512)
             .expect_err("NAK on <read> must fail");
-        assert!(error.to_string().contains("firehose NAK: read failed"), "{error}");
+        assert!(
+            error.to_string().contains("firehose NAK: read failed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2109,12 +2114,22 @@ mod tests {
     #[test]
     fn read_partition_returns_whole_partition() {
         let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
-        let script = Script::new()
-            .gpt_read(&[("boot", 200, 16)])
-            .raw_read(&data);
+        let script = Script::new().gpt_read(&[("boot", 200, 16)]).raw_read(&data);
         let (mut session, _) = session_from_script(script);
         let out = session.read_partition("boot").expect("read boot");
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn program_final_ack_timeout_is_120_seconds() {
+        // El ACK final de <program> llega cuando el programador
+        // termina de escribir en flash (una partición grande
+        // tarda minutos): qdl espera 120 s (program.c), no los
+        // 30 s del resto de ACKs finales. El fake no simula un
+        // ACK lento sin esperar el timeout entero, así que el
+        // valor queda fijado aquí y el uso en program_inner()
+        // se verifica por inspección contra qdl.
+        assert_eq!(FIREHOSE_PROGRAM_FINAL_TIMEOUT.as_secs(), 120);
     }
 
     #[test]
@@ -2182,7 +2197,9 @@ mod tests {
         let (mut session, written) = session_from_script(script);
         let error = session.erase("modem").expect_err("modem is critical");
         assert!(
-            error.to_string().contains("refusing to erase critical partition"),
+            error
+                .to_string()
+                .contains("refusing to erase critical partition"),
             "{error}"
         );
         assert!(!written_text(&written).contains("<erase"));
@@ -2264,9 +2281,7 @@ mod tests {
             .gpt_read(&[("system", 100, 8)])
             .packet(ack_packet());
         let (mut session, written) = session_from_script(script);
-        session
-            .patch("system", 0, 4, "ABCD")
-            .expect("patch");
+        session.patch("system", 0, 4, "ABCD").expect("patch");
         let text = written_text(&written);
         assert!(text.contains("<patch"));
         assert!(text.contains("value=\"ABCD\""));
@@ -2303,8 +2318,7 @@ mod tests {
             .packet(ack_with_payload_size(1024 * 1024));
         let fake = script.fake();
         let written = fake.written_handle();
-        let session =
-            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        let session = FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
         assert!(session.vip.programmer_requires_vip);
         assert!(session.vip.is_active());
         assert_eq!(session.vip.frames_sent(), 1);
@@ -2333,8 +2347,7 @@ mod tests {
             .packet(ack_with_payload_size(512 * 1024));
         let fake = script.fake();
         let written = fake.written_handle();
-        let session =
-            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        let session = FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
         assert_eq!(session.max_payload_size, 512 * 1024);
         assert_eq!(written_text(&written).matches("<configure").count(), 1);
         assert!(written_text(&written).contains("MaxPayloadSizeToTargetInBytes=\"1048576\""));
@@ -2361,6 +2374,50 @@ mod tests {
     }
 
     #[test]
+    fn vip_start_fails_when_sector_size_is_zero() {
+        // Sector 0 (auto) con VIP activo: el sondeo no forma
+        // parte de la tabla de digests y dejar el sector en 0
+        // dividiría por cero en el primer program()/read
+        // (FIREHOSE_STREAM_CHUNK_BYTES / sector_size).
+        // start() falla con el mensaje que dice qué poner en
+        // la configuración, en vez de dejar la sesión rota.
+        let script = Script::new()
+            .packet(vip_greeting_packet())
+            .packet(ack_packet())
+            .packet(ack_with_payload_size(1024 * 1024));
+        let fake = script.fake();
+        let config = FirehoseConfig {
+            sector_size: 0,
+            vip_tables: Some(vip_tables()),
+            ..FirehoseConfig::default()
+        };
+        let error = FirehoseSession::start(Box::new(fake), config)
+            .err()
+            .expect("VIP start with sector_size 0 must fail");
+        assert!(error.to_string().contains("sector_size is 0"), "{error}");
+        assert!(error.to_string().contains("VIP is active"), "{error}");
+    }
+
+    #[test]
+    fn read_raw_sectors_rejects_zero_sector_size() {
+        // Guarda directa: sector 0 dividiría por cero al
+        // calcular los trozos; el error sale antes de escribir.
+        let script = Script::new();
+        let fake = script.fake();
+        let written = fake.written_handle();
+        let mut session = FirehoseSession::from_transport(Box::new(fake));
+        let error = session
+            .read_raw_sectors(0, 0, 1, 0)
+            .err()
+            .expect("sector_size 0 must fail");
+        assert!(
+            error.to_string().contains("sector_size must not be 0"),
+            "{error}"
+        );
+        assert!(written.lock().expect("written").is_empty());
+    }
+
+    #[test]
     fn vip_tables_without_announcement_warn_and_continue_without_vip() {
         // Tablas dadas pero el programmer no anuncia VIP: aviso,
         // VIP desactivado y configure normal (con renegociación).
@@ -2373,8 +2430,7 @@ mod tests {
             .packet(ack_with_payload_size(512 * 1024));
         let fake = script.fake();
         let written = fake.written_handle();
-        let session =
-            FirehoseSession::start(Box::new(fake), vip_config()).expect("start");
+        let session = FirehoseSession::start(Box::new(fake), vip_config()).expect("start");
         assert!(!session.vip.programmer_requires_vip);
         assert!(!session.vip.is_active());
         assert_eq!(session.vip.state, VipState::Disabled);
@@ -2400,8 +2456,7 @@ mod tests {
             .packet(ack_packet())
             .packet(ack_with_payload_size(1024 * 1024));
         let fake = script.fake();
-        let mut session =
-            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        let mut session = FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
         assert!(session.vip.is_active());
         let error = session
             .read_gpt(0)
@@ -2427,8 +2482,7 @@ mod tests {
             .packet(ack_with_payload_size(1024 * 1024));
         let fake = script.fake();
         let written = fake.written_handle();
-        let mut session =
-            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        let mut session = FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
         let error = session
             .program("system", "system.img", &[1, 2, 3])
             .expect_err("program by label is forbidden under VIP in v1");
@@ -2444,8 +2498,7 @@ mod tests {
             .packet(ack_with_payload_size(1024 * 1024))
             .packet(ack_packet());
         let fake = script.fake();
-        let mut session =
-            FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
+        let mut session = FirehoseSession::start(Box::new(fake), vip_config()).expect("VIP start");
         // configure consumió el frame 1; <nop> consume el 2.
         assert_eq!(session.vip.frames_sent(), 1);
         session.nop().expect("nop");
@@ -2461,8 +2514,7 @@ mod tests {
         let data = session.peek(0x1000, 4).expect("peek");
         assert_eq!(data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
         assert!(
-            written_text(&written)
-                .contains("<peek address64=\"4096\" size_in_bytes=\"4\" />"),
+            written_text(&written).contains("<peek address64=\"4096\" size_in_bytes=\"4\" />"),
             "{}",
             written_text(&written)
         );
@@ -2483,8 +2535,7 @@ mod tests {
             .packet(ack_with_payload_size(1024 * 1024))
             .packet(ack_packet());
         let mut session =
-            FirehoseSession::start(Box::new(script.fake()), vip_config())
-                .expect("VIP start");
+            FirehoseSession::start(Box::new(script.fake()), vip_config()).expect("VIP start");
         assert!(session.vip.is_active());
         let error = session.peek(0x1000, 4).expect_err("VIP");
         assert!(
@@ -2514,16 +2565,14 @@ mod tests {
     fn power_reset_to_edl_and_partial_reset_send_the_right_power_values() {
         // Cada reset espera el ACK de su <power>; el read_xml_text
         // posterior agota su segundo sin más paquetes (se ignora).
-        let (mut session, written) =
-            session_from_script(Script::new().packet(ack_packet()));
+        let (mut session, written) = session_from_script(Script::new().packet(ack_packet()));
         session.power_reset_to_edl().expect("reset to edl");
         assert!(
             written_text(&written).contains("<power value=\"reset_to_edl\" />"),
             "{}",
             written_text(&written)
         );
-        let (mut session, written) =
-            session_from_script(Script::new().packet(ack_packet()));
+        let (mut session, written) = session_from_script(Script::new().packet(ack_packet()));
         session.power_partial_reset().expect("partial reset");
         assert!(
             written_text(&written).contains("<power value=\"partial_reset\" />"),
@@ -2553,8 +2602,7 @@ mod tests {
 
     #[test]
     fn parse_storage_info_json_rejects_responses_without_it() {
-        let xml =
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><log value=\"hello\" /></data>";
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><log value=\"hello\" /></data>";
         let error = parse_storage_info_json(xml).expect_err("sin storage_info");
         assert!(
             error.to_string().contains("no storage_info JSON"),

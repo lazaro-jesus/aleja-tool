@@ -28,6 +28,8 @@
 
 use std::io::Write;
 
+use crate::core::gpt::crc32_update;
+
 /// Magic de imagen sparse de Android ("ED26FF3A" en hex).
 pub const SPARSE_MAGIC: u32 = 0xED26FF3A;
 /// Tamaño de la cabecera de fichero sparse (28 B).
@@ -37,12 +39,16 @@ pub const SPARSE_CHUNK_HEADER_SIZE: usize = 12;
 /// Versión mayor del formato que se acepta.
 pub const SPARSE_VERSION_MAJOR: u16 = 1;
 
-/// Tipo de chunk sparse (Protocol.cs: ChunkType).
+/// Tipo de chunk sparse (sparse_format.h de AOSP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SparseChunkType {
     Raw = 0xCAC1,
     Fill = 0xCAC2,
     DontCare = 0xCAC3,
+    /// Chunk de comprobación: 4 bytes con el CRC32 IEEE de
+    /// todos los datos expandidos hasta aquí (don't care como
+    /// ceros). No cubre bloques (chunk_sz 0 en el escritor).
+    Crc32 = 0xCAC4,
 }
 
 impl SparseChunkType {
@@ -51,6 +57,7 @@ impl SparseChunkType {
             0xCAC1 => Some(SparseChunkType::Raw),
             0xCAC2 => Some(SparseChunkType::Fill),
             0xCAC3 => Some(SparseChunkType::DontCare),
+            0xCAC4 => Some(SparseChunkType::Crc32),
             _ => None,
         }
     }
@@ -90,6 +97,9 @@ pub struct SparseChunk {
     pub data_range: Option<(usize, usize)>,
     /// Valor de relleno (solo Fill): se repite por todo el chunk.
     pub fill_value: Option<u32>,
+    /// CRC32 esperado (solo Crc32): CRC32 IEEE de los datos
+    /// expandidos hasta este chunk.
+    pub crc32: Option<u32>,
 }
 
 /// Errores del parseo sparse.
@@ -101,6 +111,9 @@ pub enum SparseError {
     Truncated(&'static str),
     /// Tipo de chunk desconocido.
     UnknownChunkType(u16),
+    /// Un chunk CRC32 no coincide con el CRC de los datos
+    /// expandidos hasta ahí (imagen corrupta o truncada).
+    Crc32Mismatch { expected: u32, got: u32 },
     /// Los chunks no suman total_blocks.
     BlockCountMismatch { expected: u64, got: u64 },
 }
@@ -112,6 +125,12 @@ impl std::fmt::Display for SparseError {
             SparseError::Truncated(what) => write!(f, "truncated sparse image: {what}"),
             SparseError::UnknownChunkType(value) => {
                 write!(f, "unknown sparse chunk type 0x{value:04X}")
+            }
+            SparseError::Crc32Mismatch { expected, got } => {
+                write!(
+                    f,
+                    "sparse CRC32 mismatch: expected 0x{expected:08X}, got 0x{got:08X}"
+                )
             }
             SparseError::BlockCountMismatch { expected, got } => write!(
                 f,
@@ -167,7 +186,9 @@ pub fn parse_sparse_header(data: &[u8]) -> Result<SparseHeader, SparseError> {
         return Err(SparseError::Truncated("sparse header sizes too small"));
     }
     if header.block_size == 0 || !header.block_size.is_power_of_two() {
-        return Err(SparseError::Truncated("sparse block size must be a nonzero power of two"));
+        return Err(SparseError::Truncated(
+            "sparse block size must be a nonzero power of two",
+        ));
     }
     Ok(header)
 }
@@ -201,23 +222,40 @@ pub fn sparse_chunks(data: &[u8]) -> Result<Vec<SparseChunk>, SparseError> {
             SparseChunkType::Raw => chunk_size as usize * header.block_size as usize,
             SparseChunkType::Fill => 4,
             SparseChunkType::DontCare => 0,
+            // Un CRC32 son 4 bytes de CRC; no cubre bloques.
+            SparseChunkType::Crc32 => 4,
         };
         if payload_size != expected_payload {
             return Err(SparseError::Truncated("chunk payload size mismatch"));
         }
-        let (data_range, fill_value) = match chunk_type {
-            SparseChunkType::Raw => (Some((payload_start, payload_start + payload_size)), None),
-            SparseChunkType::Fill => (None, Some(u32_le(data, payload_start))),
-            SparseChunkType::DontCare => (None, None),
+        let (data_range, fill_value, crc32) = match chunk_type {
+            SparseChunkType::Raw => (
+                Some((payload_start, payload_start + payload_size)),
+                None,
+                None,
+            ),
+            SparseChunkType::Fill => (None, Some(u32_le(data, payload_start)), None),
+            SparseChunkType::DontCare => (None, None, None),
+            SparseChunkType::Crc32 => (None, None, Some(u32_le(data, payload_start))),
         };
         chunks.push(SparseChunk {
             chunk_type,
             block_offset,
-            block_count: chunk_size,
+            // Un CRC32 no cubre bloques: su chunk_sz no suma
+            // (el escritor lo pone a 0; si viniera distinto,
+            // el chequeo final de bloques lo delata).
+            block_count: if chunk_type == SparseChunkType::Crc32 {
+                0
+            } else {
+                chunk_size
+            },
             data_range,
             fill_value,
+            crc32,
         });
-        block_offset += chunk_size as u64;
+        if chunk_type != SparseChunkType::Crc32 {
+            block_offset += chunk_size as u64;
+        }
         offset = payload_start + payload_size;
     }
     if block_offset != header.total_blocks as u64 {
@@ -231,16 +269,23 @@ pub fn sparse_chunks(data: &[u8]) -> Result<Vec<SparseChunk>, SparseError> {
 
 /// Expande una imagen sparse a `writer` por streaming (sin cargar
 /// la imagen expandida en RAM): Raw copia sus bytes, Fill repite su
-/// u32 por todo el chunk y DontCare escribe ceros. Devuelve los
-/// bytes expandidos escritos.
-pub fn expand_sparse_to_writer<W: Write>(
-    data: &[u8],
-    writer: &mut W,
-) -> Result<u64, SparseError> {
+/// u32 por todo el chunk y DontCare escribe ceros. Los chunks CRC32
+/// se verifican contra el CRC32 IEEE de los datos expandidos hasta
+/// ahí (don't care como ceros, como dice sparse_format.h); un CRC
+/// que no cuadra es imagen corrupta. Devuelve los bytes expandidos
+/// escritos.
+///
+/// El `image_checksum` de la cabecera NO se verifica: algunos
+/// productores lo dejan en 0 o no lo mantienen; la integridad la
+/// dan los chunks CRC32 cuando la imagen los trae.
+pub fn expand_sparse_to_writer<W: Write>(data: &[u8], writer: &mut W) -> Result<u64, SparseError> {
     let header = parse_sparse_header(data)?;
     let chunks = sparse_chunks(data)?;
     let block_size = header.block_size as usize;
     let mut written: u64 = 0;
+    // CRC32 IEEE en curso del expandido (estado crudo: el CRC
+    // final es `state ^ 0xFFFF_FFFF`).
+    let mut crc_state = 0xFFFF_FFFFu32;
     for chunk in &chunks {
         let chunk_bytes = chunk.block_count as u64 * block_size as u64;
         match chunk.chunk_type {
@@ -249,6 +294,7 @@ pub fn expand_sparse_to_writer<W: Write>(
                 writer
                     .write_all(&data[start..end])
                     .map_err(|_| SparseError::Truncated("write failed"))?;
+                crc_state = crc32_update(crc_state, &data[start..end]);
             }
             SparseChunkType::Fill => {
                 let value = chunk.fill_value.expect("fill chunk has value");
@@ -264,6 +310,7 @@ pub fn expand_sparse_to_writer<W: Write>(
                     writer
                         .write_all(&buf)
                         .map_err(|_| SparseError::Truncated("write failed"))?;
+                    crc_state = crc32_update(crc_state, &buf);
                     remaining -= take;
                 }
             }
@@ -271,10 +318,19 @@ pub fn expand_sparse_to_writer<W: Write>(
                 let mut remaining = chunk_bytes as usize;
                 while remaining > 0 {
                     let take = remaining.min(4096);
+                    let zeros = &[0u8; 4096][..take];
                     writer
-                        .write_all(&[0u8; 4096][..take])
+                        .write_all(zeros)
                         .map_err(|_| SparseError::Truncated("write failed"))?;
+                    crc_state = crc32_update(crc_state, zeros);
                     remaining -= take;
+                }
+            }
+            SparseChunkType::Crc32 => {
+                let expected = chunk.crc32.expect("crc32 chunk has value");
+                let got = crc_state ^ 0xFFFF_FFFF;
+                if got != expected {
+                    return Err(SparseError::Crc32Mismatch { expected, got });
                 }
             }
         }
@@ -286,6 +342,7 @@ pub fn expand_sparse_to_writer<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::gpt::crc32_ieee;
 
     /// Imagen sparse de prueba: block 4 B, 4 bloques:
     /// Raw (bloque 0: 0xAA..), Fill (bloque 1: 0x11223344),
@@ -301,7 +358,7 @@ mod tests {
         img.extend_from_slice(&4u32.to_le_bytes()); // total blocks
         img.extend_from_slice(&3u32.to_le_bytes()); // total chunks
         img.extend_from_slice(&0u32.to_le_bytes()); // checksum
-        // Raw: 1 bloque, 4 B.
+                                                    // Raw: 1 bloque, 4 B.
         img.extend_from_slice(&0xCAC1u16.to_le_bytes());
         img.extend_from_slice(&0u16.to_le_bytes());
         img.extend_from_slice(&1u32.to_le_bytes());
@@ -363,6 +420,64 @@ mod tests {
                 0, 0, 0, 0, 0, 0, 0, 0, // dontcare
             ]
         );
+    }
+
+    /// La imagen de prueba con un chunk CRC32 al final (4º chunk):
+    /// el CRC es el IEEE de los 16 bytes expandidos.
+    fn test_image_with_crc() -> Vec<u8> {
+        let mut img = test_image();
+        // total_chunks 3 -> 4 (el CRC es el 4º chunk).
+        img[20..24].copy_from_slice(&4u32.to_le_bytes());
+        let expanded = [
+            0xAA, 0xBB, 0xCC, 0xDD, // raw
+            0x44, 0x33, 0x22, 0x11, // fill (little-endian u32)
+            0, 0, 0, 0, 0, 0, 0, 0, // dontcare
+        ];
+        let crc = crc32_ieee(&expanded);
+        img.extend_from_slice(&0xCAC4u16.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&0u32.to_le_bytes()); // chunk_sz 0: no cubre bloques
+        img.extend_from_slice(&16u32.to_le_bytes()); // total: 12 + 4
+        img.extend_from_slice(&crc.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn crc32_chunk_parses_and_expand_verifies_it() {
+        let img = test_image_with_crc();
+        let chunks = sparse_chunks(&img).expect("chunks with crc32");
+        assert_eq!(chunks.len(), 4);
+        let crc = chunks[3];
+        assert_eq!(crc.chunk_type, SparseChunkType::Crc32);
+        assert_eq!(crc.block_count, 0);
+        assert_eq!(crc.block_offset, 4);
+        assert_eq!(
+            crc.crc32,
+            Some(crc32_ieee(&[
+                0xAA, 0xBB, 0xCC, 0xDD, 0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0, 0, 0, 0
+            ]))
+        );
+        let mut out = Vec::new();
+        let written = expand_sparse_to_writer(&img, &mut out).expect("expand with crc32");
+        assert_eq!(written, 16);
+        assert_eq!(
+            out,
+            vec![0xAA, 0xBB, 0xCC, 0xDD, 0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0, 0, 0, 0,]
+        );
+    }
+
+    #[test]
+    fn crc32_chunk_with_wrong_value_fails_expand() {
+        let mut img = test_image_with_crc();
+        // Corromper el valor CRC (último byte de la imagen).
+        let last = img.len();
+        img[last - 1] ^= 0xFF;
+        assert!(matches!(
+            expand_sparse_to_writer(&img, &mut Vec::new()),
+            Err(SparseError::Crc32Mismatch { .. })
+        ));
+        // El parseo en sí no verifica el CRC: solo la expansión.
+        assert!(sparse_chunks(&img).is_ok());
     }
 
     #[test]

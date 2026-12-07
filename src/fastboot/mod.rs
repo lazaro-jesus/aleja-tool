@@ -8,9 +8,11 @@
 //! propios ficheros del firmware.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::adb::cli;
 use crate::core::bulk_channel::ChannelError;
+use crate::core::cancel::{cancel_requested, sleep_or_cancel};
 
 pub mod post_flash;
 pub mod script;
@@ -118,4 +120,40 @@ impl FastbootCli {
     pub fn reboot_fastbootd(&mut self) -> Result<String, ChannelError> {
         cli::fastboot_reboot_to_fastbootd(&self.executable, &self.serial)
     }
+
+    /// Espera a que esta serie vuelva a aparecer en
+    /// `fastboot devices` (tras un reboot a bootloader o
+    /// a fastbootd). Sondea cada 2 s hasta el plazo, como
+    /// wait_for_adb_device en post_flash.rs; los errores
+    /// de `fastboot devices` durante la espera no abortan
+    /// (el servidor puede estar arrancando). Si el usuario
+    /// pulsa Stop, ChannelError::Cancelled.
+    pub fn wait_for_device(&mut self, timeout: Duration) -> Result<(), ChannelError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel_requested() {
+                return Err(ChannelError::Cancelled);
+            }
+            if let Ok(devices) = cli::fastboot_devices(&self.executable) {
+                if devices.iter().any(|device| device == &self.serial) {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(ChannelError::Protocol(format!(
+                    "el equipo {} no volvió a fastboot en {} s",
+                    self.serial,
+                    timeout.as_secs()
+                )));
+            }
+            if sleep_or_cancel(Duration::from_secs(2)) {
+                return Err(ChannelError::Cancelled);
+            }
+        }
+    }
 }
+
+/// Plazo para que el equipo vuelva a fastboot tras un
+/// reboot (un reinicio a bootloader tarda segundos; 120 s
+/// es el mismo plazo que wait_for_adb_device).
+pub const FASTBOOT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);

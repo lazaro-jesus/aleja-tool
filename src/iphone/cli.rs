@@ -32,10 +32,10 @@ use crate::core::bulk_channel::ChannelError;
 use crate::core::cancel::cancel_requested;
 
 use super::assets;
-use super::dfu::{parse_irecovery_query_output, DfuQuery, IrecoveryCommand, irecovery_args};
+use super::dfu::{irecovery_args, parse_irecovery_query_output, DfuQuery, IrecoveryCommand};
 use super::info::{parse_ideviceinfo_output, IphoneInfo};
 use super::restore::{
-    cryptex_override_confirmed, idevicerestore_args, CRYPTEX_SIZE_ENV, RestoreOptions,
+    cryptex_override_confirmed, idevicerestore_args, RestoreOptions, CRYPTEX_SIZE_ENV,
 };
 
 /// Tiempo para los comandos cortos (info, listado,
@@ -95,6 +95,20 @@ fn run_capture(
     tool: &str,
 ) -> Result<String, ChannelError> {
     run_capture_env(executable, args, timeout, tool, None)
+}
+
+/// Ejecuta un programa corto y recoge solo su stdout (sin
+/// stderr): para salidas que se parsean línea a línea, donde
+/// una línea de stderr (un aviso de libimobiledevice, que
+/// sale con código 0) se colaría como dato.
+fn run_capture_stdout(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    tool: &str,
+) -> Result<String, ChannelError> {
+    let output = run_program(executable, args, timeout, tool, None)?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn run_capture_env(
@@ -238,19 +252,28 @@ fn run_program(
 /// UDIDs de los equipos en modo normal que ve
 /// `idevice_id -l` (uno por línea). Vacío si no hay
 /// ninguno (o si falta el driver/servicio de Apple).
+/// Solo stdout: idevice_id escribe avisos por stderr
+/// (p. ej. de usbmuxd) con código 0, y esas líneas no
+/// son UDIDs.
 pub fn list_udids() -> Result<Vec<String>, ChannelError> {
     let Some(tool) = find_tool("idevice_id.exe") else {
         return Err(ChannelError::NotFound(
-            "idevice_id.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)".to_string(),
+            "idevice_id.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
         ));
     };
-    let text = run_capture(&tool, &["-l".to_string()], SHORT_TIMEOUT, "idevice_id")?;
-    Ok(text
-        .lines()
+    let text = run_capture_stdout(&tool, &["-l".to_string()], SHORT_TIMEOUT, "idevice_id")?;
+    Ok(parse_idevice_id_list(&text))
+}
+
+/// Parsea la salida de `idevice_id -l`: un UDID por
+/// línea, sin líneas vacías.
+fn parse_idevice_id_list(text: &str) -> Vec<String> {
+    text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_string)
-        .collect())
+        .collect()
 }
 
 /// Información del equipo por `ideviceinfo` (modo
@@ -259,7 +282,8 @@ pub fn list_udids() -> Result<Vec<String>, ChannelError> {
 pub fn device_info(udid: Option<&str>) -> Result<IphoneInfo, ChannelError> {
     let Some(tool) = find_tool("ideviceinfo.exe") else {
         return Err(ChannelError::NotFound(
-            "ideviceinfo.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)".to_string(),
+            "ideviceinfo.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
         ));
     };
     let mut args: Vec<String> = Vec::new();
@@ -276,7 +300,9 @@ pub fn device_info(udid: Option<&str>) -> Result<IphoneInfo, ChannelError> {
 /// Mete el equipo en Recovery (`ideviceenterrecovery`):
 /// el equipo tiene que estar en modo normal y confiado
 /// (emparejado). Después, el equipo aparece como
-/// 0x05ac:0x1281.
+/// 0x05ac:0x1281. Con UDID vacío no se pasa argumento:
+/// ideviceenterrecovery usa el único equipo conectado
+/// (misma convención que device_info con `-u`).
 pub fn enter_recovery(udid: &str) -> Result<(), ChannelError> {
     let Some(tool) = find_tool("ideviceenterrecovery.exe") else {
         return Err(ChannelError::NotFound(
@@ -285,18 +311,25 @@ pub fn enter_recovery(udid: &str) -> Result<(), ChannelError> {
     };
     run_capture(
         &tool,
-        &[udid.to_string()],
+        &enter_recovery_args(udid),
         RECOVERY_TIMEOUT,
         "ideviceenterrecovery",
     )?;
     Ok(())
 }
 
+/// Argumentos de `ideviceenterrecovery` para un UDID:
+/// vacío → sin argumento (único equipo conectado).
+fn enter_recovery_args(udid: &str) -> Vec<String> {
+    if udid.is_empty() {
+        Vec::new()
+    } else {
+        vec![udid.to_string()]
+    }
+}
+
 /// Ejecuta un comando de irecovery y devuelve su salida.
-fn run_irecovery(
-    command: &IrecoveryCommand,
-    ecid: Option<&str>,
-) -> Result<String, ChannelError> {
+fn run_irecovery(command: &IrecoveryCommand, ecid: Option<&str>) -> Result<String, ChannelError> {
     let Some(tool) = find_tool("irecovery.exe") else {
         return Err(ChannelError::NotFound(
             "irecovery.exe no encontrado: falta el motor extendido (ver panel iPhone)".to_string(),
@@ -329,8 +362,16 @@ pub fn dfu_send_command(ecid: Option<&str>, command: &str) -> Result<String, Cha
 
 /// Envía un fichero al equipo en Recovery/DFU
 /// (`irecovery -f`): solo iBSS/iBEC de un IPSW firmado
-/// (ver dfu.rs).
+/// (ver dfu.rs). El fichero tiene que existir: irecovery
+/// no distingue "fichero ausente" de un fallo del equipo,
+/// así que se comprueba antes de invocar nada.
 pub fn dfu_send_file(ecid: Option<&str>, path: &Path) -> Result<String, ChannelError> {
+    if !path.is_file() {
+        return Err(ChannelError::Protocol(format!(
+            "no existe el fichero: {}",
+            path.display()
+        )));
+    }
     run_irecovery(&IrecoveryCommand::SendFile(path.to_path_buf()), ecid)
 }
 
@@ -360,14 +401,22 @@ pub fn restore(
 ) -> Result<RestoreReport, ChannelError> {
     let Some(tool) = find_tool("idevicerestore.exe") else {
         return Err(ChannelError::NotFound(
-            "idevicerestore.exe no encontrado: falta el motor extendido (ver panel iPhone)".to_string(),
+            "idevicerestore.exe no encontrado: falta el motor extendido (ver panel iPhone)"
+                .to_string(),
         ));
     };
     let args = idevicerestore_args(options);
     let env = options
         .cryptex_size_mib
         .map(|size| (CRYPTEX_SIZE_ENV, size.to_string()));
-    let output = run_streaming(&tool, &args, RESTORE_TIMEOUT, "idevicerestore", env, on_line)?;
+    let output = run_streaming(
+        &tool,
+        &args,
+        RESTORE_TIMEOUT,
+        "idevicerestore",
+        env,
+        on_line,
+    )?;
     let text = output.join("\n");
     Ok(RestoreReport {
         finished: text.contains("Status: Restore Finished"),
@@ -519,10 +568,7 @@ fn run_streaming(
     let status = match exit_status {
         Some(status) => status,
         None => child.wait().map_err(|error| {
-            ChannelError::Usb(format!(
-                "esperar a {}: {error}",
-                executable.display()
-            ))
+            ChannelError::Usb(format!("esperar a {}: {error}", executable.display()))
         })?,
     };
     if !status.success() {
@@ -610,6 +656,43 @@ mod tests {
     #[test]
     fn restore_timeout_is_30_minutes() {
         assert_eq!(RESTORE_TIMEOUT, Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn idevice_id_list_parses_one_udid_per_line() {
+        assert_eq!(
+            parse_idevice_id_list("00008030-001A2B3C4D5E6F7\n\n  00008030-001A2B3C4D5E6F8  \n"),
+            vec![
+                "00008030-001A2B3C4D5E6F7".to_string(),
+                "00008030-001A2B3C4D5E6F8".to_string(),
+            ]
+        );
+        assert!(parse_idevice_id_list("").is_empty());
+        assert!(parse_idevice_id_list("\n  \n").is_empty());
+    }
+
+    #[test]
+    fn enter_recovery_args_omits_empty_udid() {
+        // UDID vacío → sin argumento: ideviceenterrecovery
+        // usa el único equipo conectado, en vez de recibir
+        // "" como UDID y fallar.
+        assert!(enter_recovery_args("").is_empty());
+        assert_eq!(
+            enter_recovery_args("00008030-001A2B3C4D5E6F7"),
+            vec!["00008030-001A2B3C4D5E6F7".to_string()]
+        );
+    }
+
+    #[test]
+    fn dfu_send_file_rejects_missing_file_before_invoking() {
+        // La comprobación va antes de buscar irecovery: no
+        // hace falta el binario para que falle.
+        let error = dfu_send_file(None, Path::new("/no/existe/iBSS.n51ap.RELEASE.im4p"))
+            .expect_err("fichero ausente");
+        assert!(
+            error.to_string().contains("no existe el fichero"),
+            "{error}"
+        );
     }
 
     #[test]

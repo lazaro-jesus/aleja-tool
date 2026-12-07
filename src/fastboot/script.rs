@@ -33,18 +33,21 @@
 //   - Las líneas .bat que llaman a fastboot por una variable
 //     (`%FASTBOOT% flash ...`) no se pueden resolver sin el
 //     entorno del .bat: dan error claro en vez de saltarse.
-//   - Tras un paso reboot el equipo se desconecta; los pasos
-//     siguientes solo funcionan si el equipo vuelve a
-//     enumerar en fastboot con la misma serie (cada comando
-//     se lanza de nuevo por subprocess, así que no hace falta
-//     reconectar el cliente).
+//   - Tras un paso reboot a bootloader/fastbootd el
+//     ejecutor espera a que el equipo vuelva a enumerar
+//     en fastboot con la misma serie
+//     (FASTBOOT_RECONNECT_TIMEOUT, 120 s); a
+//     system/recovery/edl el equipo sale de fastboot y no
+//     se espera (los pasos siguientes no lo encontrarían).
+//     Cada comando se lanza de nuevo por subprocess, así
+//     que no hace falta reconectar el cliente.
 
 use std::path::{Path, PathBuf};
 
 use crate::adb::cli::FastbootRebootMode;
 use crate::core::bulk_channel::ChannelError;
 
-use super::FastbootCli;
+use super::{FastbootCli, FASTBOOT_RECONNECT_TIMEOUT};
 
 /// Destino de un paso reboot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +68,15 @@ impl RebootTarget {
             RebootTarget::Fastbootd => "fastboot",
             RebootTarget::Edl => "edl",
         }
+    }
+
+    /// True si tras este reboot el equipo vuelve a
+    /// fastboot (bootloader o fastbootd): ahí el script
+    /// espera a que reaparezca antes del paso siguiente.
+    /// A system, recovery o EDL el equipo sale de
+    /// fastboot y no hay nada que esperar.
+    pub fn returns_to_fastboot(self) -> bool {
+        matches!(self, RebootTarget::Bootloader | RebootTarget::Fastbootd)
     }
 
     fn from_token(token: &str) -> Option<Self> {
@@ -191,6 +203,19 @@ impl FastbootScript {
             log(&label);
             if let Err(error) = self.run_step(cli, step, log) {
                 return Err(ChannelError::Protocol(format!("{label}: {error}")));
+            }
+            // Tras un reboot a bootloader/fastbootd el equipo
+            // se desconecta y tarda segundos en re-enumerar:
+            // sin esperar, el paso siguiente falla con
+            // "equipo no encontrado". A system/recovery/edl
+            // el equipo sale de fastboot y no se espera.
+            if let FastbootStep::Reboot { target } = step {
+                if target.returns_to_fastboot() {
+                    log("Esperando a que el equipo vuelva a fastboot…");
+                    if let Err(error) = cli.wait_for_device(FASTBOOT_RECONNECT_TIMEOUT) {
+                        return Err(ChannelError::Protocol(format!("{label}: {error}")));
+                    }
+                }
             }
         }
         log("Script completado.");
@@ -353,11 +378,7 @@ fn send_block(log: &mut dyn FnMut(&str), block: &str) {
 /// redirección (`2>&1 | findstr ...` es verificación del
 /// script, no parte del comando).
 fn bat_command_part(raw_line: &str) -> &str {
-    raw_line
-        .split('|')
-        .next()
-        .unwrap_or("")
-        .trim()
+    raw_line.split('|').next().unwrap_or("").trim()
 }
 
 /// Flujo de control del .bat (echo, set, if, goto, etiquetas,
@@ -411,9 +432,7 @@ fn parse_bat_fastboot_line(line: &str, base_dir: &Path) -> Result<Option<Fastboo
     let first = tokens.first().copied().unwrap_or("");
     let first_lower = first.to_ascii_lowercase();
     if first_lower != "fastboot" && first_lower != "fastboot.exe" {
-        return Err(format!(
-            "no se puede resolver el comando fastboot: {line}"
-        ));
+        return Err(format!("no se puede resolver el comando fastboot: {line}"));
     }
     // `%*` es el hueco de los argumentos de serie del script;
     // `-s <serie>` escrita en el script se ignora: manda el
@@ -460,9 +479,8 @@ fn parse_bat_fastboot_line(line: &str, base_dir: &Path) -> Result<Option<Fastboo
         "reboot" => {
             let target = match args.get(1) {
                 None => RebootTarget::System,
-                Some(token) => RebootTarget::from_token(token).ok_or_else(|| {
-                    format!("destino de reboot desconocido: {token}")
-                })?,
+                Some(token) => RebootTarget::from_token(token)
+                    .ok_or_else(|| format!("destino de reboot desconocido: {token}"))?,
             };
             Ok(Some(FastbootStep::Reboot { target }))
         }
@@ -499,7 +517,9 @@ fn parse_bat_fastboot_line(line: &str, base_dir: &Path) -> Result<Option<Fastboo
             }))
         }
         "devices" => Ok(None),
-        other => Err(format!("comando fastboot no soportado en el script: {other}")),
+        other => Err(format!(
+            "comando fastboot no soportado en el script: {other}"
+        )),
     }
 }
 
@@ -566,9 +586,7 @@ fn parse_xml_attrs(tag: &str) -> Result<Vec<(String, String)>, String> {
             index += 1;
         }
         if index >= chars.len() || (chars[index] != '"' && chars[index] != '\'') {
-            return Err(format!(
-                "el atributo {name} no tiene valor entre comillas"
-            ));
+            return Err(format!("el atributo {name} no tiene valor entre comillas"));
         }
         let quote = chars[index];
         index += 1;
@@ -767,8 +785,9 @@ mod tests {
 
     #[test]
     fn xml_attr_parser_handles_quotes_and_entities() {
-        let attrs = parse_xml_attrs(r#"operation="flash" partition='boot_a' filename="a&amp;b.img""#)
-            .expect("atributos válidos");
+        let attrs =
+            parse_xml_attrs(r#"operation="flash" partition='boot_a' filename="a&amp;b.img""#)
+                .expect("atributos válidos");
         assert_eq!(attr(&attrs, "operation"), Some("flash"));
         assert_eq!(attr(&attrs, "partition"), Some("boot_a"));
         assert_eq!(attr(&attrs, "filename"), Some("a&b.img"));
@@ -886,5 +905,17 @@ mod tests {
         std::fs::write(&tmp, "fastboot %* flash boot boot.img\n").expect("escribir .txt temporal");
         assert!(FastbootScript::parse_file(&tmp).is_err());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn only_bootloader_and_fastbootd_return_to_fastboot() {
+        // Tras estos reboots el script espera a que el
+        // equipo reaparezca; a system/recovery/edl el
+        // equipo sale de fastboot y no se espera.
+        assert!(RebootTarget::Bootloader.returns_to_fastboot());
+        assert!(RebootTarget::Fastbootd.returns_to_fastboot());
+        assert!(!RebootTarget::System.returns_to_fastboot());
+        assert!(!RebootTarget::Recovery.returns_to_fastboot());
+        assert!(!RebootTarget::Edl.returns_to_fastboot());
     }
 }

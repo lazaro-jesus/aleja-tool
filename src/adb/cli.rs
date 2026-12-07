@@ -675,6 +675,18 @@ impl FastbootRebootMode {
             FastbootRebootMode::Bootloader => &["reboot-bootloader"],
             FastbootRebootMode::Recovery => &["reboot", "recovery"],
             FastbootRebootMode::Edl => &["oem", "edl"],
+            // `oem poweroff` NO es estándar: el comando del
+            // protocolo fastboot es `powerdown`
+            // (fastboot_protocol.txt), pero el cliente
+            // fastboot de platform-tools no lo expone como
+            // subcomando (verificado en el binario actual:
+            // ni --help ni sus cadenas mencionan powerdown),
+            // así que `oem poweroff` es lo único que se puede
+            // mandar por el CLI. Funciona en ABOOT de
+            // Qualcomm y en otros bootloaders que lo
+            // implementan; los demás lo rechazan con FAIL y
+            // eso llega como error, nunca como éxito
+            // silencioso.
             FastbootRebootMode::PowerOff => &["oem", "poweroff"],
         }
     }
@@ -815,10 +827,7 @@ fn validate_file_arg(file: &Path) -> Result<String, ChannelError> {
         )));
     }
     file.to_str().map(str::to_string).ok_or_else(|| {
-        ChannelError::Protocol(format!(
-            "la ruta no es UTF-8 válido: {}",
-            file.display()
-        ))
+        ChannelError::Protocol(format!("la ruta no es UTF-8 válido: {}", file.display()))
     })
 }
 
@@ -955,11 +964,7 @@ pub fn fastboot_oem(
 /// imágenes; fastboot decide qué particiones toca). No hace
 /// falta cwd: el zip se pasa por ruta. Timeout largo: es un
 /// flasheo completo.
-pub fn fastboot_update(
-    fastboot: &Path,
-    serial: &str,
-    zip: &Path,
-) -> Result<String, ChannelError> {
+pub fn fastboot_update(fastboot: &Path, serial: &str, zip: &Path) -> Result<String, ChannelError> {
     let zip_arg = validate_file_arg(zip)?;
     let output = run_program(
         fastboot,
@@ -975,10 +980,7 @@ pub fn fastboot_update(
 /// Reinicia al fastbootd (modo fastboot en userspace):
 /// `fastboot -s <serial> reboot fastboot`. Lo usan los pasos
 /// `reboot fastboot` de los scripts.
-pub fn fastboot_reboot_to_fastbootd(
-    fastboot: &Path,
-    serial: &str,
-) -> Result<String, ChannelError> {
+pub fn fastboot_reboot_to_fastbootd(fastboot: &Path, serial: &str) -> Result<String, ChannelError> {
     let output = run_program(
         fastboot,
         &["-s", serial, "reboot", "fastboot"],
@@ -1047,8 +1049,8 @@ impl CliShell {
     }
 
     /// Serie del equipo al que habla esta shell.
-// Serie del equipo de la shell: se conserva para la consola/GUI.
-#[allow(dead_code)]
+    // Serie del equipo de la shell: se conserva para la consola/GUI.
+    #[allow(dead_code)]
     pub fn serial(&self) -> &str {
         &self.serial
     }
@@ -1223,8 +1225,7 @@ mod tests {
 
     #[test]
     fn has_offline_device_detects_offline_state() {
-        let devices =
-            parse_devices_output("List of devices attached\nAAA device\nBBB offline\n");
+        let devices = parse_devices_output("List of devices attached\nAAA device\nBBB offline\n");
         assert!(has_offline_device(&devices));
         let devices = parse_devices_output("List of devices attached\nAAA device\n");
         assert!(!has_offline_device(&devices));
@@ -1482,9 +1483,14 @@ mod tests {
             fastboot_flash(fastboot, "SERIAL", "boot img", Path::new("boot.img"), false).is_err()
         );
         // Fichero que no existe: error antes de lanzar nada.
-        assert!(
-            fastboot_flash(fastboot, "SERIAL", "boot", Path::new("no-existe.img"), false).is_err()
-        );
+        assert!(fastboot_flash(
+            fastboot,
+            "SERIAL",
+            "boot",
+            Path::new("no-existe.img"),
+            false
+        )
+        .is_err());
         assert!(
             fastboot_flash(fastboot, "SERIAL", "boot", Path::new("no-existe.img"), true).is_err()
         );
@@ -1506,10 +1512,14 @@ mod tests {
 
     #[test]
     fn install_output_success_needs_a_whole_success_line() {
-        assert!(install_output_is_success("Performing Streamed Install\nSuccess\n"));
+        assert!(install_output_is_success(
+            "Performing Streamed Install\nSuccess\n"
+        ));
         assert!(install_output_is_success("Success"));
         assert!(!install_output_is_success(""));
-        assert!(!install_output_is_success("Failure [INSTALL_FAILED_ALREADY_EXISTS]\n"));
+        assert!(!install_output_is_success(
+            "Failure [INSTALL_FAILED_ALREADY_EXISTS]\n"
+        ));
         // "Successful" no es la línea "Success" de adb.
         assert!(!install_output_is_success("Installation Successful\n"));
     }
@@ -1517,7 +1527,9 @@ mod tests {
     #[test]
     fn install_failure_reason_picks_the_first_failure_line() {
         assert_eq!(
-            install_failure_reason("Performing Streamed Install\nFailure [INSTALL_FAILED_ALREADY_EXISTS]\n"),
+            install_failure_reason(
+                "Performing Streamed Install\nFailure [INSTALL_FAILED_ALREADY_EXISTS]\n"
+            ),
             Some("Failure [INSTALL_FAILED_ALREADY_EXISTS]".to_string())
         );
         assert_eq!(install_failure_reason("Success\n"), None);
@@ -1527,8 +1539,7 @@ mod tests {
     #[test]
     fn check_install_output_rejects_without_success() {
         assert!(check_install_output("Performing Streamed Install\nSuccess\n").is_ok());
-        let error = check_install_output("Failure [INSTALL_FAILED_INVALID_APK]\n")
-            .unwrap_err();
+        let error = check_install_output("Failure [INSTALL_FAILED_INVALID_APK]\n").unwrap_err();
         assert!(error.to_string().contains("INSTALL_FAILED_INVALID_APK"));
         let error = check_install_output("algo raro\n").unwrap_err();
         assert!(error.to_string().contains("no devolvió Success"));
@@ -1538,23 +1549,18 @@ mod tests {
     fn check_install_output_failure_wins_over_success() {
         // Salida mixta (p. ej. wrapper de adb): un Failure
         // manda sobre un Success, no al revés.
-        let error = check_install_output(
-            "Failure [INSTALL_FAILED_INVALID_APK]\nSuccess\n",
-        )
-        .unwrap_err();
+        let error =
+            check_install_output("Failure [INSTALL_FAILED_INVALID_APK]\nSuccess\n").unwrap_err();
         assert!(error.to_string().contains("INSTALL_FAILED_INVALID_APK"));
-        let error = check_install_output(
-            "Success\nFailure [INSTALL_FAILED_INVALID_APK]\n",
-        )
-        .unwrap_err();
+        let error =
+            check_install_output("Success\nFailure [INSTALL_FAILED_INVALID_APK]\n").unwrap_err();
         assert!(error.to_string().contains("INSTALL_FAILED_INVALID_APK"));
     }
 
     #[test]
     fn check_uninstall_output_success_failure_and_empty() {
         assert!(check_uninstall_output("Success\n").is_ok());
-        let error = check_uninstall_output("Failure [DELETE_FAILED_INTERNAL_ERROR]\n")
-            .unwrap_err();
+        let error = check_uninstall_output("Failure [DELETE_FAILED_INTERNAL_ERROR]\n").unwrap_err();
         assert!(error.to_string().contains("DELETE_FAILED_INTERNAL_ERROR"));
         let error = check_uninstall_output("algo raro\n").unwrap_err();
         assert!(error.to_string().contains("no devolvió Success"));
@@ -1564,13 +1570,11 @@ mod tests {
 
     #[test]
     fn check_uninstall_output_failure_wins_over_success() {
-        let error =
-            check_uninstall_output("Failure [DELETE_FAILED_INTERNAL_ERROR]\nSuccess\n")
-                .unwrap_err();
+        let error = check_uninstall_output("Failure [DELETE_FAILED_INTERNAL_ERROR]\nSuccess\n")
+            .unwrap_err();
         assert!(error.to_string().contains("DELETE_FAILED_INTERNAL_ERROR"));
-        let error =
-            check_uninstall_output("Success\nFailure [DELETE_FAILED_INTERNAL_ERROR]\n")
-                .unwrap_err();
+        let error = check_uninstall_output("Success\nFailure [DELETE_FAILED_INTERNAL_ERROR]\n")
+            .unwrap_err();
         assert!(error.to_string().contains("DELETE_FAILED_INTERNAL_ERROR"));
     }
 
@@ -1586,15 +1590,10 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("nombre de paquete no válido"));
+        assert!(error.to_string().contains("nombre de paquete no válido"));
         // Un paquete vacío se rechaza por la misma vía.
-        let error = uninstall(Path::new("/no/existe/adb"), "emulator-1234", "", false)
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("nombre de paquete no válido"));
+        let error = uninstall(Path::new("/no/existe/adb"), "emulator-1234", "", false).unwrap_err();
+        assert!(error.to_string().contains("nombre de paquete no válido"));
     }
 
     #[test]

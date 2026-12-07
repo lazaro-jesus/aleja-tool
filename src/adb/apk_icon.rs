@@ -160,9 +160,7 @@ fn is_safe_entry_name(name: &str) -> bool {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return false;
     }
-    !name
-        .split(['/', '\\'])
-        .any(|component| component == "..")
+    !name.split(['/', '\\']).any(|component| component == "..")
 }
 
 /// Decodifica PNG/WebP a RGBA, reduciendo a 96 px de lado
@@ -229,9 +227,12 @@ fn read_chunk_header(bytes: &[u8], pos: usize) -> Option<(u16, usize, usize)> {
     }
     let chunk_type = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
     let header_size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-    let size =
-        u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-            as usize;
+    let size = u32::from_le_bytes([
+        bytes[pos + 4],
+        bytes[pos + 5],
+        bytes[pos + 6],
+        bytes[pos + 7],
+    ]) as usize;
     Some((chunk_type, header_size, size))
 }
 
@@ -816,8 +817,7 @@ fn collect_icon_candidates(
     if header_size < 20 || chunk.len() < 36 {
         return None;
     }
-    let config_size =
-        u32::from_le_bytes(chunk[20..24].try_into().ok()?) as usize;
+    let config_size = u32::from_le_bytes(chunk[20..24].try_into().ok()?) as usize;
     // La densidad vive en el byte 34 (offset 14 de la
     // configuración); si el chunk dice config_size >= 16 pero
     // su cabecera es más corta, esos bytes no son la
@@ -917,7 +917,8 @@ mod tests {
 
     fn test_dir() -> PathBuf {
         let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("aleja-apk-icon-test-{id}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("aleja-apk-icon-test-{id}-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -977,9 +978,7 @@ mod tests {
         if let Some(TestIcon::Literal(path)) = &icon {
             strings.push(path.clone());
         }
-        let pool = build_string_pool(
-            &strings.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
+        let pool = build_string_pool(&strings.iter().map(String::as_str).collect::<Vec<_>>());
         let mut out = Vec::new();
         push_u16(&mut out, 0x0003);
         push_u16(&mut out, 8);
@@ -1043,17 +1042,22 @@ mod tests {
         for (index, (density, _)) in variants.iter().enumerate() {
             let mut chunk = Vec::new();
             push_u16(&mut chunk, 0x0201);
-            push_u16(&mut chunk, 20);
+            // header_size de un chunk de tipo: 20 fijos +
+            // 64 de configuración = 84, como escribe aapt
+            // (ResTable_type: la cabecera INCLUYE la config;
+            // con 20 el guarda de collect_icon_candidates
+            // rechaza el chunk como corrupto).
+            push_u16(&mut chunk, 84);
             push_u32(&mut chunk, 104);
             chunk.push(2); // id de tipo = 2 ("mipmap")
             chunk.push(0);
             push_u16(&mut chunk, 0);
             push_u32(&mut chunk, 1); // entry_count
-            // entries_start apunta a la primera entrada
-            // (88); el array de offsets va justo antes
-            // (84..88), con offsets relativos a entries_start.
+                                     // entries_start apunta a la primera entrada
+                                     // (88); el array de offsets va justo antes
+                                     // (84..88), con offsets relativos a entries_start.
             push_u32(&mut chunk, 88); // entries_start
-            // Configuración (64 bytes, densidad en el byte 14).
+                                      // Configuración (64 bytes, densidad en el byte 14).
             push_u32(&mut chunk, 64);
             push_u16(&mut chunk, 0);
             push_u16(&mut chunk, 0);
@@ -1062,8 +1066,8 @@ mod tests {
             chunk.push(0); // pantalla táctil
             push_u16(&mut chunk, *density);
             chunk.resize(chunk.len() + 64 - 16, 0); // hasta 84 = 20 + 64
-            // Array de offsets (en entries_start - 4): la
-            // entrada va en entries_start + 0.
+                                                    // Array de offsets (en entries_start - 4): la
+                                                    // entrada va en entries_start + 0.
             push_u32(&mut chunk, 0);
             // Entrada + valor. La entrada mide 8 bytes
             // (tamaño 2 + flags 2 + key 4); el valor va justo
@@ -1097,9 +1101,7 @@ mod tests {
             + key_pool.len() as u32
             + spec.len() as u32
             + type_chunks.iter().map(Vec::len).sum::<usize>() as u32;
-        let total = 12u32
-            + value_pool.len() as u32
-            + package_size;
+        let total = 12u32 + value_pool.len() as u32 + package_size;
         let mut out = Vec::new();
         push_u16(&mut out, 0x0002);
         push_u16(&mut out, 12);
@@ -1130,7 +1132,11 @@ mod tests {
     /// image (así el test no depende de bytes mágicos).
     fn tiny_png(red: bool) -> Vec<u8> {
         use image::ImageEncoder;
-        let pixel: [u8; 4] = if red { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+        let pixel: [u8; 4] = if red {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
         let mut pixels = Vec::new();
         for _ in 0..4 {
             pixels.extend_from_slice(&pixel);
@@ -1148,7 +1154,11 @@ mod tests {
     /// WebP 2x2 de un color sólido.
     fn tiny_webp(red: bool) -> Vec<u8> {
         use image::ImageEncoder;
-        let pixel: [u8; 4] = if red { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+        let pixel: [u8; 4] = if red {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
         let mut pixels = Vec::new();
         for _ in 0..4 {
             pixels.extend_from_slice(&pixel);
@@ -1167,8 +1177,8 @@ mod tests {
     fn build_test_apk_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let cursor = Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(cursor);
-        let options =
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
         for (name, data) in files {
             writer.start_file(name, options).unwrap();
             writer.write_all(data).unwrap();
@@ -1187,8 +1197,8 @@ mod tests {
         let path = dir.join("test.xapk");
         let file = File::create(&path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
-        let options =
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
         writer.start_file("manifest.json", options).unwrap();
         writer
             .write_all(br#"{"package_name": "com.example.app", "version_name": "1.0"}"#)
@@ -1201,10 +1211,7 @@ mod tests {
 
     fn icon_apk_with_literal(icon_path: &str, icon_bytes: &[u8]) -> Vec<u8> {
         let manifest = build_manifest(Some(TestIcon::Literal(icon_path.to_string())));
-        build_test_apk_bytes(&[
-            ("AndroidManifest.xml", &manifest),
-            (icon_path, icon_bytes),
-        ])
+        build_test_apk_bytes(&[("AndroidManifest.xml", &manifest), (icon_path, icon_bytes)])
     }
 
     fn icon_apk_with_reference(arsc: &[u8], icon_path: &str, icon_bytes: &[u8]) -> Vec<u8> {
@@ -1229,9 +1236,7 @@ mod tests {
         if let Some(path) = foreground {
             strings.push(path.to_string());
         }
-        let pool = build_string_pool(
-            &strings.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
+        let pool = build_string_pool(&strings.iter().map(String::as_str).collect::<Vec<_>>());
         let mut out = Vec::new();
         push_u16(&mut out, 0x0003);
         push_u16(&mut out, 8);
@@ -1316,11 +1321,7 @@ mod tests {
         let dir = test_dir();
         let png = tiny_png(true);
         let arsc = build_arsc(&[(320, "res/mipmap-xhdpi-v4/ic_launcher.png")]);
-        let bytes = icon_apk_with_reference(
-            &arsc,
-            "res/mipmap-xhdpi-v4/ic_launcher.png",
-            &png,
-        );
+        let bytes = icon_apk_with_reference(&arsc, "res/mipmap-xhdpi-v4/ic_launcher.png", &png);
         let path = dir.join("app.apk");
         std::fs::write(&path, bytes).unwrap();
         let icon = load_icon(&path).unwrap();
@@ -1446,11 +1447,7 @@ mod tests {
         let dir = test_dir();
         let png = tiny_png(true);
         let arsc = build_arsc(&[(320, "res/mipmap-xhdpi-v4/ic_launcher.png")]);
-        let base = icon_apk_with_reference(
-            &arsc,
-            "res/mipmap-xhdpi-v4/ic_launcher.png",
-            &png,
-        );
+        let base = icon_apk_with_reference(&arsc, "res/mipmap-xhdpi-v4/ic_launcher.png", &png);
         let path = write_test_xapk_with_base(&dir, &base);
         let icon = load_icon(&path).unwrap();
         assert_eq!(&icon.rgba[0..4], &[255, 0, 0, 255]);
@@ -1477,17 +1474,13 @@ mod tests {
         // El icono del manifiesto apunta a un .xml
         // (anydpi-v26); su foreground es un PNG literal.
         let arsc = build_arsc(&[(0, "res/mipmap-anydpi-v26/ic_launcher.xml")]);
-        let adaptive =
-            build_adaptive_xml(Some("res/mipmap-xxxhdpi/ic_launcher_foreground.png"));
+        let adaptive = build_adaptive_xml(Some("res/mipmap-xxxhdpi/ic_launcher_foreground.png"));
         let manifest = build_manifest(Some(TestIcon::Reference(0x7f02_0000)));
         let bytes = build_test_apk_bytes(&[
             ("AndroidManifest.xml", &manifest),
             ("resources.arsc", &arsc),
             ("res/mipmap-anydpi-v26/ic_launcher.xml", &adaptive),
-            (
-                "res/mipmap-xxxhdpi/ic_launcher_foreground.png",
-                &png,
-            ),
+            ("res/mipmap-xxxhdpi/ic_launcher_foreground.png", &png),
         ]);
         let path = dir.join("app.apk");
         std::fs::write(&path, bytes).unwrap();

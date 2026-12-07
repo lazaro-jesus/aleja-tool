@@ -44,6 +44,7 @@
 // la rama en inglés tal cual: no tocar esas cadenas sin
 // mirar gui/stepper.rs::mtk_da_markers.
 
+use crate::core::failure_report::{record_failure, FailureReport};
 use crate::core::format::human_size;
 use crate::core::gpt::{read_gpt_table_with_reader, GptReadEvent, GptTable};
 use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
@@ -869,6 +870,40 @@ fn run_da_chain_inner<'a>(
         lang,
         on_tables,
     };
+    // Datos del equipo para el informe estructurado de
+    // fallos (failure_report): se capturan antes del
+    // handshake, el primer paso que puede fallar; la sesión
+    // se consume en into_channel() antes de los pasos del
+    // DA, así que después ya no se podría preguntar. Por
+    // serie (COM) no hay VID/PID (None) y el SoC solo
+    // existe tras chip_info: lo que no se sabe se omite en
+    // cada punto, no se inventa.
+    let (vid, pid) = match session.usb_ids() {
+        Some((vid, pid)) => (Some(vid), Some(pid)),
+        None => (None, None),
+    };
+    // SoC que se conoce en un punto de la cadena: nombre
+    // del chip de la tabla, o el hw_code leído si el chip
+    // no está en ella; None antes de chip_info.
+    let soc_for = |hw_code: Option<u16>| {
+        hw_code.map(|code| {
+            chip_for_brom_hw_code(code)
+                .map(|chip| chip.name.to_string())
+                .unwrap_or_else(|| format!("hw_code 0x{code:04x}"))
+        })
+    };
+    // Un fallo de la cadena: además de la línea de siempre
+    // para la consola/GUI (ChainMsg), el bloque FALLO en el
+    // log de sesión con el paso exacto.
+    let report = |step: &'static str, hw_code: Option<u16>, error: &str| {
+        record_failure(&FailureReport {
+            step,
+            vid,
+            pid,
+            soc: soc_for(hw_code),
+            error: error.to_string(),
+        });
+    };
     // Arranque: sesión fresca (handshake + chip_info dentro)
     // o ya conectada por el llamador (probe: el hw_code viene
     // leído y la línea del chip ya salió fuera).
@@ -876,6 +911,7 @@ fn run_da_chain_inner<'a>(
         ChainStart::Fresh => {
             if let Err(error) = session.handshake() {
                 out.say(ChainMsg::HandshakeFailed(error.to_string()));
+                report("handshake", None, &error.to_string());
                 return None;
             }
             match session.chip_info() {
@@ -950,10 +986,12 @@ fn run_da_chain_inner<'a>(
     }
     if let Err(error) = session.send_da(region.load_address, da1, region.sig_len) {
         out.say(ChainMsg::SendDaFailed(error.to_string()));
+        report("send_da", Some(hw_code), &error.to_string());
         return None;
     }
     if let Err(error) = session.jump_da(region.load_address) {
         out.say(ChainMsg::JumpDaFailed(error.to_string()));
+        report("jump_da", Some(hw_code), &error.to_string());
         return None;
     }
     out.say(ChainMsg::DaUploaded(region.load_address));
@@ -1034,6 +1072,7 @@ fn run_da_chain_inner<'a>(
                 Ok(da_session) => da_session,
                 Err(error) => {
                     out.say(ChainMsg::DaStartFailed(error.to_string()));
+                    report("DaSession::start", Some(hw_code), &error.to_string());
                     return None;
                 }
             };
@@ -1100,7 +1139,8 @@ fn run_da_chain_inner<'a>(
                                     out.say(ChainMsg::Da2Running);
                                 }
                                 Err(error) => {
-                                    out.say(ChainMsg::Da2BootFailed(error.to_string()))
+                                    out.say(ChainMsg::Da2BootFailed(error.to_string()));
+                                    report("boot_to_da2", Some(hw_code), &error.to_string());
                                 }
                             },
                             Err(error) => {
@@ -1206,6 +1246,7 @@ fn run_da_chain_inner<'a>(
                 Ok(()) => out.say(ChainMsg::Da2Running),
                 Err(error) => {
                     out.say(ChainMsg::XFlashDa2BootFailed(error.to_string()));
+                    report("boot_to_da2", Some(hw_code), &error.to_string());
                     shutdown_xflash(&mut out, &mut xf);
                     return None;
                 }

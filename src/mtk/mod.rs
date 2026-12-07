@@ -1660,6 +1660,19 @@ impl MtkBromSession {
             MtkBromSession::Serial(session) => session.display(),
         }
     }
+
+    /// VID/PID USB del equipo, si la sesión va por USB: por
+    /// serie (COM) no hay VID/PID y devuelve None. Lo usa el
+    /// informe estructurado de fallos (failure_report) para
+    /// identificar el equipo que falló sin tocar la sesión.
+    pub(crate) fn usb_ids(&self) -> Option<(u16, u16)> {
+        match self {
+            MtkBromSession::Usb(session) => {
+                Some((session.device.vendor_id, session.device.product_id))
+            }
+            MtkBromSession::Serial(_) => None,
+        }
+    }
 }
 
 impl MtkInfoSession for MtkBromSession {

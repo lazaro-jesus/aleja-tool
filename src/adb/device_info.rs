@@ -260,6 +260,14 @@ pub(crate) fn fill_adb_info(info: &mut DeviceInfo, props: &[(String, String)]) {
         prop(props, "ro.product.brand"),
     );
     take_extra(&mut info.extra, "device", prop(props, "ro.product.device"));
+    // ABI de CPU: dice si el equipo es arm64-v8a o
+    // armeabi-v7a; sirve para elegir la variante
+    // correcta de un APK. Sin aviso si falta, como "device".
+    take_extra(
+        &mut info.extra,
+        "cpu abi",
+        prop(props, "ro.product.cpu.abi"),
+    );
     take_extra_or_warn(
         &mut info.extra,
         &mut info.warnings,

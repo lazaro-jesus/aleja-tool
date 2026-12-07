@@ -650,6 +650,7 @@ fn adb_getprop_full() -> &'static str {
         "[ro.product.brand]: [samsung]\n",
         "[ro.product.model]: [SM-A205U]\n",
         "[ro.product.device]: [a20]\n",
+        "[ro.product.cpu.abi]: [arm64-v8a]\n",
         "[gsm.sim.state]: [READY]\n",
         "[gsm.operator.alpha]: [T-Mobile]\n",
         "[gsm.operator.numeric]: [310260]\n",
@@ -695,6 +696,7 @@ fn adb_info_reads_full_getprop() {
     assert_eq!(extra("build id"), Some("QP1A.190711.020"));
     assert_eq!(extra("brand"), Some("samsung"));
     assert_eq!(extra("device"), Some("a20"));
+    assert_eq!(extra("cpu abi"), Some("arm64-v8a"));
     assert_eq!(extra("flavor"), Some("a20ue-user"));
     assert_eq!(extra("security patch"), Some("2023-02-01"));
     assert_eq!(extra("vendor security patch"), Some("2023-02-01"));
@@ -720,6 +722,7 @@ fn adb_info_reads_full_getprop() {
         shown.contains("vendor security patch: 2023-02-01"),
         "display:\n{shown}"
     );
+    assert!(shown.contains("cpu abi: arm64-v8a"), "display:\n{shown}");
     assert!(
         shown.contains("november 2026 patch: No trae el parche de noviembre de 2026"),
         "display:\n{shown}"

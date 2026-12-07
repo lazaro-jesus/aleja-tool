@@ -2,6 +2,12 @@
 name = "aleja-tool"
 version = "0.1.0"
 edition = "2021"
+# MSRV: eframe 0.37.0 exige Rust 1.95+ (ver rust-toolchain.toml,
+# que fija esa toolchain para que nadie compile con otra por
+# accidente); la CI también la respeta al estar el fichero en
+# el repo.
+rust-version = "1.95"
+license = "MIT"
 
 # El binario es src/main.rs (en src/, junto a los módulos).
 [[bin]]
@@ -33,9 +39,8 @@ serde_json = "1"
 # (mtkclient sej_sec_cfg_sw). Solo se usa el cifrado por bloques
 # (Aes256 + cipher::BlockEncrypt/BlockDecrypt); el modo CBC se hace
 # a mano en seccfg.rs porque los datos son exactamente 32 bytes
-# (sin padding). 0.9.3 es la última estable (crates.io, 2026-11-17):
-# NO está en Cargo.lock todavía; la primera compilación lo resuelve
-# y actualiza el lock automáticamente (cargo lo hace solo).
+# (sin padding). 0.9.4 es la última estable (crates.io, resuelta
+# en Cargo.lock desde la compilación SEJ).
 aes = "0.9"
 # Puerto serie (COM) para el exploit FRP de Samsung por comandos AT
 # (samsung/frp/mod.rs). 4.10.1 es la última estable (2026-09-08, crates.io);
@@ -49,12 +54,10 @@ serialport = { version = "4.10.1", default-features = false }
 dialoguer = "0.12.0"
 # LZ4 frame para el flasheo Odin de .img.lz4 (samsung/odin.rs):
 # los .lz4 de firmware Samsung son frames LZ4 (magic 0x184D2204),
-# no bloques puros (samloader-rs, odin/src/firmware.rs). 0.14.0 es
-# la última estable (lib.rs y Vulert, 2026-11-17; no existe 0.14.2
-# en crates.io a esa fecha). La feature "frame" viene activada
-# por defecto (docs.rs), se pide explícita por robustez. MIT.
-# NO está en Cargo.lock todavía; la primera compilación lo
-# resuelve y actualiza el lock automáticamente (cargo lo hace solo).
+# no bloques puros (samloader-rs, odin/src/firmware.rs). 0.14.2 es
+# la última estable (crates.io, 2026-11-15; resuelta en Cargo.lock).
+# La feature "frame" viene activada por defecto (docs.rs), se pide
+# explícita por robustez. MIT.
 lz4_flex = { version = "0.14", features = ["frame"] }
 # xxhash32 (seed 0) para verificar el checksum de cabecera de los
 # frames LZ4 (samsung/odin/lz4.rs): el segundo byte del xxhash32
@@ -162,3 +165,11 @@ winres = "0.1.12"
 # La optimización también acelera el procesamiento de protocolos en debug.
 [profile.dev]
 opt-level = 3
+
+# Perfil de tests más ligero que dev: sin optimización (el ciclo
+# check/test es lo que manda aquí; el build de tests a opt-level 3
+# tardaba varios minutos) y sin info de depuración (la ubicación
+# del panic viene de Location, no del DWARF).
+[profile.test]
+opt-level = 0
+debug = false

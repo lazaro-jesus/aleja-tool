@@ -50,13 +50,15 @@ use crate::core::gpt::{read_gpt_table_with_reader, GptReadEvent, GptTable};
 use crate::core::pmt::{read_pmt_table_with_reader, PmtReadEvent, PmtTable};
 
 use super::brom_serial::DA_BAUD_RATE;
+use super::da::xflash::{sla_challenge_from_dev_fw_info, validate_sla_signature};
 use super::da::{
     chip_for_brom_hw_code, damode_for_brom_hw_code, extract_emi, select_da_for_hw_code,
-    xf_user_area_params, DaBootMode, DaMode, DaSession, FlashKind, LegacyFlashType,
-    XFlashSession, XmlSession,
+    xf_user_area_params, DaBootMode, DaMode, DaSession, FlashKind, LegacyFlashType, XFlashSession,
+    XmlSession,
 };
-use super::da::xflash::{sla_challenge_from_dev_fw_info, validate_sla_signature};
-use super::{da_file_kind, read_auth_file, DaKind, MtkBromSession, MtkChannel, MtkDevice, TargetConfig};
+use super::{
+    da_file_kind, read_auth_file, DaKind, MtkBromSession, MtkChannel, MtkDevice, TargetConfig,
+};
 use crate::core::bulk_channel::ChannelError;
 
 /// Idioma de las líneas que emite la cadena: la GUI en
@@ -84,8 +86,12 @@ pub(crate) enum ChainMsg {
     // La DA elegida: mismo texto en los dos idiomas (la consola
     // y la GUI lo emitían igual) y el stepper de la GUI lo lee
     // por prefijo ("DA: " / "DA auto: ").
-    DaSelected { path: String },
-    DaAutoSelected { path: String },
+    DaSelected {
+        path: String,
+    },
+    DaAutoSelected {
+        path: String,
+    },
     NoDaEntry(u16),
     NoDa1Region,
     NoDa1Bytes,
@@ -93,24 +99,40 @@ pub(crate) enum ChainMsg {
     TargetConfigFailed(String),
     SendAuthFailed(String),
     AuthAccepted,
-    ReadAuthFailed { path: String, error: String },
+    ReadAuthFailed {
+        path: String,
+        error: String,
+    },
     SlaDisabled,
     SlaAccepted,
     SlaFailed(String),
-    ReadSlaKeyFailed { path: String, error: String },
+    ReadSlaKeyFailed {
+        path: String,
+        error: String,
+    },
     SendDaFailed(String),
     JumpDaFailed(String),
     DaUploaded(u32),
-    EmiBlob { version: u32, len: usize },
+    EmiBlob {
+        version: u32,
+        len: usize,
+    },
     EmiNoBlob,
-    EmiReadFailed { path: String, error: String },
+    EmiReadFailed {
+        path: String,
+        error: String,
+    },
     DaStartFailed(String),
     // Cambio de velocidad serie del DA a 460800 (opt-in):
     // intento, cambiado con éxito (la DA contestó al sync a
     // esa velocidad) o fallido con fallback a 115200 (la
     // cadena sigue en cualquier caso).
-    DaBaudTrying { baud: u32 },
-    DaBaudChanged { baud: u32 },
+    DaBaudTrying {
+        baud: u32,
+    },
+    DaBaudChanged {
+        baud: u32,
+    },
     DaBaudFallback(String),
     NoDa2Bytes,
     DramConfigured {
@@ -473,9 +495,7 @@ impl DaChainSession {
     pub(crate) fn finish(&mut self) -> Result<(), ChannelError> {
         match self {
             DaChainSession::Legacy(session) => session.finish(),
-            DaChainSession::XFlash(session) => {
-                session.shutdown(false, false, DaBootMode::Normal)
-            }
+            DaChainSession::XFlash(session) => session.shutdown(false, false, DaBootMode::Normal),
         }
     }
 
@@ -600,11 +620,7 @@ fn read_sla_key_file(path: &str) -> Result<Vec<u8>, ChannelError> {
 /// un fichero y no se puede comprobar, seguir sería dejar
 /// la DA sin autenticar y que las operaciones de después
 /// fallaran sin explicar por qué.
-fn sla_challenge_step(
-    out: &mut ChainOut,
-    xf: &mut dyn SlaSession,
-    sla_key_path: &str,
-) -> bool {
+fn sla_challenge_step(out: &mut ChainOut, xf: &mut dyn SlaSession, sla_key_path: &str) -> bool {
     if sla_key_path.is_empty() {
         return true;
     }
@@ -670,11 +686,7 @@ fn sla_challenge_step(
 /// decisión del usuario).
 /// Devuelve true si la cadena sigue, false si debe abortarse:
 /// no se pudo leer el fichero, o el BROM rechazó el auth.
-fn send_auth_step(
-    out: &mut ChainOut,
-    session: &mut dyn AuthSession,
-    auth_path: &str,
-) -> bool {
+fn send_auth_step(out: &mut ChainOut, session: &mut dyn AuthSession, auth_path: &str) -> bool {
     if auth_path.is_empty() {
         return true;
     }
@@ -1132,8 +1144,7 @@ fn run_da_chain_inner<'a>(
                             None => out.say(ChainMsg::DramNotNeeded),
                         }
                         match da_session.expect_soc_ok() {
-                            Ok(()) => match da_session.boot_to_da2(da2, da2_region.load_address)
-                            {
+                            Ok(()) => match da_session.boot_to_da2(da2, da2_region.load_address) {
                                 Ok(()) => {
                                     da2_running = true;
                                     out.say(ChainMsg::Da2Running);
@@ -1143,9 +1154,7 @@ fn run_da_chain_inner<'a>(
                                     report("boot_to_da2", Some(hw_code), &error.to_string());
                                 }
                             },
-                            Err(error) => {
-                                out.say(ChainMsg::SocOkFailed(error.to_string()))
-                            }
+                            Err(error) => out.say(ChainMsg::SocOkFailed(error.to_string())),
                         }
                     }
                     Err(error) => out.say(ChainMsg::DaSetupFailed(error.to_string())),
@@ -1220,9 +1229,9 @@ fn run_da_chain_inner<'a>(
             let mut xf = XFlashSession::start(channel);
             xf.set_dacode(entry.hw_code as u32);
             match xf.get_packet_length() {
-                Ok((write, read)) => out.line(format!(
-                    "XFlash packet length: write {write}, read {read}"
-                )),
+                Ok((write, read)) => {
+                    out.line(format!("XFlash packet length: write {write}, read {read}"))
+                }
                 Err(error) => {
                     out.say(ChainMsg::XFlashPacketLengthFailed(error.to_string()));
                     shutdown_xflash(&mut out, &mut xf);
@@ -1276,20 +1285,13 @@ fn run_da_chain_inner<'a>(
                             // Sin parámetros del área de usuario
                             // no hay lectura: el tipo desconocido
                             // no se inventa (GptUnknownKind).
-                            if let Ok((storage, parttype)) =
-                                xf_user_area_params(flash_info.kind)
-                            {
+                            if let Ok((storage, parttype)) = xf_user_area_params(flash_info.kind) {
                                 gpt = read_gpt_table(
                                     &mut out,
                                     total,
                                     table_sentinels,
                                     &mut |bytes_needed| {
-                                        xf.read_data(
-                                            storage,
-                                            parttype,
-                                            0,
-                                            bytes_needed as u64,
-                                        )
+                                        xf.read_data(storage, parttype, 0, bytes_needed as u64)
                                     },
                                 );
                             } else {
@@ -1325,16 +1327,12 @@ fn run_da_chain_inner<'a>(
                     out.say(ChainMsg::XmlReady);
                     match xml.set_runtime_parameter() {
                         Ok(()) => out.say(ChainMsg::XmlRuntimeSet),
-                        Err(error) => {
-                            out.say(ChainMsg::XmlRuntimeFailed(error.to_string()))
-                        }
+                        Err(error) => out.say(ChainMsg::XmlRuntimeFailed(error.to_string())),
                     }
                 }
                 Err(error) => out.say(ChainMsg::XmlStartFailed(error.to_string())),
             }
-            out.line(
-                "XML DA: no flash info is read here (same as the console probe).".to_string(),
-            );
+            out.line("XML DA: no flash info is read here (same as the console probe).".to_string());
             None
         }
     }
@@ -1358,34 +1356,24 @@ fn read_gpt_table(
     table_sentinels: bool,
     read: &mut dyn FnMut(u32) -> Result<Vec<u8>, ChannelError>,
 ) -> Option<GptTable> {
-    let table = read_gpt_table_with_reader(
-        total_size_bytes,
-        read,
-        &mut |event| match event {
-            GptReadEvent::Found {
-                partition_count,
-                sector_size,
-            } => out.say(ChainMsg::GptFound {
-                partition_count,
-                sector_size,
-            }),
-            GptReadEvent::Partition(display) => {
-                out.say(ChainMsg::GptPartition(display))
-            }
-            GptReadEvent::ParseFailed { sector_size, error } => {
-                out.say(ChainMsg::GptParseFailed {
-                    sector_size,
-                    error: error.to_string(),
-                })
-            }
-            GptReadEvent::ReadFailed { sector_size, error } => {
-                out.say(ChainMsg::GptReadFailed {
-                    sector_size,
-                    error: error.to_string(),
-                })
-            }
-        },
-    );
+    let table = read_gpt_table_with_reader(total_size_bytes, read, &mut |event| match event {
+        GptReadEvent::Found {
+            partition_count,
+            sector_size,
+        } => out.say(ChainMsg::GptFound {
+            partition_count,
+            sector_size,
+        }),
+        GptReadEvent::Partition(display) => out.say(ChainMsg::GptPartition(display)),
+        GptReadEvent::ParseFailed { sector_size, error } => out.say(ChainMsg::GptParseFailed {
+            sector_size,
+            error: error.to_string(),
+        }),
+        GptReadEvent::ReadFailed { sector_size, error } => out.say(ChainMsg::GptReadFailed {
+            sector_size,
+            error: error.to_string(),
+        }),
+    });
     if table_sentinels {
         if let Some(table) = &table {
             // Nombres para el desplegable del panel de
@@ -1410,20 +1398,11 @@ fn read_pmt_table(
     da: &mut DaSession,
     table_sentinels: bool,
 ) -> Option<PmtTable> {
-    let table = read_pmt_table_with_reader(
-        || da.read_pmt(),
-        &mut |event| match event {
-            PmtReadEvent::Found { partition_count } => {
-                out.say(ChainMsg::PmtFound { partition_count })
-            }
-            PmtReadEvent::Partition(display) => {
-                out.say(ChainMsg::PmtPartition(display))
-            }
-            PmtReadEvent::ReadFailed { error } => {
-                out.say(ChainMsg::PmtReadFailed(error.to_string()))
-            }
-        },
-    );
+    let table = read_pmt_table_with_reader(|| da.read_pmt(), &mut |event| match event {
+        PmtReadEvent::Found { partition_count } => out.say(ChainMsg::PmtFound { partition_count }),
+        PmtReadEvent::Partition(display) => out.say(ChainMsg::PmtPartition(display)),
+        PmtReadEvent::ReadFailed { error } => out.say(ChainMsg::PmtReadFailed(error.to_string())),
+    });
     if table_sentinels {
         if let Some(table) = &table {
             // Nombres para el desplegable del panel de
@@ -1467,10 +1446,7 @@ mod tests {
             );
             out.table_names(MtkTableKind::Pmt, vec!["nvram".to_string()]);
         }
-        assert_eq!(
-            lines,
-            vec!["MTK-GPT: boot, system", "MTK-PMT: nvram"]
-        );
+        assert_eq!(lines, vec!["MTK-GPT: boot, system", "MTK-PMT: nvram"]);
         assert_eq!(
             seen,
             vec![
@@ -1687,7 +1663,10 @@ mod tests {
             }),
             "    DA auto: MTK_DA_V5.bin (la ruta pedida no cubría el chip)"
         );
-        assert_eq!(probe(ChainMsg::NoDaEntry(0x0766)), "    no DA entry for hw_code 0x0766");
+        assert_eq!(
+            probe(ChainMsg::NoDaEntry(0x0766)),
+            "    no DA entry for hw_code 0x0766"
+        );
         assert_eq!(
             probe(ChainMsg::DaUploaded(0x0020_0000)),
             "    DA uploaded, jumping to 0x00200000"
@@ -1722,7 +1701,10 @@ mod tests {
         // render inglés; con el prefijo del probe quedan en
         // 6, como las emitía probe_gpt/probe_pmt.
         assert_eq!(
-            format!("    {}", ChainMsg::GptPartition("boot".to_string()).render(ChainLang::English)),
+            format!(
+                "    {}",
+                ChainMsg::GptPartition("boot".to_string()).render(ChainLang::English)
+            ),
             "      boot"
         );
         assert_eq!(
@@ -1763,17 +1745,11 @@ mod tests {
             "      frp"
         );
         assert_eq!(
-            ChainMsg::PmtFound {
-                partition_count: 2
-            }
-            .render(ChainLang::English),
+            ChainMsg::PmtFound { partition_count: 2 }.render(ChainLang::English),
             "PMT (2 partitions):"
         );
         assert_eq!(
-            ChainMsg::PmtFound {
-                partition_count: 2
-            }
-            .render(ChainLang::Spanish),
+            ChainMsg::PmtFound { partition_count: 2 }.render(ChainLang::Spanish),
             "    PMT (2 particiones):"
         );
     }
@@ -1792,17 +1768,15 @@ mod tests {
                 lang: ChainLang::English,
                 on_tables: None,
             };
-            read_gpt_table(
-                &mut out,
-                30_000_000_000,
-                true,
-                &mut |_| {
-                    Err(ChannelError::Protocol("boom".to_string()))
-                },
-            )
+            read_gpt_table(&mut out, 30_000_000_000, true, &mut |_| {
+                Err(ChannelError::Protocol("boom".to_string()))
+            })
         };
         assert!(table.is_none());
-        assert_eq!(lines, vec!["GPT read failed (sector 512): boom"]);
+        assert_eq!(
+            lines,
+            vec!["GPT read failed (sector 512): protocol error: boom"]
+        );
         // El mismo lector, por la vía XFlash (read_data), da
         // el mismo resultado: el cuerpo es uno solo.
         let mut lines: Vec<String> = Vec::new();
@@ -1812,18 +1786,16 @@ mod tests {
                 lang: ChainLang::English,
                 on_tables: None,
             };
-            read_gpt_table(
-                &mut out,
-                30_000_000_000,
-                true,
-                &mut |bytes_needed| {
-                    assert_eq!(bytes_needed, 34 * 512);
-                    Err(ChannelError::Protocol("boom".to_string()))
-                },
-            )
+            read_gpt_table(&mut out, 30_000_000_000, true, &mut |bytes_needed| {
+                assert_eq!(bytes_needed, 34 * 512);
+                Err(ChannelError::Protocol("boom".to_string()))
+            })
         };
         assert!(table.is_none());
-        assert_eq!(lines, vec!["GPT read failed (sector 512): boom"]);
+        assert_eq!(
+            lines,
+            vec!["GPT read failed (sector 512): protocol error: boom"]
+        );
     }
 
     /// Falso de AuthSession: el target_config y el send_auth se
@@ -1873,10 +1845,7 @@ mod tests {
 
     /// Corre send_auth_step con el falso y recoge las líneas
     /// emitidas (en inglés): devuelve (sigue, líneas).
-    fn run_auth_step(
-        session: &mut FakeAuthSession,
-        auth_path: &str,
-    ) -> (bool, Vec<String>) {
+    fn run_auth_step(session: &mut FakeAuthSession, auth_path: &str) -> (bool, Vec<String>) {
         let mut lines: Vec<String> = Vec::new();
         let continues = {
             let mut out = ChainOut {
@@ -1892,8 +1861,7 @@ mod tests {
     /// Fichero .auth temporal con estos bytes (lo lee
     /// read_auth_file): se borra al final del test.
     fn write_temp_auth(bytes: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir()
-            .join(format!("aleja-test-auth-{}.bin", std::process::id()));
+        let path = std::env::temp_dir().join(format!("aleja-test-auth-{}.bin", std::process::id()));
         std::fs::write(&path, bytes).expect("escribir auth temporal");
         path
     }
@@ -1928,8 +1896,7 @@ mod tests {
             config_raw: 0x01,
             ..FakeAuthSession::daa_on()
         };
-        let (continues, lines) =
-            run_auth_step(&mut session, "no-existe.auth");
+        let (continues, lines) = run_auth_step(&mut session, "no-existe.auth");
         assert!(continues);
         assert_eq!(lines, vec!["DAA off, auth file not sent."]);
         assert_eq!(session.target_config_calls, 1);
@@ -1950,7 +1917,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "target config read failed: boom (sending the auth file anyway)",
+                "target config read failed: protocol error: boom (sending the auth file anyway)",
                 "auth accepted (SEND_AUTH OK)",
             ]
         );
@@ -1967,15 +1934,17 @@ mod tests {
         let (continues, lines) = run_auth_step(&mut session, path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
         assert!(!continues);
-        assert_eq!(lines, vec!["send_auth failed: status 0x7009"]);
+        assert_eq!(
+            lines,
+            vec!["send_auth failed: protocol error: status 0x7009"]
+        );
         assert_eq!(session.sent.len(), 1);
     }
 
     #[test]
     fn send_auth_step_aborts_when_auth_file_unreadable() {
         let mut session = FakeAuthSession::daa_on();
-        let (continues, lines) =
-            run_auth_step(&mut session, "no-existe.auth");
+        let (continues, lines) = run_auth_step(&mut session, "no-existe.auth");
         assert!(!continues);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("Could not read auth file no-existe.auth: "));
@@ -2097,10 +2066,7 @@ mod tests {
 
     /// Corre sla_challenge_step con el falso y recoge las
     /// líneas emitidas (en inglés): devuelve (sigue, líneas).
-    fn run_sla_step(
-        session: &mut FakeSlaSession,
-        sla_key_path: &str,
-    ) -> (bool, Vec<String>) {
+    fn run_sla_step(session: &mut FakeSlaSession, sla_key_path: &str) -> (bool, Vec<String>) {
         let mut lines: Vec<String> = Vec::new();
         let continues = {
             let mut out = ChainOut {
@@ -2118,10 +2084,8 @@ mod tests {
     /// test, para no chocar con otros tests en paralelo. Se
     /// borra al final del test.
     fn write_temp_sla_key(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "aleja-test-sla-{name}-{}.bin",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("aleja-test-sla-{name}-{}.bin", std::process::id()));
         std::fs::write(&path, bytes).expect("escribir clave SLA temporal");
         path
     }
@@ -2181,7 +2145,7 @@ mod tests {
         let (continues, lines) = run_sla_step(&mut session, path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
         assert!(!continues);
-        assert_eq!(lines, vec!["SLA challenge failed: boom"]);
+        assert_eq!(lines, vec!["SLA challenge failed: protocol error: boom"]);
         assert!(session.sent.is_empty());
     }
 
@@ -2198,7 +2162,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(
             lines[0].starts_with(
-                "SLA challenge failed: GET_DEV_FW_INFO reply too short for the SLA challenge: "
+                "SLA challenge failed: protocol error: GET_DEV_FW_INFO reply too short for the SLA challenge: "
             ),
             "error must name the short reply: {}",
             lines[0]
@@ -2229,7 +2193,7 @@ mod tests {
         assert!(!continues);
         assert_eq!(
             lines,
-            vec!["SLA challenge failed: SLA signature must be exactly 256 bytes, got 100"]
+            vec!["SLA challenge failed: protocol error: SLA signature must be exactly 256 bytes, got 100"]
         );
         assert!(session.sent.is_empty());
     }
@@ -2243,7 +2207,7 @@ mod tests {
         assert!(!continues);
         assert_eq!(
             lines,
-            vec!["SLA challenge failed: SLA signature is all zeros: dummy auth is not allowed"]
+            vec!["SLA challenge failed: protocol error: SLA signature is all zeros: dummy auth is not allowed"]
         );
         assert!(session.sent.is_empty());
     }
@@ -2253,8 +2217,7 @@ mod tests {
         let path = write_temp_sla_key("rejected", &[0x01; 256]);
         let mut session = FakeSlaSession {
             challenge_error: Some(
-                "XFlash params rejected: 0xc0020004 (error (security, code 0x0004))"
-                    .to_string(),
+                "XFlash params rejected: 0xc0020004 (error (security, code 0x0004))".to_string(),
             ),
             ..FakeSlaSession::enabled()
         };
@@ -2264,7 +2227,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(
             lines[0].starts_with(
-                "SLA challenge failed: XFlash params rejected: 0xc0020004"
+                "SLA challenge failed: protocol error: XFlash params rejected: 0xc0020004"
             ),
             "error must carry the DA status: {}",
             lines[0]

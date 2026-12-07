@@ -34,8 +34,10 @@
 //   tablas, error antes de cualquier <configure>. La
 //   autenticación de servidor OEM (Xiaomi EDL Auth, OPPO) NO es
 //   implementable: no hay protocolo público.
-// - Sin modo Memory Debug / ramdump (0x900e): no se implementa.
-// - Sin multi-imagen Sahara: upload_loader() sube un solo loader.
+// - Modo Memory Debug / ramdump (0x900e): dump_memory() en
+//   sahara.rs + dump_memory_to_dir() en ramdump.rs.
+// - Multi-imagen Sahara: upload_loader_multi() y
+//   upload_loader_with_extras() (el loader se sirve como id 13).
 // - El paquete ZLP de escritura (vacío) tras un chunk múltiplo del
 //   max packet size se envía con un Buffer vacío de nusb; no se ha
 //   podido verificar que nusb lo acepte en Windows (sin cargo aquí).

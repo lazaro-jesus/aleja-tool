@@ -122,6 +122,17 @@ pub const SAHARA_RAMDUMP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const EDL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const EDL_WRITE_CHUNK: usize = 1024 * 1024;
 
+/// Tope de iteraciones del bucle de subida (upload_images): sin
+/// deadline global, un equipo que pida datos en bucle ciclaría
+/// para siempre. 100.000 iteraciones cubre de sobra cualquier
+/// subida legítima (un READ_DATA por trozo).
+const UPLOAD_MAX_ITERATIONS: u32 = 100_000;
+
+/// Tope del payload de EXECUTE_DATA (qdl sahara.c rechaza
+/// data_len == 0 o mayor que el búfer): un EXECUTE que anuncie
+/// más de 1 MiB es un equipo corrupto, no una respuesta real.
+const SAHARA_EXECUTE_MAX_DATA: usize = 1024 * 1024;
+
 pub(crate) const ZLP_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Modo Sahara, anunciado por el equipo en HELLO.
@@ -419,7 +430,8 @@ impl SaharaSession {
     /// sahara_run()). Un image_id desconocido se responde con
     /// RESET + error (qdl). Quirk MSM8916 (qdl
     /// sahara_has_done_pending_quirk()): si se suministró
-    /// exactamente una imagen con id 13, un DONE_RESP con
+    /// exactamente una imagen con id 13 — o un único fichero en
+    /// modo single-file, que es el programmer — un DONE_RESP con
     /// status 0 se trata como completo.
     pub fn upload_loader_multi(
         &mut self,
@@ -475,9 +487,14 @@ impl SaharaSession {
             }
         }
         // Quirk MSM8916: una sola imagen con id 13 que reporta
-        // DONE_RESP status 0 es completa (qdl).
+        // DONE_RESP status 0 es completa (qdl). En modo
+        // single_file el único fichero ES el programmer (se sirve
+        // para cualquier id, incluido el 13), así que el quirk
+        // aplica también ahí: antes la condición exigía
+        // !single_file y el quirk era inalcanzable en el camino
+        // normal upload_loader().
         let msm8916_quirk =
-            !single_file && images.len() == 1 && images[0].0 == 13;
+            images.len() == 1 && (single_file || images[0].0 == 13);
         // Resuelve qué bytes servir para un image_id pedido.
         let resolve = |image_id: u32| -> Option<&[u8]> {
             if single_file {
@@ -489,7 +506,22 @@ impl SaharaSession {
                     .map(|(_, bytes)| *bytes)
             }
         };
+        // Tope de iteraciones: un equipo que pida READ_DATA de
+        // longitud 0 o DONE_RESP 0 en bucle no debe ciclar para
+        // siempre (solo hay timeout por paquete, no deadline
+        // global). Una subida legítima es un puñado de miles de
+        // iteraciones como mucho (un READ_DATA por trozo).
+        let mut iterations: u32 = 0;
         loop {
+            iterations = iterations.checked_add(1).ok_or_else(|| {
+                ChannelError::Protocol("Sahara upload iteration limit exceeded".to_string())
+            })?;
+            if iterations > UPLOAD_MAX_ITERATIONS {
+                return Err(ChannelError::Protocol(
+                    "Sahara upload iteration limit exceeded (device keeps requesting data)"
+                        .to_string(),
+                ));
+            }
             let packet = self.read_packet()?;
             let cmd = u32_le(&packet, 0);
             match cmd {
@@ -532,6 +564,12 @@ impl SaharaSession {
                     };
                     let offset = u32_le(&packet, 12) as usize;
                     let length = u32_le(&packet, 16) as usize;
+                    if length == 0 {
+                        let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
+                        return Err(ChannelError::Protocol(
+                            "READ_DATA with zero length (device looping?)".to_string(),
+                        ));
+                    }
                     let end = offset.checked_add(length).ok_or_else(|| {
                         ChannelError::Protocol("READ_DATA offset overflow".to_string())
                     })?;
@@ -563,6 +601,12 @@ impl SaharaSession {
                     };
                     let offset = u64_le(&packet, 16);
                     let length = u64_le(&packet, 24);
+                    if length == 0 {
+                        let _ = self.send_packet(SAHARA_RESET_CMD, &[]);
+                        return Err(ChannelError::Protocol(
+                            "READ_DATA64 with zero length (device looping?)".to_string(),
+                        ));
+                    }
                     let end = offset.checked_add(length).ok_or_else(|| {
                         ChannelError::Protocol("READ_DATA64 offset overflow".to_string())
                     })?;
@@ -640,7 +684,10 @@ impl SaharaSession {
         length: u64,
         bit64: bool,
     ) -> Result<Vec<u8>, ChannelError> {
-        let mut out = Vec::with_capacity(length as usize);
+        // La capacidad inicial se capa a 1 MiB: `length` viene del
+        // equipo y un valor corrupto no debe intentar reservar
+        // gigas de RAM de una vez (el vector crece por demanda).
+        let mut out = Vec::with_capacity((length as usize).min(1 << 20));
         let mut offset = 0u64;
         while offset < length {
             let chunk_len = (length - offset).min(SAHARA_DEBUG_BLOCK_SIZE as u64);
@@ -674,6 +721,12 @@ impl SaharaSession {
                 .transport
                 .read_exact(chunk_len as usize, SAHARA_RAMDUMP_READ_TIMEOUT)?;
             out.extend_from_slice(&chunk);
+            // Cada chunk es como máximo 512 KiB, múltiplo exacto
+            // del MPS 512: el equipo envía un ZLP tras él y hay
+            // que drenarlo, o envenena la siguiente lectura (qdl
+            // sahara.c sahara_debug64_one: lectura extra de 10 ms
+            // tras cada chunk).
+            self.transport.drain_zlp()?;
             offset += chunk_len;
         }
         Ok(out)
@@ -835,8 +888,20 @@ impl SaharaSession {
                 "EXECUTE_RESPONSE with zero data_length".to_string(),
             ));
         }
+        if data_length > SAHARA_EXECUTE_MAX_DATA {
+            return Err(ChannelError::Protocol(format!(
+                "EXECUTE_RESPONSE data_length {} exceeds max {} (device response corrupt?)",
+                data_length, SAHARA_EXECUTE_MAX_DATA
+            )));
+        }
         self.send_packet(SAHARA_EXECUTE_DATA_CMD, &client_cmd.to_le_bytes())?;
-        self.transport.read_exact(data_length, SAHARA_TIMEOUT)
+        let data = self
+            .transport
+            .read_exact(data_length, SAHARA_TIMEOUT)?;
+        // Si el payload es múltiplo del MPS, el ZLP que sigue
+        // envenenaría la próxima lectura Sahara: drenarlo.
+        self.transport.drain_zlp()?;
+        Ok(data)
     }
 
     /// Variante de execute() para comandos de cambio de modo
@@ -870,8 +935,18 @@ impl SaharaSession {
         if data_length == 0 {
             return Ok(Vec::new());
         }
+        if data_length > SAHARA_EXECUTE_MAX_DATA {
+            return Err(ChannelError::Protocol(format!(
+                "EXECUTE_RESPONSE data_length {} exceeds max {} (device response corrupt?)",
+                data_length, SAHARA_EXECUTE_MAX_DATA
+            )));
+        }
         self.send_packet(SAHARA_EXECUTE_DATA_CMD, &client_cmd.to_le_bytes())?;
-        self.transport.read_exact(data_length, SAHARA_TIMEOUT)
+        let data = self
+            .transport
+            .read_exact(data_length, SAHARA_TIMEOUT)?;
+        self.transport.drain_zlp()?;
+        Ok(data)
     }
 
     /// Versión de software del SBL (modo comando, EXECUTE 0x07):
@@ -1402,12 +1477,21 @@ mod tests {
     }
 
     #[test]
-    fn upload_loader_continues_after_done_resp_pending_single_file() {
+    fn upload_loader_msm8916_quirk_treats_pending_as_complete_single_file() {
+        // Quirk MSM8916 también en modo single-file: el único
+        // fichero es el programmer, así que DONE_RESP 0 tras la
+        // única imagen termina la subida (antes el quirk exigía
+        // !single_file y era inalcanzable aquí: la subida seguía
+        // leyendo y el saludo Firehose se interpretaba como
+        // paquete Sahara o se agotaba el timeout).
         let loader: Vec<u8> = (0..8).collect();
         let mut exact = Vec::new();
         exact.extend_from_slice(&read_data_packet(7, 0, 4));
         exact.extend_from_slice(&eoi_packet(7, 0));
         exact.extend_from_slice(&done_resp_packet(0));
+        // Sin el quirk, el equipo pediría el resto del loader
+        // aquí; con el quirk, la subida ya terminó y estos bytes
+        // no se leen.
         exact.extend_from_slice(&read_data_packet(7, 4, 4));
         exact.extend_from_slice(&eoi_packet(7, 0));
         exact.extend_from_slice(&done_resp_packet(1));
@@ -1415,13 +1499,25 @@ mod tests {
             session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
         session.upload_loader(&loader).expect("upload");
         let done = build_sahara_packet(SAHARA_DONE_CMD, &[]);
-        // Los dos READ_DATA sirven el loader en orden (0..4, 4..8);
-        // el orden en el cable es chunk, DONE, chunk, DONE.
         let mut ordered = loader[0..4].to_vec();
         ordered.extend_from_slice(&done);
-        ordered.extend_from_slice(&loader[4..8]);
-        ordered.extend_from_slice(&done);
         assert_eq!(*written.lock().expect("written"), ordered);
+    }
+
+    #[test]
+    fn upload_loader_zero_length_read_data_fails() {
+        let loader: Vec<u8> = (0..8).collect();
+        let exact = read_data_packet(7, 0, 0);
+        let (mut session, written) =
+            session_with_hello(SaharaMode::ImageTxPending, vec![], exact);
+        let error = session
+            .upload_loader(&loader)
+            .expect_err("zero-length READ_DATA must fail, not loop");
+        assert!(error.to_string().contains("zero length"), "{error}");
+        assert_eq!(
+            *written.lock().expect("written"),
+            build_sahara_packet(SAHARA_RESET_CMD, &[])
+        );
     }
 
     #[test]
@@ -1838,6 +1934,29 @@ mod tests {
         );
         let data = session.read_debug_data().expect("debug data");
         assert_eq!(data, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn execute_rejects_huge_data_length_before_reading() {
+        // EXECUTE_RESP que anuncia 2 MiB (más que el tope de 1 MiB):
+        // debe fallar antes de mandar EXECUTE_DATA y sin intentar
+        // reservar/leer esos bytes.
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&SAHARA_CMD_READ_DEBUG_DATA.to_le_bytes());
+        resp.extend_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
+        let packet = build_sahara_packet(SAHARA_EXECUTE_RESP_CMD, &resp);
+        let (mut session, written) =
+            session_with_hello(SaharaMode::Command, vec![], packet);
+        let error = session
+            .read_debug_data()
+            .expect_err("data_length over 1 MiB must fail");
+        assert!(error.to_string().contains("exceeds max"), "{error}");
+        // Solo el EXECUTE: no se envió EXECUTE_DATA.
+        let expected = build_sahara_packet(
+            SAHARA_EXECUTE_CMD,
+            &SAHARA_CMD_READ_DEBUG_DATA.to_le_bytes(),
+        );
+        assert_eq!(*written.lock().expect("written"), expected);
     }
 
     #[test]

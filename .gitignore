@@ -20,6 +20,18 @@ assets/platform-tools/
 # mtk-assets (DA y payloads Penumbra): no se suben al repo.
 assets/mtk-da/
 
+# Loaders Qualcomm descargados por build.rs desde el repo
+# público qualcomm-loaders (84 firehose): no se suben al repo.
+assets/qualcomm-firehose/
+
+# Motor base iPhone descargado por build.rs desde el zip
+# prebuilt de jrjr/libimobiledevice-windows: no se sube al repo.
+assets/libimobiledevice/
+
+# DLL libusb suelta que usa el empaquetado (package.ps1 /
+# package.bat) para el zip: binario, no se sube al repo.
+assets/libusb/
+
 # Zip de distribución (package.ps1 / package.bat lo crean junto
 # al script): es un artefacto del build, no se sube al repo.
 ALEJA-Tool.zip

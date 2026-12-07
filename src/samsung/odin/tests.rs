@@ -2,11 +2,11 @@
 // Módulo hijo de odin: `use super::*` sigue viendo los ítems
 // privados de odin/mod.rs y los re-exports de pit.rs y lz4.rs.
 
-use super::*;
+use super::super::transport::SerialTransport;
 use super::fake_transport::FakeOdinTransport;
 use super::opener::OdinOpener;
-use super::super::transport::SerialTransport;
 use super::pit::{save_pit_backup_to, serialize_pit, PIT_ENTRY_SIZE, PIT_HEADER_SIZE, PIT_MAGIC};
+use super::*;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -240,8 +240,7 @@ fn odin_response_parse_rejects_wrong_size() {
     assert!(OdinResponse::parse(&[]).is_err());
     assert!(OdinResponse::parse(&[0; 7]).is_err());
     assert!(OdinResponse::parse(&[0; 9]).is_err());
-    let parsed =
-        OdinResponse::parse(&[0x01, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]).unwrap();
+    let parsed = OdinResponse::parse(&[0x01, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]).unwrap();
     assert_eq!(parsed.response_type, 1);
     assert_eq!(parsed.value, 0xffff_ffff);
 }
@@ -421,8 +420,7 @@ fn erase_userdata_subcommand_is_seven() {
 
 #[test]
 fn finish_to_download_ends_session_and_requests_download_reboot() {
-    let (mut session, written) =
-        fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
+    let (mut session, written) = fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
     session.finish_to_download().unwrap();
 
     let bytes = written_bytes(&written);
@@ -430,10 +428,11 @@ fn finish_to_download_ends_session_and_requests_download_reboot() {
     assert_eq!(written_box(&bytes, 3), (ODIN_CMD_CLOSE, 0x02));
 }
 
-/// Caja de comando en `written` en el índice `n` (tras el
-/// "ODIN" inicial de 4 bytes): devuelve (id, subcomando).
+/// Caja de comando en `written` en el índice `n` (tras la
+/// sonda "DVIF" de 4 bytes y el "ODIN" inicial de 4 bytes):
+/// devuelve (id, subcomando).
 fn written_box(bytes: &[u8], n: usize) -> (u32, u32) {
-    let base = 4 + n * ODIN_REQUEST_SIZE;
+    let base = 8 + n * ODIN_REQUEST_SIZE;
     let id = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
     let sub = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap());
     (id, sub)
@@ -534,7 +533,7 @@ fn send_pit_uses_odin4_subcommands_not_dump_ones() {
     assert_eq!(written_box(&bytes, 3), (ODIN_CMD_PIT, 0x01));
     assert_eq!(written_int_data(&bytes, 3, 0), size);
     // Datos en bruto tras la caja 3, y caja final 0x65/0x02.
-    let data_at = 4 + 4 * ODIN_REQUEST_SIZE;
+    let data_at = 8 + 4 * ODIN_REQUEST_SIZE;
     assert_eq!(&bytes[data_at..data_at + pit.len()], pit.as_slice());
     let end_at = data_at + pit.len();
     assert_eq!(box_at(&bytes, end_at), (ODIN_CMD_PIT, 0x02));
@@ -607,12 +606,11 @@ fn flash_progress_reports_partition_and_overall() {
     let (mut session, _written) = fake_session_with_replies(flash_300b_replies());
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_for_callback = std::sync::Arc::clone(&seen);
-    let callback: FlashProgressCallback =
-        std::sync::Arc::new(move |snapshot: &FlashProgress| {
-            if let Ok(mut guard) = seen_for_callback.lock() {
-                guard.push(snapshot.clone());
-            }
-        });
+    let callback: FlashProgressCallback = std::sync::Arc::new(move |snapshot: &FlashProgress| {
+        if let Ok(mut guard) = seen_for_callback.lock() {
+            guard.push(snapshot.clone());
+        }
+    });
     session.set_flash_progress(callback, data.len() as u64, 1);
     session
         .flash(&super_entry(), &data)
@@ -758,8 +756,14 @@ fn announce_session_total_sent_once_not_per_partition() {
     // en su PR #20). Dos flasheos de 300 B con total 10 000:
     // una sola caja 0x64/0x02, con el total de sesión.
     let mut replies = vec![odin_response(ODIN_CMD_SESSION, 0)];
-    replies.extend(flash_300b_replies());
-    replies.extend(flash_300b_replies());
+    // Con el total ya anunciado, flash() no llama a
+    // set_total: cada flasheo consume 4 respuestas, no 5
+    // (sin la SESSION inicial de flash_300b_replies, que
+    // era la respuesta al set_total interno de flash).
+    let mut announced_flash_replies = flash_300b_replies();
+    announced_flash_replies.remove(0);
+    replies.extend(announced_flash_replies.clone());
+    replies.extend(announced_flash_replies);
     let (mut session, written) = fake_session_with_replies(replies);
     session
         .announce_session_total_bytes(10_000)
@@ -775,10 +779,10 @@ fn announce_session_total_sent_once_not_per_partition() {
         .flash(&super_entry(), &data)
         .expect("flash 2 must succeed");
     let bytes = written_bytes(&written);
-    // "ODIN" + inicio (2 cajas) + anuncio (1 caja) + 2
+    // "DVIF" + "ODIN" + inicio (2 cajas) + anuncio (1 caja) + 2
     // flasheos (0x66/0x00, 0x66/0x02, trozo de 1 MiB,
     // 0x66/0x03 cada uno): 9 cajas + 2 MiB de datos.
-    assert_eq!(bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
+    assert_eq!(bytes.len(), 8 + 9 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
     // La única caja 0x64/0x02 es el anuncio, con el total
     // de sesión (10 000), no el tamaño de la partición.
     assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
@@ -788,7 +792,7 @@ fn announce_session_total_sent_once_not_per_partition() {
     assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
     assert_eq!(written_box(&bytes, 4), (0x66, 0x02));
     // Segundo flasheo: 0x66/0x00 directo, sin 0x64/0x02.
-    let second = 4 + 6 * ODIN_REQUEST_SIZE + 1_048_576;
+    let second = 8 + 6 * ODIN_REQUEST_SIZE + 1_048_576;
     assert_eq!(box_at(&bytes, second), (0x66, 0x00));
     assert_eq!(box_at(&bytes, second + ODIN_REQUEST_SIZE), (0x66, 0x02));
 }
@@ -801,8 +805,8 @@ fn announce_session_total_zero_is_noop() {
         .announce_session_total_bytes(0)
         .expect("zero total is a no-op");
     let bytes = written_bytes(&written);
-    // Solo el inicio: "ODIN" + 2 cajas, sin 0x64/0x02.
-    assert_eq!(bytes.len(), 4 + 2 * ODIN_REQUEST_SIZE);
+    // Solo el inicio: "DVIF" + "ODIN" + 2 cajas, sin 0x64/0x02.
+    assert_eq!(bytes.len(), 8 + 2 * ODIN_REQUEST_SIZE);
 }
 
 #[test]
@@ -810,12 +814,11 @@ fn finish_with_reboot_closes_then_reboots_in_order() {
     // finish(true): primero el cierre (0x67/0x00) y luego
     // el reinicio (0x67/0x01), en ese orden. El éxito solo
     // dice que la orden se envió, no que el teléfono reinició.
-    let (mut session, written) =
-        fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
+    let (mut session, written) = fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
     session.finish(true).expect("finish must succeed");
     let bytes = written_bytes(&written);
     // "ODIN" + inicio (2 cajas) + cierre + reinicio.
-    assert_eq!(bytes.len(), 4 + 4 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 4 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 2), (0x67, 0x00));
     assert_eq!(written_box(&bytes, 3), (0x67, 0x01));
 }
@@ -825,24 +828,22 @@ fn finish_with_reboot_skips_reboot_when_close_fails() {
     // Si el cierre (0x67/0x00) falla (ack no cero), NO se
     // envía el reinicio y el error del cierre se propaga
     // (bug real: finish() lo enviaba igual).
-    let (mut session, written) =
-        fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 1)]);
+    let (mut session, written) = fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 1)]);
     let result = session.finish(true);
     assert!(result.is_err(), "a failed close must fail finish");
     let bytes = written_bytes(&written);
     // "ODIN" + inicio (2 cajas) + cierre: sin 0x67/0x01.
-    assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 3 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 2), (0x67, 0x00));
 }
 
 #[test]
 fn finish_without_reboot_sends_close_only() {
     // finish(false): solo el cierre, sin reinicio.
-    let (mut session, written) =
-        fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
+    let (mut session, written) = fake_session_with_replies(vec![odin_response(ODIN_CMD_CLOSE, 0)]);
     session.finish(false).expect("finish must succeed");
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 3 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 2), (0x67, 0x00));
 }
 
@@ -969,8 +970,7 @@ fn dump_pit_respects_cancel_before_first_block() {
     // Stop antes del volcado del PIT: no se lee ningún
     // bloque del teléfono (Gemini tanda 8).
     crate::core::cancel::clear_cancel();
-    let (mut session, _written) =
-        fake_session_with_replies(vec![odin_response(ODIN_CMD_PIT, 500)]);
+    let (mut session, _written) = fake_session_with_replies(vec![odin_response(ODIN_CMD_PIT, 500)]);
     crate::core::cancel::request_cancel();
     let result = session.dump_pit();
     // Limpiar el flag ANTES de afirmar: es global y un
@@ -1000,7 +1000,9 @@ fn dump_pit_close_failure_records_warning_but_returns_pit() {
         odin_response(ODIN_CMD_PIT, 1),
     ];
     let (mut session, _written) = fake_session_with_replies(replies);
-    let dumped = session.dump_pit().expect("PIT must dump despite the failed close");
+    let dumped = session
+        .dump_pit()
+        .expect("PIT must dump despite the failed close");
     assert_eq!(dumped.raw, pit, "dumped PIT must be the canned one");
     let warning = session
         .take_pit_close_warning()
@@ -1024,7 +1026,9 @@ fn dump_pit_clean_close_leaves_no_warning() {
         odin_response(ODIN_CMD_PIT, 0),
     ];
     let (mut session, _written) = fake_session_with_replies(replies);
-    session.dump_pit().expect("PIT must dump with a clean close");
+    session
+        .dump_pit()
+        .expect("PIT must dump with a clean close");
     assert!(
         session.take_pit_close_warning().is_none(),
         "a clean close must leave no warning"
@@ -1126,8 +1130,7 @@ fn overwrite_partitions_with_zeros_respects_cancel() {
         fota_filename: String::new(),
     };
     crate::core::cancel::request_cancel();
-    let result =
-        session.overwrite_partitions_with_zeros_and_reboot(std::slice::from_ref(&entry));
+    let result = session.overwrite_partitions_with_zeros_and_reboot(std::slice::from_ref(&entry));
     crate::core::cancel::clear_cancel();
     assert!(
         matches!(result, Err(ChannelError::Cancelled)),
@@ -1171,7 +1174,7 @@ fn erase_and_reboot_real_sends_reboot() {
     // "ODIN" + inicio (0x64/0x00, 0x64/0x05) + borrado
     // (0x64/0x07) + cierre (0x67/0x00) + reinicio
     // (0x67/0x01): 5 cajas.
-    assert_eq!(bytes.len(), 4 + 5 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 5 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 2), (0x64, 0x07));
     assert_eq!(written_box(&bytes, 3), (0x67, 0x00));
     assert_eq!(written_box(&bytes, 4), (0x67, 0x01));
@@ -1185,7 +1188,7 @@ fn erase_failure_sends_no_reboot() {
     let result = session.erase_userdata_and_reboot();
     assert!(result.is_err());
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 3 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 2), (0x64, 0x07));
 }
 
@@ -1296,8 +1299,15 @@ fn a505g_pit_parses_55_entries() {
 fn zeroable_partitions_excludes_userdata_a505g() {
     let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
     let zeroable = zeroable_partitions(&parsed);
-    assert_eq!(zeroable.len(), 54);
+    // 55 entradas menos userdata y las 10 críticas
+    // (bootloader, pgpt, sgpt, efs, sec_efs, nvram,
+    // nvdata, protect1, protect2, seccfg: ver
+    // CRITICAL_PARTITION_NAMES en core/partition_names).
+    assert_eq!(zeroable.len(), 44);
     assert!(zeroable.iter().all(|e| e.name != "userdata"));
+    assert!(zeroable
+        .iter()
+        .all(|e| !crate::core::partition_names::is_critical_partition_name(&e.name)));
     assert!(zeroable.iter().any(|e| e.name == "frp"));
     assert!(zeroable.iter().any(|e| e.name == "cache"));
 }
@@ -1330,7 +1340,9 @@ fn zeroable_partitions_excludes_usrdata_alias() {
         .unwrap()
         .name = "USRDATA".to_string();
     let zeroable = zeroable_partitions(&parsed);
-    assert_eq!(zeroable.len(), 54);
+    // Como arriba: 55 menos userdata (aquí "USRDATA") y
+    // las 10 críticas.
+    assert_eq!(zeroable.len(), 44);
     assert!(zeroable.iter().all(|e| e.name != "USRDATA"));
     assert!(zeroable.iter().any(|e| e.name == "frp"));
 }
@@ -1382,11 +1394,7 @@ fn parse_partition_selection_rejects_userdata_and_bad_input() {
 #[test]
 fn validate_selection_rejects_unknown_name_and_userdata() {
     let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
-    assert!(validate_partition_zero_selection(
-        &parsed,
-        &["nope".to_string()]
-    )
-    .is_err());
+    assert!(validate_partition_zero_selection(&parsed, &["nope".to_string()]).is_err());
     assert!(validate_partition_zero_selection(&parsed, &[]).is_err());
     match validate_partition_zero_selection(&parsed, &["userdata".to_string()]) {
         Ok(_) => assert!(false, "userdata must be rejected"),
@@ -1395,11 +1403,9 @@ fn validate_selection_rejects_unknown_name_and_userdata() {
             "unexpected error: {error}"
         ),
     }
-    let ok = validate_partition_zero_selection(
-        &parsed,
-        &["cache".to_string(), "cache".to_string()],
-    )
-    .unwrap();
+    let ok =
+        validate_partition_zero_selection(&parsed, &["cache".to_string(), "cache".to_string()])
+            .unwrap();
     assert_eq!(ok.len(), 1);
     assert_eq!(ok[0].name, "cache");
 }
@@ -1418,11 +1424,12 @@ fn one_partition_flash_replies() -> Vec<Vec<u8>> {
 }
 
 /// intData[i] de la caja de comando `n` en `written`
-/// (tras el "ODIN" inicial de 4 bytes). Solo vale para
-/// cajas consecutivas: tras un trozo de datos, las cajas
-/// siguientes se desplazan (ver box_at).
+/// (tras la sonda "DVIF" de 4 bytes y el "ODIN" inicial
+/// de 4 bytes). Solo vale para cajas consecutivas: tras un
+/// trozo de datos, las cajas siguientes se desplazan
+/// (ver box_at).
 fn written_int_data(bytes: &[u8], n: usize, i: usize) -> u32 {
-    let base = 4 + n * ODIN_REQUEST_SIZE + 8 + i * 4;
+    let base = 8 + n * ODIN_REQUEST_SIZE + 8 + i * 4;
     u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap())
 }
 
@@ -1447,7 +1454,8 @@ fn int_data_at(bytes: &[u8], offset: usize, i: usize) -> u32 {
 /// 1024, así que se busca por cabecera en vez de calcular
 /// el offset. Solo hay un commit por flasheo de partición.
 fn find_commit_box(bytes: &[u8]) -> usize {
-    let mut offset = 4;
+    // Las cajas empiezan tras "DVIF" (4) + "ODIN" (4).
+    let mut offset = 8;
     while offset + 8 <= bytes.len() {
         if box_at(bytes, offset) == (ODIN_CMD_TRANSMIT, 0x03) {
             return offset;
@@ -1479,12 +1487,14 @@ fn slice_commit_unified_layout_for_ap_on_protocol_2() {
         fota_filename: String::new(),
     };
     let (mut session, written, _dropped) = fake_session_for_slot(one_partition_flash_replies());
-    session.flash(&entry, &[0xAA; 8]).expect("AP flash must succeed");
+    session
+        .flash(&entry, &[0xAA; 8])
+        .expect("AP flash must succeed");
     let bytes = written_bytes(&written);
     // El commit 0x66/0x03 se busca por su cabecera, no por
     // offset fijo: tras el trozo de datos las cajas se
     // desplazan (ver el aviso de written_int_data) y la
-    // aritmética 4 + 5*1024 + 1 MiB no cae en la caja.
+    // aritmética 8 + 5*1024 + 1 MiB no cae en la caja.
     let commit = find_commit_box(&bytes);
     assert_eq!(box_at(&bytes, commit), (ODIN_CMD_TRANSMIT, 0x03));
     assert_eq!(int_data_at(&bytes, commit, 0), 0);
@@ -1512,7 +1522,9 @@ fn slice_commit_legacy_layout_for_cp_on_protocol_2() {
         fota_filename: String::new(),
     };
     let (mut session, written, _dropped) = fake_session_for_slot(one_partition_flash_replies());
-    session.flash(&entry, &[0xAA; 8]).expect("CP flash must succeed");
+    session
+        .flash(&entry, &[0xAA; 8])
+        .expect("CP flash must succeed");
     let bytes = written_bytes(&written);
     let commit = find_commit_box(&bytes);
     assert_eq!(box_at(&bytes, commit), (ODIN_CMD_TRANSMIT, 0x03));
@@ -1546,23 +1558,20 @@ fn zero_overwrite_frp_a505g_writes_only_zeros_and_reboots() {
     // "ODIN" + inicio (2 cajas) + flasheo (set_total,
     // 0x66/0x00, 0x66/0x02, trozo de 1 MiB, 0x66/0x03)
     // + cierre + reinicio: 8 cajas + 1 MiB de datos.
-    assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(bytes.len(), 8 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
     assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
     assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
     assert_eq!(written_box(&bytes, 4), (0x66, 0x02));
     assert_eq!(written_int_data(&bytes, 4, 0), 1_048_576);
     // Tras el trozo de 1 MiB: 0x66/0x03, cierre y reinicio.
-    let commit = 4 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
+    let commit = 8 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
     assert_eq!(box_at(&bytes, commit), (0x66, 0x03));
     assert_eq!(int_data_at(&bytes, commit, 1), 1_048_576);
     assert_eq!(box_at(&bytes, commit + ODIN_REQUEST_SIZE), (0x67, 0x00));
-    assert_eq!(
-        box_at(&bytes, commit + 2 * ODIN_REQUEST_SIZE),
-        (0x67, 0x01)
-    );
+    assert_eq!(box_at(&bytes, commit + 2 * ODIN_REQUEST_SIZE), (0x67, 0x01));
     // El trozo mandado al equipo es solo ceros, del
     // tamaño exacto de la partición.
-    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    let chunk_start = 8 + 5 * ODIN_REQUEST_SIZE;
     assert!(bytes[chunk_start..chunk_start + 1_048_576]
         .iter()
         .all(|byte| *byte == 0));
@@ -1589,12 +1598,12 @@ fn zero_overwrite_persistent_a505g_512kib() {
     );
     assert!(outcome.reboot_sent);
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(bytes.len(), 8 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
     assert_eq!(written_int_data(&bytes, 4, 0), 524_288);
-    let commit = 4 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
+    let commit = 8 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
     assert_eq!(box_at(&bytes, commit), (0x66, 0x03));
     assert_eq!(int_data_at(&bytes, commit, 1), 524_288);
-    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    let chunk_start = 8 + 5 * ODIN_REQUEST_SIZE;
     assert!(bytes[chunk_start..chunk_start + 1_048_576]
         .iter()
         .all(|byte| *byte == 0));
@@ -1625,13 +1634,13 @@ fn zero_overwrite_two_partitions_a505g() {
     let bytes = written_bytes(&written);
     // "ODIN" + inicio (2) + 2 flasheos (4 cajas + trozo
     // de 1 MiB cada uno) + cierre + reinicio.
-    assert_eq!(bytes.len(), 4 + 12 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
+    assert_eq!(bytes.len(), 8 + 12 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
     // Cierre y reinicio, tras los dos trozos de 1 MiB.
-    let close = 4 + 10 * ODIN_REQUEST_SIZE + 2 * 1_048_576;
+    let close = 8 + 10 * ODIN_REQUEST_SIZE + 2 * 1_048_576;
     assert_eq!(box_at(&bytes, close), (0x67, 0x00));
     assert_eq!(box_at(&bytes, close + ODIN_REQUEST_SIZE), (0x67, 0x01));
-    let first_chunk = 4 + 5 * ODIN_REQUEST_SIZE;
-    let second_chunk = 4 + 9 * ODIN_REQUEST_SIZE + 1_048_576;
+    let first_chunk = 8 + 5 * ODIN_REQUEST_SIZE;
+    let second_chunk = 8 + 9 * ODIN_REQUEST_SIZE + 1_048_576;
     assert!(bytes[first_chunk..first_chunk + 1_048_576]
         .iter()
         .all(|byte| *byte == 0));
@@ -1649,7 +1658,10 @@ fn zero_overwrite_rejects_unknown_size_oversize_userdata_and_critical() {
     let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
     let userdata = parsed.find_entry("userdata").unwrap().clone();
     let super_entry = parsed.find_entry("super").unwrap().clone();
-    assert_eq!(partition_capacity(&super_entry).unwrap(), Some(6_081_740_800));
+    assert_eq!(
+        partition_capacity(&super_entry).unwrap(),
+        Some(6_081_740_800)
+    );
     let fat = PitEntry {
         binary_type: 0,
         device_type: 1,
@@ -1720,12 +1732,11 @@ fn zero_overwrite_flash_failure_sends_no_reboot() {
     // el reinicio: el equipo se queda en Download.
     let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
     let frp = parsed.find_entry("frp").unwrap().clone();
-    let (mut session, written) =
-        fake_session_with_replies(vec![odin_response(0xffff_ffff, 0)]);
+    let (mut session, written) = fake_session_with_replies(vec![odin_response(0xffff_ffff, 0)]);
     let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
     assert!(result.is_err());
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 3 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 3 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
 }
 
@@ -1766,11 +1777,7 @@ fn fake_exclusive_session_with_controls(
         odin_response(ODIN_CMD_SESSION, 0),
     ];
     replies.extend(exact_replies);
-    super::fake_transport::session_with_exclusive_port(
-        vec![b"LOKE".to_vec()],
-        replies,
-        "COM6",
-    )
+    super::fake_transport::session_with_exclusive_port(vec![b"LOKE".to_vec()], replies, "COM6")
 }
 
 #[test]
@@ -1790,8 +1797,7 @@ fn zero_overwrite_reopens_port_before_first_write() {
     // Puerto exclusivo: el log 12:19 UTC era un COM, y el
     // fake sin puerto ya no afirma reaperturas (reopen()
     // devuelve false sin puerto que reabrir).
-    let (mut session, written, controls, _registry) =
-        fake_exclusive_session_with_controls(replies);
+    let (mut session, written, controls, _registry) = fake_exclusive_session_with_controls(replies);
     let outcome = session
         .overwrite_partitions_with_zeros_and_reboot(&[frp])
         .unwrap();
@@ -1799,7 +1805,7 @@ fn zero_overwrite_reopens_port_before_first_write() {
     assert_eq!(controls.reopen_count(), 1);
     assert!(outcome.reboot_sent);
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(bytes.len(), 8 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
     assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
 }
 
@@ -1817,8 +1823,7 @@ fn zero_overwrite_retries_first_write_once_after_access_denied() {
     let frp = parsed.find_entry("frp").unwrap().clone();
     let mut replies = one_partition_flash_replies();
     replies.push(odin_response(ODIN_CMD_CLOSE, 0));
-    let (mut session, written, controls, _registry) =
-        fake_exclusive_session_with_controls(replies);
+    let (mut session, written, controls, _registry) = fake_exclusive_session_with_controls(replies);
     controls.set_fail_writes(1);
     let outcome = session
         .overwrite_partitions_with_zeros_and_reboot(&[frp])
@@ -1829,7 +1834,7 @@ fn zero_overwrite_retries_first_write_once_after_access_denied() {
     let bytes = written_bytes(&written);
     // "ODIN" + inicio (2) + set_total fallido + set_total
     // reintentado + resto del flasheo: 9 cajas + 1 MiB.
-    assert_eq!(bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(bytes.len(), 8 + 9 * ODIN_REQUEST_SIZE + 1_048_576);
     assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
     assert_eq!(written_box(&bytes, 3), (0x64, 0x02));
     assert_eq!(written_box(&bytes, 4), (0x66, 0x00));
@@ -1856,7 +1861,7 @@ fn zero_overwrite_reopen_failure_is_clear_and_writes_nothing() {
     );
     assert_eq!(controls.reopen_count(), 1);
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 2 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 2 * ODIN_REQUEST_SIZE);
 }
 
 #[test]
@@ -1870,9 +1875,9 @@ fn zero_overwrite_later_write_failure_is_not_retried() {
     let mut replies = one_partition_flash_replies();
     replies.push(odin_response(ODIN_CMD_CLOSE, 0));
     let (mut session, written, controls) = fake_session_with_controls(replies);
-    // Escrituras del transporte: 0 "ODIN", 1 y 2 inicio
-    // de sesión, 3 set_total_bytes, 4 la 0x66/0x00.
-    controls.set_fail_write_index(Some(4));
+    // Escrituras del transporte: 0 "DVIF", 1 "ODIN", 2 y 3
+    // inicio de sesión, 4 set_total_bytes, 5 la 0x66/0x00.
+    controls.set_fail_write_index(Some(5));
     let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
     assert!(result.is_err());
     let message = result.unwrap_err().to_string();
@@ -1882,8 +1887,8 @@ fn zero_overwrite_later_write_failure_is_not_retried() {
     );
     assert_eq!(controls.reopen_count(), 1);
     let bytes = written_bytes(&written);
-    // "ODIN" + inicio (2) + set_total + 0x66/0x00 fallida.
-    assert_eq!(bytes.len(), 4 + 4 * ODIN_REQUEST_SIZE);
+    // "DVIF" + "ODIN" + inicio (2) + set_total + 0x66/0x00 fallida.
+    assert_eq!(bytes.len(), 8 + 4 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
 }
 
@@ -1927,8 +1932,7 @@ fn zero_overwrite_reopens_exclusive_port_and_writes() {
     let frp = parsed.find_entry("frp").unwrap().clone();
     let mut replies = one_partition_flash_replies();
     replies.push(odin_response(ODIN_CMD_CLOSE, 0));
-    let (mut session, written, controls, _registry) =
-        fake_exclusive_session_with_controls(replies);
+    let (mut session, written, controls, _registry) = fake_exclusive_session_with_controls(replies);
     let outcome = session
         .overwrite_partitions_with_zeros_and_reboot(&[frp])
         .unwrap();
@@ -1936,7 +1940,7 @@ fn zero_overwrite_reopens_exclusive_port_and_writes() {
     assert_eq!(controls.reopen_count(), 1);
     assert!(outcome.reboot_sent);
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(bytes.len(), 8 + 8 * ODIN_REQUEST_SIZE + 1_048_576);
     assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
 }
 
@@ -1951,8 +1955,7 @@ fn zero_overwrite_reopen_failure_releases_handle_and_reports_lost_port() {
     // inicio de sesión.
     let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
     let frp = parsed.find_entry("frp").unwrap().clone();
-    let (mut session, written, controls, registry) =
-        fake_exclusive_session_with_controls(vec![]);
+    let (mut session, written, controls, registry) = fake_exclusive_session_with_controls(vec![]);
     controls.set_fail_reopen(true);
     let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
     assert!(result.is_err());
@@ -1967,7 +1970,7 @@ fn zero_overwrite_reopen_failure_releases_handle_and_reports_lost_port() {
     // quedó libre en el registro.
     assert!(registry.acquire("COM6").is_ok());
     let bytes = written_bytes(&written);
-    assert_eq!(bytes.len(), 4 + 2 * ODIN_REQUEST_SIZE);
+    assert_eq!(bytes.len(), 8 + 2 * ODIN_REQUEST_SIZE);
 }
 
 #[test]
@@ -2076,8 +2079,7 @@ fn compressed_slices_partial_last_slice() {
     // corte por cobertura, el divisor seguía leyendo hasta
     // 30 bloques y chocaba con el EndMark.
     let mib = 1024 * 1024;
-    let (data, info) =
-        synthetic_frame(11, &[mib, mib, mib / 2], 2 * mib as u64 + mib as u64 / 2);
+    let (data, info) = synthetic_frame(11, &[mib, mib, mib / 2], 2 * mib as u64 + mib as u64 / 2);
     let slices = split(&data, &info);
     assert_eq!(slices.len(), 1);
     assert_eq!(slices[0].decompressed_size, 2 * mib + mib / 2);
@@ -2139,11 +2141,7 @@ fn compressed_slices_rejects_extra_block_after_content() {
 /// (ContentLengthError), así que los frames mentirosos se
 /// construyen aparte (ver frame_with_lying_content_size).
 fn encode_lz4_frame(data: &[u8], content_size: Option<u64>) -> Vec<u8> {
-    encode_lz4_frame_with_block_size(
-        data,
-        content_size,
-        lz4_flex::frame::BlockSize::Max64KB,
-    )
+    encode_lz4_frame_with_block_size(data, content_size, lz4_flex::frame::BlockSize::Max64KB)
 }
 
 /// Como encode_lz4_frame(), pero con el tamaño máximo de bloque
@@ -2158,8 +2156,7 @@ fn encode_lz4_frame_with_block_size(
     let frame_info = lz4_flex::frame::FrameInfo::new()
         .content_size(content_size)
         .block_size(block_size);
-    let mut encoder =
-        lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
+    let mut encoder = lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
     encoder
         .write_all(data)
         .expect("writing to an in-memory encoder cannot fail");
@@ -2203,9 +2200,7 @@ fn xxh32(data: &[u8]) -> u32 {
         let mut v3 = 0u32;
         let mut v4 = P1.wrapping_neg();
         while pos + 16 <= len {
-            let lane = |at: usize| {
-                u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
-            };
+            let lane = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
             v1 = v1
                 .wrapping_add(lane(pos).wrapping_mul(P2))
                 .rotate_left(13)
@@ -2333,7 +2328,10 @@ fn lz4_round_trip_empty() {
     for content_size in [Some(0u64), None] {
         let frame = encode_lz4_frame(&[], content_size);
         let out = decompress_lz4_frame(&frame, u64::MAX).expect("empty frame must decode");
-        assert!(out.is_empty(), "empty frame with {content_size:?} must decode to empty");
+        assert!(
+            out.is_empty(),
+            "empty frame with {content_size:?} must decode to empty"
+        );
     }
 }
 
@@ -2421,8 +2419,7 @@ fn lz4_lying_header_decode_error_names_partial_write() {
     let data = vec![0u8; 31 * mib];
     let frame = frame_with_lying_content_size(&data, (30 * mib) as u64);
     let total = data.len() as u64;
-    let (mut session, _written) =
-        fake_session_with_replies(flash_replies_for_len(total));
+    let (mut session, _written) = fake_session_with_replies(flash_replies_for_len(total));
     let error = session
         .flash_lz4_from_reader(
             &mmc_entry(70000),
@@ -2637,11 +2634,7 @@ fn lz4_truncated_frame_errors() {
     let frame = encode_lz4_frame(&data, Some(data.len() as u64));
     for cut in [frame.len() - 5, frame.len() / 2] {
         match decompress_lz4_frame(&frame[..cut], u64::MAX) {
-            Ok(out) => assert!(
-                false,
-                "truncated frame must fail, got {} bytes",
-                out.len()
-            ),
+            Ok(out) => assert!(false, "truncated frame must fail, got {} bytes", out.len()),
             Err(_) => {}
         }
     }
@@ -2715,7 +2708,10 @@ impl std::io::Read for SharedStream {
 
 impl std::io::Write for SharedStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(buf);
+        self.written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -3053,7 +3049,7 @@ fn flash_from_reader_matches_flash_byte_for_byte() {
     // de 0xAB + relleno a 1 MiB con ceros): comprobación
     // independiente del camino viejo.
     let bytes = written_bytes(&new_written);
-    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
+    let chunk_start = 8 + 5 * ODIN_REQUEST_SIZE;
     assert_eq!(&bytes[chunk_start..chunk_start + 300], data.as_slice());
     assert!(bytes[chunk_start + 300..chunk_start + 1_048_576]
         .iter()
@@ -3068,13 +3064,11 @@ fn flash_from_reader_streams_31_mib_in_two_slices() {
     let mib = 1024 * 1024;
     let data = vec![0xABu8; 31 * mib];
     let total = data.len() as u64;
-    let (mut old_session, old_written) =
-        fake_session_with_replies(flash_replies_for_len(total));
+    let (mut old_session, old_written) = fake_session_with_replies(flash_replies_for_len(total));
     old_session
         .flash(&super_entry(), &data)
         .expect("fake flash must succeed");
-    let (mut new_session, new_written) =
-        fake_session_with_replies(flash_replies_for_len(total));
+    let (mut new_session, new_written) = fake_session_with_replies(flash_replies_for_len(total));
     new_session
         .flash_from_reader(
             &super_entry(),
@@ -3087,20 +3081,17 @@ fn flash_from_reader_streams_31_mib_in_two_slices() {
     assert_eq!(old_bytes, new_bytes);
     // "ODIN" + inicio (2 cajas) + set_total (1) + 2 slices
     // (3 cajas cada uno) + 31 trozos de 1 MiB.
-    assert_eq!(old_bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 31 * mib);
+    assert_eq!(old_bytes.len(), 8 + 9 * ODIN_REQUEST_SIZE + 31 * mib);
     // El segundo slice empieza tras el commit del primero:
     // 0x66/0x00 en ese offset.
-    let second_slice = 4 + 6 * ODIN_REQUEST_SIZE + 30 * mib;
-    assert_eq!(
-        box_at(&old_bytes, second_slice),
-        (ODIN_CMD_TRANSMIT, 0x00)
-    );
+    let second_slice = 8 + 6 * ODIN_REQUEST_SIZE + 30 * mib;
+    assert_eq!(box_at(&old_bytes, second_slice), (ODIN_CMD_TRANSMIT, 0x00));
     // Contenido independiente: los 31 trozos llevan 0xAB.
-    let chunk1 = 4 + 5 * ODIN_REQUEST_SIZE;
+    let chunk1 = 8 + 5 * ODIN_REQUEST_SIZE;
     assert!(old_bytes[chunk1..chunk1 + 30 * mib]
         .iter()
         .all(|byte| *byte == 0xAB));
-    let chunk2 = 4 + 8 * ODIN_REQUEST_SIZE + 30 * mib;
+    let chunk2 = 8 + 8 * ODIN_REQUEST_SIZE + 30 * mib;
     assert!(old_bytes[chunk2..chunk2 + mib]
         .iter()
         .all(|byte| *byte == 0xAB));
@@ -3153,8 +3144,11 @@ fn flash_lz4_from_reader_matches_flash_lz4() {
     // Contenido independiente: el trozo lleva los 200 KiB
     // descomprimidos tal cual (no el frame LZ4).
     let bytes = written_bytes(&new_written);
-    let chunk_start = 4 + 5 * ODIN_REQUEST_SIZE;
-    assert_eq!(&bytes[chunk_start..chunk_start + data.len()], data.as_slice());
+    let chunk_start = 8 + 5 * ODIN_REQUEST_SIZE;
+    assert_eq!(
+        &bytes[chunk_start..chunk_start + data.len()],
+        data.as_slice()
+    );
 }
 
 #[test]
@@ -3166,13 +3160,11 @@ fn flash_lz4_from_reader_streams_31_mib_in_two_slices() {
     let data = vec![0u8; 31 * mib];
     let frame = encode_lz4_frame(&data, Some(data.len() as u64));
     let total = data.len() as u64;
-    let (mut old_session, old_written) =
-        fake_session_with_replies(flash_replies_for_len(total));
+    let (mut old_session, old_written) = fake_session_with_replies(flash_replies_for_len(total));
     old_session
         .flash_lz4(&super_entry(), &frame, None)
         .expect("fake flash_lz4 must succeed");
-    let (mut new_session, new_written) =
-        fake_session_with_replies(flash_replies_for_len(total));
+    let (mut new_session, new_written) = fake_session_with_replies(flash_replies_for_len(total));
     new_session
         .flash_lz4_from_reader(
             &super_entry(),
@@ -3184,14 +3176,14 @@ fn flash_lz4_from_reader_streams_31_mib_in_two_slices() {
     let old_bytes = written_bytes(&old_written);
     let new_bytes = written_bytes(&new_written);
     assert_eq!(old_bytes, new_bytes);
-    assert_eq!(old_bytes.len(), 4 + 9 * ODIN_REQUEST_SIZE + 31 * mib);
+    assert_eq!(old_bytes.len(), 8 + 9 * ODIN_REQUEST_SIZE + 31 * mib);
     // Contenido independiente: los 31 trozos llevan ceros
     // (la imagen eran 31 MiB de ceros).
-    let chunk1 = 4 + 5 * ODIN_REQUEST_SIZE;
+    let chunk1 = 8 + 5 * ODIN_REQUEST_SIZE;
     assert!(old_bytes[chunk1..chunk1 + 30 * mib]
         .iter()
         .all(|byte| *byte == 0));
-    let chunk2 = 4 + 8 * ODIN_REQUEST_SIZE + 30 * mib;
+    let chunk2 = 8 + 8 * ODIN_REQUEST_SIZE + 30 * mib;
     assert!(old_bytes[chunk2..chunk2 + mib]
         .iter()
         .all(|byte| *byte == 0));
@@ -3265,18 +3257,12 @@ fn flash_zeros_writes_only_zeros() {
     // offsets absolutos de base 8.
     assert_eq!(bytes.len(), 8 + 6 * ODIN_REQUEST_SIZE + 1_048_576);
     assert_eq!(box_at(&bytes, 8 + 2 * ODIN_REQUEST_SIZE), (0x64, 0x02));
-    assert_eq!(
-        int_data_at(&bytes, 8 + 2 * ODIN_REQUEST_SIZE, 0),
-        300
-    );
+    assert_eq!(int_data_at(&bytes, 8 + 2 * ODIN_REQUEST_SIZE, 0), 300);
     assert_eq!(
         box_at(&bytes, 8 + 4 * ODIN_REQUEST_SIZE),
         (ODIN_CMD_TRANSMIT, 0x02)
     );
-    assert_eq!(
-        int_data_at(&bytes, 8 + 4 * ODIN_REQUEST_SIZE, 0),
-        131_072
-    );
+    assert_eq!(int_data_at(&bytes, 8 + 4 * ODIN_REQUEST_SIZE, 0), 131_072);
     let chunk_start = 8 + 5 * ODIN_REQUEST_SIZE;
     assert!(bytes[chunk_start..chunk_start + 1_048_576]
         .iter()

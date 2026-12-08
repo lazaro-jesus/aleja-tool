@@ -161,6 +161,10 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Fou
 
 [build-dependencies]
 winres = "0.1.12"
+# zip también como build-dep: build.rs extrae platform-tools y
+# libimobiledevice con el crate (Rust puro) en Windows, porque el
+# Expand-Archive de windows-latest falla (CI run #21, 2026-12-08).
+zip = { version = "9.8", default-features = false, features = ["deflate"] }
 
 # La optimización también acelera el procesamiento de protocolos en debug.
 [profile.dev]

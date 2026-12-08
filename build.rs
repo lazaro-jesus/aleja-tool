@@ -19,9 +19,12 @@
 //
 // Descarga con `curl` (Linux y Windows 10+, donde curl.exe viene
 // con el sistema); en Windows, si curl falla, se prueba con
-// PowerShell (Invoke-WebRequest). Extracción con `unzip`
-// (Linux; si falta, python3 -m zipfile) o Expand-Archive
-// (PowerShell, Windows). Si todo falla, el build se detiene con
+// PowerShell (Invoke-WebRequest). Extracción con el crate `zip`
+// (Rust puro) en Windows — el Expand-Archive de windows-latest
+// falla con "Cannot find an overload for ExtractToDirectory"
+// (CI run #21, 2026-12-08) — y con `unzip` en Linux (si falta,
+// python3 -m zipfile). Expand-Archive queda solo como respaldo
+// en Windows. Si todo falla, el build se detiene con
 // un mensaje claro: descargar el zip a mano y poner los 4
 // ficheros en assets/platform-tools/.
 //
@@ -212,10 +215,61 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
     }
 }
 
+/// Extrae un zip con el crate `zip` (Rust puro, sin PowerShell):
+/// solo las entradas para las que `keep` devuelve true. Las rutas
+/// inseguras (`../`, absolutas) se ignoran, y los directorios se
+/// crean al extraer el primer fichero que los usa.
+fn extract_with_zip_crate(
+    zip_path: &Path,
+    tmp_dir: &Path,
+    keep: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
+    let file = fs::File::open(zip_path).map_err(|error| format!("abrir {zip_path:?}: {error}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("leer {zip_path:?} como zip: {error}"))?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("leer entrada {index} de {zip_path:?}: {error}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        if !keep(&name) {
+            continue;
+        }
+        let to = tmp_dir.join(&name);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("crear {parent:?}: {error}"))?;
+        }
+        let mut out = fs::File::create(&to).map_err(|error| format!("crear {to:?}: {error}"))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|error| format!("extraer {name:?} a {to:?}: {error}"))?;
+    }
+    Ok(())
+}
+
 fn extract(zip_path: &Path, tmp_dir: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(tmp_dir);
     fs::create_dir_all(tmp_dir).map_err(|error| format!("crear {tmp_dir:?}: {error}"))?;
     if cfg!(windows) {
+        // Primero Rust puro (crate zip): el Expand-Archive de
+        // windows-latest falla con "Cannot find an overload for
+        // ExtractToDirectory" (CI run #21, 2026-12-08) y el build
+        // muere antes de compilar nada. Expand-Archive queda
+        // solo como respaldo.
+        match extract_with_zip_crate(zip_path, tmp_dir, |name| {
+            EMBEDDED_FILES
+                .iter()
+                .any(|member| name == Path::new("platform-tools").join(member))
+        }) {
+            Ok(()) => return Ok(()),
+            Err(error) => println!(
+                "cargo:warning=extracción con el crate zip falló ({error}); probando Expand-Archive"
+            ),
+        }
         let ps = Command::new("powershell")
             .args(["-NoProfile", "-Command"])
             .arg(format!(
@@ -276,8 +330,7 @@ fn extract(zip_path: &Path, tmp_dir: &Path) -> Result<(), String> {
 /// distinto nunca se da por bueno, y el build falla con un
 /// mensaje claro en vez de seguir con un binario que no es
 /// el esperado (un DA corrupto puede brickear un equipo).
-const MTK_ASSETS_BASE_URL: &str =
-    "https://raw.githubusercontent.com/lazaro-jesus/mtk-assets/main/";
+const MTK_ASSETS_BASE_URL: &str = "https://raw.githubusercontent.com/lazaro-jesus/mtk-assets/main/";
 
 /// (ruta en el repo, tamaño en bytes, SHA-256 en minúsculas).
 /// Los hashes son los verificados en 2026-11-21 (ver README
@@ -705,8 +758,7 @@ fn ensure_mtk_assets(dir: &Path) -> Result<(), String> {
     for (rel, size, sha256) in MTK_ASSETS {
         let dest = dir.join(rel);
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("crear {parent:?}: {error}"))?;
+            fs::create_dir_all(parent).map_err(|error| format!("crear {parent:?}: {error}"))?;
         }
         if file_verified(&dest, *size, sha256) {
             continue;
@@ -722,8 +774,7 @@ fn ensure_mtk_assets(dir: &Path) -> Result<(), String> {
                  revisa el repo o actualiza el hash en build.rs"
             ));
         }
-        fs::rename(&tmp, &dest)
-            .map_err(|error| format!("mover {tmp:?} a {dest:?}: {error}"))?;
+        fs::rename(&tmp, &dest).map_err(|error| format!("mover {tmp:?} a {dest:?}: {error}"))?;
     }
     // El marcador solo se escribe si algo cambió (o si falta):
     // si se reescribiera en cada build, `rerun-if-changed` sobre
@@ -836,7 +887,6 @@ const QUALCOMM_LOADERS: &[(&str, u64, &str)] = &[
     ("0000000000000000_0adf1fda0f90b53a_fhprg_peek.bin", 100896, "0573edb45ce1a0d9994b3f26cd7769a916476b0cfb143ec9a50a4813e9650385"),
 ];
 
-
 /// Descarga (solo los que falten o no coincidan) y verifica
 /// los 84 loaders Qualcomm en `assets/qualcomm-firehose/`. No
 /// toca la red si todos están ya con su tamaño y SHA-256
@@ -851,8 +901,7 @@ fn ensure_qualcomm_loaders(dir: &Path) -> Result<(), String> {
     for (rel, size, sha256) in QUALCOMM_LOADERS {
         let dest = dir.join(rel);
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("crear {parent:?}: {error}"))?;
+            fs::create_dir_all(parent).map_err(|error| format!("crear {parent:?}: {error}"))?;
         }
         if file_verified(&dest, *size, sha256) {
             continue;
@@ -873,8 +922,7 @@ fn ensure_qualcomm_loaders(dir: &Path) -> Result<(), String> {
             );
             return Ok(());
         }
-        fs::rename(&tmp, &dest)
-            .map_err(|error| format!("mover {tmp:?} a {dest:?}: {error}"))?;
+        fs::rename(&tmp, &dest).map_err(|error| format!("mover {tmp:?} a {dest:?}: {error}"))?;
     }
     // El marcador solo se escribe si todo está verificado:
     // si faltó algo, la próxima compilación lo reintenta.
@@ -924,9 +972,12 @@ const LIBIMOBILE_CORE_FILES: &[&str] = &[
 fn ensure_libimobiledevice_core(dir: &Path) -> Result<(), String> {
     let marker = dir.join(".ok");
     let ready = marker.is_file()
-        && LIBIMOBILE_CORE_FILES
-            .iter()
-            .all(|name| dir.join(name).metadata().map(|meta| meta.len() > 0).unwrap_or(false));
+        && LIBIMOBILE_CORE_FILES.iter().all(|name| {
+            dir.join(name)
+                .metadata()
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        });
     if ready {
         return Ok(());
     }
@@ -955,13 +1006,20 @@ fn ensure_libimobiledevice_core(dir: &Path) -> Result<(), String> {
 }
 
 /// Extrae un zip ENTERO (sin filtrar miembros): en
-/// Windows Expand-Archive, en Linux unzip o python3
+/// Windows primero el crate `zip` (Expand-Archive falla en
+/// windows-latest, ver extract()) y en Linux unzip o python3
 /// -m zipfile. A diferencia de extract(), que solo saca
 /// los 4 miembros de platform-tools.
 fn extract_zip_all(zip_path: &Path, tmp_dir: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(tmp_dir);
     fs::create_dir_all(tmp_dir).map_err(|error| format!("crear {tmp_dir:?}: {error}"))?;
     if cfg!(windows) {
+        match extract_with_zip_crate(zip_path, tmp_dir, |_| true) {
+            Ok(()) => return Ok(()),
+            Err(error) => println!(
+                "cargo:warning=extracción con el crate zip falló ({error}); probando Expand-Archive"
+            ),
+        }
         let ps = Command::new("powershell")
             .args(["-NoProfile", "-Command"])
             .arg(format!(
@@ -1039,9 +1097,7 @@ fn sha256_hex(path: &Path) -> Result<String, String> {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 let trimmed = line.trim();
-                if trimmed.len() == 64
-                    && trimmed.chars().all(|c| c.is_ascii_hexdigit())
-                {
+                if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Ok(trimmed.to_lowercase());
                 }
             }

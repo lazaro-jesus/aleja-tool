@@ -13,6 +13,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          # La acción sin toolchain instala stable + componentes,
+          # pero rust-toolchain.toml redirige cargo a 1.95 (sin
+          # componentes) y el paso Format fallaba: rustfmt no
+          # instalado para 1.95 (CI run 48118480835, 2026-12-08).
+          # Fijar 1.95 aquí instala esa toolchain CON clippy y
+          # rustfmt, igual que en rust-toolchain.toml.
+          toolchain: 1.95
           components: clippy, rustfmt
       - name: Check
         run: cargo check --locked
@@ -31,5 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # Misma toolchain que en build (ver comentario allí).
+          toolchain: 1.95
       - name: Tests
         run: cargo test --locked

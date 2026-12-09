@@ -215,6 +215,22 @@ pub fn save_file_field(
     file_field_row(ui, value, filters, fallback_dir, true, None);
 }
 
+/// Campo de ruta para elegir una carpeta + "Browse…"
+/// (diálogo nativo de carpetas; cancelar no cambia el
+/// campo). La carpeta inicial es la del campo si existe.
+pub fn open_folder_field(ui: &mut Ui, value: &mut String) {
+    ui.horizontal(|ui| {
+        let field_width = (ui.available_width() - 100.0).max(80.0);
+        ui.add(egui::TextEdit::singleline(value).desired_width(field_width));
+        if ui.button("Browse…").clicked() {
+            let start = start_dir(value, None);
+            if let Some(picked) = pick_folder(start.as_deref()) {
+                *value = picked.to_string_lossy().into_owned();
+            }
+        }
+    });
+}
+
 /// Fila completa del campo DA: texto + "Browse…" + "Reset to
 /// default DA". La carpeta inicial es la carpeta mtk-da junto
 /// al .exe (o la del repo) cuando el campo está vacío.

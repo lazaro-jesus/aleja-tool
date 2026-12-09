@@ -31,7 +31,9 @@ use crate::gui::app::{
     panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
 };
 use crate::gui::pickers;
-use crate::qualcomm::{edl_critical_reason, is_critical_edl_partition_name, FirehoseSession};
+use crate::qualcomm::{
+    edl_critical_reason, flash_rawprogram_set, is_critical_edl_partition_name, FirehoseSession,
+};
 
 use super::panels_adb::send_line;
 use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
@@ -627,6 +629,185 @@ fn edl_erase_job(
             send_line(tx, &format!("Partition \"{partition}\" erased OK."));
         }
         Err(error) => send_line(tx, &format!("Erase failed: {error}")),
+    }
+}
+
+/// EDL: flashea un set rawprogram/patch (debrick Samsung por
+/// EDL), como qualcomm::flash_rawprogram_set. Escribe por
+/// sector absoluto (xbl, tz, GPT, ...) sin resolver por
+/// etiqueta: es lo que revive un equipo brickeado sin GPT
+/// válida. Pide confirmación en una ventana antes de
+/// escribir de verdad. NO se toma copia de seguridad de
+/// nada: el equipo ya está brickeado, ese es el punto; la
+/// ventana lo avisa y la confirmación es doble.
+pub fn show_edl_rawprogram(app: &mut GuiApp, ui: &mut egui::Ui) {
+    app.brand_header(ui, Brand::Qualcomm, "EDL: flash rawprogram set");
+    ui.label(selected_device_line(app));
+    ui.colored_label(
+        warning_text_color(ui.visuals().dark_mode),
+        "Flashing a rawprogram set writes xbl, tz and GPT by absolute sector, with NO backup. Only for a bricked device. Confirmation is required.",
+    );
+    firehose_fields(app, ui);
+    ui.label("Rawprogram set directory (rawprogram1–5.xml + patch0–5.xml + images):");
+    pickers::open_folder_field(ui, &mut app.edl_state.rawprogram_dir);
+    if !app.edl_state.rawprogram_error.is_empty() {
+        ui.colored_label(
+            error_text_color(ui.visuals().dark_mode),
+            app.edl_state.rawprogram_error.clone(),
+        );
+    }
+    let busy = app.is_busy();
+    if panel_button_enabled(ui, !busy, "Flash rawprogram set").clicked() {
+        app.edl_state.rawprogram_error.clear();
+        let device = match selected_device_in_mode(app, DeviceMode::Edl) {
+            Ok(device) => device,
+            Err(message) => {
+                app.edl_state.rawprogram_error = message;
+                return;
+            }
+        };
+        let dir = app.edl_state.rawprogram_dir.trim().to_string();
+        if dir.is_empty() {
+            app.edl_state.rawprogram_error = "Rawprogram set directory is empty.".to_string();
+            return;
+        }
+        if !std::path::Path::new(&dir).is_dir() {
+            app.edl_state.rawprogram_error = format!("Not a directory: {dir}");
+            return;
+        }
+        let loader_path = app.edl_state.loader_path.trim().to_string();
+        if !app.edl_state.firehose_running && loader_path.is_empty() {
+            app.edl_state.rawprogram_error =
+                "Loader path is empty: give the programmer file, or tick \"programmer already running\".".to_string();
+            return;
+        }
+        app.pin_confirm_device(Some(&device));
+        app.edl_state.rawprogram_pending = Some(dir);
+        app.edl_state.confirm_rawprogram = true;
+    }
+    show_rawprogram_confirm_window(app, ui);
+    show_output(ui, &app.edl_state.rawprogram_output, app.is_busy());
+}
+
+/// Ventana de confirmación del flasheo rawprogram. La
+/// decisión se recoge en variables locales y el job se
+/// lanza fuera de la ventana, para no prestar `app` dentro
+/// de su propio cierre. Misma estructura que la ventana de
+/// programar/borrar: modal, Esc o clic en el fondo cierran
+/// sin ejecutar nada.
+fn show_rawprogram_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.edl_state.confirm_rawprogram {
+        return;
+    }
+    let Some(dir) = app.edl_state.rawprogram_pending.clone() else {
+        app.edl_state.confirm_rawprogram = false;
+        app.clear_confirm_device();
+        return;
+    };
+    let device_line = app.confirm_device_label();
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let response = egui::Modal::new(egui::Id::unique("confirm-firehose-rawprogram")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirm rawprogram flash");
+            ui.label(device_line.as_str());
+            ui.colored_label(
+                error_text_color(ui.visuals().dark_mode),
+                "This writes xbl, tz and GPT by absolute sector, with NO backup. Only for a bricked device: if the set is for another model, the device may stay bricked.",
+            );
+            ui.label(format!("Set directory: {dir}"));
+            ui.label("rawprogram1–5.xml + patch0–5.xml are flashed in order (missing files are skipped); rawprogram0.xml and provision_samsung.xml are never touched. The device resets at the end.");
+            ui.horizontal(|ui| {
+                if row_button(ui, "Flash for real").clicked() {
+                    confirmed = true;
+                }
+                if row_button(ui, "Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.edl_state.confirm_rawprogram = false;
+    }
+    if confirmed {
+        // El equipo es el fijado al abrir la ventana: si la
+        // selección cambió, se rechaza sin ejecutar nada.
+        match app.resolve_pinned_device_in_mode(DeviceMode::Edl) {
+            Ok(device) => launch_rawprogram_job(app, device, dir),
+            Err(message) => {
+                app.edl_state.rawprogram_error = message.clone();
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
+    }
+}
+
+/// Lanza el job de flashear el set rawprogram (hilo de
+/// trabajo, nunca UI).
+fn launch_rawprogram_job(app: &mut GuiApp, device: UsbDevice, dir: String) {
+    app.edl_state.rawprogram_pending = None;
+    let loader_path = app.edl_state.loader_path.trim().to_string();
+    let memory_name = app.edl_state.memory_name.trim().to_string();
+    let already_running = app.edl_state.firehose_running;
+    let extra_images = app.edl_state.extra_images.trim().to_string();
+    let vip_tables_dir = app.edl_state.vip_tables_dir.trim().to_string();
+    app.spawn_job(
+        "EDL flash rawprogram set",
+        JobOutput::EdlRawprogram,
+        move |tx| {
+            edl_rawprogram_job(
+                &tx,
+                device,
+                loader_path,
+                memory_name,
+                already_running,
+                extra_images,
+                vip_tables_dir,
+                dir,
+            );
+        },
+    );
+}
+
+/// Trabajo del job rawprogram (hilo de trabajo, nunca UI):
+/// abre la sesión con open_firehose (Sahara + subida del
+/// loader, o arranque directo si el programmer ya corre) y
+/// flashea el set. flash_rawprogram_set ya reinicia el
+/// equipo con power_reset al final, así que aquí no se
+/// llama a power_reset de nuevo.
+fn edl_rawprogram_job(
+    tx: &Sender<JobEvent>,
+    device: UsbDevice,
+    loader_path: String,
+    memory_name: String,
+    already_running: bool,
+    extra_images: String,
+    vip_tables_dir: String,
+    dir: String,
+) {
+    let Some(mut session) = open_firehose(
+        tx,
+        &device,
+        &loader_path,
+        &memory_name,
+        already_running,
+        &extra_images,
+        &vip_tables_dir,
+    ) else {
+        return;
+    };
+    match flash_rawprogram_set(&mut session, std::path::Path::new(&dir), true) {
+        Ok(()) => send_line(
+            tx,
+            "Rawprogram set flashed OK. The device was reset: it should boot to Download mode.",
+        ),
+        Err(error) => send_line(tx, &format!("Rawprogram flash failed: {error}")),
     }
 }
 

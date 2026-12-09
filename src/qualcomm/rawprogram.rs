@@ -462,7 +462,6 @@ mod tests {
     use super::super::firehose::FirehoseSession;
     use super::super::transport::FakeEdlTransport;
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     /// rawprogram1.xml real de SAM-unbrick-debrick, A52 5G
     /// SM-A526U U10 (commit 8019c9e7, emergency_download/).

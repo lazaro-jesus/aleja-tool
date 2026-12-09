@@ -108,6 +108,18 @@ pub struct EdlState {
     /// "Wipe data (factory reset)" o None para el borrado
     /// genérico por nombre): se enseña como título del modal.
     pub erase_pending_label: Option<String>,
+    /// Directorio del set rawprogram (rawprogram1–5.xml +
+    /// patch0–5.xml + imágenes) para el debrick por EDL.
+    pub rawprogram_dir: String,
+    /// Salida propia del último job de este panel (vacía = aún no se ha corrido nada).
+    pub rawprogram_output: Vec<String>,
+    /// Error de validación del formulario rawprogram.
+    pub rawprogram_error: String,
+    /// True mientras la ventana de confirmación rawprogram
+    /// está abierta.
+    pub confirm_rawprogram: bool,
+    /// Directorio del set ya validado, esperando confirmación.
+    pub rawprogram_pending: Option<String>,
 }
 
 impl Default for EdlState {
@@ -139,6 +151,11 @@ impl Default for EdlState {
             confirm_erase: false,
             erase_pending: None,
             erase_pending_label: None,
+            rawprogram_dir: String::new(),
+            rawprogram_output: Vec::new(),
+            rawprogram_error: String::new(),
+            confirm_rawprogram: false,
+            rawprogram_pending: None,
         }
     }
 }

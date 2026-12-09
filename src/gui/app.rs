@@ -17,7 +17,7 @@
 //   panels_edl:     EdlState, show_edl_sahara, show_edl_gpt
 //                   (open_firehose compartido).
 //   panels_edl_firehose: show_edl_read, show_edl_program,
-//                   show_edl_erase.
+//                   show_edl_erase, show_edl_rawprogram.
 //   panels_spd:     SpdState, show_spd_version, show_spd_fdl,
 //                   show_spd_partitions, show_spd_read,
 //                   show_spd_erase, show_spd_write
@@ -124,6 +124,7 @@ pub enum Panel {
     EdlRead,
     EdlProgram,
     EdlErase,
+    EdlRawprogram,
     SpdVersion,
     SpdFdl,
     SpdPartitions,
@@ -293,6 +294,7 @@ pub enum JobOutput {
     EdlRead,
     EdlProgram,
     EdlErase,
+    EdlRawprogram,
     SpdVersion,
     SpdFdl,
     SpdPartitions,
@@ -323,7 +325,7 @@ pub enum JobOutput {
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 43] = [
+    pub const ALL: [JobOutput; 44] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -342,6 +344,7 @@ impl JobOutput {
         JobOutput::EdlRead,
         JobOutput::EdlProgram,
         JobOutput::EdlErase,
+        JobOutput::EdlRawprogram,
         JobOutput::SpdVersion,
         JobOutput::SpdFdl,
         JobOutput::SpdPartitions,
@@ -521,7 +524,8 @@ impl Panel {
             | Panel::EdlGpt
             | Panel::EdlRead
             | Panel::EdlProgram
-            | Panel::EdlErase => Section::QualcommEdl,
+            | Panel::EdlErase
+            | Panel::EdlRawprogram => Section::QualcommEdl,
             Panel::SpdVersion
             | Panel::SpdFdl
             | Panel::SpdPartitions
@@ -599,6 +603,7 @@ impl Panel {
             Panel::EdlRead => "EDL: leer partición",
             Panel::EdlProgram => "EDL: programar partición",
             Panel::EdlErase => "EDL: borrar partición",
+            Panel::EdlRawprogram => "EDL: flashear set rawprogram",
             Panel::SpdVersion => "Spreadtrum: versión",
             Panel::SpdFdl => "Spreadtrum: subir FDL1/FDL2",
             Panel::SpdPartitions => "Spreadtrum: particiones",
@@ -651,6 +656,7 @@ impl Panel {
             Panel::EdlRead => "Leer partición",
             Panel::EdlProgram => "Programar",
             Panel::EdlErase => "Borrar partición",
+            Panel::EdlRawprogram => "Rawprogram",
             Panel::SpdVersion => "Versión",
             Panel::SpdFdl => "FDL",
             Panel::SpdPartitions => "Particiones",
@@ -816,6 +822,7 @@ impl NavDestination {
                 Panel::EdlRead,
                 Panel::EdlProgram,
                 Panel::EdlErase,
+                Panel::EdlRawprogram,
             ],
             NavDestination::Spreadtrum => &[
                 Panel::SpdVersion,
@@ -1256,6 +1263,7 @@ impl GuiApp {
             JobOutput::EdlRead => &mut self.edl_state.read_output,
             JobOutput::EdlProgram => &mut self.edl_state.program_output,
             JobOutput::EdlErase => &mut self.edl_state.erase_output,
+            JobOutput::EdlRawprogram => &mut self.edl_state.rawprogram_output,
             JobOutput::SpdVersion => &mut self.spd_state.version_output,
             JobOutput::SpdFdl => &mut self.spd_state.fdl_output,
             JobOutput::SpdPartitions => &mut self.spd_state.partitions_output,
@@ -1310,6 +1318,7 @@ impl GuiApp {
             JobOutput::EdlRead => &self.edl_state.read_output,
             JobOutput::EdlProgram => &self.edl_state.program_output,
             JobOutput::EdlErase => &self.edl_state.erase_output,
+            JobOutput::EdlRawprogram => &self.edl_state.rawprogram_output,
             JobOutput::SpdVersion => &self.spd_state.version_output,
             JobOutput::SpdFdl => &self.spd_state.fdl_output,
             JobOutput::SpdPartitions => &self.spd_state.partitions_output,
@@ -1518,6 +1527,7 @@ impl GuiApp {
             Panel::EdlRead => panels_edl_firehose::show_edl_read(self, ui),
             Panel::EdlProgram => panels_edl_firehose::show_edl_program(self, ui),
             Panel::EdlErase => panels_edl_firehose::show_edl_erase(self, ui),
+            Panel::EdlRawprogram => panels_edl_firehose::show_edl_rawprogram(self, ui),
             Panel::SpdVersion => panels_spd::show_spd_version(self, ui),
             Panel::SpdFdl => panels_spd::show_spd_fdl(self, ui),
             Panel::SpdPartitions => panels_spd::show_spd_partitions(self, ui),
@@ -2464,12 +2474,12 @@ mod tests {
 
     #[test]
     fn panel_distribution_matches_sections() {
-        // General 4, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
-        // Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
+        // General 4, ADB/Fastboot 4, Samsung 10, Qualcomm 6,
+        // Spreadtrum 6, MTK 6, Xiaomi 3 = 39.
         assert_eq!(panels_in(Section::General).len(), 4);
         assert_eq!(panels_in(Section::AdbFastboot).len(), 4);
         assert_eq!(panels_in(Section::Samsung).len(), 10);
-        assert_eq!(panels_in(Section::QualcommEdl).len(), 5);
+        assert_eq!(panels_in(Section::QualcommEdl).len(), 6);
         assert_eq!(panels_in(Section::Spreadtrum).len(), 6);
         assert_eq!(panels_in(Section::Mtk).len(), 6);
         assert_eq!(panels_in(Section::Xiaomi).len(), 3);
@@ -2536,7 +2546,7 @@ mod tests {
         assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 8 destinos cubren los 38 paneles, cada uno en un
+    /// Los 8 destinos cubren los 39 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
@@ -2557,10 +2567,11 @@ mod tests {
             assert_eq!(destination.entry_panel().destination(), destination);
         }
         // Total de paneles: 38 antes del módulo iPhone + 4 del
-        // iPhone (info, Recovery, restore, DFU) = 42. El lote
-        // del iPhone (1accfddf) añadió los paneles sin actualizar
-        // esta constante; se corrige aquí (solo el test).
-        assert_eq!(total, 42);
+        // iPhone (info, Recovery, restore, DFU) = 42, + 1 del
+        // panel rawprogram (EDL) = 43. El lote del iPhone
+        // (1accfddf) añadió los paneles sin actualizar esta
+        // constante; se corrige aquí (solo el test).
+        assert_eq!(total, 43);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2585,8 +2596,8 @@ mod tests {
     }
 
     /// Reparto de paneles por destino: Portada 3,
-    /// Probados 1, ADB/Fastboot 4, Samsung 10, Qualcomm 5,
-    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 38.
+    /// Probados 1, ADB/Fastboot 4, Samsung 10, Qualcomm 6,
+    /// Spreadtrum 6, MTK 6, Xiaomi 3 = 39.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
@@ -2594,7 +2605,7 @@ mod tests {
         assert_eq!(count(super::NavDestination::TestedDevices), 1);
         assert_eq!(count(super::NavDestination::AdbFastboot), 4);
         assert_eq!(count(super::NavDestination::Samsung), 10);
-        assert_eq!(count(super::NavDestination::QualcommEdl), 5);
+        assert_eq!(count(super::NavDestination::QualcommEdl), 6);
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);
         assert_eq!(count(super::NavDestination::Xiaomi), 3);
@@ -2837,7 +2848,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 43);
+        assert_eq!(super::JobOutput::ALL.len(), 44);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

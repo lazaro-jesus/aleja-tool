@@ -1496,6 +1496,136 @@ impl FirehoseSession {
         Ok(())
     }
 
+    /// Programa `data` en sectores absolutos (rawprogram): sin
+    /// resolver por etiqueta GPT. `num_sectors` se deriva de
+    /// `data.len()` redondeado al tamaño de sector, como en
+    /// `program_inner()`. Escribe xbl/GPT sin copia de
+    /// seguridad previa y sin verificación posterior: el equipo
+    /// ya está brickeado (debrick) y no hay GPT válida que
+    /// leer. Por eso exige confirmación crítica explícita del
+    /// llamador (`critical_confirmed`, doble confirmación como
+    /// `program_critical()`): sin ella se rechaza. Con VIP
+    /// activo, error (mismo motivo que `program_inner()` en
+    /// v1: el flujo rawprogram no está en la tabla de digests).
+    /// La etiqueta del <program> es el nombre del fichero: no
+    /// hay partición que nombrar.
+    pub fn program_raw_sectors(
+        &mut self,
+        physical_partition_number: u32,
+        start_sector: u64,
+        filename: &str,
+        data: &[u8],
+        critical_confirmed: bool,
+    ) -> Result<(), ChannelError> {
+        if !critical_confirmed {
+            return Err(ChannelError::Protocol(
+                "refusing to program raw sectors without explicit critical confirmation: rawprogram writes xbl/GPT with no backup (program_raw_sectors needs double confirmation, like program_critical)".to_string(),
+            ));
+        }
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot program raw sectors while VIP is active: the rawprogram flow is not part of the VIP digest table in v1".to_string(),
+            ));
+        }
+        if self.sector_size == 0 {
+            return Err(ChannelError::Protocol(
+                "cannot program raw sectors: sector_size is 0 (session not started)".to_string(),
+            ));
+        }
+        if data.is_empty() {
+            return Err(ChannelError::Protocol(
+                "cannot program raw sectors: empty image".to_string(),
+            ));
+        }
+        // Sin copia de seguridad: lo que hubiera de una
+        // operación anterior no vale para esta escritura.
+        self.last_backup = None;
+        let sector_size = self.sector_size;
+        let num_sectors = data.len().div_ceil(sector_size) as u64;
+        let total = num_sectors as usize * sector_size;
+        let xml = format!(
+            "<program SECTOR_SIZE_IN_BYTES=\"{}\" file_sector_offset=\"0\" filename=\"{}\" label=\"{}\" num_partition_sectors=\"{}\" physical_partition_number=\"{}\" start_sector=\"{}\" />",
+            sector_size,
+            escape_xml_attr(filename),
+            escape_xml_attr(filename),
+            num_sectors,
+            physical_partition_number,
+            start_sector
+        );
+        self.vip.before_packet(self.transport.as_mut())?;
+        self.transport.write(wrap_xml(&xml).as_bytes())?;
+        self.vip.after_packet();
+        self.read_xml_response(FIREHOSE_SETUP_TIMEOUT)?;
+        let mut padded = data.to_vec();
+        padded.resize(total, 0);
+        let chunk_sectors = (self.max_payload_size / sector_size).max(1);
+        let mut offset = 0usize;
+        while offset < total {
+            let take = ((total - offset) / sector_size).min(chunk_sectors);
+            let chunk = take * sector_size;
+            self.vip.before_packet(self.transport.as_mut())?;
+            self.transport.write(&padded[offset..offset + chunk])?;
+            self.vip.after_packet();
+            offset += chunk;
+        }
+        self.read_xml_response(FIREHOSE_PROGRAM_FINAL_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Aplica un parche en sector absoluto (patch XML con
+    /// `filename="DISK"`): escribe `value` en `byte_offset`
+    /// dentro del sector `start_sector`. `value` se pasa tal
+    /// cual al programmer: las expresiones
+    /// `NUM_DISK_SECTORS-6.` y `CRC32(2,4096)` las evalúa el
+    /// propio programmer, no el host — no evaluarlas aquí.
+    /// Mismas guardas que `patch()` (un solo sector,
+    /// `size_in_bytes != 0`) y mismo régimen de confirmación
+    /// crítica que `program_raw_sectors()` (todo lo que toca
+    /// es GPT: sin doble confirmación se rechaza). Con VIP
+    /// activo, error (mismo motivo que `patch()` en v1).
+    pub fn patch_raw_sectors(
+        &mut self,
+        physical_partition_number: u32,
+        start_sector: u64,
+        byte_offset: u32,
+        size_in_bytes: u32,
+        value: &str,
+        critical_confirmed: bool,
+    ) -> Result<(), ChannelError> {
+        if !critical_confirmed {
+            return Err(ChannelError::Protocol(
+                "refusing to patch raw sectors without explicit critical confirmation: rawprogram patches GPT with no backup (patch_raw_sectors needs double confirmation, like program_critical)".to_string(),
+            ));
+        }
+        if self.vip.is_active() {
+            return Err(ChannelError::Protocol(
+                "cannot patch raw sectors while VIP is active: the rawprogram flow is not part of the VIP digest table in v1".to_string(),
+            ));
+        }
+        if size_in_bytes == 0 {
+            return Err(ChannelError::Protocol(
+                "patch size_in_bytes must not be 0".to_string(),
+            ));
+        }
+        if byte_offset as u64 + size_in_bytes as u64 > self.sector_size as u64 {
+            return Err(ChannelError::Protocol(format!(
+                "patch (byte_offset {byte_offset} + {size_in_bytes} bytes) exceeds one sector ({} bytes)",
+                self.sector_size
+            )));
+        }
+        let xml = format!(
+            "<patch SECTOR_SIZE_IN_BYTES=\"{}\" byte_offset=\"{}\" filename=\"DISK\" physical_partition_number=\"{}\" size_in_bytes=\"{}\" start_sector=\"{}\" value=\"{}\" />",
+            self.sector_size,
+            byte_offset,
+            physical_partition_number,
+            size_in_bytes,
+            start_sector,
+            escape_xml_attr(value)
+        );
+        self.send_xml_timeout(&xml, FIREHOSE_SHORT_TIMEOUT)?;
+        Ok(())
+    }
+
     /// Pide la información del almacenamiento (el JSON de storage_info
     /// llega en una línea <log> de la respuesta, que se devuelve tal
     /// cual para que quien llama lo parse).

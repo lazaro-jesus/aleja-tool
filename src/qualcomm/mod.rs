@@ -55,6 +55,7 @@
 pub mod firehose;
 pub mod loaders;
 pub mod ramdump;
+pub mod rawprogram;
 pub mod sahara;
 pub mod sahara_status;
 // Parseo sparse sin llamante en producción todavía (F8: solo
@@ -86,6 +87,12 @@ pub use self::sahara::{
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::sahara_status::{sahara_image_id_name, sahara_status_description};
+// Superficie pública del módulo (re-export).
+#[allow(unused_imports)]
+pub use self::rawprogram::{
+    flash_rawprogram_set, parse_patch, parse_rawprogram, resolve_sector, RawPatchEntry,
+    RawProgramEntry,
+};
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::ramdump::dump_memory_to_dir;

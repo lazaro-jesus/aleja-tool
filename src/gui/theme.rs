@@ -156,12 +156,17 @@ pub(super) fn apply_github_dark(ctx: &egui::Context) {
 /// texto oscuro y acento azul Windows. Espejo de
 /// apply_github_dark con los mismos radios y espaciados
 /// (los pone apply_fluent_chrome en ambos).
+///
+/// Sin blanco puro: el claro anterior (#F3F3F3 de fondo,
+/// controles #FFFFFF) cegaba. La paleta es un gris cálido
+/// suave (fondo #E9E7E2, controles #F6F5F2), claramente
+/// clara sin ser ultra blanca.
 pub fn apply_fluent_light(ctx: &egui::Context) {
-    let background = egui::Color32::from_rgb(243, 243, 243);
-    let surface = egui::Color32::from_rgb(251, 251, 251);
-    let control = egui::Color32::from_rgb(255, 255, 255);
-    let hover = egui::Color32::from_rgb(234, 234, 234);
-    let border = egui::Color32::from_rgb(224, 224, 224);
+    let background = egui::Color32::from_rgb(233, 231, 226);
+    let surface = egui::Color32::from_rgb(241, 240, 236);
+    let control = egui::Color32::from_rgb(246, 245, 242);
+    let hover = egui::Color32::from_rgb(227, 225, 219);
+    let border = egui::Color32::from_rgb(210, 208, 201);
     let text = egui::Color32::from_rgb(27, 27, 27);
     let blue = egui::Color32::from_rgb(0, 120, 212);
 
@@ -170,7 +175,7 @@ pub fn apply_fluent_light(ctx: &egui::Context) {
     visuals.panel_fill = background;
     visuals.window_fill = surface;
     visuals.faint_bg_color = surface;
-    visuals.extreme_bg_color = egui::Color32::from_rgb(255, 255, 255);
+    visuals.extreme_bg_color = background;
     visuals.code_bg_color = surface;
     visuals.hyperlink_color = egui::Color32::from_rgb(0, 103, 184);
     visuals.warn_fg_color = egui::Color32::from_rgb(157, 93, 0);
@@ -181,10 +186,10 @@ pub fn apply_fluent_light(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = background;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
     // El separador (ui.separator()) usa el trazo de
-    // noninteractive: con #E0E0E0 sobre #F3F3F3 no se veía
+    // noninteractive: con #D2D0C9 sobre #E9E7E2 no se veía
     // la línea. Gris 190, el valor por defecto del tema
     // claro de egui; los bordes de controles siguen en
-    // #E0E0E0, que ahí sí se leen.
+    // #D2D0C9, que ahí sí se leen.
     visuals.widgets.noninteractive.bg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(190, 190, 190));
     visuals.widgets.noninteractive.fg_stroke.color = text;
@@ -207,7 +212,7 @@ pub fn apply_fluent_light(ctx: &egui::Context) {
 
 /// Color de texto de error según el tema. En modo claro los
 /// colores claros (LIGHT_RED, YELLOW, LIGHT_GREEN) apenas se
-/// leen sobre fondo #F3F3F3/#FBFBFB, así que se usan las
+/// leen sobre fondo #E9E7E2/#F1F0EC, así que se usan las
 /// variantes oscuras; en modo oscuro se mantienen los
 /// colores originales. Son los mismos pares que usan el
 /// clasificador de líneas del registro y el resultado de
@@ -304,7 +309,7 @@ mod tests {
         assert_eq!(ctx.theme(), egui::Theme::Light);
         assert_eq!(
             ctx.global_style().visuals.panel_fill,
-            egui::Color32::from_rgb(243, 243, 243)
+            egui::Color32::from_rgb(233, 231, 226)
         );
         // Volver a oscuro restaura el fondo oscuro exacto,
         // no un híbrido con restos del claro.

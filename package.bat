@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 rem package.bat - compila y empaqueta ALEJA Tool en un zip para distribuir.
 rem Uso (en Windows, desde la raiz del repo):
 rem   package.bat

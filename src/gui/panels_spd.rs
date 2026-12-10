@@ -6,9 +6,10 @@
 // llaman a las MISMAS APIs de spreadtrum/ (SpdSession),
 // pero todo el trabajo USB que bloquea va por
 // GuiApp::spawn_job, nunca en el hilo de UI. Los resultados
-// del job llegan al log de GuiApp por el canal; cada panel
-// muestra la salida propia del panel (ver show_output): el
-// truncado del registro global no puede desplazarla.
+// del job llegan al log de GuiApp por el canal y a la salida
+// propia del panel: el truncado del registro global no puede
+// desplazarla. La salida del panel ya no se pinta abajo del
+// panel: se ve en la columna Salida y en el log de sesión en disco.
 //
 // Fases: una conexión recién hecha está en BootRom y solo sabe
 // pedir la versión. Leer flash, borrar y listar particiones
@@ -37,7 +38,7 @@ use crate::gui::pickers;
 use crate::spreadtrum::{SpdSession, SpdStage};
 
 use super::panels_adb::send_line;
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use crate::core::parse::parse_u32;
 
 /// Lectura máxima de flash en un solo job (read_flash lee en
@@ -215,7 +216,6 @@ pub fn show_spd_version(app: &mut GuiApp, ui: &mut egui::Ui) {
             Err(message) => app.log_line(message),
         }
     }
-    show_output(ui, &app.spd_state.version_output, app.is_busy());
 }
 
 /// Spreadtrum: sube FDL1 y FDL2 (del .pac del equipo), cada
@@ -247,7 +247,6 @@ pub fn show_spd_fdl(app: &mut GuiApp, ui: &mut egui::Ui) {
             upload_fdl_clicked(app, false);
         }
     });
-    show_output(ui, &app.spd_state.fdl_output, app.is_busy());
 }
 
 /// Valida en el hilo de UI la subida de FDL1 o FDL2 y lanza
@@ -390,7 +389,6 @@ pub fn show_spd_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
             Err(message) => app.log_line(message),
         }
     }
-    show_output(ui, &app.spd_state.partitions_output, app.is_busy());
 }
 
 /// Spreadtrum: lee flash por dirección y la guarda en un
@@ -503,7 +501,6 @@ pub fn show_spd_read(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         });
     }
-    show_output(ui, &app.spd_state.read_output, app.is_busy());
 }
 
 /// Spreadtrum: borra una zona de flash por dirección y tamaño,
@@ -569,7 +566,6 @@ pub fn show_spd_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.spd_state.confirm_erase = true;
     }
     show_erase_confirm_window(app, ui);
-    show_output(ui, &app.spd_state.erase_output, app.is_busy());
 }
 
 /// Ventana de confirmación del borrado real. La decisión se
@@ -755,7 +751,6 @@ pub fn show_spd_write(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.spd_state.confirm_write = true;
     }
     show_write_confirm_window(app, ui);
-    show_output(ui, &app.spd_state.write_output, app.is_busy());
 }
 
 /// Ventana de confirmación de la escritura real. La decisión se

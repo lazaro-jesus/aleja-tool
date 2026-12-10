@@ -5,8 +5,10 @@
 // samsung/ (OdinSession), pero todo el trabajo USB
 // que bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 // Los resultados del job llegan al log de GuiApp por el canal y
-// a la salida propia del panel (ver show_output): el truncado
-// del registro global no puede desplazarla. JobEvent::Done lo
+// a la salida propia del panel: el truncado del registro global
+// no puede desplazarla. La salida del panel ya no se pinta abajo
+// del panel: se ve en la columna Salida y en el log de sesión en
+// disco. JobEvent::Done lo
 // manda solo spawn_job al salir del hilo (DoneGuard en
 // app.rs): los jobs no lo mandan.
 
@@ -40,7 +42,6 @@ use super::logos::Brand;
 use super::panels_adb::{open_adb_shell_for, send_block, send_event, send_line};
 use super::panels_devices::{
     read_device_info_job, selected_device, selected_device_in_mode, selected_device_line,
-    show_output,
 };
 use super::panels_frp::{
     refresh_adb_scan, reset_frp_at, show_adb_bypass_section, show_test_mode_popup,
@@ -522,7 +523,6 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.frp_state.test_mode_popup = true;
     }
     show_test_mode_popup(app, ui);
-    show_output(ui, &app.samsung_state.mtp_output, app.is_busy());
 }
 
 /// Trabajo del job SUDDLMOD (hilo de trabajo, nunca UI): abre el
@@ -624,7 +624,6 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
             Err(message) => app.log_line(message),
         }
     }
-    show_output(ui, &app.samsung_state.pit_output, app.is_busy());
 
     // Reboot to Download desde Download: el equipo vuelve a
     // Download, no al sistema (0x67/0x02, como
@@ -652,7 +651,6 @@ pub fn show_odin_pit(app: &mut GuiApp, ui: &mut egui::Ui) {
             Err(message) => app.log_line(message),
         }
     }
-    show_output(ui, &app.samsung_state.reboot_download_output, app.is_busy());
 }
 
 /// Trabajo del job de reinicio a Download desde Download:
@@ -777,7 +775,6 @@ pub fn show_odin_erase_userdata(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     show_erase_confirm_window(app, ui);
-    show_output(ui, &app.samsung_state.erase_output, app.is_busy());
 }
 
 /// Ventana de confirmación del borrado de userdata. La decisión
@@ -1062,7 +1059,6 @@ pub fn show_odin_pit_alias(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     show_pit_alias_confirm_window(app, ui);
-    show_output(ui, &app.samsung_state.pit_alias_output, app.is_busy());
 
     // Verificación posterior del PIT: compara el PIT actual
     // del teléfono con el respaldo guardado por el flujo.
@@ -1431,7 +1427,6 @@ pub fn show_odin_lz4(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.samsung_state.confirm_flash = true;
     }
     show_lz4_confirm_window(app, ui);
-    show_output(ui, &app.samsung_state.lz4_output, app.is_busy());
 }
 
 /// Ventana de confirmación del flasheo real. La decisión se
@@ -2398,7 +2393,6 @@ pub fn show_odin_tar(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     show_tar_confirm_window(app, ui);
     show_flash_progress_bar(ui, app);
-    show_output(ui, &app.samsung_state.tar_output, app.is_busy());
 }
 
 /// Barra de progreso del flasheo de firmware (ver
@@ -3098,7 +3092,6 @@ pub fn show_odin_zero_partitions(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     }
     show_zero_partitions_confirm_window(app, ui, selected);
-    show_output(ui, &app.samsung_state.partitions_output, app.is_busy());
 }
 
 /// Ventana de confirmación de la limpieza con ceros: lista
@@ -3454,7 +3447,6 @@ pub fn show_samsung_adb(app: &mut GuiApp, ui: &mut egui::Ui) {
     refresh_adb_scan(app);
     ui.ctx().request_repaint_after(Duration::from_secs(2));
     show_adb_bypass_section(app, ui);
-    show_output(ui, &app.samsung_state.adb_output, app.is_busy());
     show_samsung_disable_updates(app, ui);
 }
 
@@ -3505,7 +3497,6 @@ pub fn show_samsung_disable_updates(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         }
     });
-    show_output(ui, &app.samsung_state.disable_updates_output, app.is_busy());
 }
 
 /// Trabajo del job de quitar/restaurar actualizaciones (hilo de

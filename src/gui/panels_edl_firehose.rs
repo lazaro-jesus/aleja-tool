@@ -36,7 +36,7 @@ use crate::qualcomm::{
 };
 
 use super::panels_adb::send_line;
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use super::panels_edl::{firehose_fields, open_firehose, FirehoseProgramRequest};
 
 /// Tamaño máximo de una partición para leerla entera en RAM
@@ -105,7 +105,6 @@ pub fn show_edl_read(app: &mut GuiApp, ui: &mut egui::Ui) {
             );
         });
     }
-    show_output(ui, &app.edl_state.read_output, app.is_busy());
 }
 
 /// Trabajo del job de lectura (hilo de trabajo, nunca UI).
@@ -254,7 +253,6 @@ pub fn show_edl_program(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.edl_state.confirm_program = true;
     }
     show_program_confirm_window(app, ui);
-    show_output(ui, &app.edl_state.program_output, app.is_busy());
 }
 
 /// Ventana de confirmación del programado real. La decisión se
@@ -450,7 +448,6 @@ pub fn show_edl_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     });
     show_erase_confirm_window(app, ui);
-    show_output(ui, &app.edl_state.erase_output, app.is_busy());
 }
 
 /// Valida el borrado pedido (equipo en EDL, partición no
@@ -686,7 +683,6 @@ pub fn show_edl_rawprogram(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.edl_state.confirm_rawprogram = true;
     }
     show_rawprogram_confirm_window(app, ui);
-    show_output(ui, &app.edl_state.rawprogram_output, app.is_busy());
 }
 
 /// Ventana de confirmación del flasheo rawprogram. La

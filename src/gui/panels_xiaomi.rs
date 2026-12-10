@@ -8,10 +8,10 @@
 // camino de comandos Fastboot/ADB existente, sin protocolo
 // nuevo. Todo el trabajo USB que bloquea va por
 // GuiApp::spawn_job, nunca en el hilo de UI. Los resultados
-// del job llegan al log de GuiApp por el canal; cada panel
-// muestra la salida propia del panel (ver show_output en
-// panels_devices.rs): el truncado del registro global no
-// puede desplazarla.
+// del job llegan al log de GuiApp por el canal y a la salida
+// propia del panel: el truncado del registro global no puede
+// desplazarla. La salida del panel ya no se pinta abajo del
+// panel: se ve en la columna Salida y en el log de sesión en disco.
 //
 // Solo lectura, salvo la entrada a EDL (que reinicia el
 // equipo a Qualcomm 9008: después, el que habla es la
@@ -31,7 +31,7 @@ use crate::xiaomi::{
 };
 
 use super::panels_adb::{open_adb_shell_for, send_line};
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 
 /// Estado propio de los paneles Xiaomi. Vive en
 /// GuiApp::xiaomi_state.
@@ -79,7 +79,6 @@ pub fn show_xiaomi_device_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         Ok(device) => device,
         Err(message) => {
             ui.label(message);
-            show_output(ui, &app.xiaomi_state.device_info_output, app.is_busy());
             return;
         }
     };
@@ -104,7 +103,6 @@ pub fn show_xiaomi_device_info(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Leyendo…");
     }
-    show_output(ui, &app.xiaomi_state.device_info_output, app.is_busy());
 }
 
 /// Panel de anti-rollback: `fastboot getvar anti` (solo
@@ -117,7 +115,6 @@ pub fn show_xiaomi_anti(app: &mut GuiApp, ui: &mut egui::Ui) {
         Ok(device) => device,
         Err(message) => {
             ui.label(message);
-            show_output(ui, &app.xiaomi_state.anti_output, app.is_busy());
             return;
         }
     };
@@ -143,7 +140,6 @@ pub fn show_xiaomi_anti(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Leyendo…");
     }
-    show_output(ui, &app.xiaomi_state.anti_output, app.is_busy());
 }
 
 /// Panel de entrada a EDL: dos botones, uno por vía (ADB y
@@ -232,5 +228,4 @@ pub fn show_xiaomi_edl(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Enviando…");
     }
-    show_output(ui, &app.xiaomi_state.edl_output, app.is_busy());
 }

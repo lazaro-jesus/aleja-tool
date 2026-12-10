@@ -62,7 +62,7 @@ use crate::samsung::frp::{
 };
 
 use super::panels_adb::{open_adb_shell_for, send_block, send_event, send_line};
-use super::panels_devices::{selected_device, show_output};
+use super::panels_devices::selected_device;
 use super::theme::{error_text_color, warning_text_color};
 use crate::gui::app::{
     panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
@@ -939,7 +939,6 @@ pub fn show_frp14(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
     });
     ui.label("If the bypass reboots the device, reconnect it over ADB and press \"Verify setup flags\": that readback is the only real confirmation.");
-    show_output(ui, &app.frp_state.frp14_output, app.is_busy());
 }
 
 /// Vigilar conexiones: delega en panels_devices::show_watch.

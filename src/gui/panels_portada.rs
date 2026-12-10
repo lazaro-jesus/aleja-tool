@@ -14,7 +14,7 @@ use eframe::egui;
 
 use super::app::{job_outcome_color, row_button, row_button_enabled, GuiApp, Panel};
 use super::logos::{Brand, BRAND_BUTTON_SIZE};
-use super::panels_devices::{card, launch_read_info, selected_device, show_output};
+use super::panels_devices::{card, launch_read_info, selected_device};
 
 /// Portada: resumen y accesos rápidos.
 pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
@@ -96,17 +96,12 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(8.0);
-    card(ui, "Salida del último trabajo", |ui| {
+    card(ui, "Último trabajo", |ui| {
         if let Some(label) = app.busy.clone() {
             // Trabajo en curso: la salida del panel que lo
             // lanzó, con el indicador de ejecución.
             ui.label(format!("Trabajando: {label}…"));
-            match app.job_output_for_label(&label) {
-                Some((_, lines)) => show_output(ui, lines, true),
-                None => {
-                    ui.label("En ejecución…");
-                }
-            }
+            ui.label("En ejecución…");
         } else if let Some(summary) = app.last_job_summary.clone() {
             let text = format!(
                 "{} — {}{}",
@@ -126,7 +121,6 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                     ui.label(egui::RichText::new(text).strong());
                 }
             }
-            show_output(ui, app.last_job_output(), false);
         } else {
             ui.label("Aún no se ha ejecutado ningún trabajo.");
         }

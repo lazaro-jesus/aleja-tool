@@ -4,9 +4,10 @@
 // fastboot_reboot): llaman a las MISMAS APIs, pero todo el
 // trabajo USB que bloquea va por GuiApp::spawn_job, nunca en
 // el hilo de UI. Los resultados del job llegan al log de
-// GuiApp por el canal y a la salida propia del panel (ver
-// show_output en panels_devices.rs): el truncado del registro
-// global no puede desplazarla.
+// GuiApp por el canal y a la salida propia del panel: el
+// truncado del registro global no puede desplazarla. La salida
+// del panel ya no se pinta abajo del panel: se ve en la columna
+// Salida y en el log de sesión en disco.
 //
 // ADB y Fastboot se ejecutan mediante los binarios de
 // platform-tools (incluidos primero, instalación existente después).
@@ -26,7 +27,7 @@ use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootRebootMode, Fas
 use super::app::{
     panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
 };
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use super::pickers;
 use super::theme::{error_text_color, warning_text_color};
 
@@ -128,7 +129,6 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
         Ok(device) => device,
         Err(message) => {
             ui.label(message);
-            show_output(ui, &app.adb_state.reboot_output, app.is_busy());
             return;
         }
     };
@@ -172,7 +172,6 @@ pub fn show_adb_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Trabajando…");
     }
-    show_output(ui, &app.adb_state.reboot_output, app.is_busy());
 }
 
 /// Trabajo del job de reboot (hilo de trabajo, nunca UI):
@@ -212,7 +211,6 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
         Ok(device) => device,
         Err(message) => {
             ui.label(message);
-            show_output(ui, &app.adb_state.fastboot_reboot_output, app.is_busy());
             return;
         }
     };
@@ -366,7 +364,6 @@ pub fn show_fastboot_reboot(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Trabajando…");
     }
-    show_output(ui, &app.adb_state.fastboot_reboot_output, app.is_busy());
 }
 
 fn fastboot_reboot_job(

@@ -48,7 +48,7 @@ use crate::mtk::procedures::{
 use crate::mtk::{patch_misc_wipe_data, PatchMiscError, PatchMiscOptions};
 
 use super::panels_adb::send_line;
-use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_modes, selected_device_line};
 use super::panels_mtk::{
     resolve_mtk_brom_session, run_da_chain, DaChain, DaChainSession, MtkEraseModesRequest,
     MtkEraseRequest, MtkPatchMiscRequest, MtkRestoreRequest,
@@ -141,7 +141,6 @@ pub fn show_mtk_erase(app: &mut GuiApp, ui: &mut egui::Ui) {
     show_mtk_erase_confirm_window(app, ui);
     show_mtk_erase_modes_confirm_window(app, ui);
     show_mtk_patch_misc_confirm_window(app, ui);
-    show_output(ui, &app.mtk_state.erase_output, app.is_busy());
     show_mtk_restore_section(app, ui);
 }
 
@@ -176,7 +175,6 @@ fn show_mtk_restore_section(app: &mut GuiApp, ui: &mut egui::Ui) {
         mtk_restore_clicked(app);
     }
     show_mtk_restore_confirm_window(app, ui);
-    show_output(ui, &app.mtk_state.restore_output, app.is_busy());
 }
 
 /// Valida en el hilo de UI la petición de restauración

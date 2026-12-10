@@ -8,9 +8,10 @@
 // llaman a las MISMAS APIs (SaharaSession, FirehoseSession),
 // pero todo el trabajo USB que bloquea va por
 // GuiApp::spawn_job, nunca en el hilo de UI. Los resultados
-// del job llegan al log de GuiApp por el canal; cada panel
-// muestra la salida propia del panel (ver show_output): el
-// truncado del registro global no puede desplazarla.
+// del job llegan al log de GuiApp por el canal y a la salida
+// propia del panel: el truncado del registro global no puede
+// desplazarla. La salida del panel ya no se pinta abajo del
+// panel: se ve en la columna Salida y en el log de sesión en disco.
 //
 // Cada operación Firehose es un solo job: abre Sahara, sube
 // el loader, arranca Firehose y hace su operación, porque la
@@ -38,7 +39,7 @@ use crate::qualcomm::{
 };
 
 use super::panels_adb::{send_block, send_line};
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use crate::core::parse::parse_u32;
 
 /// Estado propio de los paneles EDL. Vive en
@@ -367,7 +368,6 @@ pub fn show_edl_sahara(app: &mut GuiApp, ui: &mut egui::Ui) {
             Err(message) => app.log_line(message),
         }
     }
-    show_output(ui, &app.edl_state.hello_output, app.is_busy());
 }
 
 /// EDL: lee el ramdump del equipo en modo Memory Debug (0x900e)
@@ -583,7 +583,6 @@ pub fn show_edl_gpt(app: &mut GuiApp, ui: &mut egui::Ui) {
             );
         });
     }
-    show_output(ui, &app.edl_state.gpt_output, app.is_busy());
 }
 
 /// Trabajo del job del GPT (hilo de trabajo, nunca UI).

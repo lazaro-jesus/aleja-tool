@@ -20,7 +20,7 @@ use eframe::egui;
 
 use super::logos::Brand;
 use super::panels_adb::{send_block, send_event, send_line};
-use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_modes, selected_device_line};
 use super::panels_mtk::{
     resolve_mtk_brom_session, run_da_chain, DaChain, MtkSeccfgRequest, MtkSeccfgRestoreRequest,
     SeccfgBackupRecord, SeccfgCurrentInfo,
@@ -154,7 +154,6 @@ pub fn show_mtk_seccfg(app: &mut GuiApp, ui: &mut egui::Ui) {
     });
     show_seccfg_write_confirm_window(app, ui);
     show_seccfg_restore_confirm_window(app, ui);
-    show_output(ui, &app.mtk_state.seccfg_output, app.is_busy());
 }
 
 /// Valida en el hilo de UI la petición de seccfg y lanza el

@@ -7,9 +7,10 @@
 // MISMAS APIs (BromSession, BromSerialSession, DaSession,
 // parse_da_file), pero todo el trabajo USB que bloquea va por
 // GuiApp::spawn_job, nunca en el hilo de UI. Los resultados
-// del job llegan al log de GuiApp por el canal; cada panel
-// muestra la salida propia del panel (ver show_output): el
-// truncado del registro global no puede desplazarla.
+// del job llegan al log de GuiApp por el canal y a la salida
+// propia del panel: el truncado del registro global no puede
+// desplazarla. La salida del panel ya no se pinta abajo del
+// panel: se ve en la columna Salida y en el log de sesión en disco.
 //
 // La cadena BROM -> DA1 -> setup -> DA2 vive en run_da_chain
 // (pub(crate): lo comparten el panel de DA y el de seccfg):
@@ -54,7 +55,7 @@ use crate::mtk::{
 };
 
 use super::panels_adb::{send_block, send_event, send_line};
-use super::panels_devices::{selected_device_in_modes, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_modes, selected_device_line};
 use super::panels_mtk_erase::mtk_erase_modes_clicked;
 use super::stepper;
 
@@ -638,7 +639,6 @@ pub fn show_mtk_procedures(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         });
     }
-    show_output(ui, &app.mtk_state.procedures_output, app.is_busy());
 }
 
 /// Lanza un procedimiento desde el panel de procedimientos
@@ -723,7 +723,6 @@ pub fn show_mtk_brom(app: &mut GuiApp, ui: &mut egui::Ui) {
             mtk_brom_job(&tx, selected);
         });
     }
-    show_output(ui, &app.mtk_state.brom_output, app.is_busy());
 }
 
 /// Espera a que aparezca el puerto MTK y dice cómo apareció
@@ -867,7 +866,6 @@ pub fn show_mtk_serial(app: &mut GuiApp, ui: &mut egui::Ui) {
             mtk_serial_job(&tx, port);
         });
     }
-    show_output(ui, &app.mtk_state.serial_output, app.is_busy());
 }
 
 /// Trabajo del job del BROM por serie (hilo de trabajo, nunca UI).
@@ -1091,5 +1089,4 @@ pub fn show_mtk_da(app: &mut GuiApp, ui: &mut egui::Ui) {
             send_line(&tx, &report.summary_line());
         });
     }
-    show_output(ui, &app.mtk_state.da_output, app.is_busy());
 }

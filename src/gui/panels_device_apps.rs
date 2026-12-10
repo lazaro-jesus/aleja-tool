@@ -22,7 +22,7 @@ use crate::core::usb_monitor::{DeviceMode, UsbDevice};
 
 use super::app::{row_button, GuiApp, JobEvent, JobOutput};
 use super::panels_adb::{send_event, send_line};
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use super::pickers::pick_folder;
 use super::theme::error_text_color;
 
@@ -256,7 +256,6 @@ pub fn show_device_apps(app: &mut GuiApp, ui: &mut egui::Ui) {
     if busy {
         ui.label("Trabajando…");
     }
-    show_output(ui, &app.device_apps_state.output, busy);
 }
 
 /// Ventana de confirmación de la desinstalación (revisión

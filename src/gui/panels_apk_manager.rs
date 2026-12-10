@@ -22,7 +22,7 @@ use crate::core::usb_monitor::DeviceMode;
 
 use super::app::{panel_button, panel_button_enabled, row_button, GuiApp, JobOutput};
 use super::panels_adb::send_line;
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use super::pickers::{pick_file, pick_folder, APK_FILTERS};
 
 /// Estado del panel. El almacén se carga perezoso al abrir
@@ -619,5 +619,4 @@ pub fn show_apk_manager(app: &mut GuiApp, ui: &mut egui::Ui) {
     if busy {
         ui.label("Trabajando…");
     }
-    show_output(ui, &app.apk_manager_state.output, busy);
 }

@@ -8,8 +8,10 @@
 // se hace en el hilo de UI, cada 2 s como pide el auto-refresco.
 //
 // Los resultados del job llegan al log de GuiApp por el canal
-// y a la salida propia del panel (ver show_output): el
-// truncado del registro global no puede desplazarla.
+// y a la salida propia del panel: el truncado del registro
+// global no puede desplazarla. La salida del panel ya no se
+// pinta abajo del panel: se ve en la columna Salida y en el
+// log de sesión en disco.
 
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -204,89 +206,6 @@ pub(crate) fn output_line_class(line: &str) -> OutputLineClass {
     }
 }
 
-/// Color de una línea del registro según su contenido (None =
-/// color de texto por defecto): los colores del tema oscuro,
-/// los que ya se probaban.
-pub(crate) fn output_line_color(line: &str) -> Option<egui::Color32> {
-    match output_line_class(line) {
-        OutputLineClass::Error => Some(egui::Color32::LIGHT_RED),
-        OutputLineClass::Warning => Some(egui::Color32::YELLOW),
-        OutputLineClass::Ok => Some(egui::Color32::LIGHT_GREEN),
-        OutputLineClass::Skipped => Some(egui::Color32::GRAY),
-        OutputLineClass::Plain => None,
-    }
-}
-
-/// Color de una línea según su clase y el tema. En tema claro
-/// los colores claros (LIGHT_RED, LIGHT_GREEN, YELLOW) apenas
-/// se leen sobre fondo blanco, así que se usan variantes
-/// oscuras con contraste suficiente (error ~10:1, ok ~7.4:1,
-/// aviso ~5.8:1, omitido ~6.3:1 sobre blanco; sobre el gris 248
-/// del panel claro: 9.4:1, 7.0:1, 5.5:1, 5.9:1). En tema oscuro
-/// se mantienen los colores originales.
-pub(crate) fn output_line_color_for_theme(line: &str, dark_mode: bool) -> Option<egui::Color32> {
-    if dark_mode {
-        return output_line_color(line);
-    }
-    match output_line_class(line) {
-        OutputLineClass::Error => Some(super::theme::error_text_color(false)),
-        OutputLineClass::Warning => Some(super::theme::warning_text_color(false)),
-        OutputLineClass::Ok => Some(super::theme::ok_text_color(false)),
-        OutputLineClass::Skipped => Some(egui::Color32::DARK_GRAY),
-        OutputLineClass::Plain => None,
-    }
-}
-
-/// Etiqueta de texto de la clase de una línea ([error] /
-/// [warning] / [ok]): el significado no depende solo del
-/// color. Las líneas sin clase y las omitidas no llevan
-/// etiqueta.
-pub(crate) fn output_line_tag(line: &str) -> Option<&'static str> {
-    match output_line_class(line) {
-        OutputLineClass::Error => Some("[error]"),
-        OutputLineClass::Warning => Some("[warning]"),
-        OutputLineClass::Ok => Some("[ok]"),
-        OutputLineClass::Skipped | OutputLineClass::Plain => None,
-    }
-}
-
-/// Texto que se muestra para una línea: con su etiqueta de
-/// clase al inicio, salvo que la línea ya la traiga (para no
-/// duplicarla: "[error] disk full" no se convierte en
-/// "[error] [error] disk full").
-pub(crate) fn output_line_display(line: &str) -> String {
-    // La comprobación se hace sobre la línea sin sangría y
-    // contra las tres etiquetas: una línea como
-    // "  [error] disk full" o "[warning] reboot failed" ya
-    // trae etiqueta y no se le antepone otra (DeepSeek,
-    // revisión del seguimiento). La línea original se
-    // conserva tal cual, con su sangría.
-    let trimmed = line.trim_start().to_lowercase();
-    let already_tagged = ["[error]", "[warning]", "[ok]"]
-        .iter()
-        .any(|tag| trimmed.starts_with(*tag));
-    match output_line_tag(line) {
-        Some(tag) if !already_tagged => format!("{tag} {line}"),
-        _ => line.to_string(),
-    }
-}
-
-/// Tope de líneas visibles del registro en la GUI (solo
-/// visual: el log de sesión en disco no se toca y el botón
-/// "Copy log" copia el log completo).
-pub(crate) const OUTPUT_MAX_VISIBLE_LINES: usize = 500;
-
-/// Líneas visibles de un registro: (ocultas, visibles). Se
-/// conservan las últimas OUTPUT_MAX_VISIBLE_LINES.
-pub(crate) fn visible_output_lines(output: &[String]) -> (usize, &[String]) {
-    if output.len() > OUTPUT_MAX_VISIBLE_LINES {
-        let hidden = output.len() - OUTPUT_MAX_VISIBLE_LINES;
-        (hidden, &output[hidden..])
-    } else {
-        (0, output)
-    }
-}
-
 /// Tarjeta con título (marco de grupo + título en negrita
 /// + contenido): el patrón visual común de la Portada
 /// (tanda 5, lote 1). Usa el marco de grupo y los estilos
@@ -303,62 +222,6 @@ pub(crate) fn card<R>(
             content(ui)
         })
         .inner
-}
-
-pub(crate) fn show_output(ui: &mut egui::Ui, output: &[String], running: bool) {
-    ui.separator();
-    ui.horizontal(|ui| {
-        ui.label("Output:");
-        // Copia el log COMPLETO al portapapeles (también las
-        // líneas ocultas por el tope visual), en crudo: sin
-        // las etiquetas [error]/[warning]/[ok] que se ven en
-        // pantalla. egui 0.37 no tiene
-        // `ui.output_mut(|o| o.copied_text = ...)`; la API es
-        // `Context::copy_text`.
-        if !output.is_empty() && ui.button("Copy log").clicked() {
-            ui.ctx().copy_text(output.join("\n"));
-        }
-    });
-    if output.is_empty() {
-        if running {
-            ui.label("En ejecución…");
-        } else {
-            ui.label("Aún no se ha ejecutado ningún trabajo.");
-        }
-        return;
-    }
-    // Una etiqueta por línea (no un TextEdit único): cada
-    // línea lleva su color según su contenido (éxito, fallo,
-    // aviso, omitido) y su etiqueta de clase, y el área sigue
-    // al final mientras el trabajo escribe. El tope visual
-    // (500 líneas) evita que miles de etiquetas hagan lenta
-    // la UI; las líneas ocultas se indican arriba.
-    let (hidden, visible) = visible_output_lines(output);
-    let dark_mode = ui.visuals().dark_mode;
-    // El aviso de líneas ocultas va FUERA del área de scroll:
-    // con stick_to_bottom y 500 líneas quedaba desplazado fuera
-    // de la vista justo cuando más importa (DeepSeek, revisión
-    // del seguimiento).
-    if hidden > 0 {
-        ui.label(format!(
-            "... {hidden} earlier lines hidden (showing the last {OUTPUT_MAX_VISIBLE_LINES})"
-        ));
-    }
-    egui::ScrollArea::vertical()
-        .max_height(220.0)
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            for line in visible {
-                match output_line_color_for_theme(line, dark_mode) {
-                    Some(color) => {
-                        ui.colored_label(color, output_line_display(line));
-                    }
-                    None => {
-                        ui.label(output_line_display(line));
-                    }
-                }
-            }
-        });
 }
 
 /// Refresca app.devices con la enumeración actual, manteniendo la
@@ -581,7 +444,6 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.heading("Información del equipo");
     ui.label(selected_device_line(app));
     let Some(device) = selected_device(app) else {
-        show_output(ui, &app.devices_state.info_output, app.is_busy());
         return;
     };
     let busy = app.is_busy();
@@ -591,7 +453,6 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Leyendo…");
     }
-    show_output(ui, &app.devices_state.info_output, app.is_busy());
 }
 
 /// Panel de vigilancia de conexiones: auto-refresco de la lista
@@ -670,221 +531,4 @@ pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.monospace(event);
             }
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_line_color_failure_beats_success() {
-        // "Flash OK, but the reboot order failed" es roja: el
-        // fallo manda sobre el éxito.
-        assert_eq!(
-            output_line_color(
-                "Flash OK, but the reboot order failed: USB error: A device attached to the system is not functioning. (os error 31)"
-            ),
-            Some(egui::Color32::LIGHT_RED)
-        );
-        assert_eq!(
-            output_line_color("Flash OK. Reboot order sent to the phone."),
-            Some(egui::Color32::LIGHT_GREEN)
-        );
-        assert_eq!(
-            output_line_color("Erase OK (device erase sector size: 11814912)"),
-            Some(egui::Color32::LIGHT_GREEN)
-        );
-        assert_eq!(
-            output_line_color("[frp-at] bypass OK: manual FRP bypass delivered"),
-            Some(egui::Color32::LIGHT_GREEN)
-        );
-        assert_eq!(
-            output_line_color("  WARNING: flashing USERDATA (factory image) erases all user data."),
-            Some(egui::Color32::YELLOW)
-        );
-        assert_eq!(
-            output_line_color("Stopped by user: the flash was interrupted."),
-            Some(egui::Color32::YELLOW)
-        );
-        assert_eq!(
-            output_line_color("skipped 7 entrie(s)."),
-            Some(egui::Color32::GRAY)
-        );
-        assert_eq!(
-            output_line_color("  progress: SUPER: 1.5 GB / 2.5 GB (63%)"),
-            None
-        );
-        assert_eq!(
-            output_line_color("[BL] boot.img.lz4: no partition 'boot.img' in the PIT"),
-            None
-        );
-        assert_eq!(
-            output_line_color("Could not read BL: file not found"),
-            Some(egui::Color32::LIGHT_RED)
-        );
-        // Formas negadas o en cero: no colorean (DeepSeek).
-        assert_eq!(output_line_color("MD5 check: not ok"), None);
-        assert_eq!(output_line_color("Check completed: 0 errors"), None);
-        assert_eq!(output_line_color("no errors"), None);
-        assert_eq!(output_line_color("0 warnings"), None);
-        assert_eq!(
-            output_line_color("test result: ok. 562 passed; 0 failed"),
-            None
-        );
-        assert_eq!(output_line_color("failed: 0"), None);
-        assert_eq!(
-            output_line_color("3 failed"),
-            Some(egui::Color32::LIGHT_RED)
-        );
-        assert_eq!(
-            output_line_color("failed to open COM6"),
-            Some(egui::Color32::LIGHT_RED)
-        );
-        assert_eq!(output_line_color(""), None);
-        // El caso no importa: la comparación es en minúsculas.
-        assert_eq!(
-            output_line_color("FLASH OK"),
-            Some(egui::Color32::LIGHT_GREEN)
-        );
-        // "not skipped" sale gris: aceptado (raro, no merece
-        // un caso especial).
-        assert_eq!(output_line_color("not skipped"), Some(egui::Color32::GRAY));
-    }
-
-    #[test]
-    fn output_line_tag_and_display() {
-        assert_eq!(
-            output_line_tag("Flash OK, but the reboot order failed"),
-            Some("[error]")
-        );
-        assert_eq!(
-            output_line_tag("  WARNING: flashing USERDATA erases all user data."),
-            Some("[warning]")
-        );
-        assert_eq!(
-            output_line_tag("Flash OK. Reboot order sent."),
-            Some("[ok]")
-        );
-        assert_eq!(output_line_tag("skipped 7 entrie(s)."), None);
-        assert_eq!(
-            output_line_tag("  progress: SUPER: 1.5 GB / 2.5 GB (63%)"),
-            None
-        );
-        assert_eq!(output_line_display("Flash OK."), "[ok] Flash OK.");
-        assert_eq!(
-            output_line_display("[error] disk full"),
-            "[error] disk full"
-        );
-        // Con sangría o con otra etiqueta ya presente, no se
-        // duplica (DeepSeek, revisión del seguimiento).
-        assert_eq!(
-            output_line_display("  [error] disk full"),
-            "  [error] disk full"
-        );
-        assert_eq!(
-            output_line_display("[ERROR] disk full"),
-            "[ERROR] disk full"
-        );
-        assert_eq!(
-            output_line_display("[warning] reboot failed"),
-            "[warning] reboot failed"
-        );
-        assert_eq!(output_line_display("plain line"), "plain line");
-    }
-
-    /// Luminancia relativa WCAG (sRGB) de un color.
-    fn relative_luminance(color: egui::Color32) -> f64 {
-        fn linear(value: u8) -> f64 {
-            let c = value as f64 / 255.0;
-            if c <= 0.03928 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-    }
-
-    /// Ratio de contraste WCAG entre dos colores (>= 4.5:1 es AA
-    /// para texto normal).
-    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
-        let (lighter, darker) = {
-            let la = relative_luminance(a);
-            let lb = relative_luminance(b);
-            if la >= lb {
-                (la, lb)
-            } else {
-                (lb, la)
-            }
-        };
-        (lighter + 0.05) / (darker + 0.05)
-    }
-
-    #[test]
-    fn output_line_color_light_theme_has_contrast() {
-        // En tema claro los colores son variantes oscuras,
-        // distintas de las del tema oscuro; el contraste se
-        // verifica con el ratio WCAG real (>= 4.5:1, AA) sobre
-        // blanco y sobre el gris 248 del panel claro de egui
-        // 0.37, no solo con "más oscuro" (DeepSeek, revisión
-        // del seguimiento).
-        let cases = [
-            (
-                "Flash OK, but the reboot order failed",
-                egui::Color32::DARK_RED,
-            ),
-            ("  WARNING: careful", egui::Color32::from_rgb(128, 96, 0)),
-            ("Flash OK.", egui::Color32::DARK_GREEN),
-            ("skipped 7 entrie(s).", egui::Color32::DARK_GRAY),
-        ];
-        for (line, light) in cases {
-            let dark = output_line_color_for_theme(line, true).unwrap();
-            let light_got = output_line_color_for_theme(line, false).unwrap();
-            assert_eq!(light_got, light);
-            assert_ne!(light_got, dark);
-            for background in [egui::Color32::WHITE, egui::Color32::from_gray(248)] {
-                let ratio = contrast_ratio(light_got, background);
-                assert!(
-                    ratio >= 4.5,
-                    "{line}: contraste {ratio:.2}:1 insuficiente sobre {background:?}"
-                );
-            }
-        }
-        assert_eq!(output_line_color_for_theme("  progress: x", true), None);
-        assert_eq!(output_line_color_for_theme("  progress: x", false), None);
-        // output_line_color sigue siendo el tema oscuro (compat).
-        assert_eq!(
-            output_line_color("Flash OK."),
-            Some(egui::Color32::LIGHT_GREEN)
-        );
-    }
-
-    #[test]
-    fn visible_output_lines_caps_at_500() {
-        let lines: Vec<String> = (0..600).map(|i| format!("line {i}")).collect();
-        let (hidden, visible) = visible_output_lines(&lines);
-        assert_eq!(hidden, 100);
-        assert_eq!(visible.len(), 500);
-        assert_eq!(visible[0].as_str(), "line 100");
-        assert_eq!(visible[499].as_str(), "line 599");
-        // El caso límite: 501 líneas oculta exactamente 1.
-        let lines: Vec<String> = (0..501).map(|i| format!("line {i}")).collect();
-        let (hidden, visible) = visible_output_lines(&lines);
-        assert_eq!(hidden, 1);
-        assert_eq!(visible.len(), 500);
-        assert_eq!(visible[0].as_str(), "line 1");
-        assert_eq!(visible[499].as_str(), "line 500");
-        let lines: Vec<String> = (0..500).map(|i| format!("line {i}")).collect();
-        let (hidden, visible) = visible_output_lines(&lines);
-        assert_eq!(hidden, 0);
-        assert_eq!(visible.len(), 500);
-        let lines: Vec<String> = vec!["a".to_string(), "b".to_string()];
-        let (hidden, visible) = visible_output_lines(&lines);
-        assert_eq!(hidden, 0);
-        assert_eq!(visible.len(), 2);
-        let empty: Vec<String> = Vec::new();
-        let (hidden, visible) = visible_output_lines(&empty);
-        assert_eq!(hidden, 0);
-        assert_eq!(visible.len(), 0);
-    }
 }

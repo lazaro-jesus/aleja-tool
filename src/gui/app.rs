@@ -492,8 +492,7 @@ pub(crate) fn summarize_job_output(
 }
 
 /// Color del resultado de un trabajo según el tema: los
-/// mismos pares claro/oscuro del clasificador de líneas
-/// (panels_devices::output_line_color_for_theme).
+/// mismos pares claro/oscuro del tema (ver theme).
 pub(crate) fn job_outcome_color(outcome: JobOutcome, dark_mode: bool) -> Option<egui::Color32> {
     match outcome {
         JobOutcome::Ok => Some(super::theme::ok_text_color(dark_mode)),
@@ -928,9 +927,10 @@ pub struct GuiApp {
     /// (código, nombre o chipset); vacío = sin filtrar.
     pub models_filter: String,
     /// La columna de modelos está desplegada (interruptor
-    /// de la cabecera de operaciones). No es la visibilidad
-    /// efectiva: col2_visible() además exige un destino con
-    /// modelos que listar.
+    /// de la cabecera de operaciones). Es la visibilidad
+    /// efectiva (ver col2_visible): en destinos sin
+    /// catálogo la columna muestra la nota de que no hay
+    /// modelos, no desaparece.
     pub models_column_open: bool,
     /// La columna de salida está desplegada (interruptor de
     /// la cabecera de operaciones).
@@ -1379,18 +1379,6 @@ impl GuiApp {
             }
         }
         None
-    }
-
-    /// Salida del último trabajo terminado, si se localizó
-    /// su panel; vacía si aún no terminó ningún trabajo.
-    pub(crate) fn last_job_output(&self) -> &[String] {
-        match &self.last_job_summary {
-            Some(summary) => match summary.target {
-                Some(target) => self.output_for(target),
-                None => &[],
-            },
-            None => &[],
-        }
     }
 
     /// Registra un evento de un job: su línea de texto va al
@@ -1853,13 +1841,15 @@ impl GuiApp {
     }
 
     /// La columna de modelos está visible en este frame:
-    /// el interruptor del usuario Y un destino con modelos
-    /// que listar. Qualcomm (EDL), Spreadtrum y ADB/Fastboot
-    /// no tienen catálogo de modelos; la Portada sí muestra
-    /// la lista en vivo (monitor). Pura sobre el destino
-    /// para poder probarla sin GUI.
+    /// solo manda el interruptor del usuario. No depende
+    /// del destino: en Qualcomm (EDL), Spreadtrum y
+    /// ADB/Fastboot no hay catálogo y la columna muestra la
+    /// nota de que no hay modelos (ver models_column). Así
+    /// el ancho de las columnas no salta al cambiar de
+    /// destino (2026-12-09): la geometría solo depende de
+    /// los interruptores y del tamaño de la ventana.
     pub(crate) fn col2_visible(&self) -> bool {
-        models_column_visible(self.panel.destination(), self.models_column_open)
+        self.models_column_open
     }
 
     /// La columna de salida está visible en este frame
@@ -1870,7 +1860,7 @@ impl GuiApp {
 
     /// Columna 3, cabecera: destino, modelo elegido,
     /// interruptores de las columnas plegables y la lista de
-    /// operaciones del destino (botones uniformes de 40 px,
+    /// operaciones del destino (botones uniformes de 28 px,
     /// con el título corto y el largo en el hover). Tiene su
     /// propio ScrollArea (id_salt("col_ops_header"), altura
     /// acotada al 40%): antes compartía el scroll con el
@@ -1884,21 +1874,14 @@ impl GuiApp {
                 // Interruptor de la columna de salida.
                 ui.toggle_value(&mut self.output_column_open, "Salida")
                     .on_hover_text("Mostrar u ocultar la columna de salida");
-                // Interruptor de la columna de modelos: sin
-                // efecto en los destinos sin catálogo, donde
-                // va desactivado y su hover explica por qué
-                // no hay modelos (hogar de empty_models_note).
-                let models_available = models_column_visible(destination, true);
-                let models_response = ui
-                    .add_enabled_ui(models_available, |ui| {
-                        ui.toggle_value(&mut self.models_column_open, "Modelos")
-                    })
-                    .inner;
-                models_response.on_hover_text(if models_available {
-                    "Mostrar u ocultar la columna de modelos"
-                } else {
-                    models_column::empty_models_note(destination)
-                });
+                // Interruptor de la columna de modelos: vale
+                // en todos los destinos; donde no hay catálogo
+                // la columna muestra la nota de que no hay
+                // modelos en vez de desaparecer (así el ancho
+                // de las columnas no salta al cambiar de
+                // destino).
+                ui.toggle_value(&mut self.models_column_open, "Modelos")
+                    .on_hover_text("Mostrar u ocultar la columna de modelos");
             });
         });
         if let Some(line) = self.selected_model_line() {
@@ -1972,12 +1955,12 @@ impl GuiApp {
     }
 }
 
-/// Botón de texto uniforme (40 px de alto, ancho completo,
+/// Botón de texto uniforme (28 px de alto, ancho completo,
 /// pegado al margen): solo para las operaciones de la
-/// columna 3. Las pestañas de destino de la fila superior
-/// usan nav_tab_button (ancho intrínseco, 28 px): un nivel
-/// visual distinto. El activo se marca con el color de
-/// selección; el título largo sale en el hover.
+/// columna 3, igual de alto que las pestañas de destino de
+/// la fila superior (nav_tab_button, ancho intrínseco).
+/// El activo se marca con el color de selección; el título
+/// largo sale en el hover.
 fn nav_text_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) -> egui::Response {
     let text = if active {
         egui::RichText::new(label).strong()
@@ -1988,13 +1971,13 @@ fn nav_text_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) ->
     if active {
         button = button.fill(ui.visuals().selection.bg_fill);
     }
-    ui.add_sized(egui::vec2(ui.available_width(), 40.0), button)
+    ui.add_sized(egui::vec2(ui.available_width(), NAV_TAB_HEIGHT), button)
         .on_hover_text(hover)
 }
 
 /// Pestaña de destino de la fila superior (ancho
-/// intrínseco, 28 px de alto): un nivel visual distinto de
-/// las operaciones de la columna 3 (40 px, ancho
+/// intrínseco, 28 px de alto): la misma altura que los
+/// botones de operaciones de la columna 3 (ancho
 /// completo). El activo se marca con el color de
 /// selección y el texto en negrita; el título largo sale
 /// en el hover.
@@ -2010,18 +1993,6 @@ fn nav_tab_button(ui: &mut egui::Ui, label: &str, active: bool, hover: &str) -> 
     }
     ui.add(button.min_size(egui::vec2(0.0, NAV_TAB_HEIGHT)))
         .on_hover_text(hover)
-}
-
-/// La columna de modelos tiene algo que listar para el
-/// destino y el usuario no la plegó. Conjunto explícito:
-/// Qualcomm (EDL), Spreadtrum y ADB/Fastboot no tienen
-/// catálogo; la Portada muestra la lista en vivo. Pura
-/// para poder probarla sin GUI.
-fn models_column_visible(destination: NavDestination, open: bool) -> bool {
-    open && !matches!(
-        destination,
-        NavDestination::QualcommEdl | NavDestination::Spreadtrum | NavDestination::AdbFastboot
-    )
 }
 
 /// Ancho de la columna de operaciones: lo que queda del
@@ -2052,14 +2023,17 @@ fn operations_width(
 }
 
 /// Altura uniforme de los botones internos de los paneles
-/// (40 px, como los de navegación y operaciones): la
-/// auditoría de botones de 2026-12-02 unificó todos los
-/// botones de acción de los paneles a esta altura. Solo
+/// (40 px): la auditoría de botones de 2026-12-02 unificó
+/// todos los botones de acción de los paneles a esta altura.
+/// Los botones de navegación y operaciones bajaron a 28 px
+/// en 2026-12-09 (la lista de operaciones ocupaba demasiado);
+/// los de acción de los paneles siguen a 40 px. Solo
 /// presentación: ningún helper cambia texto, acción ni lógica.
 pub(crate) const PANEL_BUTTON_HEIGHT: f32 = 40.0;
 
-/// Altura de las pestañas de destino de la fila superior:
-/// compactas frente a los 40 px de las operaciones.
+/// Altura de las pestañas de destino de la fila superior y
+/// de los botones de operaciones: 28 px, compactos frente
+/// a los 40 px de los botones de acción de los paneles.
 pub(crate) const NAV_TAB_HEIGHT: f32 = 28.0;
 
 /// Anchos de las columnas del layout (ver GuiApp::ui):
@@ -2079,8 +2053,9 @@ const OPS_HEADER_MAX_HEIGHT_FRACTION: f32 = 0.4;
 const SEPARATOR_SPACING: f32 = 6.0;
 
 /// Botón de acción principal de un panel, solo en su fila:
-/// 40 px de alto y ancho completo, pegado al margen (mismo
-/// criterio que `nav_text_button`).
+/// 40 px de alto y ancho completo, pegado al margen. Más
+/// alto que los botones de operaciones (28 px, ver
+/// `nav_text_button`): es la acción principal del panel.
 pub(crate) fn panel_button(
     ui: &mut egui::Ui,
     label: impl Into<egui::WidgetText>,
@@ -2178,8 +2153,10 @@ impl eframe::App for GuiApp {
     /// pestañas de destino) y 3 columnas debajo, cada una
     /// con su propio ScrollArea vertical:
     /// 1) modelos del destino (o equipos conectados en la
-    /// Portada), oculta en los destinos sin catálogo y
-    /// plegable; 2) operaciones del destino (cabecera con
+    /// Portada), plegable con el interruptor (en destinos
+    /// sin catálogo muestra la nota de que no hay modelos,
+    /// no desaparece: así el ancho no salta al cambiar de
+    /// destino); 2) operaciones del destino (cabecera con
     /// sus botones + el panel de la operación elegida, cada
     /// uno con su ScrollArea); 3) salida (registro),
     /// plegable. La columna de operaciones manda: mínimo
@@ -2658,36 +2635,20 @@ mod tests {
         assert_eq!(labels.len(), super::NavDestination::ALL.len());
     }
 
-    /// La columna de modelos se oculta en los destinos sin
-    /// catálogo (Qualcomm EDL, Spreadtrum, ADB/Fastboot) y
-    /// se muestra en los demás, incluida la Portada (lista
-    /// en vivo); plegada a mano, oculta en cualquier
-    /// destino.
+    /// La columna de modelos ya no depende del destino:
+    /// visible en todos ellos mientras el interruptor esté
+    /// abierto (en los sin catálogo muestra la nota de que
+    /// no hay modelos); plegada a mano, oculta en
+    /// cualquier destino. Así el ancho de las columnas no
+    /// salta al cambiar de selección.
     #[test]
-    fn models_column_hides_for_destinations_without_a_catalog() {
+    fn models_column_visible_in_every_destination_while_open() {
         let mut app = super::GuiApp::new();
-        for destination in [
-            super::NavDestination::QualcommEdl,
-            super::NavDestination::Spreadtrum,
-            super::NavDestination::AdbFastboot,
-        ] {
-            app.go_to_destination(destination);
-            assert!(
-                !app.col2_visible(),
-                "{destination:?} no debería mostrar la columna de modelos"
-            );
-        }
-        for destination in [
-            super::NavDestination::Portada,
-            super::NavDestination::TestedDevices,
-            super::NavDestination::Samsung,
-            super::NavDestination::Mtk,
-            super::NavDestination::Xiaomi,
-        ] {
+        for destination in super::NavDestination::ALL {
             app.go_to_destination(destination);
             assert!(
                 app.col2_visible(),
-                "{destination:?} debería mostrar la columna de modelos"
+                "{destination:?} debería mostrar la columna de modelos mientras esté abierta"
             );
         }
         app.models_column_open = false;

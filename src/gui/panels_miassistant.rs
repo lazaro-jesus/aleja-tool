@@ -38,7 +38,7 @@ use eframe::egui;
 
 use super::logos::Brand;
 use super::panels_adb::{send_block, send_line};
-use super::panels_devices::{selected_device_line, show_output};
+use super::panels_devices::selected_device_line;
 use super::panels_xiaomi::xiaomi_warning;
 use super::pickers::{open_file_field, save_file_field, LOG_FILTERS, ZIP_FILTERS};
 use crate::gui::app::{panel_button_enabled, GuiApp, JobEvent, JobOutput};
@@ -441,7 +441,6 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("En ejecución…");
     }
-    show_output(ui, &app.miassistant_state.output, app.is_busy());
 }
 
 #[cfg(test)]

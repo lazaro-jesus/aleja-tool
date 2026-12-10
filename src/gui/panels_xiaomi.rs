@@ -57,8 +57,8 @@ impl Default for XiaomiState {
 /// Aviso si el equipo seleccionado no es un Xiaomi (VID
 /// 0x2717): los comandos de xiaomi/ solo tienen sentido en
 /// un Xiaomi, pero se deja intentar (el bootloader dirá si
-/// no conoce el comando).
-fn xiaomi_warning(app: &GuiApp, ui: &mut egui::Ui) {
+/// no conoce el comando). Lo reutiliza el panel Mi Assistant.
+pub(crate) fn xiaomi_warning(app: &GuiApp, ui: &mut egui::Ui) {
     if let Some(device) = app.selected.and_then(|index| app.devices.get(index)) {
         if !is_xiaomi_device(device.vendor_id) {
             ui.label(format!(

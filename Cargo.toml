@@ -77,6 +77,51 @@ twox-hash = "2"
 # descargó corrupto, que es para lo que Samsung lo pone.
 # Usa digest 0.11; sha2 0.11 sigue con digest 0.10, sin conflicto.
 md-5 = "0.11"
+# SHA-1 para la validación de ROMs de Xiaomi en Mi Assistant
+# (xiaomi/miassistant/server.rs): el servidor devuelve el SHA1
+# del paquete aprobado y hay que compararlo con el del ZIP
+# local (fase 2). sha1 0.11.0, última estable (crates.io,
+# 2026-12-09, RustCrypto; digest 0.11 como md-5 0.11).
+sha1 = "0.11"
+# Base64 para la validación de Xiaomi (xiaomi/miassistant):
+# el cuerpo `q=` es base64 del JSON cifrado con AES, la
+# respuesta del servidor viene en base64, y el token Validate
+# es base64 del RSA cifrado. base64 0.23.1, última estable
+# (crates.io, 2026-12-09).
+base64 = "0.23.1"
+# Cliente HTTP en Rust puro para la validación de Xiaomi
+# (xiaomi/miassistant/server.rs): POST a update.miui.com
+# (HTTP plano, sin TLS). ureq 3.6.0, última estable
+# (crates.io, 2026-12-09). default-features = false: sin TLS
+# (la validación es HTTP plano y ALEJA no descarga ROMs),
+# sin gzip/JSON/cookies — el cross-build Windows-GNU no
+# necesita nada nativo (sin ring/OpenSSL).
+ureq = { version = "3.6.0", default-features = false }
+# RSA para el token Validate de Xiaomi
+# (xiaomi/miassistant/server.rs): parsea la clave pública PEM
+# embebida y expone n/e. El descifrado es RSA crudo (c^e mod n
+# + quitar el padding PKCS#1 v1.5 a mano), no un descifrado
+# PKCS#1 estándar: la operación modular la hace crypto-bigint
+# (ver abajo). rsa 0.10.0, última estable (crates.io,
+# 2026-12-09).
+rsa = "0.10.0"
+# Bigint para el RSA crudo de Xiaomi (xiaomi/miassistant):
+# BoxedUint::pow_mod hace c^e mod n con el módulo impar de la
+# clave pública. crypto-bigint 0.7.12, última estable
+# (crates.io, 2026-12-09); es la dependencia que rsa 0.10 ya
+# trae, aquí promovida a directa.
+crypto-bigint = "0.7"
+# CBC para la validación de Xiaomi (xiaomi/miassistant):
+# AES-128-CBC con PKCS#7 (cifrar el JSON de la petición,
+# descifrar la respuesta del servidor). cbc 0.2.1, última
+# estable (crates.io, 2026-12-09, RustCrypto; sobre aes 0.9
+# + cipher 0.5, los mismos que ya usa el árbol).
+# Decisión (2026-12-09): NO se generalizó el helper CBC a mano
+# de mtk/da/seccfg.rs — ese es AES-256, sin padding, con clave
+# e IV fijos y API in-place sobre 32 bytes exactos; no compone
+# con AES-128-CBC + PKCS#7 de longitud arbitraria. El crate
+# `cbc` es el estándar RustCrypto para esto.
+cbc = { version = "0.2.1", features = ["alloc"] }
 # Tar (ustar) para el flasheo Odin de firmware Samsung .tar/.tar.md5
 # (samsung/firmware_tar.rs): el crate estándar para leer tars
 # (ustar, GNU longname y pax), solo lectura de cabeceras en la
@@ -165,6 +210,14 @@ winres = "0.1.12"
 # libimobiledevice con el crate (Rust puro) en Windows, porque el
 # Expand-Archive de windows-latest falla (CI run #21, 2026-12-08).
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
+
+# Solo para los tests: generar un par de claves RSA de prueba
+# para los tokens Validate de Xiaomi (xiaomi/miassistant):
+# el servidor firma con la clave privada y ALEJA verifica con
+# la pública, así que el test necesita la privada. rand 0.10.5,
+# última estable (crates.io, 2026-12-09).
+[dev-dependencies]
+rand = "0.10"
 
 # La optimización también acelera el procesamiento de protocolos en debug.
 [profile.dev]

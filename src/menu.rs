@@ -91,6 +91,7 @@ use crate::samsung::{
 };
 use crate::samsung::{run_frp14_adb_bypass, verify_setup_flags, Frp14AttemptLog, Frp14Guide};
 use crate::spreadtrum::SpdSession;
+use crate::xiaomi::miassistant;
 use crate::xiaomi::{
     anti_rollback, device_info as xiaomi_device_info, enter_edl_via_adb, enter_edl_via_fastboot,
     is_xiaomi_device,
@@ -247,6 +248,7 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Xiaomi, 0) => xiaomi_device_info_action(),
         (Section::Xiaomi, 1) => xiaomi_anti_action(),
         (Section::Xiaomi, 2) => xiaomi_enter_edl_action(),
+        (Section::Xiaomi, 3) => mi_assistant_menu(),
         (Section::Iphone, 0) => iphone_info_action(),
         (Section::Iphone, 1) => iphone_enter_recovery_action(),
         (Section::Iphone, 2) => iphone_exit_recovery_action(),
@@ -3892,6 +3894,367 @@ fn xiaomi_enter_edl_action() {
     }
 }
 
+/// Las 18 acciones de Mi Assistant (misma numeración 1–18
+/// que miasst), como etiquetas del submenú de consola. La 10
+/// es Wipe EFS (confirmado por Lachi 2026-12-09, con YES y
+/// aviso de daño permanente).
+const MI_ASSISTANT_ACTIONS: [&str; 18] = [
+    "1 Read Info",
+    "2 Flash Official Recovery ROM",
+    "3 ROMs That Can Be Flashed",
+    "4 Format Data",
+    "5 Format Cache",
+    "6 Format Storage",
+    "7 Format Data + Storage",
+    "8 Format FRP",
+    "9 Wipe Data Storage",
+    "10 Wipe EFS",
+    "11 Reboot",
+    "12 Reboot to recovery",
+    "13 Reboot to fastboot",
+    "14 Reboot to bootloader",
+    "15 Shutdown",
+    "16 Get Minidump",
+    "17 List Files",
+    "18 Pull File",
+];
+
+/// Submenú "Xiaomi → Mi Assistant": las 18 acciones de
+/// miasst sobre el equipo en recovery → Connect with
+/// MiAssistant. Cada acción conecta de nuevo (kill-server
+/// previo + apertura USB + handshake); al terminar se
+/// vuelve al submenú. Esc o "Volver" vuelve a Xiaomi.
+fn mi_assistant_menu() {
+    loop {
+        clog!();
+        clog!("--- Xiaomi: Mi Assistant ---");
+        clog!("El equipo tiene que estar en recovery → Connect with MiAssistant. ALEJA mata el servidor adb antes de conectar (si no, el open falla con Access denied).");
+        let mut items: Vec<String> = MI_ASSISTANT_ACTIONS
+            .iter()
+            .map(|item| item.to_string())
+            .collect();
+        items.push("Volver".to_string());
+        let selection = Select::new()
+            .with_prompt("Elige una acción (flechas + Enter, Esc para volver)")
+            .items(&items)
+            .default(0)
+            .interact_opt();
+        let index = match selection {
+            Ok(Some(index)) => index,
+            _ => return,
+        };
+        if index == MI_ASSISTANT_ACTIONS.len() {
+            return;
+        }
+        mi_assistant_action(index + 1);
+    }
+}
+
+/// Despacha una acción de Mi Assistant por su número
+/// (1–18, como miasst).
+fn mi_assistant_action(number: usize) {
+    match number {
+        1 => mi_assistant_read_info(),
+        2 => mi_assistant_flash(),
+        3 => mi_assistant_check_roms(),
+        4 => mi_assistant_confirmed("Format Data", |conn, confirm| {
+            miassistant::format_data(conn, confirm)
+        }),
+        5 => mi_assistant_simple("Format Cache", |conn| miassistant::format_cache(conn)),
+        6 => mi_assistant_confirmed("Format Storage", |conn, confirm| {
+            miassistant::format_storage(conn, confirm)
+        }),
+        7 => mi_assistant_confirmed("Format Data + Storage", |conn, confirm| {
+            miassistant::format_data_storage(conn, confirm)
+        }),
+        8 => mi_assistant_format_frp(),
+        9 => mi_assistant_confirmed("Wipe Data Storage", |conn, confirm| {
+            miassistant::wipe_data_storage(conn, confirm)
+        }),
+        10 => mi_assistant_confirmed("Wipe EFS", |conn, confirm| {
+            miassistant::wipe_efs(conn, confirm)
+        }),
+        11 => mi_assistant_simple("Reboot", |conn| miassistant::reboot(conn)),
+        12 => mi_assistant_simple("Reboot to recovery", |conn| {
+            miassistant::reboot_recovery(conn)
+        }),
+        13 => mi_assistant_simple("Reboot to fastboot", |conn| {
+            miassistant::reboot_fastboot(conn)
+        }),
+        14 => mi_assistant_simple("Reboot to bootloader", |conn| {
+            miassistant::reboot_bootloader(conn)
+        }),
+        15 => mi_assistant_simple("Shutdown", |conn| miassistant::shutdown(conn)),
+        16 => mi_assistant_simple("Get Minidump", |conn| miassistant::get_minidump(conn)),
+        17 => mi_assistant_list_files(),
+        18 => mi_assistant_pull_file(),
+        _ => clog!("Acción no válida."),
+    }
+}
+
+/// Conecta en modo Mi Assistant (kill-server previo +
+/// apertura USB + handshake CNXN con banner `sideload::`).
+/// Imprime el error y devuelve None si no se puede.
+fn mi_assistant_connect() -> Option<miassistant::AdbConnection> {
+    match miassistant::connect() {
+        Ok(conn) => Some(conn),
+        Err(error) => {
+            clog!("No se pudo conectar en modo Mi Assistant: {error}");
+            None
+        }
+    }
+}
+
+/// Pide confirmación tecleando YES: muestra el aviso y
+/// devuelve true solo si se teclea exactamente YES
+/// (cualquier otra cosa cancela sin enviar nada).
+fn mi_assistant_confirm_yes(warning: &str) -> bool {
+    clog!("{warning}");
+    ask("Teclea YES para confirmar (cualquier otra cosa cancela): ") == "YES"
+}
+
+/// Una acción de una línea sobre una conexión nueva:
+/// conecta, ejecuta y muestra la respuesta o el error.
+fn mi_assistant_simple<F>(label: &str, action: F)
+where
+    F: FnOnce(&mut miassistant::AdbConnection) -> Result<String, miassistant::MiAssistantError>,
+{
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    match action(&mut conn) {
+        Ok(response) => clog!("{label}: {response}"),
+        Err(error) => clog!("{label}: {error}"),
+    }
+}
+
+/// Una acción destructiva sobre una conexión nueva:
+/// conecta y ejecuta `action` pasándole un callback que
+/// pide teclear YES con el aviso que trae la acción. Sin
+/// YES no se envía nada al teléfono.
+fn mi_assistant_confirmed<F>(label: &str, action: F)
+where
+    F: FnOnce(
+        &mut miassistant::AdbConnection,
+        &mut dyn FnMut(&str) -> bool,
+    ) -> Result<String, miassistant::MiAssistantError>,
+{
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    let mut confirm = |warning: &str| mi_assistant_confirm_yes(warning);
+    match action(&mut conn, &mut confirm) {
+        Ok(response) => clog!("{label}: {response}"),
+        Err(error) => clog!("{label}: {error}"),
+    }
+}
+
+/// Mi Assistant 1: Read Info (11 campos + banner).
+fn mi_assistant_read_info() {
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    match miassistant::read_info(&mut conn) {
+        Ok(info) => {
+            for line in info.summary_lines() {
+                clog!("{line}");
+            }
+        }
+        Err(error) => clog!("Read Info: {error}"),
+    }
+}
+
+/// Mi Assistant 3: ROMs That Can Be Flashed (opción 3 de
+/// miasst): las ROMs aprobadas por el servidor para este
+/// equipo, con sus enlaces bigota para bajarlas a mano.
+/// ALEJA no descarga ROMs.
+fn mi_assistant_check_roms() {
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    let info = match miassistant::read_info(&mut conn) {
+        Ok(info) => info,
+        Err(error) => {
+            clog!("Read Info: {error}");
+            return;
+        }
+    };
+    match miassistant::check_roms(&info) {
+        Ok(roms) => {
+            if roms.is_empty() {
+                clog!("The server approved no ROM for this device (nothing can be flashed).");
+            } else {
+                clog!("ROMs that can be flashed on this device (download by hand; ALEJA does not download ROMs):");
+                for rom in &roms {
+                    clog!("{} ({})", rom.version, rom.filename);
+                    clog!("  md5: {}", rom.md5);
+                    clog!("  {}", rom.download_url);
+                }
+            }
+        }
+        Err(error) => clog!("ROMs That Can Be Flashed: {error}"),
+    }
+}
+
+/// Mi Assistant 2: Flash Official Recovery ROM. Pide la
+/// ruta del ZIP, muestra MD5/SHA1, valida con el servidor
+/// (con aviso Erase + YES si el servidor dice que borra),
+/// y transfiere en dos pasadas con progreso 1/2
+/// Transferring y 2/2 Installing.
+///
+/// El MD5/SHA1 se calcula aquí para mostrarlo y el flash
+/// lo vuelve a calcular dentro (dos pasadas de hash sobre
+/// un ZIP de 5 GB): ver docs/miassistant.md.
+fn mi_assistant_flash() {
+    let zip = ask("Ruta del ZIP del ROM Recovery oficial: ");
+    if zip.is_empty() {
+        return;
+    }
+    let path = Path::new(&zip);
+    if !path.is_file() {
+        clog!("No existe el fichero: {zip}");
+        return;
+    }
+    clog!("Calculating MD5/SHA1 of the ROM file...");
+    let mut last_shown = 0u64;
+    let hashes = miassistant::hash_zip(
+        path,
+        Some(&mut |read, total| {
+            if total == 0 {
+                return;
+            }
+            let pct = read * 100 / total;
+            if pct >= last_shown + 10 || read == total {
+                last_shown = pct;
+                clog!("Hashing... {pct}%");
+            }
+        }),
+    );
+    let (md5, sha1) = match hashes {
+        Ok(hashes) => hashes,
+        Err(error) => {
+            clog!("No se pudo hashear el ROM: {error}");
+            return;
+        }
+    };
+    clog!("MD5: {md5}");
+    clog!("SHA1: {sha1}");
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    let info = match miassistant::read_info(&mut conn) {
+        Ok(info) => info,
+        Err(error) => {
+            clog!("Read Info: {error}");
+            return;
+        }
+    };
+    // Progreso 1/2 y 2/2, con una línea cada 5% (o al
+    // cambiar de fase, o al 100%): un flash entero son
+    // ~100 eventos de progreso y no hace falta verlos todos.
+    let mut shown_phase = 0u8;
+    let mut shown_pct = 0u8;
+    let mut progress = |p: miassistant::FlashProgress| {
+        if p.phase != shown_phase || p.percent >= shown_pct.saturating_add(5) || p.percent == 100 {
+            shown_phase = p.phase;
+            shown_pct = p.percent;
+            clog!("{}", p.message);
+        }
+    };
+    let mut confirm = |warning: &str| mi_assistant_confirm_yes(warning);
+    match miassistant::flash_rom(&mut conn, &info, path, &mut confirm, &mut progress) {
+        Ok(final_message) => clog!("Flash OK: {final_message}"),
+        Err(error) => clog!("Flash: {error}"),
+    }
+}
+
+/// Mi Assistant 8: Format FRP. El signedMiToken lo pega el
+/// usuario: viene del servidor de Xiaomi y ALEJA no lo
+/// genera. Sin token no funciona.
+fn mi_assistant_format_frp() {
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    clog!("Pega el signedMiToken: viene del servidor de Xiaomi y ALEJA no lo genera. Sin token no funciona.");
+    let token = ask("signedMiToken: ");
+    if token.is_empty() {
+        clog!("Sin token no se puede hacer Format FRP.");
+        return;
+    }
+    match miassistant::format_frp(&mut conn, &token) {
+        Ok(outcome) => {
+            clog!("Mi Token: {}", outcome.mitoken);
+            clog!("Format FRP: {}", outcome.response);
+        }
+        Err(error) => clog!("Format FRP: {error}"),
+    }
+}
+
+/// Mi Assistant 17: List Files (sync v2, `LIS2`). Ruta por
+/// defecto /cache/.
+fn mi_assistant_list_files() {
+    let Some(path) = ask_or_cancel("Ruta remota (por defecto /cache/): ", "/cache/") else {
+        return;
+    };
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    match miassistant::list_files(&mut conn, &path) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                clog!("No entries in {path}.");
+            } else {
+                clog!("{} entries in {path}:", entries.len());
+                for entry in &entries {
+                    clog!(
+                        "{}{}  {} bytes",
+                        if miassistant::sync::is_dir_mode(entry.mode) {
+                            "<dir> "
+                        } else {
+                            ""
+                        },
+                        entry.name,
+                        entry.size
+                    );
+                }
+            }
+        }
+        Err(error) => clog!("List Files: {error}"),
+    }
+}
+
+/// Mi Assistant 18: Pull File (sync v2, `RCV2`, por
+/// streaming con `.part` y renombrado al final). Ruta por
+/// defecto /cache/recovery/log (el log del recovery tras
+/// un flash abortado; nunca last_log, que es solo el
+/// arranque).
+fn mi_assistant_pull_file() {
+    let Some(remote) = ask_or_cancel(
+        "Fichero remoto (por defecto /cache/recovery/log): ",
+        "/cache/recovery/log",
+    ) else {
+        return;
+    };
+    let dest = ask("Destino local: ");
+    if dest.is_empty() {
+        return;
+    }
+    let Some(mut conn) = mi_assistant_connect() else {
+        return;
+    };
+    let mut next_report = 10 * 1024 * 1024u64;
+    let mut progress = |received: u64| {
+        if received >= next_report {
+            clog!("Pull File: {received} bytes received...");
+            next_report += 10 * 1024 * 1024;
+        }
+    };
+    match miassistant::pull_file(&mut conn, &remote, Path::new(&dest), Some(&mut progress)) {
+        Ok(total) => clog!("Pull File OK: {total} bytes saved to {dest}"),
+        Err(error) => clog!("Pull File: {error}"),
+    }
+}
+
 /// Aviso del requisito previo de Apple (driver + servicio)
 /// cuando falta: se avisa, no se bloquea (el driver de la
 /// versión Store de iTunes vive en otra ruta y la
@@ -4177,5 +4540,33 @@ fn iphone_dfu_entry_action() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mi_assistant_actions_are_the_eighteen_from_miasst() {
+        assert_eq!(MI_ASSISTANT_ACTIONS.len(), 18);
+        // Misma numeración 1–18 que miasst, en orden.
+        for (index, item) in MI_ASSISTANT_ACTIONS.iter().enumerate() {
+            let number = index + 1;
+            assert!(
+                item.starts_with(&format!("{number} ")),
+                "la acción {number} debería empezar por \"{number} \": {item}"
+            );
+        }
+        assert!(MI_ASSISTANT_ACTIONS[0].contains("Read Info"));
+        assert!(MI_ASSISTANT_ACTIONS[1].contains("Flash Official Recovery ROM"));
+        assert!(MI_ASSISTANT_ACTIONS[2].contains("ROMs That Can Be Flashed"));
+        assert!(MI_ASSISTANT_ACTIONS[7].contains("Format FRP"));
+        // La 10 es Wipe EFS (confirmado por Lachi 2026-12-09).
+        assert!(MI_ASSISTANT_ACTIONS[9].contains("Wipe EFS"));
+        assert!(MI_ASSISTANT_ACTIONS[10].contains("Reboot"));
+        assert!(MI_ASSISTANT_ACTIONS[15].contains("Get Minidump"));
+        assert!(MI_ASSISTANT_ACTIONS[16].contains("List Files"));
+        assert!(MI_ASSISTANT_ACTIONS[17].contains("Pull File"));
     }
 }

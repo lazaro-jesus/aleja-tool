@@ -31,7 +31,9 @@
 //   MTK:            procedimientos (Read Info, Read
 //                   partitions, Partition manager, seccfg,
 //                   BROM por serie, verificar assets DA)
-//   Xiaomi:         device-info, anti-rollback, entrar a EDL
+//   Xiaomi:         device-info, anti-rollback, entrar a EDL,
+//                   Mi Assistant (submenú con las 18
+//                   acciones de miasst, incluida Wipe EFS)
 //   iPhone:         información, entrar/salir de Recovery,
 //                   actualizar/restaurar con IPSW, DFU
 //                   (iphone/)
@@ -165,6 +167,10 @@ impl Section {
                 "Xiaomi: estado del bootloader (oem device-info)",
                 "Xiaomi: anti-rollback (getvar anti)",
                 "Xiaomi: entrar a EDL",
+                // Submenú propio en menu.rs con las 18
+                // acciones de miasst (misma numeración 1–18,
+                // incluida la 10 Wipe EFS).
+                "Xiaomi: Mi Assistant",
             ],
             Section::Iphone => &[
                 "iPhone: leer información",
@@ -195,14 +201,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_59() {
+    fn console_action_count_is_60() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 3 Xiaomi + 6 iPhone = 59.
-        assert_eq!(total, 59);
+        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 6 iPhone = 60.
+        assert_eq!(total, 60);
     }
 
     #[test]
@@ -315,10 +321,11 @@ mod tests {
     #[test]
     fn xiaomi_holds_device_info_anti_and_edl() {
         let items = Section::Xiaomi.console_items();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         assert!(items.iter().any(|item| item.contains("device-info")));
         assert!(items.iter().any(|item| item.contains("anti-rollback")));
         assert!(items.iter().any(|item| item.contains("entrar a EDL")));
+        assert!(items.contains(&"Xiaomi: Mi Assistant"));
     }
 
     #[test]

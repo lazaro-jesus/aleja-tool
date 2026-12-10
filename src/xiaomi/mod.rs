@@ -33,12 +33,18 @@
 // Sin dependencias nuevas: reutiliza adb/, fastboot/ y qualcomm/.
 
 mod bootloader;
+pub mod miassistant;
 
 // Superficie pública del módulo (re-export).
 #[allow(unused_imports)]
 pub use self::bootloader::{
     anti_rollback, device_info, enter_edl_via_adb, enter_edl_via_fastboot,
     parse_anti_rollback_value, parse_oem_device_info, XiaomiBootloaderInfo,
+};
+#[allow(unused_imports)]
+pub use self::miassistant::{
+    check_roms, connect, read_info, AdbConnection, DeviceInfo, FlashProgress, MiAssistantError,
+    RomCandidate,
 };
 
 /// Vendor ID de Xiaomi (también Redmi y POCO).

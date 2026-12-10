@@ -34,6 +34,15 @@ pub const BIN_FILTERS: FileFilters<'static> = &[("Binary files", &["bin"]), ("Al
 /// SEND_AUTH antes de la DA cuando el BROM tiene DAA activo.
 pub const AUTH_FILTERS: FileFilters<'static> = &[("Auth files", &["auth"]), ("All files", &["*"])];
 
+/// ZIP de ROM Recovery (.zip) para el flash de Mi Assistant.
+pub const ZIP_FILTERS: FileFilters<'static> =
+    &[("Recovery ROM (ZIP)", &["zip"]), ("All files", &["*"])];
+
+/// Ficheros de log (.log/.txt) para el destino de Pull File
+/// de Mi Assistant (p. ej. /cache/recovery/log).
+pub const LOG_FILTERS: FileFilters<'static> =
+    &[("Log files", &["log", "txt"]), ("All files", &["*"])];
+
 /// Firmware Samsung (.lz4).
 pub const LZ4_FILTERS: FileFilters<'static> = &[("LZ4 firmware", &["lz4"]), ("All files", &["*"])];
 

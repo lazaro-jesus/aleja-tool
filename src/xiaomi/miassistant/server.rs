@@ -184,9 +184,9 @@ pub fn decrypt_validate(token: &str) -> Result<Value, MiAssistantError> {
 
 /// Descifra un token Validate: RSA crudo m = c^e mod n con
 /// la clave pública dada, quitar el padding PKCS#1 v1.5
-/// tipo 1 (00 01 FF…FF 00 <JSON>) y parsear el JSON. El
-/// `.replace("}{", ",")` es el de miasst: el servidor a veces
-/// concatena dos objetos JSON sin coma.
+/// tipo 1 (00 01 FF…FF 00 <JSON>, relleno de al menos 8
+/// bytes todos 0xFF) y parsear el JSON. Los objetos
+/// concatenados sin coma los fusiona `parse_validate_json`.
 ///
 /// Ojo: el servidor CIFRA (firma) con la clave PRIVADA, así
 /// que la verificación usa el exponente PÚBLICO e. Un token
@@ -232,17 +232,116 @@ pub fn decrypt_validate_with_key(token: &str, key: &PublicKey) -> Result<Value, 
             "padding separator (0x00) not found".to_string(),
         ));
     };
+    // PKCS#1 v1.5 tipo 1 exige que TODO el relleno sea 0xFF
+    // y que tenga al menos 8 bytes: un solo byte distinto (o
+    // un relleno corto) es un token inválido, no un JSON.
+    let padding = &padded[2..2 + separator];
+    if padding.len() < 8 || padding.iter().any(|byte| *byte != 0xFF) {
+        return Err(MiAssistantError::Crypto(
+            "invalid PKCS#1 Type 1 padding (padding must be at least 8 bytes of 0xFF)".to_string(),
+        ));
+    }
     let payload = &padded[2 + separator + 1..];
     let text = String::from_utf8_lossy(payload);
-    let fixed = text.replace("}{", ",");
-    Ok(serde_json::from_str(&fixed)?)
+    parse_validate_json(&text)
+}
+
+/// Parsea el JSON del token Validate: un solo objeto, o
+/// varios objetos concatenados sin coma (como los devuelve
+/// a veces el servidor) que se fusionan en uno. El
+/// `.replace("}{", ",")` de miasst corrompía valores de
+/// cadena que contienen "}{": aquí el corte respeta
+/// strings, escapes y objetos anidados.
+fn parse_validate_json(text: &str) -> Result<Value, MiAssistantError> {
+    // El caso bueno (un solo valor) se parsea tal cual.
+    if let Ok(value) = serde_json::from_str(text) {
+        return Ok(value);
+    }
+    let parts = split_top_level_json(text)?;
+    if parts.len() < 2 {
+        // Un solo fragmento que no parseó, o texto vacío:
+        // devolver el error del parseo original.
+        return Err(serde_json::from_str::<Value>(text).unwrap_err().into());
+    }
+    let mut merged = serde_json::Map::new();
+    for part in parts {
+        let Value::Object(map) = serde_json::from_str(part)? else {
+            return Err(MiAssistantError::Protocol(
+                "Validate token is not a JSON object".to_string(),
+            ));
+        };
+        merged.extend(map);
+    }
+    Ok(Value::Object(merged))
+}
+
+/// Corta un texto en sus valores JSON de nivel superior
+/// consecutivos (`{"a":1}{"b":2}` → `["{\"a\":1}",
+/// "{\"b\":2}"]`), respetando strings (comillas, escapes
+/// `\"` y `\\`), llaves dentro de strings y objetos/arrays
+/// anidados. El texto vacío da cero partes; texto fuera de
+/// un valor, o llaves sin cerrar, es error.
+fn split_top_level_json(text: &str) -> Result<Vec<&str>, MiAssistantError> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start: Option<usize> = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                if depth == 0 && start.is_none() {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return Err(MiAssistantError::Protocol(
+                        "unbalanced closing bracket in Validate JSON".to_string(),
+                    ));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(from) = start.take() {
+                        parts.push(&text[from..=index]);
+                    }
+                }
+            }
+            _ => {
+                if depth == 0 && start.is_none() && !byte.is_ascii_whitespace() {
+                    return Err(MiAssistantError::Protocol(
+                        "unexpected text outside a JSON value in Validate token".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    if in_string || depth != 0 || start.is_some() {
+        return Err(MiAssistantError::Protocol(
+            "truncated JSON in Validate token".to_string(),
+        ));
+    }
+    Ok(parts)
 }
 
 /// Recorre el JSON buscando objetos con clave `Validate` y
 /// devuelve un mapa clave-padre → validación (el recorrido
 /// es el de miasst: la clave padre es la del objeto que
 /// contiene el `Validate`). Con MD5 repetido solo entra el
-/// primero.
+/// primero; sin MD5 no se deduplica (ver `walk_validate`).
 pub fn extract_validate(data: &Value) -> HashMap<String, RomValidation> {
     let mut result = HashMap::new();
     let mut seen: Vec<String> = Vec::new();
@@ -261,9 +360,17 @@ fn walk_validate(
             if let (Some(parent), Some(validate)) = (parent, map.get("Validate")) {
                 if let Some(validate) = validate.as_str() {
                     let md5 = map.get("md5").and_then(Value::as_str).map(str::to_string);
-                    let key = md5.clone().unwrap_or_default();
-                    if !seen.contains(&key) {
-                        seen.push(key);
+                    // Deduplicar SOLO cuando hay MD5: dos ROMs
+                    // sin MD5 no son la misma ROM (con "" como
+                    // clave la segunda se perdía).
+                    let duplicate = match &md5 {
+                        Some(md5) => seen.contains(md5),
+                        None => false,
+                    };
+                    if !duplicate {
+                        if let Some(md5) = &md5 {
+                            seen.push(md5.clone());
+                        }
                         result.insert(
                             parent.to_string(),
                             RomValidation {
@@ -292,25 +399,67 @@ fn walk_validate(
 /// ROMs aprobadas para el equipo (`pkg: ""`) y revalida cada
 /// una para sacar su versión y su nombre de fichero, con el
 /// enlace bigota. Solo lectura + servidor: nada se escribe
-/// en el teléfono.
+/// en el teléfono. Un fallo en la revalidación de una ROM
+/// afecta solo a esa ROM (se salta y queda constancia en el
+/// log de sesión); el `Erase` del listado no está
+/// verificado, así que `erase_verified` es `false` (el que
+/// vale para el flash es el del token RSA descifrado).
 pub fn check_roms(info: &DeviceInfo) -> Result<Vec<RomCandidate>, MiAssistantError> {
-    let response = validate_request(info, "")?;
+    check_roms_with(info, validate_request)
+}
+
+/// `check_roms` con la petición inyectable (en producción
+/// es `validate_request`; en tests, un doble que simula al
+/// servidor sin red).
+fn check_roms_with<F>(info: &DeviceInfo, validate: F) -> Result<Vec<RomCandidate>, MiAssistantError>
+where
+    F: Fn(&DeviceInfo, &str) -> Result<Value, MiAssistantError>,
+{
+    let response = validate(info, "")?;
     let found = extract_validate(&response);
     let mut candidates = Vec::new();
+    let mut skipped = 0usize;
     for validation in found.values() {
         let Some(md5) = &validation.md5 else {
+            // Sin MD5 no se puede revalidar esa ROM.
+            skipped += 1;
             continue;
         };
-        let pkg = validate_request(info, md5)?;
+        let pkg = match validate(info, md5) {
+            Ok(pkg) => pkg,
+            Err(error) => {
+                // Un fallo secundario afecta solo a esa ROM:
+                // se salta y el resto del listado sigue.
+                skipped += 1;
+                crate::core::file_log::write_global_line(&format!(
+                    "check_roms: skipping ROM {md5}: {error}"
+                ));
+                continue;
+            }
+        };
         let Some(pkg) = pkg_rom(&pkg) else {
+            skipped += 1;
             continue;
         };
         if pkg.get("Validate").is_none() {
+            skipped += 1;
             continue;
+        }
+        // El MD5 que devuelve el servidor tiene que ser el
+        // consultado: si difiere, esa ROM no es la pedida.
+        if let Some(returned) = pkg.get("md5").and_then(Value::as_str) {
+            if returned != md5 {
+                skipped += 1;
+                crate::core::file_log::write_global_line(&format!(
+                    "check_roms: skipping ROM {md5}: server returned md5 {returned}"
+                ));
+                continue;
+            }
         }
         let version = pkg.get("version").and_then(Value::as_str).unwrap_or("");
         let filename = pkg.get("filename").and_then(Value::as_str).unwrap_or("");
         if version.is_empty() || filename.is_empty() {
+            skipped += 1;
             continue;
         }
         candidates.push(RomCandidate {
@@ -322,7 +471,18 @@ pub fn check_roms(info: &DeviceInfo) -> Result<Vec<RomCandidate>, MiAssistantErr
             version: version.to_string(),
             filename: filename.to_string(),
             download_url: RomCandidate::download_url(version, filename),
+            // El Erase que trae la respuesta del servidor NO
+            // está autenticado: el que vale para el flash es
+            // el del token RSA descifrado (ver sideload.rs).
+            // El listado no lo presenta como verificado.
+            erase_verified: false,
         });
+    }
+    if skipped > 0 {
+        crate::core::file_log::write_global_line(&format!(
+            "check_roms: listed {} ROM(s), skipped {skipped}",
+            candidates.len()
+        ));
     }
     Ok(candidates)
 }
@@ -459,10 +619,7 @@ mod tests {
     /// PKCS#1 v1.5 tipo 1 a mano (00 01 FF…FF 00 <JSON>) y
     /// m^d mod n con la clave privada.
     fn sign_validate_token(private: &rsa::PrivateKey, json: &str) -> String {
-        use rsa::traits::PrivateKeyParts;
-        let n_bytes = private.n().clone().get().to_be_bytes();
-        let d_bytes = private.d().to_be_bytes();
-        let key_size = n_bytes.len();
+        let key_size = private.n().clone().get().to_be_bytes().len();
         let payload = json.as_bytes();
         assert!(payload.len() + 11 <= key_size);
         let mut block = vec![0u8; key_size];
@@ -474,12 +631,40 @@ mod tests {
         }
         block[2 + pad_len] = 0x00;
         block[3 + pad_len..].copy_from_slice(payload);
-        let m = BoxedUint::from_be_slice(&block, key_size as u32 * 8).unwrap();
+        sign_block(private, &block)
+    }
+
+    /// Firma un bloque RSA ya construido (m^d mod n) y lo
+    /// devuelve en base64. Los tests de padding inválido
+    /// construyen el bloque a mano con `block_with_padding`.
+    fn sign_block(private: &rsa::PrivateKey, block: &[u8]) -> String {
+        use rsa::traits::PrivateKeyParts;
+        let n_bytes = private.n().clone().get().to_be_bytes();
+        let d_bytes = private.d().to_be_bytes();
+        let key_size = n_bytes.len();
+        assert_eq!(block.len(), key_size);
+        let m = BoxedUint::from_be_slice(block, key_size as u32 * 8).unwrap();
         let n = BoxedUint::from_be_slice(&n_bytes, key_size as u32 * 8).unwrap();
         let d = BoxedUint::from_be_slice(&d_bytes, d_bytes.len() as u32 * 8).unwrap();
         let odd_n = Odd::new(n).into_option().unwrap();
         let c = m.pow_mod(&d, &odd_n);
         BASE64.encode(c.to_be_bytes())
+    }
+
+    /// Bloque PKCS#1 v1.5 tipo 1 con relleno a medida: `pad`
+    /// se repite entre el 00 01 y el 00 separador. Sirve
+    /// para probar rellenos inválidos (byte distinto de
+    /// 0xFF, menos de 8 bytes) y el mínimo exacto de 8.
+    fn block_with_padding(payload: &[u8], pad: &[u8]) -> Vec<u8> {
+        let key_size = 256;
+        assert_eq!(payload.len() + 3 + pad.len(), key_size);
+        let mut block = vec![0u8; key_size];
+        block[0] = 0x00;
+        block[1] = 0x01;
+        block[2..2 + pad.len()].copy_from_slice(pad);
+        block[2 + pad.len()] = 0x00;
+        block[3 + pad.len()..].copy_from_slice(payload);
+        block
     }
 
     #[test]
@@ -579,5 +764,159 @@ mod tests {
         });
         let found = extract_validate(&data);
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn extract_validate_keeps_roms_without_md5() {
+        // Sin MD5 no se deduplica: dos ROMs sin MD5 son dos
+        // ROMs distintas (antes colisionaban con "" y la
+        // segunda se perdía).
+        let data = json!({
+            "A": { "Validate": "tok1" },
+            "B": { "Validate": "tok2" }
+        });
+        let found = extract_validate(&data);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["A"].validate, "tok1");
+        assert_eq!(found["B"].validate, "tok2");
+    }
+
+    #[test]
+    fn rsa_decrypt_validate_rejects_non_ff_padding_byte() {
+        // Un solo byte de relleno distinto de 0xFF invalida
+        // el token, aunque el resto del padding sea correcto.
+        let (private, public) = test_keypair();
+        let payload = br#"{"SHA1":"aaa"}"#;
+        let mut pad = vec![0xFFu8; 256 - payload.len() - 3];
+        pad[100] = 0xAB;
+        let token = sign_block(&private, &block_with_padding(payload, &pad));
+        assert!(decrypt_validate_with_key(&token, &public).is_err());
+    }
+
+    #[test]
+    fn rsa_decrypt_validate_rejects_short_padding() {
+        // Relleno de 7 bytes (< 8): PKCS#1 v1.5 lo rechaza.
+        let (private, public) = test_keypair();
+        let payload = format!("{{\"x\":\"{}\"}}", "a".repeat(238));
+        let pad = vec![0xFFu8; 7];
+        let token = sign_block(&private, &block_with_padding(payload.as_bytes(), &pad));
+        assert!(decrypt_validate_with_key(&token, &public).is_err());
+    }
+
+    #[test]
+    fn rsa_decrypt_validate_accepts_eight_byte_padding() {
+        // El mínimo es 8 bytes exactos: con 8 el token vale.
+        let (private, public) = test_keypair();
+        let payload = format!("{{\"x\":\"{}\"}}", "a".repeat(237));
+        assert_eq!(payload.len(), 245);
+        let pad = vec![0xFFu8; 8];
+        let token = sign_block(&private, &block_with_padding(payload.as_bytes(), &pad));
+        let value = decrypt_validate_with_key(&token, &public).unwrap();
+        assert_eq!(value["x"], "a".repeat(237));
+    }
+
+    #[test]
+    fn rsa_decrypt_validate_keeps_braces_inside_string_values() {
+        // Un "}{" dentro de un valor de cadena no es una
+        // concatenación de objetos: el valor llega intacto.
+        let (private, public) = test_keypair();
+        let json = r#"{"SHA1":"a}{b","Erase":"0"}"#;
+        let token = sign_validate_token(&private, json);
+        let value = decrypt_validate_with_key(&token, &public).unwrap();
+        assert_eq!(value["SHA1"], "a}{b");
+        assert_eq!(value["Erase"], "0");
+    }
+
+    #[test]
+    fn parse_validate_json_keeps_braces_inside_string_values() {
+        let value = parse_validate_json(r#"{"SHA1":"a}{b","Erase":"0"}"#).unwrap();
+        assert_eq!(value["SHA1"], "a}{b");
+        assert_eq!(value["Erase"], "0");
+    }
+
+    #[test]
+    fn parse_validate_json_merges_concatenated_objects_with_nesting() {
+        let value = parse_validate_json(r#"{"a":{"b":1}}{"c":2}"#).unwrap();
+        assert_eq!(value["a"]["b"], 1);
+        assert_eq!(value["c"], 2);
+    }
+
+    #[test]
+    fn parse_validate_json_keeps_escaped_quotes() {
+        // El "}{" está dentro de una cadena con comilla
+        // escapada: no separa objetos, el valor llega
+        // intacto y el segundo objeto se fusiona.
+        let value = parse_validate_json(r#"{"SHA1":"a\"}{b"}{"Erase":"1"}"#).unwrap();
+        assert_eq!(value["SHA1"], "a\"}{b");
+        assert_eq!(value["Erase"], "1");
+    }
+
+    #[test]
+    fn parse_validate_json_rejects_truncated_and_trailing_text() {
+        assert!(parse_validate_json(r#"{"a":1"#).is_err());
+        assert!(parse_validate_json(r#"{"a":1} garbage"#).is_err());
+        assert!(parse_validate_json("").is_err());
+    }
+
+    #[test]
+    fn check_roms_skips_mismatched_md5_and_failed_roms() {
+        // Doble del servidor: la ROM "aaa" devuelve un MD5
+        // distinto al consultado, la "bbb" falla la
+        // revalidación y la "ccc" es correcta. El listado
+        // trae solo la "ccc": un fallo secundario no tumba
+        // el resto, y el Erase del listado no es verificado.
+        let list = json!({
+            "A": { "md5": "aaa", "Validate": "tok-a", "Erase": "0" },
+            "B": { "md5": "bbb", "Validate": "tok-b", "Erase": "1" },
+            "C": { "md5": "ccc", "Validate": "tok-c", "Erase": "0" }
+        });
+        let validate = |_info: &DeviceInfo, md5: &str| -> Result<Value, MiAssistantError> {
+            match md5 {
+                "" => Ok(list.clone()),
+                "aaa" => Ok(json!({ "PkgRom": {
+                    "md5": "different",
+                    "version": "V1",
+                    "filename": "a.zip",
+                    "Validate": "tok-a"
+                } })),
+                "bbb" => Err(MiAssistantError::Http("boom".to_string())),
+                "ccc" => Ok(json!({ "PkgRom": {
+                    "md5": "ccc",
+                    "version": "OS3",
+                    "filename": "c.zip",
+                    "Validate": "tok-c"
+                } })),
+                _ => Err(MiAssistantError::Server("unexpected md5".to_string())),
+            }
+        };
+        let roms = check_roms_with(&test_info(), validate).unwrap();
+        assert_eq!(roms.len(), 1);
+        assert_eq!(roms[0].md5, "ccc");
+        assert_eq!(roms[0].version, "OS3");
+        assert_eq!(roms[0].filename, "c.zip");
+        assert!(!roms[0].erase_verified);
+    }
+
+    #[test]
+    fn check_roms_accepts_missing_md5_in_pkg_rom() {
+        // Sin "md5" en la respuesta no hay nada que difiera:
+        // se acepta con el MD5 consultado.
+        let list = json!({
+            "A": { "md5": "ddd", "Validate": "tok-d", "Erase": "0" }
+        });
+        let validate = |_info: &DeviceInfo, md5: &str| -> Result<Value, MiAssistantError> {
+            match md5 {
+                "" => Ok(list.clone()),
+                "ddd" => Ok(json!({ "PkgRom": {
+                    "version": "OS3",
+                    "filename": "d.zip",
+                    "Validate": "tok-d"
+                } })),
+                _ => Err(MiAssistantError::Server("unexpected md5".to_string())),
+            }
+        };
+        let roms = check_roms_with(&test_info(), validate).unwrap();
+        assert_eq!(roms.len(), 1);
+        assert_eq!(roms[0].md5, "ddd");
     }
 }

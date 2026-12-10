@@ -18,17 +18,25 @@
 // se envía nada al teléfono.
 //
 // Los reboots y el shutdown cierran la conexión como es
-// de esperar: un timeout o error de escritura tras enviar
-// el comando se trata como éxito ("command sent,
-// connection closed as expected"), no como fallo — igual
-// que hace miasst. La cancelación del usuario sí se
-// propaga como error.
+// de esperar: solo un error que solo puede aparecer
+// DESPUÉS de enviar el comando (el canal se cerró sin
+// respuesta, o no llegó ninguna tras los reintentos) se
+// trata como éxito ("command sent, connection closed as
+// expected"), no como fallo — igual que hace miasst. Un
+// fallo ANTES de enviar (al abrir el servicio: timeout o
+// error USB del OPEN) se propaga como error: no demuestra
+// que el teléfono recibiera el comando. La cancelación
+// del usuario sí se propaga como error.
 //
 // Format FRP: primero lee el MiToken del equipo con
 // `getmitoken:` y luego envía
 // `format-frp:<signedMiToken>` con el token que TECLEA EL
-// USUARIO. El token firmado viene del servidor de Xiaomi
-// y ALEJA no lo genera: la función solo lo pasa tal cual.
+// USUARIO, recortado (sin espacios alrededor). El token
+// firmado viene del servidor de Xiaomi y ALEJA no lo
+// genera: la función solo lo pasa tal cual (recortado).
+// Un token con un byte NUL es error antes de enviar nada:
+// el NUL cortaría el nombre del servicio ADB al enviarlo
+// y el teléfono vería otro servicio.
 //
 // Wipe EFS va en la última fase (confirmado por Lachi
 // 2026-12-09, con confirmación YES y aviso de daño
@@ -185,12 +193,23 @@ pub fn wipe_efs<C: AdbCommand>(
 }
 
 /// Un reboot o shutdown: el equipo cierra la conexión al
-/// reiniciarse/apagarse, así que un timeout o error de
-/// escritura tras enviar el comando es éxito ("command
-/// sent, connection closed as expected"), no un fallo. La
-/// cancelación del usuario sí se propaga como error. Si el
-/// teléfono responde antes de cerrar, se devuelve su
-/// respuesta tal cual.
+/// reiniciarse/apagarse, así que un error que solo puede
+/// aparecer DESPUÉS de enviar el comando es éxito
+/// ("command sent, connection closed as expected"), no un
+/// fallo. En `adb_cmd` solo hay dos: el canal se cerró sin
+/// respuesta y no llegó ninguna respuesta tras los
+/// reintentos (ambos se construyen en el bucle de lectura,
+/// después de que el OPEN con el comando saliera bien).
+/// Cualquier otro error se propaga: un fallo al abrir o
+/// enviar (p. ej. timeout o error USB del OPEN) no
+/// demuestra que el teléfono recibiera el comando, así que
+/// convertirlo en éxito mentiría ("Command sent" sin haber
+/// enviado nada). Un error de transferencia al leer
+/// tampoco se traga como éxito por lo mismo: en `adb_cmd`
+/// no se distingue de un fallo del OPEN. La cancelación
+/// del usuario sí se propaga como error. Si el teléfono
+/// responde antes de cerrar, se devuelve su respuesta tal
+/// cual.
 fn reboot_command<C: AdbCommand>(
     channel: &mut C,
     service: &str,
@@ -201,11 +220,34 @@ fn reboot_command<C: AdbCommand>(
             if cancel_requested() {
                 return Err(MiAssistantError::Channel(ChannelError::Cancelled));
             }
-            let _ = error;
-            Ok(format!(
-                "Command sent: {service} (connection closed as expected)."
-            ))
+            if matches!(error, MiAssistantError::Channel(ChannelError::Cancelled)) {
+                return Err(error);
+            }
+            if is_post_send_close(&error) {
+                return Ok(format!(
+                    "Command sent: {service} (connection closed as expected)."
+                ));
+            }
+            Err(error)
         }
+    }
+}
+
+/// True si el error solo puede venir del bucle de lectura
+/// de `adb_cmd`, es decir, después de que el OPEN con el
+/// comando saliera bien: el canal se cerró sin respuesta
+/// ("channel closed before receiving response for: ...")
+/// o no llegó ninguna respuesta tras los reintentos ("no
+/// response received for command: ..."). Cualquier otro
+/// error (USB, transferencia, protocolo distinto) puede
+/// ser un fallo ANTES de enviar y no se trata como éxito.
+fn is_post_send_close(error: &MiAssistantError) -> bool {
+    match error {
+        MiAssistantError::Protocol(message) => {
+            message.starts_with("channel closed before receiving response for:")
+                || message.starts_with("no response received for command:")
+        }
+        _ => false,
     }
 }
 
@@ -254,24 +296,35 @@ pub struct FormatFrpOutcome {
 /// MiToken del equipo con `getmitoken:` y lo devuelve en
 /// el resultado, y luego envía
 /// `format-frp:<signedMiToken>` con el token que TECLEA
-/// EL USUARIO (`signed_mi_token`).
+/// EL USUARIO (`signed_mi_token`), recortado (sin espacios
+/// alrededor).
 ///
 /// El token firmado viene del servidor de Xiaomi y ALEJA
-/// NO lo genera: esta función solo lo pasa tal cual al
-/// teléfono. Sin token no funciona (un token vacío es
-/// error antes de enviar nada).
+/// NO lo genera: esta función solo lo pasa tal cual
+/// (recortado) al teléfono. Sin token no funciona (un
+/// token vacío es error antes de enviar nada), y un token
+/// con un byte NUL también es error antes de enviar nada:
+/// el NUL cortaría el nombre del servicio ADB y el
+/// teléfono vería otro servicio.
 pub fn format_frp<C: AdbCommand>(
     channel: &mut C,
     signed_mi_token: &str,
 ) -> Result<FormatFrpOutcome, MiAssistantError> {
-    if signed_mi_token.trim().is_empty() {
+    let token = signed_mi_token.trim();
+    if token.is_empty() {
         return Err(MiAssistantError::Validation(
             "no signed MiToken provided: ALEJA does not generate the signed MiToken, it comes from Xiaomi's server and the user must paste it."
                 .to_string(),
         ));
     }
+    if token.contains('\0') {
+        return Err(MiAssistantError::Validation(
+            "signed MiToken contains a NUL byte: the token would be cut at the NUL when sent as an ADB service name, so the phone would see a different service. Paste the token exactly as Xiaomi's server gave it, without extra bytes."
+                .to_string(),
+        ));
+    }
     let mitoken = channel.run_adb_cmd("getmitoken:")?;
-    let service = format!("format-frp:{signed_mi_token}");
+    let service = format!("format-frp:{token}");
     let response = channel.run_adb_cmd(&service)?;
     Ok(FormatFrpOutcome { mitoken, response })
 }
@@ -279,6 +332,7 @@ pub fn format_frp<C: AdbCommand>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nusb::transfer::TransferError;
 
     /// Canal falso: respuestas guionizadas por servicio y
     /// registro de todo lo enviado, para probar las
@@ -289,12 +343,19 @@ mod tests {
         fail: Option<FakeFail>,
     }
 
-    /// Cómo falla el fake: error USB (p. ej. la conexión
-    /// se cerró al reiniciar) o error de protocolo.
+    /// Cómo falla el fake: error USB (p. ej. el OPEN no
+    /// salió: fallo ANTES de enviar), error de protocolo,
+    /// error de transferencia (p. ej. timeout del OPEN:
+    /// también ANTES de enviar) o cancelación del usuario.
+    /// El reboot solo trata como éxito los errores de
+    /// protocolo que solo pueden venir del bucle de lectura
+    /// (canal cerrado / sin respuesta tras enviar).
     #[derive(Clone, Debug)]
     enum FakeFail {
         Usb(String),
         Protocol(String),
+        Transfer(TransferError),
+        Cancelled,
     }
 
     impl FakeAdb {
@@ -326,6 +387,10 @@ mod tests {
                         MiAssistantError::Channel(ChannelError::Usb(message.clone()))
                     }
                     FakeFail::Protocol(message) => MiAssistantError::Protocol(message.clone()),
+                    FakeFail::Transfer(error) => {
+                        MiAssistantError::Channel(ChannelError::Transfer(*error))
+                    }
+                    FakeFail::Cancelled => MiAssistantError::Channel(ChannelError::Cancelled),
                 });
             }
             Ok(self.replies.get(service).cloned().unwrap_or_default())
@@ -499,21 +564,67 @@ mod tests {
     #[test]
     fn reboot_with_closed_connection_is_success() {
         // El equipo cierra la conexión al reiniciar: el
-        // error de escritura tras enviar el comando es éxito.
-        let mut channel =
-            FakeAdb::new().failing(FakeFail::Usb("write failed: device closed".to_string()));
+        // canal se cerró sin respuesta DESPUÉS de enviar
+        // el comando (mensaje que construye `adb_cmd` en
+        // su bucle de lectura) es éxito.
+        let mut channel = FakeAdb::new().failing(FakeFail::Protocol(
+            "channel closed before receiving response for: reboot:".to_string(),
+        ));
         let response = reboot(&mut channel).unwrap();
         assert_eq!(channel.sent, vec!["reboot:"]);
         assert!(response.contains("Command sent: reboot:"));
         assert!(response.contains("connection closed as expected"));
 
-        // Lo mismo con un error de protocolo (el canal se
-        // cerró antes de la respuesta).
+        // Lo mismo si no llegó ninguna respuesta tras los
+        // reintentos (el equipo se fue sin contestar).
         let mut channel = FakeAdb::new().failing(FakeFail::Protocol(
-            "channel closed before receiving response".to_string(),
+            "no response received for command: reboot:".to_string(),
         ));
         let response = reboot(&mut channel).unwrap();
         assert!(response.contains("connection closed as expected"));
+    }
+
+    #[test]
+    fn reboot_with_failure_before_sending_is_error() {
+        // Fallo ANTES de enviar (el OPEN no salió: error
+        // USB, p. ej. Access denied con otro programa con
+        // el equipo): NO es éxito, se propaga el error.
+        // Antes se tragaba como "Command sent".
+        let mut channel =
+            FakeAdb::new().failing(FakeFail::Usb("write failed: Access is denied".to_string()));
+        let error = reboot(&mut channel).unwrap_err();
+        assert_eq!(channel.sent, vec!["reboot:"]);
+        assert!(matches!(
+            error,
+            MiAssistantError::Channel(ChannelError::Usb(_))
+        ));
+        assert!(!error.to_string().contains("Command sent"));
+
+        // Timeout del OPEN (transferencia cancelada al
+        // enviar): también ANTES de enviar, también error.
+        let mut channel = FakeAdb::new().failing(FakeFail::Transfer(TransferError::Cancelled));
+        let error = reboot(&mut channel).unwrap_err();
+        assert!(matches!(
+            error,
+            MiAssistantError::Channel(ChannelError::Transfer(TransferError::Cancelled))
+        ));
+
+        // Otro error de protocolo (p. ej. paquete
+        // malformado al leer) tampoco es "canal cerrado
+        // tras enviar": se propaga.
+        let mut channel = FakeAdb::new().failing(FakeFail::Protocol(
+            "ADB packet data length too large: 999999".to_string(),
+        ));
+        let error = reboot(&mut channel).unwrap_err();
+        assert!(matches!(error, MiAssistantError::Protocol(_)));
+
+        // La cancelación del usuario se propaga, no es éxito.
+        let mut channel = FakeAdb::new().failing(FakeFail::Cancelled);
+        let error = reboot(&mut channel).unwrap_err();
+        assert!(matches!(
+            error,
+            MiAssistantError::Channel(ChannelError::Cancelled)
+        ));
     }
 
     #[test]
@@ -545,12 +656,24 @@ mod tests {
 
     #[test]
     fn shutdown_with_closed_connection_is_success() {
-        let mut channel =
-            FakeAdb::new().failing(FakeFail::Usb("write failed: device closed".to_string()));
+        let mut channel = FakeAdb::new().failing(FakeFail::Protocol(
+            "channel closed before receiving response for: shutdown:".to_string(),
+        ));
         let response = shutdown(&mut channel).unwrap();
         assert_eq!(channel.sent, vec!["shutdown:"]);
         assert!(response.contains("Command sent: shutdown:"));
         assert!(response.contains("connection closed as expected"));
+    }
+
+    #[test]
+    fn shutdown_with_failure_before_sending_is_error() {
+        let mut channel =
+            FakeAdb::new().failing(FakeFail::Usb("write failed: Access is denied".to_string()));
+        let error = shutdown(&mut channel).unwrap_err();
+        assert!(matches!(
+            error,
+            MiAssistantError::Channel(ChannelError::Usb(_))
+        ));
     }
 
     #[test]
@@ -584,5 +707,45 @@ mod tests {
         let error = format_frp(&mut channel, "   ").unwrap_err();
         assert!(matches!(error, MiAssistantError::Validation(_)));
         assert!(channel.sent.is_empty());
+    }
+
+    #[test]
+    fn format_frp_trims_surrounding_whitespace() {
+        // Pegar el token con espacios o saltos alrededor
+        // (típico al copiarlo) no debe enviarlos: el
+        // servicio es `format-frp:<token>` exacto.
+        let mut channel = FakeAdb::new()
+            .reply("getmitoken:", "MITOKEN-123")
+            .reply("format-frp:SIGNED-TOKEN-xyz", "FRP formatted");
+        let outcome = format_frp(&mut channel, "  SIGNED-TOKEN-xyz\n").unwrap();
+        assert_eq!(outcome.mitoken, "MITOKEN-123");
+        assert_eq!(outcome.response, "FRP formatted");
+        assert_eq!(
+            channel.sent,
+            vec!["getmitoken:", "format-frp:SIGNED-TOKEN-xyz"]
+        );
+    }
+
+    #[test]
+    fn format_frp_with_nul_token_sends_nothing() {
+        // Un NUL cortaría el nombre del servicio ADB al
+        // enviarlo: es error de validación antes de enviar
+        // nada (ni siquiera se lee el MiToken).
+        for token in ["SIG\0NED", "  SIG\0NED  ", "\0", "SIGNED-TOKEN-xyz\0"] {
+            let mut channel = FakeAdb::new().reply("getmitoken:", "MITOKEN-123");
+            let error = format_frp(&mut channel, token).unwrap_err();
+            assert!(
+                matches!(error, MiAssistantError::Validation(_)),
+                "token {token:?} debe ser error de validación, fue: {error}"
+            );
+            assert!(
+                error.to_string().contains("NUL"),
+                "el error debe mencionar el NUL: {error}"
+            );
+            assert!(
+                channel.sent.is_empty(),
+                "token {token:?} no debe enviar nada"
+            );
+        }
     }
 }

@@ -199,9 +199,20 @@ struct SyncStream<'a, C: SyncChannel> {
 impl<'a, C: SyncChannel> SyncStream<'a, C> {
     /// Abre el servicio `sync:` y espera el `OKAY` que trae
     /// el id remoto. Si el teléfono cierra el canal, el
-    /// servicio fue rechazado; si pasan 30 s sin actividad,
-    /// timeout.
+    /// servicio fue rechazado. La apertura tiene un límite
+    /// total (`SYNC_IDLE_LIMIT`): solo el OKAY es progreso;
+    /// un teléfono que mande paquetes sin parar no repone
+    /// el reloj, así que no puede evitar el timeout
+    /// (livelock). Al abrirse, el reloj de inactividad se
+    /// pone a cero para la transferencia.
     fn open(channel: &'a mut C) -> Result<Self, MiAssistantError> {
+        Self::open_with_limit(channel, SYNC_IDLE_LIMIT)
+    }
+
+    /// Como `open`, con el límite total inyectable (los
+    /// tests usan un límite corto para probar el livelock
+    /// sin esperar 30 s).
+    fn open_with_limit(channel: &'a mut C, limit: Duration) -> Result<Self, MiAssistantError> {
         let local_id = channel.sync_open("sync:")?;
         let mut stream = Self {
             channel,
@@ -223,18 +234,21 @@ impl<'a, C: SyncChannel> SyncStream<'a, C> {
             if cancel_requested() {
                 return Err(MiAssistantError::Channel(ChannelError::Cancelled));
             }
-            match stream.pump()? {
-                true => stream.last_activity = Instant::now(),
-                false => {
-                    if stream.last_activity.elapsed() > SYNC_IDLE_LIMIT {
-                        return Err(MiAssistantError::Protocol(
-                            "timed out while opening the sync: service".to_string(),
-                        ));
-                    }
-                    std::thread::sleep(SYNC_POLL_DELAY);
-                }
+            // El reloj solo se puso a cero al empezar: los
+            // paquetes que no son el OKAY no alargan la
+            // espera (ver el doc de `open`).
+            if stream.last_activity.elapsed() > limit {
+                return Err(MiAssistantError::Protocol(
+                    "timed out while opening the sync: service".to_string(),
+                ));
+            }
+            if !stream.pump()? {
+                std::thread::sleep(SYNC_POLL_DELAY);
             }
         }
+        // La apertura terminó: el reloj de inactividad
+        // arranca de nuevo para la transferencia.
+        stream.last_activity = Instant::now();
         Ok(stream)
     }
 
@@ -899,6 +913,72 @@ mod tests {
         ));
         assert!(!dest.exists());
         assert!(!part.exists());
+        clear_cancel();
+    }
+
+    /// Canal que nunca manda el OKAY de apertura: devuelve
+    /// WRTE vacíos sin parar (un teléfono que habla sin
+    /// abrir el canal) y al final cierra. La apertura debe
+    /// agotar su límite total aunque haya actividad
+    /// constante.
+    struct NeverOpeningChannel {
+        remaining: usize,
+    }
+
+    impl SyncChannel for NeverOpeningChannel {
+        fn sync_open(&mut self, _service: &str) -> Result<u32, MiAssistantError> {
+            Ok(1)
+        }
+
+        fn sync_read(&mut self) -> Result<AdbPacket, MiAssistantError> {
+            if self.remaining == 0 {
+                return Ok(AdbPacket {
+                    cmd: CMD_CLSE,
+                    arg0: 7,
+                    arg1: 1,
+                    data: Vec::new(),
+                });
+            }
+            self.remaining -= 1;
+            Ok(AdbPacket {
+                cmd: CMD_WRTE,
+                arg0: 7,
+                arg1: 1,
+                data: Vec::new(),
+            })
+        }
+
+        fn sync_send(
+            &mut self,
+            _cmd: u32,
+            _arg0: u32,
+            _arg1: u32,
+            _data: &[u8],
+        ) -> Result<(), MiAssistantError> {
+            Ok(())
+        }
+
+        fn sync_maxdata(&self) -> usize {
+            1024 * 1024
+        }
+    }
+
+    #[test]
+    fn open_times_out_despite_constant_packets() {
+        clear_cancel();
+        // Un teléfono que manda WRTE sin parar y nunca el
+        // OKAY: la apertura debe agotar su límite total.
+        // Sin el arreglo, cada paquete reponía el reloj de
+        // inactividad y la espera no terminaba nunca
+        // (livelock).
+        let mut channel = NeverOpeningChannel {
+            remaining: 100_000_000,
+        };
+        let Err(error) = SyncStream::open_with_limit(&mut channel, Duration::from_millis(100))
+        else {
+            panic!("the open should have timed out despite the constant packets");
+        };
+        assert!(error.to_string().contains("timed out while opening"));
         clear_cancel();
     }
 }

@@ -79,6 +79,13 @@ pub const MAX_CONSECUTIVE_IO_ERRORS: usize = 10;
 pub const SIDELOAD_IDLE_LIMIT: Duration = Duration::from_secs(900);
 /// Chunk size de reserva si el canal no anuncia ninguno.
 pub const DEFAULT_SIDELOAD_CHUNK_SIZE: usize = 64 * 1024;
+/// Longitud máxima del contenido de un WRTE que pide un
+/// bloque: el número de bloque en ASCII. Un número de 9
+/// dígitos implicaría más de 99 millones de bloques (con
+/// chunks de 1 MiB, una ROM de más de 100 TB); un WRTE más
+/// largo que esto es el mensaje final del teléfono, no una
+/// petición de bloque.
+const MAX_BLOCK_REQUEST_LEN: usize = 8;
 /// Pausa entre reintentos de lectura/escritura.
 const RETRY_DELAY: Duration = Duration::from_millis(300);
 /// Pausa entre reintentos tras un error de lectura.
@@ -406,9 +413,11 @@ pub fn resolve_validation(
             }));
         }
         let Some(pkg) = validator.validate(info, candidate_md5)? else {
-            return Err(MiAssistantError::Validation(
-                "the server did not return a flashable package for this file".to_string(),
-            ));
+            // El servidor no devolvió paquete para este
+            // MD5: no es un error pelado, es NotApproved
+            // con la lista de ROMs que sí se pueden
+            // flashear (como el camino directo).
+            return Ok(ValidationOutcome::NotApproved(validator.check_roms(info)?));
         };
         let (server_sha1, erase) = validator.decrypt_sha1(&pkg.validate)?;
         if !server_sha1.eq_ignore_ascii_case(sha1) {
@@ -447,8 +456,13 @@ impl TransferState {
     }
 
     /// Registra un bloque pedido: la primera vez va a la
-    /// pasada 1; si ya estaba en la 1, va a la 2. Cuando la
-    /// pasada 1 completa todos los bloques, se pasa a la 2.
+    /// pasada 1; si ya estaba en la 1, va a la 2 y se pasa
+    /// a la fase 2. Un bloque repetido es la pasada 2: el
+    /// teléfono ya lo recibió una vez y lo vuelve a pedir
+    /// mientras instala. Sin esto, un bloque saltado en la
+    /// pasada 1 dejaba la fase en 1 aunque el teléfono ya
+    /// estuviera instalando (sin el tope del 99% y con la
+    /// fase mal clasificada en los abortos).
     fn record(&mut self, block: u64, total: u64) {
         if self.pass1.insert(block) {
             if self.pass1.len() as u64 >= total {
@@ -456,6 +470,7 @@ impl TransferState {
             }
         } else {
             self.pass2.insert(block);
+            self.phase = 2;
         }
     }
 
@@ -631,8 +646,9 @@ pub fn run_sideload<C: SideloadChannel, R: Read + Seek>(
             break;
         }
 
-        // Datos de más de 8 bytes: el mensaje final.
-        if packet.data.len() > 8 {
+        // Datos más largos que un número de bloque: el
+        // mensaje final (ver `MAX_BLOCK_REQUEST_LEN`).
+        if packet.data.len() > MAX_BLOCK_REQUEST_LEN {
             final_message = String::from_utf8_lossy(&packet.data).into_owned();
             break;
         }
@@ -740,8 +756,32 @@ pub fn flash_rom(
     flash_rom_with(conn, info, zip_path, &mut validator, confirm, progress)
 }
 
+/// Como `flash_rom`, pero con el MD5/SHA1 ya calculados
+/// (la consola los calcula para mostrarlos): el ZIP se
+/// hashea una sola vez.
+pub fn flash_rom_prehashed(
+    conn: &mut AdbConnection,
+    info: &DeviceInfo,
+    zip_path: &Path,
+    hashes: (String, String),
+    confirm: &mut dyn FnMut(&str) -> bool,
+    progress: &mut dyn FnMut(FlashProgress),
+) -> Result<String, MiAssistantError> {
+    let mut validator = ServerValidator;
+    flash_rom_with_hashes(
+        conn,
+        info,
+        zip_path,
+        Some(hashes),
+        &mut validator,
+        confirm,
+        progress,
+    )
+}
+
 /// Como `flash_rom`, con el canal y el validador
-/// inyectables (para tests sin hardware ni red).
+/// inyectables (para tests sin hardware ni red). Hashea el
+/// ZIP como `flash_rom`.
 pub fn flash_rom_with<C: SideloadChannel>(
     channel: &mut C,
     info: &DeviceInfo,
@@ -750,15 +790,35 @@ pub fn flash_rom_with<C: SideloadChannel>(
     confirm: &mut dyn FnMut(&str) -> bool,
     progress: &mut dyn FnMut(FlashProgress),
 ) -> Result<String, MiAssistantError> {
-    progress(FlashProgress {
-        phase: 1,
-        percent: 0,
-        bytes_transferred: 0,
-        total_bytes: 0,
-        message: "Calculating MD5/SHA1 of the ROM file...".to_string(),
-        final_message: String::new(),
-    });
-    let (md5, sha1) = hash_zip(zip_path, None)?;
+    flash_rom_with_hashes(channel, info, zip_path, None, validator, confirm, progress)
+}
+
+/// Como `flash_rom_with`, con el MD5/SHA1 ya calculados
+/// (la consola los calcula para mostrarlos): no se vuelve
+/// a hashear el ZIP. Con `None`, hashea como `flash_rom`.
+pub fn flash_rom_with_hashes<C: SideloadChannel>(
+    channel: &mut C,
+    info: &DeviceInfo,
+    zip_path: &Path,
+    hashes: Option<(String, String)>,
+    validator: &mut dyn RomValidator,
+    confirm: &mut dyn FnMut(&str) -> bool,
+    progress: &mut dyn FnMut(FlashProgress),
+) -> Result<String, MiAssistantError> {
+    let (md5, sha1) = match hashes {
+        Some(hashes) => hashes,
+        None => {
+            progress(FlashProgress {
+                phase: 1,
+                percent: 0,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                message: "Calculating MD5/SHA1 of the ROM file...".to_string(),
+                final_message: String::new(),
+            });
+            hash_zip(zip_path, None)?
+        }
+    };
     let file_size = std::fs::metadata(zip_path)?.len();
     if file_size == 0 {
         return Err(MiAssistantError::Validation(
@@ -1422,6 +1482,7 @@ mod tests {
             version: "OS2.0.210.0.VOGMIXM".to_string(),
             filename: "rom.zip".to_string(),
             download_url: RomCandidate::download_url("OS2.0.210.0.VOGMIXM", "rom.zip"),
+            erase_verified: false,
         });
         let outcome =
             resolve_validation(&test_info(), "md5-local", "local-sha1", &mut validator).unwrap();
@@ -1594,6 +1655,7 @@ mod tests {
             version: "OS2.0.210.0.VOGMIXM".to_string(),
             filename: "rom.zip".to_string(),
             download_url: RomCandidate::download_url("OS2.0.210.0.VOGMIXM", "rom.zip"),
+            erase_verified: false,
         });
         let mut channel = FakeChannel::new(vec![], 4);
         let mut events = Vec::new();
@@ -1612,6 +1674,114 @@ mod tests {
         assert!(error.to_string().contains("bigota.d.miui.com"));
         assert!(channel.sent_blocks().is_empty());
         assert!(channel.opened_service.is_none());
+        std::fs::remove_file(&path).unwrap();
+        clear_cancel();
+    }
+
+    #[test]
+    fn transfer_state_skipped_block_in_pass_one_still_reaches_phase_two() {
+        let mut state = TransferState::new();
+        // Pasada 1 incompleta: el bloque 2 no se pidió.
+        state.record(0, 3);
+        state.record(1, 3);
+        assert_eq!(state.phase, 1);
+        // El teléfono repite el 0: ya está instalando
+        // (pasada 2), aunque la 1 no completara.
+        state.record(0, 3);
+        assert_eq!(state.phase, 2);
+        // El bloque 2, pedido por primera vez ya en la
+        // pasada 2, no devuelve la fase a 1.
+        state.record(2, 3);
+        assert_eq!(state.phase, 2);
+        // En fase 2 el porcentaje es el de la pasada 2,
+        // capado en 99.
+        assert_eq!(state.percent(3), 33);
+        state.record(1, 3);
+        state.record(2, 3);
+        assert_eq!(state.percent(3), 99);
+    }
+
+    #[test]
+    fn resolve_validation_revalidation_without_package_lists_roms() {
+        let mut validator = FakeValidator::new();
+        validator.with_token("tok-list", "local-sha1", Some("0"));
+        // El fallback encuentra una ROM con el mismo SHA1
+        // pero otro MD5; al revalidar con ese MD5 el
+        // servidor no devuelve paquete: no es un error
+        // pelado, es NotApproved con la lista de ROMs que
+        // sí se pueden flashear.
+        validator.list.push((
+            "tok-list".to_string(),
+            "local-sha1".to_string(),
+            Some("md5-other".to_string()),
+            Some("0".to_string()),
+        ));
+        validator.roms.push(RomCandidate {
+            md5: "md5-other".to_string(),
+            version: "OS2.0.210.0.VOGMIXM".to_string(),
+            filename: "rom.zip".to_string(),
+            download_url: RomCandidate::download_url("OS2.0.210.0.VOGMIXM", "rom.zip"),
+            erase_verified: false,
+        });
+        let outcome =
+            resolve_validation(&test_info(), "md5-local", "local-sha1", &mut validator).unwrap();
+        match outcome {
+            ValidationOutcome::NotApproved(roms) => {
+                assert_eq!(roms.len(), 1);
+                assert_eq!(roms[0].md5, "md5-other");
+            }
+            ValidationOutcome::Approved(_) => panic!("expected NotApproved"),
+        }
+    }
+
+    #[test]
+    fn flash_rom_with_hashes_uses_the_given_hashes_without_rehashing() {
+        clear_cancel();
+        // El fichero es "xyz", pero los hashes que se pasan
+        // son los de "abc": si la función re-hasheara, la
+        // validación fallaría; con los hashes dados, el
+        // servidor aprueba y se transfiere el contenido
+        // real del fichero ("xyz").
+        let path = write_temp_file("flash-prehashed.zip", b"xyz");
+        let mut validator = FakeValidator::new();
+        validator.with_token(
+            "tok1",
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+            Some("0"),
+        );
+        validator.direct.insert(
+            "900150983cd24fb0d6963f7d28e17f72".to_string(),
+            (
+                "tok1".to_string(),
+                "a9993e364706816aba3e25717850c26c9cd0d89d".to_string(),
+                Some("0".to_string()),
+            ),
+        );
+        let script = vec![
+            FakeRead::Packet(wrte_request("0")),
+            FakeRead::Packet(clse("Installation complete")),
+        ];
+        let mut channel = FakeChannel::new(script, 4);
+        let mut events = Vec::new();
+        let result = flash_rom_with_hashes(
+            &mut channel,
+            &test_info(),
+            &path,
+            Some((
+                "900150983cd24fb0d6963f7d28e17f72".to_string(),
+                "a9993e364706816aba3e25717850c26c9cd0d89d".to_string(),
+            )),
+            &mut validator,
+            &mut |_| true,
+            &mut |progress| events.push(progress),
+        );
+        assert_eq!(result.unwrap(), "Installation complete");
+        assert_eq!(channel.sent_blocks(), vec![b"xyz".to_vec()]);
+        // Con los hashes ya dados no se emite el evento de
+        // "Calculating MD5/SHA1": no se hashea nada.
+        assert!(events
+            .iter()
+            .all(|event| !event.message.contains("Calculating")));
         std::fs::remove_file(&path).unwrap();
         clear_cancel();
     }

@@ -14,15 +14,26 @@
 // Confirmaciones: las acciones destructivas (Format Data /
 // Storage / Data+Storage / Wipe Data Storage) exigen
 // teclear YES en el campo del panel antes de que su botón
-// se habilite; Wipe EFS tiene su propio campo YES y su
-// propia sección, bien visible y separada, con el aviso de
-// daño permanente (destruye el IMEI y la red para siempre,
-// sin backup posible). El flash con Erase del servidor se
-// pre-autoriza con la casilla "permitir borrado": el valor
-// Erase solo se conoce tras validar con el servidor, así
-// que sin la casilla el flash se niega antes de transferir
-// nada. Format FRP no genera el token: el usuario pega el
-// signedMiToken que viene del servidor de Xiaomi.
+// se habilite, con el aviso de cada una a la vista junto
+// al campo (el aviso también queda en el log del trabajo);
+// Wipe EFS tiene su propio campo YES y su propia sección,
+// bien visible y separada, con el aviso de daño
+// permanente (destruye el IMEI y la red para siempre,
+// sin backup posible). Los YES son de un solo uso: se
+// limpian al terminar el trabajo (tenga éxito o falle) y
+// al cambiar de panel y volver. El flash NO se
+// pre-autoriza: el valor Erase solo se conoce tras
+// validar con el servidor dentro del trabajo, así que
+// cuando el servidor dice que borra (Erase 1) o no se
+// sabe, el trabajo pide la confirmación con el aviso
+// exacto en una ventana modal (con Erase 0 no hay ventana
+// ni hace falta confirmar nada); sin confirmar ahí no se
+// transfiere nada. El listado "ROMs That Can Be Flashed"
+// marca el Erase como sin verificar: el Erase de la
+// respuesta del servidor viene sin autenticar y el que
+// vale es el del token descifrado al flashear. Format FRP
+// no genera el token: el usuario pega el signedMiToken
+// que viene del servidor de Xiaomi.
 //
 // El equipo tiene que estar en recovery → Connect with
 // MiAssistant (el banner del CNXN es `sideload::`); el
@@ -32,7 +43,8 @@
 // denied); ver docs/miassistant.md.
 
 use std::path::Path;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -41,12 +53,19 @@ use super::panels_adb::{send_block, send_line};
 use super::panels_devices::selected_device_line;
 use super::panels_xiaomi::xiaomi_warning;
 use super::pickers::{open_file_field, save_file_field, LOG_FILTERS, ZIP_FILTERS};
+use super::theme::error_text_color;
+use crate::core::cancel::cancel_requested;
 use crate::gui::app::{panel_button_enabled, GuiApp, JobEvent, JobOutput};
+use crate::xiaomi::miassistant::actions::{
+    FORMAT_DATA_STORAGE_WARNING, FORMAT_DATA_WARNING, FORMAT_STORAGE_WARNING,
+    WIPE_DATA_STORAGE_WARNING,
+};
 use crate::xiaomi::miassistant::{
     self, check_roms, flash_rom, format_cache, format_data, format_data_storage, format_frp,
     format_storage, get_minidump, list_files, pull_file, reboot, reboot_bootloader,
     reboot_fastboot, reboot_recovery, shutdown, sync::is_dir_mode, wipe_data_storage, wipe_efs,
-    AdbConnection, FlashProgress, FormatFrpOutcome, MiAssistantError, WIPE_EFS_WARNING,
+    AdbConnection, FlashProgress, FormatFrpOutcome, MiAssistantError, RomCandidate,
+    WIPE_EFS_WARNING,
 };
 
 /// Estado propio del panel Mi Assistant. Vive en
@@ -56,10 +75,6 @@ pub struct MiAssistantState {
     pub output: Vec<String>,
     /// ZIP del ROM para el flash (selector con rfd).
     pub zip_path: String,
-    /// Pre-autorización del borrado que pida el servidor
-    /// (campo `Erase` de la validación): sin ella, el flash
-    /// se niega antes de transferir nada.
-    pub allow_erase: bool,
     /// signedMiToken pegado por el usuario (Format FRP).
     pub signed_mi_token: String,
     /// Ruta remota para List Files (por defecto /cache/).
@@ -72,6 +87,26 @@ pub struct MiAssistantState {
     pub format_yes: String,
     /// YES tecleado para Wipe EFS (campo propio).
     pub efs_yes: String,
+    /// Nº de pasada egui en la que se mostró el panel por
+    /// última vez (`cumulative_pass_nr`): si al volver el
+    /// número saltó más de 1, hubo pasadas sin este panel
+    /// (el usuario estuvo en otro panel) y los YES se
+    /// limpian: no sobreviven al cambio de panel. El
+    /// contador solo avanza con las pasadas, así que estar
+    /// parado en el panel sin hacer nada no limpia nada.
+    pub last_pass_nr: Option<u64>,
+    /// Un trabajo destructivo lanzado con YES está en curso
+    /// o terminó: los YES se limpian cuando el trabajo
+    /// termina (ocupado → libre), tenga éxito o falle, no
+    /// al pulsar el botón.
+    pub clear_yes_when_done: bool,
+    /// Canal por el que el trabajo de flash pide a la UI
+    /// la confirmación del borrado (el aviso exacto del
+    /// servidor). Lo crea cada clic en "Flash ROM".
+    pub flash_confirm_rx: Option<Receiver<FlashEraseRequest>>,
+    /// Petición de confirmación de borrado del flash que
+    /// se está mostrando en el modal (None = ninguna).
+    pub flash_confirm_open: Option<FlashEraseRequest>,
 }
 
 impl Default for MiAssistantState {
@@ -79,15 +114,30 @@ impl Default for MiAssistantState {
         Self {
             output: Vec::new(),
             zip_path: String::new(),
-            allow_erase: false,
             signed_mi_token: String::new(),
             list_path: "/cache/".to_string(),
             pull_remote: "/cache/recovery/log".to_string(),
             pull_dest: String::new(),
             format_yes: String::new(),
             efs_yes: String::new(),
+            last_pass_nr: None,
+            clear_yes_when_done: false,
+            flash_confirm_rx: None,
+            flash_confirm_open: None,
         }
     }
+}
+
+/// Petición de confirmación de borrado del flash: el
+/// trabajo (hilo) ya validó el ROM con el servidor y trae
+/// el aviso exacto; la UI lo muestra en un modal y
+/// devuelve la respuesta por `answer_tx`.
+pub struct FlashEraseRequest {
+    /// Aviso exacto del servidor (`erase_warning`).
+    pub warning: String,
+    /// Por donde la UI devuelve true (confirmado) o false
+    /// (cancelado / ventana cerrada).
+    pub answer_tx: Sender<bool>,
 }
 
 /// True si el campo de confirmación dice exactamente YES
@@ -95,6 +145,156 @@ impl Default for MiAssistantState {
 /// poder probarla sin hardware ni GUI.
 pub(crate) fn yes_confirmed(input: &str) -> bool {
     input.trim() == "YES"
+}
+
+/// Limpia los YES al (re-)entrar en el panel: si entre la
+/// última pasada en la que se mostró este panel y esta
+/// hubo pasadas sin él, el usuario estuvo en otro panel y
+/// el YES tecleado no sobrevive. `cumulative_pass_nr`
+/// solo avanza con las pasadas, así que estar parado en el
+/// panel no limpia nada (a diferencia de un temporizador).
+/// Limitación: esto solo corre cuando el panel se vuelve
+/// a mostrar; mientras el usuario está fuera, el YES
+/// sigue en el estado (no hay código que corra al salir
+/// del panel sin tocar app.rs), pero ya no está cuando
+/// vuelve.
+fn clear_yes_on_reentry(app: &mut GuiApp, ui: &egui::Ui) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let state = &mut app.miassistant_state;
+    let reentered = match state.last_pass_nr {
+        None => false,
+        Some(last) => pass > last + 1,
+    };
+    state.last_pass_nr = Some(pass);
+    if reentered {
+        state.format_yes.clear();
+        state.efs_yes.clear();
+    }
+}
+
+/// Limpia los YES cuando termina el trabajo destructivo
+/// que los consumió (ocupado → libre), tenga éxito o
+/// falle. El botón que lanzó el trabajo pone
+/// `clear_yes_when_done`; aquí solo se limpia cuando ya
+/// no hay trabajo en curso, así que un trabajo que falla
+/// al instante (entre dos frames) también limpia.
+fn clear_yes_when_job_done(app: &mut GuiApp) {
+    if !app.miassistant_state.clear_yes_when_done || app.is_busy() {
+        return;
+    }
+    let state = &mut app.miassistant_state;
+    state.format_yes.clear();
+    state.efs_yes.clear();
+    state.clear_yes_when_done = false;
+}
+
+/// Línea "Erase: ..." de un candidato de "ROMs That Can
+/// Be Flashed". El candidato NO trae el valor Erase (el
+/// `check_roms` descarta el de la respuesta del servidor
+/// porque viene sin autenticar): solo dice si está
+/// verificado contra el token RSA descifrado. Con
+/// `erase_verified` en false el Erase se muestra como
+/// "sin verificar": el listado no dice si ese ROM borra
+/// datos; el que vale es el del token al flashear, y su
+/// aviso exacto se confirma en el modal del flash.
+/// Función pura para poder probarla sin hardware ni GUI.
+pub(crate) fn rom_erase_line(rom: &RomCandidate) -> String {
+    if rom.erase_verified {
+        "Erase: verificado".to_string()
+    } else {
+        "Erase: sin verificar (este listado no dice si el ROM borra datos; al flashear, el aviso exacto sale del token del servidor y hay que confirmarlo ahí)".to_string()
+    }
+}
+
+/// Pide al usuario la confirmación del borrado del flash:
+/// manda el aviso a la UI (modal) y espera la respuesta.
+/// Devuelve false si la UI ya no está (canal roto), si el
+/// usuario cancela con Stop, o si no hay respuesta: sin
+/// confirmación explícita no se transfiere nada. Corre en
+/// el hilo del trabajo, nunca en el de UI.
+fn ask_flash_erase_confirmation(request_tx: &Sender<FlashEraseRequest>, warning: &str) -> bool {
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel::<bool>();
+    let request = FlashEraseRequest {
+        warning: warning.to_string(),
+        answer_tx,
+    };
+    if request_tx.send(request).is_err() {
+        return false;
+    }
+    loop {
+        match answer_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(answer) => return answer,
+            Err(RecvTimeoutError::Timeout) => {
+                if cancel_requested() {
+                    return false;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Ventana de confirmación del borrado del flash. Mismo
+/// patrón que las de Fastboot en panels_adb.rs: la
+/// petición llega por el canal del estado, fondo bloqueado
+/// mientras está abierta, Esc o clic fuera la cierran sin
+/// ejecutar nada (respuesta false). Si el trabajo que
+/// pedía la confirmación ya terminó (Stop o error), la
+/// petición se descarta sin mostrar nada: no queda nada
+/// que confirmar.
+fn show_flash_erase_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.is_busy() {
+        // El trabajo ya terminó: descarta cualquier
+        // petición pendiente (no se muestra una ventana
+        // vieja en el próximo flash: el canal se recrea
+        // en cada clic en "Flash ROM").
+        app.miassistant_state.flash_confirm_open = None;
+        if let Some(rx) = app.miassistant_state.flash_confirm_rx.as_ref() {
+            while rx.try_recv().is_ok() {}
+        }
+        return;
+    }
+    if app.miassistant_state.flash_confirm_open.is_none() {
+        let next = app
+            .miassistant_state
+            .flash_confirm_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(request) = next {
+            app.miassistant_state.flash_confirm_open = Some(request);
+        }
+    }
+    let Some(request) = app.miassistant_state.flash_confirm_open.take() else {
+        return;
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-miassistant-flash-erase")).show(
+            ui.ctx(),
+            |ui| {
+                ui.heading("Confirm Flash erase");
+                ui.colored_label(error_text_color(ui.visuals().dark_mode), request.warning.as_str());
+                ui.label("El servidor de Xiaomi dice que este ROM borra datos (o no se sabe si borra). Sin confirmar aquí, no se transfiere nada.");
+                ui.horizontal(|ui| {
+                    if ui.button("Flash for real (erase data)").clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            },
+        );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        // Si el trabajo ya no escucha (Stop mientras el
+        // modal estaba abierto), el envío falla y se
+        // ignora: no queda nada que confirmar.
+        let _ = request.answer_tx.send(confirmed);
+    } else {
+        app.miassistant_state.flash_confirm_open = Some(request);
+    }
 }
 
 /// Lanza un job de Mi Assistant: conecta (kill-server
@@ -147,6 +347,11 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
         "El equipo tiene que estar en recovery → Connect with MiAssistant. ALEJA mata el servidor adb antes de conectar (si no, el open falla con Access denied).",
     );
     let busy = app.is_busy();
+    // Los YES son de un solo uso: se limpian al volver
+    // de otro panel y al terminar el trabajo destructivo
+    // que los consumió (éxito o fallo).
+    clear_yes_on_reentry(app, ui);
+    clear_yes_when_job_done(app);
 
     // --- Solo lectura: Read Info y ROMs That Can Be Flashed.
     ui.separator();
@@ -171,8 +376,12 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
                 String::from("ROMs that can be flashed on this device (download by hand; ALEJA does not download ROMs):");
             for rom in &roms {
                 out.push_str(&format!(
-                    "\n{} ({})\n  md5: {}\n  {}",
-                    rom.version, rom.filename, rom.md5, rom.download_url
+                    "\n{} ({})\n  md5: {}\n  {}\n  {}",
+                    rom.version,
+                    rom.filename,
+                    rom.md5,
+                    rom.download_url,
+                    rom_erase_line(rom)
                 ));
             }
             Ok(out)
@@ -183,15 +392,18 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
     ui.separator();
     ui.label(egui::RichText::new("Flash Official Recovery ROM").strong());
     ui.label("Solo ROMs Recovery oficiales firmadas por Xiaomi y aprobadas por su servidor para este equipo. El flash dura minutos; el progreso llega en dos pasadas (1/2 Transferring, 2/2 Installing). Stop (arriba) lo para entre bloques: en la pasada 2 puede dejar el teléfono a medias.");
+    ui.label("El borrado NO se pre-autoriza: el valor Erase solo se conoce tras validar el ROM con el servidor. Si el servidor dice que este ROM borra datos (Erase 1) o no se sabe si borra, antes de transferir nada aparece una ventana con el aviso exacto del servidor: sin confirmar ahí, no se flashea. Si dice que no borra (Erase 0), no hace falta confirmar nada. Si cambias de panel mientras valida, vuelve aquí para confirmar (o pulsa Stop arriba para cancelar).");
     open_file_field(ui, &mut app.miassistant_state.zip_path, ZIP_FILTERS, None);
-    ui.checkbox(
-        &mut app.miassistant_state.allow_erase,
-        "Permitir el borrado si el servidor dice que este ROM borra datos (Erase)",
-    );
     let zip_ready = !app.miassistant_state.zip_path.trim().is_empty();
     if panel_button_enabled(ui, !busy && zip_ready, "Flash ROM").clicked() {
         let zip_path = app.miassistant_state.zip_path.clone();
-        let allow_erase = app.miassistant_state.allow_erase;
+        // Canal nuevo por flash: si quedaba una petición
+        // de un flash anterior, se descarta (su trabajo ya
+        // no está en curso: los botones se deshabilitan
+        // con busy).
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<FlashEraseRequest>();
+        app.miassistant_state.flash_confirm_rx = Some(request_rx);
+        app.miassistant_state.flash_confirm_open = None;
         spawn_mi_assistant_job(app, "Mi Assistant Flash ROM", move |tx, conn| {
             let info = miassistant::read_info(conn)?;
             let progress_tx = tx.clone();
@@ -202,9 +414,17 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
                     send_line(&progress_tx, &p.message);
                 }
             };
-            // El YES del borrado ya se dio en el panel con
-            // la casilla: el trabajo solo lee esa decisión.
-            let mut confirm = |_warning: &str| allow_erase;
+            // La confirmación del borrado NO se pre-autoriza
+            // con una casilla: `flash_rom` solo llama a
+            // `confirm` cuando el servidor dice que borra
+            // (Erase 1) o no se sabe si borra; con Erase 0
+            // no se llama nunca y no hay ventana. El aviso
+            // exacto se registra en el log y la respuesta la
+            // da el usuario en el modal de la UI.
+            let mut confirm = |warning: &str| {
+                send_line(&progress_tx, warning);
+                ask_flash_erase_confirmation(&request_tx, warning)
+            };
             let final_message = flash_rom(
                 conn,
                 &info,
@@ -220,10 +440,19 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 
     // --- Formats (Data/Cache/Storage/Data+Storage/Wipe Data
-    // Storage). Los destructivos exigen teclear YES.
+    // Storage). Los destructivos exigen teclear YES, con el
+    // aviso de cada uno a la vista junto al campo (el aviso
+    // también queda en el log del trabajo, que es lo que se
+    // confirma con el YES).
     ui.separator();
     ui.label(egui::RichText::new("Formats").strong());
     ui.label("Format Data / Storage / Data+Storage / Wipe Data Storage borran datos del teléfono. Format Cache no es destructivo.");
+    ui.label(format!("Format Data: {FORMAT_DATA_WARNING}"));
+    ui.label(format!("Format Storage: {FORMAT_STORAGE_WARNING}"));
+    ui.label(format!(
+        "Format Data + Storage: {FORMAT_DATA_STORAGE_WARNING}"
+    ));
+    ui.label(format!("Wipe Data Storage: {WIPE_DATA_STORAGE_WARNING}"));
     yes_field(ui, &mut app.miassistant_state.format_yes);
     let format_ok = yes_confirmed(&app.miassistant_state.format_yes);
     ui.horizontal(|ui| {
@@ -231,9 +460,13 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
             .add_enabled(!busy && format_ok, egui::Button::new("Format Data"))
             .clicked()
         {
-            app.miassistant_state.format_yes.clear();
-            spawn_mi_assistant_job(app, "Mi Assistant Format Data", |_tx, conn| {
-                let mut yes = |_warning: &str| true;
+            app.miassistant_state.clear_yes_when_done = true;
+            spawn_mi_assistant_job(app, "Mi Assistant Format Data", |tx, conn| {
+                let log_tx = tx.clone();
+                let mut yes = |warning: &str| {
+                    send_line(&log_tx, warning);
+                    true
+                };
                 format_data(conn, &mut yes)
             });
         }
@@ -249,9 +482,13 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
             .add_enabled(!busy && format_ok, egui::Button::new("Format Storage"))
             .clicked()
         {
-            app.miassistant_state.format_yes.clear();
-            spawn_mi_assistant_job(app, "Mi Assistant Format Storage", |_tx, conn| {
-                let mut yes = |_warning: &str| true;
+            app.miassistant_state.clear_yes_when_done = true;
+            spawn_mi_assistant_job(app, "Mi Assistant Format Storage", |tx, conn| {
+                let log_tx = tx.clone();
+                let mut yes = |warning: &str| {
+                    send_line(&log_tx, warning);
+                    true
+                };
                 format_storage(conn, &mut yes)
             });
         }
@@ -264,9 +501,13 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
             )
             .clicked()
         {
-            app.miassistant_state.format_yes.clear();
-            spawn_mi_assistant_job(app, "Mi Assistant Format Data + Storage", |_tx, conn| {
-                let mut yes = |_warning: &str| true;
+            app.miassistant_state.clear_yes_when_done = true;
+            spawn_mi_assistant_job(app, "Mi Assistant Format Data + Storage", |tx, conn| {
+                let log_tx = tx.clone();
+                let mut yes = |warning: &str| {
+                    send_line(&log_tx, warning);
+                    true
+                };
                 format_data_storage(conn, &mut yes)
             });
         }
@@ -274,9 +515,13 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
             .add_enabled(!busy && format_ok, egui::Button::new("Wipe Data Storage"))
             .clicked()
         {
-            app.miassistant_state.format_yes.clear();
-            spawn_mi_assistant_job(app, "Mi Assistant Wipe Data Storage", |_tx, conn| {
-                let mut yes = |_warning: &str| true;
+            app.miassistant_state.clear_yes_when_done = true;
+            spawn_mi_assistant_job(app, "Mi Assistant Wipe Data Storage", |tx, conn| {
+                let log_tx = tx.clone();
+                let mut yes = |warning: &str| {
+                    send_line(&log_tx, warning);
+                    true
+                };
                 wipe_data_storage(conn, &mut yes)
             });
         }
@@ -313,9 +558,13 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
     yes_field(ui, &mut app.miassistant_state.efs_yes);
     let efs_ok = yes_confirmed(&app.miassistant_state.efs_yes);
     if panel_button_enabled(ui, !busy && efs_ok, "Wipe EFS").clicked() {
-        app.miassistant_state.efs_yes.clear();
-        spawn_mi_assistant_job(app, "Mi Assistant Wipe EFS", |_tx, conn| {
-            let mut yes = |_warning: &str| true;
+        app.miassistant_state.clear_yes_when_done = true;
+        spawn_mi_assistant_job(app, "Mi Assistant Wipe EFS", |tx, conn| {
+            let log_tx = tx.clone();
+            let mut yes = |warning: &str| {
+                send_line(&log_tx, warning);
+                true
+            };
             wipe_efs(conn, &mut yes)
         });
     }
@@ -441,6 +690,10 @@ pub fn show_mi_assistant(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("En ejecución…");
     }
+
+    // Ventana de confirmación del borrado del flash (si el
+    // trabajo la pidió con el aviso exacto del servidor).
+    show_flash_erase_confirm_window(app, ui);
 }
 
 #[cfg(test)]
@@ -465,9 +718,35 @@ mod tests {
         assert!(state.zip_path.is_empty());
         assert!(state.signed_mi_token.is_empty());
         assert!(state.pull_dest.is_empty());
-        assert!(!state.allow_erase);
         assert!(state.format_yes.is_empty());
         assert!(state.efs_yes.is_empty());
         assert!(state.output.is_empty());
+        assert!(state.last_pass_nr.is_none());
+        assert!(!state.clear_yes_when_done);
+        assert!(state.flash_confirm_rx.is_none());
+        assert!(state.flash_confirm_open.is_none());
+    }
+
+    fn test_candidate(erase_verified: bool) -> RomCandidate {
+        RomCandidate {
+            md5: "93ea2232ed0000000000000000000000".to_string(),
+            version: "OS2.0.210.0.VOGMIXM".to_string(),
+            filename: "miui_TANZANITEGlobal_OS2.0.210.0.VOGMIXM_abc.zip".to_string(),
+            download_url: "https://bigota.d.miui.com/OS2.0.210.0.VOGMIXM/miui_TANZANITEGlobal_OS2.0.210.0.VOGMIXM_abc.zip".to_string(),
+            erase_verified,
+        }
+    }
+
+    #[test]
+    fn rom_erase_line_marks_unverified_erase() {
+        // El Erase del listado viene sin autenticar
+        // (erase_verified false): se muestra como "sin
+        // verificar", sin inventar un valor.
+        let line = rom_erase_line(&test_candidate(false));
+        assert!(line.starts_with("Erase:"), "{line}");
+        assert!(line.contains("sin verificar"), "{line}");
+        let line = rom_erase_line(&test_candidate(true));
+        assert!(line.contains("verificado"), "{line}");
+        assert!(!line.contains("sin verificar"), "{line}");
     }
 }

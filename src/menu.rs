@@ -4102,9 +4102,8 @@ fn mi_assistant_check_roms() {
 /// y transfiere en dos pasadas con progreso 1/2
 /// Transferring y 2/2 Installing.
 ///
-/// El MD5/SHA1 se calcula aquí para mostrarlo y el flash
-/// lo vuelve a calcular dentro (dos pasadas de hash sobre
-/// un ZIP de 5 GB): ver docs/miassistant.md.
+/// El MD5/SHA1 se calcula aquí para mostrarlo y se pasa
+/// ya calculado al flash: el ZIP se hashea una sola vez.
 fn mi_assistant_flash() {
     let zip = ask("Ruta del ZIP del ROM Recovery oficial: ");
     if zip.is_empty() {
@@ -4162,7 +4161,14 @@ fn mi_assistant_flash() {
         }
     };
     let mut confirm = |warning: &str| mi_assistant_confirm_yes(warning);
-    match miassistant::flash_rom(&mut conn, &info, path, &mut confirm, &mut progress) {
+    match miassistant::sideload::flash_rom_prehashed(
+        &mut conn,
+        &info,
+        path,
+        (md5, sha1),
+        &mut confirm,
+        &mut progress,
+    ) {
         Ok(final_message) => clog!("Flash OK: {final_message}"),
         Err(error) => clog!("Flash: {error}"),
     }

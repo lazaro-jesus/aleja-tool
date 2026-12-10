@@ -12,7 +12,11 @@
 //                      navegación, modelos, operaciones
 //                      y salida, cada una con su scroll).
 //   theme.rs           Tema oscuro (GitHub) y claro (Fluent)
-//                      + conmutador claro/oscuro.
+//                      + conmutador claro/oscuro, marcos de
+//                      tarjeta con fondo escalonado,
+//                      jerarquía tipográfica (títulos de
+//                      sección, etiquetas secundarias) y
+//                      fuente del sistema en Windows.
 //   settings.rs        Ajustes persistentes (aleja-settings.json
 //                      junto al .exe): hoy solo el tema.
 //   logos.rs           Logos de marca (carga perezosa con

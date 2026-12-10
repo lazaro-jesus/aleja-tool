@@ -110,6 +110,19 @@ fn apply_fluent_chrome(ctx: &egui::Context, visuals: &mut egui::Visuals) {
     }
 }
 
+/// Tema oscuro GitHub Dark (ver apply_github_dark).
+///
+/// Paleta de referencia evaluada 2026-12-10 (mockup
+/// "Aether" de la conversación de Gemini, solo imagen
+/// generada por IA, sin código): fondo #0B0D13, tarjetas
+/// #131722, bordes #1E2538, acento índigo #6366F1,
+/// esmeralda #10B981, radios de 10 px. No se adoptó
+/// ningún token: el fondo es casi el mismo (#0B0D13 vs
+/// #0D1117), sus tarjetas escalonan menos que el relleno
+/// de card_frame (#1C2128), su borde tiene menos contraste
+/// y el índigo/esmeralda cambiarían la identidad GitHub
+/// del tema (acento azul #2F81F7) sin ganar legibilidad;
+/// los radios 10 chocarían con el cromo Fluent de 6/8.
 pub(super) fn apply_github_dark(ctx: &egui::Context) {
     let background = egui::Color32::from_rgb(13, 17, 23);
     let surface = egui::Color32::from_rgb(22, 27, 34);
@@ -208,6 +221,110 @@ pub fn apply_fluent_light(ctx: &egui::Context) {
 
     apply_fluent_chrome(ctx, &mut visuals);
     ctx.set_visuals_of(egui::Theme::Light, visuals);
+}
+
+/// Tamaño del título de sección (ver section_title): el
+/// mismo que el encabezado de egui, con peso fuerte (el
+/// heading de egui no es negrita por defecto).
+pub const SECTION_TITLE_SIZE: f32 = 18.0;
+
+/// Relleno de las tarjetas (ver card_frame): un paso por
+/// encima del fondo del panel, en los dos temas, para que
+/// la tarjeta se distinga del panel sin cambiar de color.
+/// Oscuro: panel #0D1117, superficie #161B22, tarjeta
+/// #1C2128. Claro: panel #E9E7E2, superficie #F1F0EC,
+/// tarjeta #F7F6F3 (sin blanco puro).
+pub fn card_fill_color(dark_mode: bool) -> egui::Color32 {
+    if dark_mode {
+        egui::Color32::from_rgb(28, 33, 40)
+    } else {
+        egui::Color32::from_rgb(247, 246, 243)
+    }
+}
+
+/// Marco de tarjeta compartido: relleno escalonado (ver
+/// card_fill_color), borde fino de 1.0 px, esquinas de 8 y
+/// padding interno de 12. El borde es el trazo de
+/// noninteractive del tema (visible en los dos temas). Es
+/// el marco que usan las tarjetas de la Portada, el panel
+/// de dispositivos y los bloques agrupados de los paneles;
+/// Frame::group de egui usa faint_bg_color (la superficie),
+/// un paso menos que este.
+pub fn card_frame_for(visuals: &egui::Visuals) -> egui::Frame {
+    egui::Frame::new()
+        .fill(card_fill_color(visuals.dark_mode))
+        .stroke(egui::Stroke::new(
+            1.0,
+            visuals.widgets.noninteractive.bg_stroke.color,
+        ))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(12))
+}
+
+/// Como card_frame_for, con los Visuals del Ui que lo pinta.
+pub fn card_frame(ui: &egui::Ui) -> egui::Frame {
+    card_frame_for(ui.visuals())
+}
+
+/// Título de sección: mismo tamaño que el encabezado de
+/// egui, con peso fuerte y sin el peso extra del heading.
+/// Lo usan los encabezados de los paneles principales.
+pub fn section_title(ui: &mut egui::Ui, title: &str) -> egui::Response {
+    ui.label(egui::RichText::new(title).strong().size(SECTION_TITLE_SIZE))
+}
+
+/// Etiqueta secundaria: texto atenuado (weak_text_color
+/// del tema) para notas, aclaraciones y subtítulos. No es
+/// un color fijo: cambia con el tema.
+pub fn secondary_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.label(egui::RichText::new(text).color(ui.visuals().weak_text_color()))
+}
+
+#[cfg(windows)]
+fn system_font_path() -> Option<std::path::PathBuf> {
+    // Segoe UI Variable (Windows 11) primero, Segoe UI
+    // clásica después. Solo se lee del sistema: no se
+    // empaqueta ningún archivo de fuente en el zip.
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    for name in ["SegUIVar.ttf", "segoeui.ttf"] {
+        let path = std::path::Path::new(&windir).join("Fonts").join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Instala la fuente del sistema como primera fuente
+/// proporcional (Windows: Segoe UI Variable o Segoe UI),
+/// si está disponible. Fail-soft: si no hay fuente del
+/// sistema (Linux, o Windows sin el fichero), no hace
+/// nada y queda la fuente por defecto de egui. Se llama
+/// una sola vez al arrancar la GUI, no al cambiar de tema
+/// (la fuente no depende del tema).
+pub fn install_system_font(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        let Some(path) = system_font_path() else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "Segoe UI Variable".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "Segoe UI Variable".to_owned());
+        }
+        ctx.set_fonts(fonts);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+    }
 }
 
 /// Color de texto de error según el tema. En modo claro los
@@ -319,6 +436,102 @@ mod tests {
             ctx.global_style().visuals.panel_fill,
             egui::Color32::from_rgb(13, 17, 23)
         );
+    }
+
+    #[test]
+    fn card_fill_is_one_step_above_panel_fill() {
+        // La tarjeta se distingue del panel en los dos
+        // temas: un paso más clara, sin blanco puro en claro
+        // ni negro plano en oscuro.
+        let ctx = egui::Context::default();
+        for theme in [Theme::Dark, Theme::Light] {
+            apply_theme(&ctx, theme);
+            let visuals = &ctx.global_style().visuals;
+            let card = card_fill_color(visuals.dark_mode);
+            let panel = visuals.panel_fill;
+            assert_ne!(card, panel);
+            assert!(card.r() >= panel.r());
+            assert!(card.g() >= panel.g());
+            assert!(card.b() >= panel.b());
+            if visuals.dark_mode {
+                assert!(card.r() > 0 || card.g() > 0 || card.b() > 0);
+            } else {
+                assert_ne!(card, egui::Color32::WHITE);
+            }
+        }
+    }
+
+    #[test]
+    fn card_frame_has_thin_border_padding_and_radius() {
+        // Borde fino de 1.0 px, esquinas de 8 y padding de
+        // 12, con el relleno escalonado del tema.
+        let ctx = egui::Context::default();
+        for theme in [Theme::Dark, Theme::Light] {
+            apply_theme(&ctx, theme);
+            let visuals = &ctx.global_style().visuals;
+            let frame = card_frame_for(visuals);
+            assert_eq!(frame.fill, card_fill_color(visuals.dark_mode));
+            assert_eq!(frame.stroke.width, 1.0);
+            assert_eq!(
+                frame.stroke.color,
+                visuals.widgets.noninteractive.bg_stroke.color
+            );
+            assert_eq!(frame.corner_radius.nw, 8);
+            assert_eq!(frame.corner_radius.ne, 8);
+            assert_eq!(frame.corner_radius.sw, 8);
+            assert_eq!(frame.corner_radius.se, 8);
+            assert_eq!(frame.inner_margin.left, 12);
+            assert_eq!(frame.inner_margin.right, 12);
+            assert_eq!(frame.inner_margin.top, 12);
+            assert_eq!(frame.inner_margin.bottom, 12);
+        }
+    }
+
+    #[test]
+    fn theme_switch_keeps_card_stepping() {
+        // Al alternar temas no queda la tarjeta del otro
+        // tema: el relleno es el del tema activo.
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Theme::Dark);
+        let dark_card = card_fill_color(ctx.global_style().visuals.dark_mode);
+        apply_theme(&ctx, Theme::Light);
+        let light_card = card_fill_color(ctx.global_style().visuals.dark_mode);
+        assert_ne!(dark_card, light_card);
+        apply_theme(&ctx, Theme::Dark);
+        assert_eq!(
+            card_fill_color(ctx.global_style().visuals.dark_mode),
+            dark_card
+        );
+    }
+
+    #[test]
+    fn section_title_and_secondary_label_render() {
+        // Los helpers pintan sin pánico y devuelven su
+        // respuesta; el título de sección es fuerte y más
+        // grande que el cuerpo (14.0 por defecto).
+        egui::__run_test_ui(|ui| {
+            let title = section_title(ui, "Sección");
+            assert!(title.rect.width() > 0.0);
+            let secondary = secondary_label(ui, "Nota secundaria");
+            assert!(secondary.rect.width() > 0.0);
+            assert!(SECTION_TITLE_SIZE > 14.0);
+        });
+    }
+
+    #[test]
+    fn install_system_font_is_fail_soft() {
+        // Sin fuente del sistema (Linux) no hace nada y no
+        // entra en pánico; la familia proporcional sigue
+        // teniendo las fuentes por defecto de egui. Las
+        // fuentes solo existen dentro de un pass: el test
+        // corre en __run_test_ui, no sobre un Context
+        // virgen (ahí ctx.fonts entra en pánico).
+        egui::__run_test_ui(|ui| {
+            install_system_font(ui.ctx());
+            ui.ctx().fonts(|fonts| {
+                assert!(fonts.families().contains(&egui::FontFamily::Proportional));
+            });
+        });
     }
 
     #[test]

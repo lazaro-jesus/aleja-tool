@@ -15,11 +15,12 @@ use eframe::egui;
 use super::app::{job_outcome_color, row_button, row_button_enabled, GuiApp, Panel};
 use super::logos::{Brand, BRAND_BUTTON_SIZE};
 use super::panels_devices::{card, launch_read_info, selected_device};
+use super::theme::{secondary_label, section_title};
 
 /// Portada: resumen y accesos rápidos.
 pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Portada");
-    ui.label("Resumen y accesos rápidos.");
+    section_title(ui, "Portada");
+    secondary_label(ui, "Resumen y accesos rápidos.");
     let device = selected_device(app);
     let busy = app.is_busy();
     card(ui, "Equipo activo", |ui| {
@@ -29,7 +30,10 @@ pub fn show_portada(app: &mut GuiApp, ui: &mut egui::Ui) {
                 // equipo (eso sale de "Leer información"):
                 // display_name es el producto USB.
                 ui.label(format!("Equipo: {}", device.display_name()));
-                ui.label("Nombre descriptivo USB: el modelo exacto sale con «Leer información».");
+                secondary_label(
+                    ui,
+                    "Nombre descriptivo USB: el modelo exacto sale con «Leer información».",
+                );
                 ui.label(format!("Modo: {}", device.mode.label()));
                 ui.label(format!(
                     "USB: {:04x}:{:04x}",

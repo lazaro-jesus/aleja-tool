@@ -74,7 +74,9 @@ use crate::gui::panels_spd::SpdState;
 use crate::gui::panels_tested_devices::TestedDevicesState;
 use crate::gui::panels_xiaomi::XiaomiState;
 use crate::gui::settings::AppSettings;
-use crate::gui::theme::{apply_theme, theme_toggle_button, Theme};
+use crate::gui::theme::{
+    apply_theme, install_system_font, secondary_label, section_title, theme_toggle_button, Theme,
+};
 use crate::gui::{
     panels_adb, panels_apk_manager, panels_device_apps, panels_devices, panels_edl,
     panels_edl_firehose, panels_frp, panels_iphone, panels_miassistant, panels_mtk,
@@ -1869,7 +1871,7 @@ impl GuiApp {
     fn show_operations_header(&mut self, ui: &mut egui::Ui) {
         let destination = self.panel.destination();
         ui.horizontal(|ui| {
-            ui.heading(destination.label());
+            section_title(ui, destination.label());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Interruptor de la columna de salida.
                 ui.toggle_value(&mut self.output_column_open, "Salida")
@@ -1885,7 +1887,7 @@ impl GuiApp {
             });
         });
         if let Some(line) = self.selected_model_line() {
-            ui.label(line);
+            secondary_label(ui, &line);
         }
         ui.separator();
         for panel in destination.panels() {
@@ -1941,8 +1943,11 @@ impl GuiApp {
     /// aquí: ya está en la barra superior (y en la Portada,
     /// con su salida).
     fn show_output_column(&self, ui: &mut egui::Ui) {
-        ui.heading("Salida");
-        ui.label("Registro de la sesión (el archivo completo queda en el log).");
+        section_title(ui, "Salida");
+        secondary_label(
+            ui,
+            "Registro de la sesión (el archivo completo queda en el log).",
+        );
         ui.separator();
         let lines = crate::core::file_log::global_log_tail();
         if lines.is_empty() {
@@ -2427,6 +2432,10 @@ pub fn run_gui() {
             // conmutador de la barra superior.
             let settings = AppSettings::load();
             apply_theme(&cc.egui_ctx, settings.theme);
+            // Fuente del sistema (Segoe UI Variable en
+            // Windows 11) si está disponible; si no, queda
+            // la fuente por defecto de egui.
+            install_system_font(&cc.egui_ctx);
             let mut app = GuiApp::new();
             app.theme = settings.theme;
             Ok(Box::new(app))

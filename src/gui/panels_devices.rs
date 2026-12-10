@@ -31,6 +31,7 @@ use crate::spreadtrum::SpdSession;
 
 use super::app::{panel_button_enabled, GuiApp, JobEvent, JobOutput};
 use super::panels_adb::{open_adb_shell_for, send_block, send_line};
+use super::theme::{card_frame, secondary_label, section_title};
 
 /// Estado propio de los paneles de dispositivos (lo guarda
 /// GuiApp en `devices_state`).
@@ -206,16 +207,16 @@ pub(crate) fn output_line_class(line: &str) -> OutputLineClass {
     }
 }
 
-/// Tarjeta con título (marco de grupo + título en negrita
-/// + contenido): el patrón visual común de la Portada
-/// (tanda 5, lote 1). Usa el marco de grupo y los estilos
-/// del tema existente; no reinventa nada.
+/// Tarjeta con título (marco de tarjeta del tema +
+/// título en negrita + contenido): el patrón visual común
+/// de la Portada (tanda 5, lote 1). Usa el marco de tarjeta
+/// y los estilos del tema existente; no reinventa nada.
 pub(crate) fn card<R>(
     ui: &mut egui::Ui,
     title: &str,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    egui::Frame::group(ui.style())
+    card_frame(ui)
         .show(ui, |ui| {
             ui.label(egui::RichText::new(title).strong());
             ui.separator();
@@ -441,8 +442,8 @@ pub(crate) fn launch_read_info(app: &mut GuiApp, device: UsbDevice) {
 /// read_*_info que menu.rs, en solo lectura, según el modo del
 /// dispositivo seleccionado. Sin selección, pide elegir uno.
 pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Información del equipo");
-    ui.label(selected_device_line(app));
+    section_title(ui, "Información del equipo");
+    secondary_label(ui, &selected_device_line(app));
     let Some(device) = selected_device(app) else {
         return;
     };
@@ -460,7 +461,7 @@ pub fn show_info(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// lista anterior con la nueva. Los cambios van al log de la app
 /// y al registro del panel.
 pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
-    ui.heading("Vigilar conexiones");
+    section_title(ui, "Vigilar conexiones");
     ui.horizontal(|ui| {
         ui.checkbox(&mut app.devices_state.watching, "Vigilar");
         if ui.button("Limpiar registro").clicked() {
@@ -472,7 +473,10 @@ pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
         // Al apagar la vigilancia se olvida la lista inicial, para
         // que al volver a encenderla no anuncie lo que ya estaba.
         app.devices_state.watch_primed = false;
-        ui.label("Activa la vigilancia para registrar conexiones y desconexiones.");
+        secondary_label(
+            ui,
+            "Activa la vigilancia para registrar conexiones y desconexiones.",
+        );
     } else {
         ui.ctx().request_repaint_after(Duration::from_secs(2));
         let due = match app.devices_state.watch_last_check {
@@ -521,7 +525,7 @@ pub fn show_watch(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     ui.separator();
     if app.devices_state.watch_log.is_empty() {
-        ui.label("Sin eventos todavía.");
+        secondary_label(ui, "Sin eventos todavía.");
         return;
     }
     egui::ScrollArea::vertical()

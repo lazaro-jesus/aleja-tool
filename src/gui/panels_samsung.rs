@@ -47,7 +47,7 @@ use super::panels_frp::{
     refresh_adb_scan, reset_frp_at, show_adb_bypass_section, show_test_mode_popup,
 };
 use super::stepper;
-use super::theme::{error_text_color, ok_text_color, warning_text_color};
+use super::theme::{error_text_color, warning_text_color};
 use crate::gui::app::{
     panel_button, panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
 };
@@ -508,10 +508,10 @@ pub fn show_mtp(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     if app.frp_state.bypass_done {
         ui.colored_label(
-            ok_text_color(ui.visuals().dark_mode),
-            "FRP bypass commands delivered over ADB; check the output for reboot status.",
+            warning_text_color(ui.visuals().dark_mode),
+            "Settings commands sent over ADB — bypass NOT verified: it only counts if the setup screen does NOT come back after the reboot.",
         );
-        ui.label("Next step on the device: Backup and reset > Factory data reset.");
+        ui.label("Next step on the device: FIRST remove the Google account (Settings > Accounts > Google > Remove account), and ONLY AFTER that, Backup and reset > Factory data reset.");
         if panel_button(ui, "Start again").clicked() {
             reset_frp_at(app);
         }

@@ -106,7 +106,13 @@ pub struct FrpState {
 /// esta misma línea en el registro, así que el log no cambia.
 /// Ver FrpAtPhase::log_line.
 const FRP_AT_ADB_ENABLED: &str = "[frp-at] ADB enabled: enable-ADB sequence sent";
-const FRP_AT_BYPASS_OK: &str = "[frp-at] bypass OK: manual FRP bypass delivered";
+/// El bypass por settings NO se verifica aquí (los comandos
+/// solo saltan el Setup Wizard en este arranque): la línea lo
+/// dice a propósito, para no declarar un éxito que no se
+/// comprobó. Caso real: SM-G532M, log 2026-12-08 19:37 UTC —
+/// entró a Ajustes y al reiniciar volvió la pantalla de
+/// configuración; se resolvió con Z3X con el modelo exacto.
+const FRP_AT_BYPASS_OK: &str = "[frp-at] bypass NOT verified: settings commands sent; it only counts if the setup screen does NOT come back after the reboot (known on SM-G532M)";
 /// El flujo terminó sin bypass (sin ADB, parado por el usuario
 /// o sesión perdida): el panel quita el aviso de espera; el
 /// reintento es volver a pulsar "Enable ADB (MTP) (Test
@@ -1102,7 +1108,10 @@ mod tests {
     fn phase_log_lines_match_the_old_sentinel_text() {
         // La línea que cada fase deja en el registro es la
         // misma que el job mandaba antes como centinela de
-        // texto: el log no cambia al migrar a eventos.
+        // texto: el log no cambia al migrar a eventos. La
+        // excepción es BypassOk: su texto cambió a propósito
+        // (2026-12-10, SM-G532M) para no declarar un éxito
+        // que no se verificó.
         assert_eq!(
             FrpAtPhase::WaitingForAdb.log_line(),
             "[frp-at] waiting for ADB: check the phone screen and tap Allow on the USB debugging dialog. If it does not appear, unplug the cable and plug it back in."
@@ -1121,7 +1130,7 @@ mod tests {
         );
         assert_eq!(
             FrpAtPhase::BypassOk.log_line(),
-            "[frp-at] bypass OK: manual FRP bypass delivered"
+            "[frp-at] bypass NOT verified: settings commands sent; it only counts if the setup screen does NOT come back after the reboot (known on SM-G532M)"
         );
         assert_eq!(
             FrpAtPhase::SessionLost.log_line(),

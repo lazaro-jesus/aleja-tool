@@ -1024,7 +1024,12 @@ impl ManualFrpReport {
         }
         lines.push(format!("reboot -> {reboot_status}"));
         lines.push(
-            "manual next step on the device: Backup and reset > Factory data reset".to_string(),
+            "manual next step on the device: FIRST remove the Google account (Settings > Accounts > Google > Remove account), and ONLY AFTER that, Backup and reset > Factory data reset. A reset WITHOUT removing the account first does NOT remove FRP: the reset is exactly what FRP protects."
+                .to_string(),
+        );
+        lines.push(
+            "bypass NOT verified: these settings commands only skip the Setup Wizard on this boot. It counts as a bypass only if the setup screen does NOT come back after the reboot. If it comes back, the method did not take on this model (known on SM-G532M, Android 6.0.1: it opened Settings, but the setup screen came back after reboot)."
+                .to_string(),
         );
         lines.join("\n")
     }
@@ -1108,10 +1113,22 @@ pub fn adb_connect_hint(error: &ChannelError) -> Option<&'static str> {
 ///
 /// El `reboot` corta la conexión ADB: se envía con timeout corto;
 /// tanto la respuesta como el error se conservan en el informe,
-/// sin implicar que el reinicio haya sido confirmado. El
-/// restablecimiento de fábrica completo
-/// ("Backup and reset > Factory data reset") es un paso manual
-/// posterior, en el equipo, y no se hace aquí.
+/// sin implicar que el reinicio haya sido confirmado.
+///
+/// El bypass NO queda verificado aquí: los comandos de settings
+/// solo saltan el Setup Wizard en este arranque. Solo cuenta si
+/// tras el reinicio NO vuelve la pantalla de configuración; si
+/// vuelve, el método no agarró en ese modelo (conocido en
+/// SM-G532M, Android 6.0.1, log 2026-12-08 19:37 UTC: entró a
+/// Ajustes pero la pantalla de configuración volvió tras
+/// reiniciar; se resolvió con Z3X con el modelo exacto).
+///
+/// El restablecimiento de fábrica completo es un paso manual
+/// posterior, en el equipo, y no se hace aquí: PRIMERO hay que
+/// quitar la cuenta de Google (Ajustes > Cuentas > Google >
+/// Quitar cuenta) y SOLO DESPUÉS "Backup and reset > Factory
+/// data reset". Un reseteo SIN quitar antes la cuenta NO quita
+/// el FRP: el reseteo es justo lo que el FRP protege.
 pub fn run_manual_frp_bypass<S: AdbShell>(shell: &mut S) -> Result<ManualFrpReport, ChannelError> {
     let mut steps = Vec::with_capacity(MANUAL_FRP_SHELL_COMMANDS.len() + 1);
     for command in MANUAL_FRP_SHELL_COMMANDS {
@@ -1321,6 +1338,51 @@ mod tests {
         let display = report.display();
         assert!(display.contains("attempted; not confirmed: ADB connection closed"));
         assert!(!display.contains("device rebooted"));
+    }
+
+    #[test]
+    fn manual_report_states_bypass_is_unverified_and_account_removal_comes_first() {
+        // Log 2026-12-08 19:37 UTC (SM-G532M): la herramienta
+        // cerró con "bypass OK" y el equipo volvió a la pantalla
+        // de configuración tras reiniciar. El informe no debe
+        // declarar éxito: el bypass solo cuenta si la pantalla
+        // no vuelve, y el reseteo sin quitar antes la cuenta de
+        // Google no quita el FRP.
+        let report = ManualFrpReport {
+            steps: Vec::new(),
+            device_info: None,
+            device_info_error: None,
+            reboot_requested: true,
+            reboot_output: Some(String::new()),
+            reboot_error: None,
+        };
+        let display = report.display();
+        assert!(
+            display.contains("NOT verified"),
+            "report must not claim success: {display}"
+        );
+        assert!(
+            display.contains("does NOT come back"),
+            "report must state the check: {display}"
+        );
+        assert!(
+            display.contains("SM-G532M"),
+            "report must record the known model: {display}"
+        );
+        let remove = display
+            .find("Remove account")
+            .expect("manual step must start by removing the account");
+        let reset = display
+            .find("Factory data reset")
+            .expect("manual step must end with the reset");
+        assert!(
+            remove < reset,
+            "remove the account BEFORE the reset: {display}"
+        );
+        assert!(
+            !display.contains("bypass OK"),
+            "report must not say bypass OK: {display}"
+        );
     }
 
     /// Shell falsa que graba los comandos en orden y contesta

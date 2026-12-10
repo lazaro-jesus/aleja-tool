@@ -104,6 +104,17 @@ pub fn is_valid_package_name(package: &str) -> bool {
 /// `package:<ruta>=<paquete>`. Si el paquete se repite (sus
 /// splits), las rutas se acumulan en el mismo DeviceApp
 /// (la primera es la base). Nunca se inventa una app.
+///
+/// El separador es el ÚLTIMO `=` de la línea: la ruta puede
+/// traer `==` en el sufijo del directorio bajo /data/app
+/// (p. ej. `org.telegram.messenger.web-1c6mcd2-a_easL8mgjDEVw==`),
+/// y partir por el primer `=` metía la ruta dentro del
+/// paquete (log 2026-12-10 20:16 UTC: el backup pedía
+/// `pm path` con `=/org.telegram.../base.apk=org.telegram...`
+/// y fallaba 19 veces). El nombre de paquete nunca lleva
+/// `=`, así que el último es el separador real. Las líneas
+/// cuyo paquete no pasa la validación se saltan: una entrada
+/// rota no debe llegar a la lista ni al backup.
 pub fn parse_pm_list_packages(output: &str) -> Vec<DeviceApp> {
     let mut apps: Vec<DeviceApp> = Vec::new();
     for line in output.lines() {
@@ -111,12 +122,12 @@ pub fn parse_pm_list_packages(output: &str) -> Vec<DeviceApp> {
         let Some(rest) = line.strip_prefix("package:") else {
             continue;
         };
-        let Some((path, package)) = rest.split_once('=') else {
+        let Some((path, package)) = rest.rsplit_once('=') else {
             continue;
         };
         let path = path.trim();
         let package = package.trim();
-        if path.is_empty() || package.is_empty() {
+        if path.is_empty() || package.is_empty() || !is_valid_package_name(package) {
             continue;
         }
         match apps.iter_mut().find(|app| app.package == package) {
@@ -535,6 +546,38 @@ mod tests {
         assert_eq!(shell.commands(), vec!["pm list packages -f".to_string()]);
         assert_eq!(apps.len(), 2);
         assert!(lines.iter().any(|line| line.contains("Apps instaladas: 2")));
+    }
+
+    #[test]
+    fn parse_pm_list_packages_splits_at_last_equals() {
+        // Log 2026-12-10 20:16 UTC: la ruta trae `==` en el
+        // sufijo del directorio y el primer `=` no es el
+        // separador; el paquete salía con la ruta dentro y el
+        // backup fallaba 19 veces con "nombre de paquete no
+        // válido".
+        let output = "package:/data/app/org.telegram.messenger.web-1c6mcd2-a_easL8mgjDEVw==/base.apk=org.telegram.messenger.web\n\
+                      package:/data/app/org.telegram.messenger.web-1c6mcd2-a_easL8mgjDEVw==/split_config.arm64_v8a.apk=org.telegram.messenger.web\n";
+        let apps = parse_pm_list_packages(output);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].package, "org.telegram.messenger.web");
+        assert_eq!(apps[0].apk_paths.len(), 2);
+        assert_eq!(
+            apps[0].apk_paths[0],
+            "/data/app/org.telegram.messenger.web-1c6mcd2-a_easL8mgjDEVw==/base.apk"
+        );
+        assert!(!apps[0].system);
+    }
+
+    #[test]
+    fn parse_pm_list_packages_skips_invalid_package_names() {
+        // Una línea rota no llega a la lista: sin este filtro
+        // el backup la ofrecía y fallaba al validar el paquete.
+        let output = "package:/data/app/com.good-1/base.apk=com.good\n\
+                      package:/data/app/x==/base.apk=bad;name\n\
+                      package:/data/app/y/base.apk\n";
+        let apps = parse_pm_list_packages(output);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].package, "com.good");
     }
 
     #[test]

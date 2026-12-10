@@ -28,7 +28,13 @@
 // real (que usa el tamaño real de la imagen) cabe. Sin ese
 // fallo en el registro, no se usa.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use sha1::{Digest, Sha1};
+
+use crate::core::cancel::cancel_requested;
 
 /// Variable de entorno del parche de 3SENN (solo en el
 /// idevicerestore con el parche aplicado).
@@ -72,6 +78,9 @@ pub struct RestoreOptions {
     /// Tamaño declarado del cryptex en MiB (override del
     /// parche 3SENN). None = comportamiento upstream.
     pub cryptex_size_mib: Option<u64>,
+    /// SHA-1 esperado del IPSW (40 hex), si el usuario lo
+    /// teclea. None = solo se calcula y se muestra.
+    pub expected_sha1: Option<String>,
 }
 
 /// Tamaño sugerido sin registro: real + 748 MiB.
@@ -112,6 +121,94 @@ pub fn validate_cryptex_size_mib(value: u64, real_mib: Option<u64>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Nombre del manifiesto dentro del IPSW (en la raíz del
+/// ZIP): sin él no es un IPSW válido.
+pub const IPSW_MANIFEST: &str = "BuildManifest.plist";
+
+/// Valida un .ipsw local ANTES de lanzar idevicerestore y
+/// devuelve su SHA-1 calculado en minúsculas, para
+/// mostrarlo en el log/panel. Si se pasa un SHA-1
+/// esperado, tiene que coincidir con el calculado.
+///
+/// El único que comprobaba el IPSW hasta ahora era el
+/// teléfono: idevicerestore fallaba a mitad del restore
+/// con un IPSW malo o equivocado. Este chequeo evita
+/// tocar el equipo con un fichero que ya se sabe malo.
+///
+/// El hash esperado NO se saca de ningún índice web (el
+/// índice de ipsw.me es justo el del bug del aviso
+/// `--latest`): solo vale si lo teclea el usuario o viene
+/// de Apple.
+pub fn validate_ipsw(path: &Path, expected_sha1: Option<&str>) -> Result<String, String> {
+    if !path.is_file() {
+        return Err(format!("no existe el fichero: {}", path.display()));
+    }
+    let file = File::open(path)
+        .map_err(|error| format!("no se pudo abrir {}: {error}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("{} no es un ZIP válido: {error}", path.display()))?;
+    if archive.by_name(IPSW_MANIFEST).is_err() {
+        return Err(format!(
+            "{} no trae {IPSW_MANIFEST}: no es un IPSW válido",
+            path.display()
+        ));
+    }
+    drop(archive);
+    let sha1 = ipsw_sha1(path)?;
+    if let Some(expected) = expected_sha1 {
+        let expected: String = expected
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase();
+        if !expected.is_empty() {
+            if expected.len() != 40 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(
+                    "el SHA-1 esperado tiene que ser 40 caracteres hexadecimales".to_string(),
+                );
+            }
+            if expected != sha1 {
+                return Err(format!(
+                    "el SHA-1 del IPSW no coincide con el esperado: calculado {sha1}, esperado {expected}"
+                ));
+            }
+        }
+    }
+    Ok(sha1)
+}
+
+/// SHA-1 de un fichero por streaming (bloques de 1 MiB,
+/// sin cargarlo entero en RAM: un IPSW son varios GB).
+/// La cancelación del usuario se comprueba entre bloques.
+fn ipsw_sha1(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path)
+        .map_err(|error| format!("no se pudo abrir {}: {error}", path.display()))?;
+    let mut hasher = Sha1::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        if cancel_requested() {
+            return Err("validación del IPSW cancelada por el usuario".to_string());
+        }
+        let n = file
+            .read(&mut buffer)
+            .map_err(|error| format!("no se pudo leer {}: {error}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(to_hex(hasher.finalize().as_slice()))
+}
+
+/// Bytes a hexadecimal en minúsculas.
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 /// Argumentos de `idevicerestore` para estas opciones, sin
@@ -197,6 +294,7 @@ mod tests {
             ecid: Some("0x1234ABCD".to_string()),
             erase: false,
             cryptex_size_mib: None,
+            expected_sha1: None,
         }
     }
 
@@ -287,5 +385,124 @@ mod tests {
         let output = "ramrod_splat_get_total_cryptex_size: Size of Cryptex1,SystemOS is 5752 MB\n";
         assert_eq!(parse_cryptex_real_size_mib(output), Some(5752));
         assert_eq!(parse_cryptex_real_size_mib("nada\n"), None);
+    }
+
+    /// Directorio temporal único para los IPSW de prueba.
+    fn ipsw_test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("aleja-ipsw-test-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Construye un ZIP en memoria: con o sin
+    /// BuildManifest.plist en la raíz.
+    fn ipsw_zip_bytes(with_manifest: bool) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            if with_manifest {
+                writer.start_file(IPSW_MANIFEST, options).unwrap();
+                writer
+                    .write_all(b"<?xml version=\"1.0\"?><plist></plist>")
+                    .unwrap();
+            }
+            writer.start_file("other.txt", options).unwrap();
+            writer.write_all(b"hola").unwrap();
+            writer.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    /// SHA-1 en minúsculas de unos bytes (para el valor
+    /// esperado de los tests).
+    fn sha1_of(bytes: &[u8]) -> String {
+        let mut hasher = Sha1::new();
+        hasher.update(bytes);
+        to_hex(hasher.finalize().as_slice())
+    }
+
+    #[test]
+    fn validate_ipsw_rejects_missing_file() {
+        let error =
+            validate_ipsw(Path::new("/no/existe/restore.ipsw"), None).expect_err("fichero ausente");
+        assert!(error.contains("no existe el fichero"), "{error}");
+    }
+
+    #[test]
+    fn validate_ipsw_rejects_non_zip() {
+        let dir = ipsw_test_dir("no-zip");
+        let path = dir.join("restore.ipsw");
+        std::fs::write(&path, b"esto no es un zip").unwrap();
+        let error = validate_ipsw(&path, None).expect_err("basura");
+        assert!(error.contains("no es un ZIP válido"), "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_ipsw_rejects_zip_without_manifest() {
+        let dir = ipsw_test_dir("sin-manifiesto");
+        let path = dir.join("restore.ipsw");
+        std::fs::write(&path, ipsw_zip_bytes(false)).unwrap();
+        let error = validate_ipsw(&path, None).expect_err("sin manifiesto");
+        assert!(error.contains(IPSW_MANIFEST), "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_ipsw_accepts_zip_with_manifest_and_returns_sha1() {
+        let dir = ipsw_test_dir("bueno");
+        let path = dir.join("restore.ipsw");
+        let bytes = ipsw_zip_bytes(true);
+        std::fs::write(&path, &bytes).unwrap();
+        let sha1 = validate_ipsw(&path, None).expect("IPSW bueno");
+        assert_eq!(sha1, sha1_of(&bytes));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_ipsw_rejects_mismatched_expected_sha1() {
+        let dir = ipsw_test_dir("distinto");
+        let path = dir.join("restore.ipsw");
+        std::fs::write(&path, ipsw_zip_bytes(true)).unwrap();
+        let error = validate_ipsw(&path, Some("0000000000000000000000000000000000000000"))
+            .expect_err("SHA-1 distinto");
+        assert!(error.contains("no coincide"), "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_ipsw_accepts_matching_expected_sha1_case_insensitive() {
+        let dir = ipsw_test_dir("igual");
+        let path = dir.join("restore.ipsw");
+        let bytes = ipsw_zip_bytes(true);
+        std::fs::write(&path, &bytes).unwrap();
+        // Mayúsculas y espacios: se normaliza antes de
+        // comparar.
+        let expected = sha1_of(&bytes).to_uppercase();
+        let expected = format!("  {expected}  ");
+        assert!(validate_ipsw(&path, Some(&expected)).is_ok());
+        // Vacío = no se compara.
+        assert!(validate_ipsw(&path, Some("   ")).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_ipsw_rejects_malformed_expected_sha1() {
+        let dir = ipsw_test_dir("mal-formato");
+        let path = dir.join("restore.ipsw");
+        std::fs::write(&path, ipsw_zip_bytes(true)).unwrap();
+        for bad in [
+            "corto",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "a".repeat(41).as_str(),
+        ] {
+            let error = validate_ipsw(&path, Some(bad)).expect_err("SHA-1 mal formado");
+            assert!(error.contains("40 caracteres hexadecimales"), "{error}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

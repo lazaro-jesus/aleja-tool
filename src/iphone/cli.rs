@@ -35,7 +35,8 @@ use super::assets;
 use super::dfu::{irecovery_args, parse_irecovery_query_output, DfuQuery, IrecoveryCommand};
 use super::info::{parse_ideviceinfo_output, IphoneInfo};
 use super::restore::{
-    cryptex_override_confirmed, idevicerestore_args, RestoreOptions, CRYPTEX_SIZE_ENV,
+    cryptex_override_confirmed, idevicerestore_args, validate_ipsw, RestoreOptions,
+    CRYPTEX_SIZE_ENV,
 };
 
 /// Tiempo para los comandos cortos (info, listado,
@@ -399,6 +400,14 @@ pub fn restore(
     options: &RestoreOptions,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<RestoreReport, ChannelError> {
+    // El IPSW se valida en el host ANTES de tocar el
+    // equipo: si el fichero es malo (no existe, no es un
+    // ZIP, no trae BuildManifest.plist o su SHA-1 no
+    // coincide con el esperado), idevicerestore no se
+    // lanza. El SHA-1 calculado sale en el registro.
+    let sha1 = validate_ipsw(&options.ipsw, options.expected_sha1.as_deref())
+        .map_err(ChannelError::Protocol)?;
+    on_line(&format!("IPSW SHA-1: {sha1}"));
     let Some(tool) = find_tool("idevicerestore.exe") else {
         return Err(ChannelError::NotFound(
             "idevicerestore.exe no encontrado: falta el motor extendido (ver panel iPhone)"

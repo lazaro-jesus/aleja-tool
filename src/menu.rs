@@ -4394,6 +4394,13 @@ fn iphone_restore_action() {
         clog!("No existe el fichero: {ipsw}");
         return;
     }
+    let expected_sha1 =
+        ask("SHA-1 esperado del IPSW (40 hex, vacío = solo se calcula y se muestra)");
+    let expected_sha1 = if expected_sha1.trim().is_empty() {
+        None
+    } else {
+        Some(expected_sha1.trim().to_string())
+    };
     let erase = match Select::new()
         .with_prompt("¿Actualizar (preserva datos) o borrar todo (restaurar, DESTRUYE los datos)?")
         .items(&[
@@ -4453,6 +4460,7 @@ fn iphone_restore_action() {
         ecid: None,
         erase,
         cryptex_size_mib,
+        expected_sha1,
     };
     clog!(
         "Restaurando con {} (esto dura minutos; Ctrl+C o Stop lo paran)...",

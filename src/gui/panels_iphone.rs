@@ -36,7 +36,7 @@ use crate::iphone::{
 };
 
 use super::panels_adb::send_line;
-use super::panels_devices::{selected_device_in_mode, selected_device_line, show_output};
+use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use super::pickers;
 use super::theme::{error_text_color, warning_text_color};
 
@@ -53,6 +53,9 @@ pub struct IphoneState {
     pub dfu_output: Vec<String>,
     /// Ruta del .ipsw del panel de restore.
     pub ipsw_path: String,
+    /// SHA-1 esperado del IPSW (40 hex, opcional; vacío =
+    /// solo se calcula y se muestra).
+    pub expected_sha1: String,
     /// Borrar todo (`-e`) en el restore.
     pub erase: bool,
     /// Ventana de confirmación del borrado abierta.
@@ -82,6 +85,7 @@ impl Default for IphoneState {
             restore_output: Vec::new(),
             dfu_output: Vec::new(),
             ipsw_path: String::new(),
+            expected_sha1: String::new(),
             erase: false,
             confirm_restore: false,
             use_cryptex_override: false,
@@ -175,7 +179,6 @@ pub fn show_iphone_info(app: &mut GuiApp, ui: &mut egui::Ui) {
         Ok(device) => device,
         Err(message) => {
             ui.label(message);
-            show_output(ui, &app.iphone_state.info_output, app.is_busy());
             return;
         }
     };
@@ -201,7 +204,6 @@ pub fn show_iphone_info(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Leyendo…");
     }
-    show_output(ui, &app.iphone_state.info_output, app.is_busy());
 }
 
 /// Panel de Recovery: entrar (`ideviceenterrecovery`, desde
@@ -257,7 +259,6 @@ pub fn show_iphone_recovery(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Enviando…");
     }
-    show_output(ui, &app.iphone_state.recovery_output, app.is_busy());
 }
 
 /// Panel de restore: actualizar (preserva datos) o borrar
@@ -281,6 +282,8 @@ pub fn show_iphone_restore(app: &mut GuiApp, ui: &mut egui::Ui) {
         pickers::IPSW_FILTERS,
         None,
     );
+    ui.label("SHA-1 esperado (opcional, 40 caracteres hex; vacío = solo se calcula y se muestra):");
+    ui.text_edit_singleline(&mut app.iphone_state.expected_sha1);
     ui.checkbox(
         &mut app.iphone_state.erase,
         "Borrar todo (-e): DESTRUYE los datos del iPhone",
@@ -326,14 +329,24 @@ pub fn show_iphone_restore(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Restaurando… (dura minutos; Stop lo para)");
     }
-    show_output(ui, &app.iphone_state.restore_output, app.is_busy());
 }
 
-/// Lanza el job de restore con los datos del panel (el
-/// llamador ya validó el IPSW y, si es borrado, la
-/// confirmación modal).
+/// Lanza el job de restore con los datos del panel (la
+/// validación del IPSW — existe, ZIP con
+/// BuildManifest.plist, SHA-1 — la hace cli::restore
+/// antes de lanzar idevicerestore, así que un IPSW malo
+/// no toca el equipo; si es borrado, la confirmación ya
+/// se pidió antes).
 fn start_restore_job(app: &mut GuiApp) {
     let ipsw = app.iphone_state.ipsw_path.trim().to_string();
+    let expected_sha1 = {
+        let sha = app.iphone_state.expected_sha1.trim().to_string();
+        if sha.is_empty() {
+            None
+        } else {
+            Some(sha)
+        }
+    };
     let erase = app.iphone_state.erase;
     let cryptex_size_mib = if app.iphone_state.use_cryptex_override {
         match app.iphone_state.cryptex_declared_mib.trim().parse::<u64>() {
@@ -360,6 +373,7 @@ fn start_restore_job(app: &mut GuiApp) {
         ecid: None,
         erase,
         cryptex_size_mib,
+        expected_sha1,
     };
     app.spawn_job("iPhone restore", JobOutput::IphoneRestore, move |tx| {
         let mut send = |line: &str| send_line(&tx, line);
@@ -552,5 +566,4 @@ pub fn show_iphone_dfu(app: &mut GuiApp, ui: &mut egui::Ui) {
     if app.is_busy() {
         ui.label("Trabajando…");
     }
-    show_output(ui, &app.iphone_state.dfu_output, app.is_busy());
 }

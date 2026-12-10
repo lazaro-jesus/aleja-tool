@@ -19,6 +19,15 @@ orden: carpeta junto al `.exe` → `PATH` → `C:\msys64\ucrt64\bin`.
   `-f` envía un fichero.
 - `idevicerestore` — actualizar (preserva datos) o borrar
   todo (`-e`) con un IPSW firmado por Apple.
+- `idevicediagnostics` — batería (IORegistry
+  AppleSmartBattery, respaldo GasGauge), reinicio y
+  apagado.
+- `ideviceinfo -q com.apple.disk_usage` — almacenamiento
+  (capacidad total, libre y reservado).
+- `idevicescreenshot` — captura de pantalla (PNG en
+  iOS 9+); requiere la Developer Disk Image montada, si
+  no el servicio screenshotr no existe y el comando falla
+  (ver «Diagnóstico y batería + captura» abajo).
 
 Sin bypass de passcode, Activation Lock/iCloud, MDM ni
 desbloqueo de operadora: este motor no burla ninguna
@@ -35,9 +44,10 @@ seguridad de Apple (ver `src/iphone/mod.rs`).
 - Tamaño: 8.361.754 B
 - SHA-256: `66118d7a2bc991dfa1a978b89f7ea1df92d775df83e41cd9ac8d23c078283de9`
 - El zip trae 45 ficheros planos (sin carpeta interior).
-  De ellos el tool usa 9 (motor base):
+  De ellos el tool usa 11 (motor base):
   - Ejecutables: `ideviceinfo.exe`, `idevice_id.exe`,
-    `ideviceenterrecovery.exe`.
+    `ideviceenterrecovery.exe`, `idevicediagnostics.exe`,
+    `idevicescreenshot.exe`.
   - DLLs: `libimobiledevice-1.0.dll`,
     `libplist-2.0.dll`, `libimobiledevice-glue-1.0.dll`,
     `libssl-4-x64.dll`, `libcrypto-4-x64.dll`,
@@ -47,7 +57,7 @@ seguridad de Apple (ver `src/iphone/mod.rs`).
     `idevicerestore` en runtime para TSS).
 - `build.rs` descarga este zip (fail-soft: solo un
   `cargo:warning`, nunca rompe la compilación) y copia
-  los 9 ficheros base a `assets/libimobiledevice/`.
+  los 11 ficheros base a `assets/libimobiledevice/`.
 
 ### B — Paquetes MSYS2 UCRT64 (motor extendido)
 
@@ -90,11 +100,65 @@ está en `~/workspace/user/files/iphone-engine/`
 es por la web de GitHub y la subida de binarios por el
 formulario web, en tandas de 28.
 
+## Diagnóstico y batería + captura (lote 1, 2026-12-10)
+
+Fuentes verificadas contra el código de libimobiledevice
+(rama 1.4.0, cgit.libimobiledevice.org), no contra el
+estudio web. Los dos CLIs vienen en el zip jrjr (motor
+base, sin MSYS2): `idevicediagnostics.exe` solo enlaza
+`libimobiledevice-1.0.dll` y `libplist-2.0.dll`;
+`idevicescreenshot.exe` solo `libimobiledevice-1.0.dll`
+(verificado con objdump sobre el zip v20261206-74585f8),
+así que no añaden DLLs nuevas.
+
+- Batería: `idevicediagnostics ioregentry
+  AppleSmartBattery` (en iPhone 7 y anteriores la entrada
+  es `AppleARMPMUCharger`; respaldo: `diagnostics
+  GasGauge`). Las tres consultas devuelven un plist XML.
+  Claves: `CurrentCapacity` (o `BatteryCurrentCapacity`),
+  `DesignCapacity`, `MaxCapacity` (o
+  `AppleRawMaxCapacity` / `NominalChargeCapacity`),
+  `CycleCount`, `Temperature` (centésimas de °C:
+  2730 → 27.3 °C), `Voltage` (mV), `InstantAmperage`
+  (mA, negativo al descargar), `IsCharging`,
+  `FullyCharged`, `ExternalConnected`. Salud % =
+  MaxCapacity / DesignCapacity × 100. El parseo del plist
+  es mínimo y propio (`src/iphone/diagnostics.rs`): solo
+  escalares `<integer>` / `<real>` / `<true/>` /
+  `<false/>` / `<string>`, sin dependencia nueva.
+- Almacenamiento: `ideviceinfo -q com.apple.disk_usage`
+  (dominio listado en `tools/ideviceinfo.c`): claves
+  `TotalDiskCapacity`, `TotalDataCapacity`,
+  `TotalDataAvailable`, `AmountDataAvailable`,
+  `AmountDataReserved`, `TotalSystemCapacity`,
+  `TotalSystemAvailable` (bytes). Caveat: en iOS 17 los
+  valores de libre que reporta el equipo no coinciden con
+  los que muestra Ajustes (libimobiledevice#1572); el tool
+  muestra `TotalDataAvailable` y `AmountDataAvailable` los
+  dos, sin inventar una fórmula.
+- Reinicio/apagado: `idevicediagnostics restart` /
+  `shutdown`. El éxito se confirma con la frase que
+  imprime el CLI («Restarting device.» / «Shutting down
+  device.»); sin ella, error aunque el proceso termine
+  con código 0.
+- Captura: `idevicescreenshot [RUTA.png]` (PNG en iOS 9+,
+  TIFF en anteriores; si la ruta no tiene extensión se usa
+  como prefijo con fecha). Requiere la Developer Disk
+  Image montada: sin ella el servicio screenshotr no está
+  disponible y el comando falla. El tool verifica además
+  que el fichero guardado exista y tenga cabecera PNG o
+  TIFF válida; si no, error claro con la pista de la DDI.
+  En iOS 17+ la DDI se monta con el modo desarrollador
+  (ver lote de modo desarrollador/DDI, pendiente).
+
 ## Cierre de dependencias (verificado con objdump)
 
 - `ideviceinfo.exe` → libimobiledevice-1.0,
   libplist-2.0.
 - `idevice_id.exe`, `ideviceenterrecovery.exe` →
+  libimobiledevice-1.0.
+- `idevicediagnostics.exe` → libimobiledevice-1.0,
+  libplist-2.0. `idevicescreenshot.exe` →
   libimobiledevice-1.0.
 - `libimobiledevice-1.0.dll` → glue, plist, ssl-4,
   usbmuxd-2.0. `libusbmuxd-2.0.dll` → glue, plist.

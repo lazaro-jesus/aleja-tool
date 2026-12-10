@@ -152,6 +152,7 @@ pub enum Panel {
     IphoneRecovery,
     IphoneRestore,
     IphoneDfu,
+    IphoneDiagnostics,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -325,12 +326,13 @@ pub enum JobOutput {
     IphoneRecovery,
     IphoneRestore,
     IphoneDfu,
+    IphoneDiagnostics,
 }
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 45] = [
+    pub const ALL: [JobOutput; 46] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -376,6 +378,7 @@ impl JobOutput {
         JobOutput::IphoneRecovery,
         JobOutput::IphoneRestore,
         JobOutput::IphoneDfu,
+        JobOutput::IphoneDiagnostics,
     ];
 }
 
@@ -546,9 +549,11 @@ impl Panel {
             Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl | Panel::MiAssistant => {
                 Section::Xiaomi
             }
-            Panel::IphoneInfo | Panel::IphoneRecovery | Panel::IphoneRestore | Panel::IphoneDfu => {
-                Section::Iphone
-            }
+            Panel::IphoneInfo
+            | Panel::IphoneRecovery
+            | Panel::IphoneRestore
+            | Panel::IphoneDfu
+            | Panel::IphoneDiagnostics => Section::Iphone,
         }
     }
 
@@ -635,6 +640,7 @@ impl Panel {
             Panel::IphoneRecovery => "iPhone: entrar/salir de Recovery",
             Panel::IphoneRestore => "iPhone: actualizar/restaurar con IPSW",
             Panel::IphoneDfu => "iPhone: DFU",
+            Panel::IphoneDiagnostics => "iPhone: diagnóstico y batería",
         }
     }
 
@@ -689,6 +695,7 @@ impl Panel {
             Panel::IphoneRecovery => "Recovery",
             Panel::IphoneRestore => "Restore",
             Panel::IphoneDfu => "DFU",
+            Panel::IphoneDiagnostics => "Diagnóstico",
         }
     }
 }
@@ -860,6 +867,7 @@ impl NavDestination {
                 Panel::IphoneRecovery,
                 Panel::IphoneRestore,
                 Panel::IphoneDfu,
+                Panel::IphoneDiagnostics,
             ],
         }
     }
@@ -1304,6 +1312,7 @@ impl GuiApp {
             JobOutput::IphoneRecovery => &mut self.iphone_state.recovery_output,
             JobOutput::IphoneRestore => &mut self.iphone_state.restore_output,
             JobOutput::IphoneDfu => &mut self.iphone_state.dfu_output,
+            JobOutput::IphoneDiagnostics => &mut self.iphone_state.diagnostics_output,
         }
     }
 
@@ -1360,6 +1369,7 @@ impl GuiApp {
             JobOutput::IphoneRecovery => &self.iphone_state.recovery_output,
             JobOutput::IphoneRestore => &self.iphone_state.restore_output,
             JobOutput::IphoneDfu => &self.iphone_state.dfu_output,
+            JobOutput::IphoneDiagnostics => &self.iphone_state.diagnostics_output,
         }
     }
 
@@ -1558,6 +1568,7 @@ impl GuiApp {
             Panel::IphoneRecovery => panels_iphone::show_iphone_recovery(self, ui),
             Panel::IphoneRestore => panels_iphone::show_iphone_restore(self, ui),
             Panel::IphoneDfu => panels_iphone::show_iphone_dfu(self, ui),
+            Panel::IphoneDiagnostics => panels_iphone::show_iphone_diagnostics(self, ui),
         }
     }
 
@@ -2547,7 +2558,7 @@ mod tests {
         assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 8 destinos cubren los 44 paneles, cada uno en un
+    /// Los 8 destinos cubren los 45 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
@@ -2570,10 +2581,9 @@ mod tests {
         // Total de paneles: 38 antes del módulo iPhone + 4 del
         // iPhone (info, Recovery, restore, DFU) = 42, + 1 del
         // panel rawprogram (EDL) = 43, + 1 del panel Mi
-        // Assistant (fase 4) = 44. El lote del iPhone
-        // (1accfddf) añadió los paneles sin actualizar esta
-        // constante; se corrige aquí (solo el test).
-        assert_eq!(total, 44);
+        // Assistant (fase 4) = 44, + 1 del panel de
+        // diagnóstico iPhone (lote 1) = 45.
+        assert_eq!(total, 45);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2834,7 +2844,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 45);
+        assert_eq!(super::JobOutput::ALL.len(), 46);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

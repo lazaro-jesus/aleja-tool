@@ -128,7 +128,7 @@ fn main() {
     // los loaders Qualcomm — el tool compila y funciona sin
     // él (las operaciones iPhone avisan de que faltan los
     // binarios). Un fallo NO rompe la compilación: solo
-    // avisa. Solo descarga los 9 ficheros base (3
+    // avisa. Solo descarga los 11 ficheros base (5
     // ejecutables + 6 DLLs) del zip jrjr; el motor
     // extendido (idevicerestore, irecovery y sus DLLs) NO
     // se descarga aquí: son paquetes MSYS2 .pkg.tar.zst y
@@ -136,7 +136,7 @@ fn main() {
     let iphone_dir = manifest_dir.join("assets").join("libimobiledevice");
     if let Err(error) = ensure_libimobiledevice_core(&iphone_dir) {
         println!(
-            "cargo:warning=build.rs: motor base iPhone no preparado: {error} (descarga el zip jrjr a mano y pon los 9 ficheros base en {} y recompila)",
+            "cargo:warning=build.rs: motor base iPhone no preparado: {error} (descarga el zip jrjr a mano y pon los 11 ficheros base en {} y recompila)",
             iphone_dir.display(),
         );
     }
@@ -939,7 +939,7 @@ fn ensure_qualcomm_loaders(dir: &Path) -> Result<(), String> {
 /// reproducible; SHA-256 y tamaño verificados el
 /// 2026-12-06 por descarga directa. El zip trae 45
 /// ficheros planos (sin carpeta interior); de ellos solo
-/// se copian los 9 del motor base (los 3 ejecutables de
+/// se copian los 11 del motor base (los 5 ejecutables de
 /// CORE_TOOLS + las 6 DLLs de BASE_DLLS en
 /// src/iphone/assets.rs). El resto (idevicepair,
 /// idevicebackup, ...) no lo usa el tool. libtatsu.dll
@@ -958,6 +958,8 @@ const LIBIMOBILE_CORE_FILES: &[&str] = &[
     "ideviceinfo.exe",
     "idevice_id.exe",
     "ideviceenterrecovery.exe",
+    "idevicediagnostics.exe",
+    "idevicescreenshot.exe",
     "libimobiledevice-1.0.dll",
     "libplist-2.0.dll",
     "libimobiledevice-glue-1.0.dll",
@@ -967,7 +969,7 @@ const LIBIMOBILE_CORE_FILES: &[&str] = &[
 ];
 
 /// Descarga el zip jrjr (si hace falta), lo verifica por
-/// tamaño y SHA-256 y copia los 9 ficheros base. Fail-soft:
+/// tamaño y SHA-256 y copia los 11 ficheros base. Fail-soft:
 /// el llamador solo avisa con cargo:warning.
 fn ensure_libimobiledevice_core(dir: &Path) -> Result<(), String> {
     let marker = dir.join(".ok");

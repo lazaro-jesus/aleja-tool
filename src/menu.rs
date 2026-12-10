@@ -41,10 +41,13 @@ use crate::device_info::{
 };
 use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootScript};
 use crate::iphone::{
-    apple_mobile_device_status, device_info as iphone_device_info, dfu_entry_steps, dfu_query,
+    apple_mobile_device_status, battery_info as iphone_battery_info,
+    device_info as iphone_device_info, dfu_entry_steps, dfu_query,
     enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery, extended_ready,
-    is_iphone_device, list_udids, missing_extended_files, restore as iphone_restore,
-    validate_cryptex_size_mib, AppleMobileDeviceStatus, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+    is_iphone_device, list_udids, missing_extended_files, power_device as iphone_power_device,
+    restore as iphone_restore, storage_info as iphone_storage_info,
+    take_screenshot as iphone_take_screenshot, validate_cryptex_size_mib, AppleMobileDeviceStatus,
+    PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
 };
 use crate::mtk::da::assets::{
     default_da_path, default_da_status, verify_all_assets, DefaultAssetPath, ASSET_FILES,
@@ -255,6 +258,11 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 3) => iphone_restore_action(),
         (Section::Iphone, 4) => iphone_dfu_query_action(),
         (Section::Iphone, 5) => iphone_dfu_entry_action(),
+        (Section::Iphone, 6) => iphone_battery_action(),
+        (Section::Iphone, 7) => iphone_storage_action(),
+        (Section::Iphone, 8) => iphone_power_action(PowerAction::Restart),
+        (Section::Iphone, 9) => iphone_power_action(PowerAction::Shutdown),
+        (Section::Iphone, 10) => iphone_screenshot_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -4340,6 +4348,91 @@ fn iphone_info_action() {
             }
         }
         Err(error) => clog!("No se pudo leer la información del iPhone: {error}"),
+    }
+}
+
+/// iPhone: batería por `idevicediagnostics` (modo normal,
+/// equipo confiado). Solo lectura.
+fn iphone_battery_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    match iphone_battery_info(Some(&udid)) {
+        Ok(battery) => {
+            for line in battery.display_lines() {
+                clog!("{line}");
+            }
+        }
+        Err(error) => clog!("No se pudo leer la batería del iPhone: {error}"),
+    }
+}
+
+/// iPhone: almacenamiento por `ideviceinfo -q
+/// com.apple.disk_usage` (modo normal, equipo confiado).
+/// Solo lectura.
+fn iphone_storage_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    match iphone_storage_info(Some(&udid)) {
+        Ok(storage) => {
+            for line in storage.display_lines() {
+                clog!("{line}");
+            }
+            clog!("Nota: en iOS 17 los valores de libre que reporta el equipo no coinciden con los que muestra Ajustes; se muestran los dos sin elegir uno.");
+        }
+        Err(error) => clog!("No se pudo leer el almacenamiento del iPhone: {error}"),
+    }
+}
+
+/// iPhone: reiniciar o apagar por `idevicediagnostics`.
+/// Pide confirmación: el equipo se reinicia o se apaga.
+fn iphone_power_action(action: PowerAction) {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let confirmed = match Select::new()
+        .with_prompt(format!(
+            "¿Seguro que quieres {} el iPhone? Se pierde el trabajo sin guardar.",
+            action.label()
+        ))
+        .items(&["Sí", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_power_device(Some(&udid), action) {
+        Ok(()) => clog!("Orden de {} enviada.", action.label()),
+        Err(error) => clog!("No se pudo {} el iPhone: {error}", action.label()),
+    }
+}
+
+/// iPhone: captura de pantalla por `idevicescreenshot`
+/// (modo normal, equipo confiado). Requiere la Developer
+/// Disk Image montada; sin ella el comando falla y lo dice.
+fn iphone_screenshot_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta donde guardar la captura (.png; vacío = screenshot.png)");
+    let path = if path.trim().is_empty() {
+        "screenshot.png".to_string()
+    } else {
+        path.trim().to_string()
+    };
+    match iphone_take_screenshot(Some(&udid), Path::new(&path)) {
+        Ok((saved, format)) => clog!("Captura guardada en {} ({format}).", saved.display()),
+        Err(error) => clog!("No se pudo hacer la captura: {error}"),
     }
 }
 

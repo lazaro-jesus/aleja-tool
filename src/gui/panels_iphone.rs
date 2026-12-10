@@ -1,13 +1,17 @@
 // panels_iphone.rs — Paneles iPhone de la GUI (egui):
-// información, Recovery, restore con IPSW y DFU.
+// información, diagnóstico y batería, Recovery, restore
+// con IPSW y DFU.
 //
 // Espejo de menu.rs (iphone_info_action,
+// iphone_battery_action, iphone_storage_action,
+// iphone_power_action, iphone_screenshot_action,
 // iphone_enter_recovery_action, iphone_exit_recovery_action,
 // iphone_restore_action, iphone_dfu_query_action,
 // iphone_dfu_entry_action): llaman a las MISMAS APIs de
-// iphone/ (device_info, enter_recovery, exit_recovery,
-// restore, dfu_query). Todo el trabajo que bloquea va por
-// GuiApp::spawn_job, nunca en el hilo de UI.
+// iphone/ (device_info, battery_info, storage_info,
+// power_device, take_screenshot, enter_recovery,
+// exit_recovery, restore, dfu_query). Todo el trabajo que
+// bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 //
 // Sin logo de marca (no hay Brand::Apple: el logo no está
 // en logos_data.rs): la cabecera es un título en texto.
@@ -29,10 +33,11 @@ use eframe::egui;
 use crate::core::usb_monitor::DeviceMode;
 use crate::gui::app::{panel_button_enabled, row_button, GuiApp, JobOutput};
 use crate::iphone::{
-    apple_mobile_device_status, device_info, dfu_entry_steps, dfu_query, dfu_send_command,
-    dfu_send_file, enter_recovery, exit_recovery, extended_ready, is_iphone_device,
-    missing_extended_files, restore as iphone_restore, suggest_cryptex_size_mib,
-    validate_cryptex_size_mib, AppleMobileDeviceStatus, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+    apple_mobile_device_status, battery_info, device_info, dfu_entry_steps, dfu_query,
+    dfu_send_command, dfu_send_file, enter_recovery, exit_recovery, extended_ready,
+    is_iphone_device, missing_extended_files, power_device, restore as iphone_restore,
+    storage_info, suggest_cryptex_size_mib, take_screenshot, validate_cryptex_size_mib,
+    AppleMobileDeviceStatus, PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
 };
 
 use super::panels_adb::send_line;
@@ -51,6 +56,13 @@ pub struct IphoneState {
     pub restore_output: Vec<String>,
     /// Salida propia del último job de DFU.
     pub dfu_output: Vec<String>,
+    /// Salida propia del último job de diagnóstico.
+    pub diagnostics_output: Vec<String>,
+    /// Ruta donde guardar la captura de pantalla (.png).
+    pub screenshot_path: String,
+    /// Acción de energía pendiente de confirmar (reiniciar
+    /// o apagar): None = sin ventana abierta.
+    pub confirm_power: Option<PowerAction>,
     /// Ruta del .ipsw del panel de restore.
     pub ipsw_path: String,
     /// SHA-1 esperado del IPSW (40 hex, opcional; vacío =
@@ -84,6 +96,9 @@ impl Default for IphoneState {
             recovery_output: Vec::new(),
             restore_output: Vec::new(),
             dfu_output: Vec::new(),
+            diagnostics_output: Vec::new(),
+            screenshot_path: "screenshot.png".to_string(),
+            confirm_power: None,
             ipsw_path: String::new(),
             expected_sha1: String::new(),
             erase: false,
@@ -565,5 +580,165 @@ pub fn show_iphone_dfu(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
     if app.is_busy() {
         ui.label("Trabajando…");
+    }
+}
+
+/// Panel de diagnóstico: batería (`idevicediagnostics`
+/// ioregentry AppleSmartBattery), almacenamiento
+/// (`ideviceinfo -q com.apple.disk_usage`), reinicio y
+/// apagado (`idevicediagnostics restart|shutdown`, con
+/// confirmación) y captura de pantalla
+/// (`idevicescreenshot`, PNG). El equipo tiene que estar
+/// en modo normal y confiado.
+pub fn show_iphone_diagnostics(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: diagnóstico y batería");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    amds_warning(app, ui);
+    ui.label("Batería por idevicediagnostics (IORegistry AppleSmartBattery; en iPhone 7 y anteriores, AppleARMPMUCharger; respaldo GasGauge). Almacenamiento por ideviceinfo -q com.apple.disk_usage.");
+    let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+        Ok(device) => device,
+        Err(message) => {
+            ui.label(message);
+            return;
+        }
+    };
+    let busy = app.is_busy();
+    ui.horizontal(|ui| {
+        if panel_button_enabled(ui, !busy, "Leer batería").clicked() {
+            let udid = device.serial_number.clone();
+            app.spawn_job(
+                "iPhone batería",
+                JobOutput::IphoneDiagnostics,
+                move |tx| match battery_info(udid.as_deref()) {
+                    Ok(battery) => {
+                        for line in battery.display_lines() {
+                            send_line(&tx, &line);
+                        }
+                    }
+                    Err(error) => send_line(
+                        &tx,
+                        &format!("No se pudo leer la batería del iPhone: {error}"),
+                    ),
+                },
+            );
+        }
+        if panel_button_enabled(ui, !busy, "Leer almacenamiento").clicked() {
+            let udid = device.serial_number.clone();
+            app.spawn_job(
+                "iPhone almacenamiento",
+                JobOutput::IphoneDiagnostics,
+                move |tx| match storage_info(udid.as_deref()) {
+                    Ok(storage) => {
+                        for line in storage.display_lines() {
+                            send_line(&tx, &line);
+                        }
+                        send_line(
+                            &tx,
+                            "Nota: en iOS 17 los valores de libre que reporta el equipo no coinciden con los que muestra Ajustes; se muestran los dos sin elegir uno.",
+                        );
+                    }
+                    Err(error) => send_line(
+                        &tx,
+                        &format!("No se pudo leer el almacenamiento del iPhone: {error}"),
+                    ),
+                },
+            );
+        }
+    });
+    ui.horizontal(|ui| {
+        if panel_button_enabled(ui, !busy, "Reiniciar").clicked() {
+            app.iphone_state.confirm_power = Some(PowerAction::Restart);
+        }
+        if panel_button_enabled(ui, !busy, "Apagar").clicked() {
+            app.iphone_state.confirm_power = Some(PowerAction::Shutdown);
+        }
+    });
+    ui.separator();
+    ui.label("Captura de pantalla (.png):");
+    pickers::save_file_field(
+        ui,
+        &mut app.iphone_state.screenshot_path,
+        pickers::PNG_FILTERS,
+        None,
+    );
+    ui.label("La captura requiere la Developer Disk Image montada en el equipo (servicio screenshotr); sin ella falla y lo dice.");
+    if panel_button_enabled(
+        ui,
+        !busy && !app.iphone_state.screenshot_path.trim().is_empty(),
+        "Hacer captura",
+    )
+    .clicked()
+    {
+        let udid = device.serial_number.clone();
+        let path = PathBuf::from(app.iphone_state.screenshot_path.trim());
+        app.spawn_job("iPhone captura", JobOutput::IphoneDiagnostics, move |tx| {
+            match take_screenshot(udid.as_deref(), &path) {
+                Ok((saved, format)) => send_line(
+                    &tx,
+                    &format!("Captura guardada en {} ({format}).", saved.display()),
+                ),
+                Err(error) => send_line(&tx, &format!("No se pudo hacer la captura: {error}")),
+            }
+        });
+    }
+    show_power_confirm_window(app, ui);
+    if app.is_busy() {
+        ui.label("Trabajando…");
+    }
+}
+
+/// Ventana de confirmación de reiniciar/apagar: el equipo
+/// se reinicia o se apaga y se pierde el trabajo sin
+/// guardar.
+fn show_power_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let Some(action) = app.iphone_state.confirm_power else {
+        return;
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-iphone-power")).show(ui.ctx(), |ui| {
+            ui.heading(format!("Confirmar: {}", action.label()));
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                format!(
+                    "Se va a {} el iPhone. Se pierde el trabajo sin guardar.",
+                    action.label()
+                ),
+            );
+            ui.horizontal(|ui| {
+                if row_button(ui, "Sí").clicked() {
+                    confirmed = true;
+                }
+                if row_button(ui, "Cancelar").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.iphone_state.confirm_power = None;
+    }
+    if confirmed {
+        let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+            Ok(device) => device,
+            Err(message) => {
+                app.log_line(message);
+                return;
+            }
+        };
+        let udid = device.serial_number.clone();
+        app.spawn_job(
+            "iPhone energía",
+            JobOutput::IphoneDiagnostics,
+            move |tx| match power_device(udid.as_deref(), action) {
+                Ok(()) => send_line(&tx, &format!("Orden de {} enviada.", action.label())),
+                Err(error) => send_line(
+                    &tx,
+                    &format!("No se pudo {} el iPhone: {error}", action.label()),
+                ),
+            },
+        );
     }
 }

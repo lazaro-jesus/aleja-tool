@@ -1,10 +1,14 @@
 //! iPhone / iPad por libimobiledevice (CLIs empaquetados).
 //!
 //! Alcance: detección por USB (normal, Recovery, DFU),
-//! información del equipo (`ideviceinfo`), entrar y salir
-//! de Recovery, actualizar/restaurar con IPSW firmado por
-//! Apple (`idevicerestore`) y comunicación con Recovery/DFU
-//! por `irecovery`. El motor son los ejecutables de
+//! información del equipo (`ideviceinfo`), diagnóstico
+//! (batería por `idevicediagnostics`, almacenamiento por
+//! `ideviceinfo -q com.apple.disk_usage`, reinicio/apagado
+//! por `idevicediagnostics` y captura de pantalla por
+//! `idevicescreenshot`), entrar y salir de Recovery,
+//! actualizar/restaurar con IPSW firmado por Apple
+//! (`idevicerestore`) y comunicación con Recovery/DFU por
+//! `irecovery`. El motor son los ejecutables de
 //! libimobiledevice para Windows (MinGW/UCRT64) en
 //! `assets/libimobiledevice/` (ver assets.rs y ENGINE.md):
 //! mismo patrón que platform-tools para ADB/Fastboot.
@@ -28,17 +32,19 @@
 pub mod assets;
 pub mod cli;
 pub mod dfu;
+pub mod diagnostics;
 pub mod info;
 pub mod modes;
 pub mod restore;
 
 pub use assets::{extended_ready, missing_extended_files};
 pub use cli::{
-    apple_mobile_device_status, device_info, dfu_query, dfu_send_command, dfu_send_file,
-    enter_recovery, exit_recovery, list_udids, restore, AppleMobileDeviceStatus,
-    APPLE_MOBILE_DEVICE_HINT,
+    apple_mobile_device_status, battery_info, device_info, dfu_query, dfu_send_command,
+    dfu_send_file, enter_recovery, exit_recovery, list_udids, power_device, restore, storage_info,
+    take_screenshot, AppleMobileDeviceStatus, APPLE_MOBILE_DEVICE_HINT,
 };
 pub use dfu::dfu_entry_steps;
+pub use diagnostics::PowerAction;
 pub use modes::is_apple_device;
 pub use restore::{suggest_cryptex_size_mib, validate_cryptex_size_mib, RestoreOptions};
 

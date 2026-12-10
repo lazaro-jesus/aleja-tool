@@ -82,6 +82,10 @@ pub const SCATTER_FILTERS: FileFilters<'static> =
 pub const IPSW_FILTERS: FileFilters<'static> =
     &[("iPhone firmware", &["ipsw"]), ("All files", &["*"])];
 
+/// Captura de pantalla de iPhone (.png): `idevicescreenshot`
+/// guarda PNG en iOS 9+ (ver iphone/diagnostics.rs).
+pub const PNG_FILTERS: FileFilters<'static> = &[("PNG image", &["png"]), ("All files", &["*"])];
+
 /// Carpeta inicial del diálogo: el padre de la ruta que ya
 /// hay en el campo, si existe (o la propia ruta si es una
 /// carpeta); si el campo está vacío o su carpeta no existe,

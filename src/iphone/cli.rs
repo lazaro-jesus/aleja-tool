@@ -33,6 +33,11 @@ use crate::core::cancel::cancel_requested;
 
 use super::assets;
 use super::dfu::{irecovery_args, parse_irecovery_query_output, DfuQuery, IrecoveryCommand};
+use super::diagnostics::{
+    battery_gas_gauge_args, battery_ioregentry_args, check_screenshot_bytes, parse_battery_plist,
+    parse_storage_output, power_args, screenshot_args, screenshot_output_path, storage_args,
+    BatteryInfo, PowerAction, StorageInfo, BATTERY_IOREG_ENTRIES, SCREENSHOT_DDI_HINT,
+};
 use super::info::{parse_ideviceinfo_output, IphoneInfo};
 use super::restore::{
     cryptex_override_confirmed, idevicerestore_args, validate_ipsw, RestoreOptions,
@@ -296,6 +301,122 @@ pub fn device_info(udid: Option<&str>) -> Result<IphoneInfo, ChannelError> {
     }
     let text = run_capture(&tool, &args, SHORT_TIMEOUT, "ideviceinfo")?;
     Ok(parse_ideviceinfo_output(&text))
+}
+
+/// Batería del equipo por `idevicediagnostics` (modo
+/// normal, equipo confiado). Se prueba, en orden:
+/// `ioregentry AppleSmartBattery`, `ioregentry
+/// AppleARMPMUCharger` (iPhone 7 y anteriores) y
+/// `diagnostics GasGauge`. Si ninguna devuelve datos de
+/// batería, Err claro (no un BatteryInfo vacío que
+/// parecería «0 mAh»).
+pub fn battery_info(udid: Option<&str>) -> Result<BatteryInfo, ChannelError> {
+    let Some(tool) = find_tool("idevicediagnostics.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicediagnostics.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    for entry in BATTERY_IOREG_ENTRIES {
+        let args = battery_ioregentry_args(udid, entry);
+        if let Ok(text) = run_capture_stdout(&tool, &args, SHORT_TIMEOUT, "idevicediagnostics") {
+            let battery = parse_battery_plist(&text);
+            if !battery.is_empty() {
+                return Ok(battery);
+            }
+        }
+    }
+    let args = battery_gas_gauge_args(udid);
+    if let Ok(text) = run_capture_stdout(&tool, &args, SHORT_TIMEOUT, "idevicediagnostics") {
+        let battery = parse_battery_plist(&text);
+        if !battery.is_empty() {
+            return Ok(battery);
+        }
+    }
+    Err(ChannelError::Protocol(
+        "idevicediagnostics no devolvió datos de batería (el equipo no expone AppleSmartBattery ni GasGauge en este iOS, o no está confiado)"
+            .to_string(),
+    ))
+}
+
+/// Almacenamiento del equipo por `ideviceinfo -q
+/// com.apple.disk_usage` (modo normal, equipo confiado).
+/// Si el equipo no reporta ningún valor, Err claro.
+pub fn storage_info(udid: Option<&str>) -> Result<StorageInfo, ChannelError> {
+    let Some(tool) = find_tool("ideviceinfo.exe") else {
+        return Err(ChannelError::NotFound(
+            "ideviceinfo.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = storage_args(udid);
+    let text = run_capture(&tool, &args, SHORT_TIMEOUT, "ideviceinfo")?;
+    let storage = parse_storage_output(&text);
+    if storage.is_empty() {
+        return Err(ChannelError::Protocol(
+            "ideviceinfo no devolvió datos de almacenamiento (com.apple.disk_usage vacío en este iOS)"
+                .to_string(),
+        ));
+    }
+    Ok(storage)
+}
+
+/// Reinicia o apaga el equipo por `idevicediagnostics`
+/// (modo normal, equipo confiado). El éxito se confirma
+/// con la frase que imprime el CLI ("Restarting device."
+/// / "Shutting down device."): sin ella, Err aunque el
+/// proceso termine con código 0.
+pub fn power_device(udid: Option<&str>, action: PowerAction) -> Result<(), ChannelError> {
+    let Some(tool) = find_tool("idevicediagnostics.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicediagnostics.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = power_args(udid, action);
+    let text = run_capture(&tool, &args, RECOVERY_TIMEOUT, "idevicediagnostics")?;
+    if text.contains(action.success_text()) {
+        Ok(())
+    } else {
+        Err(ChannelError::Protocol(format!(
+            "idevicediagnostics {} no confirmó la orden (salida: {})",
+            action.command(),
+            text.trim()
+        )))
+    }
+}
+
+/// Captura de pantalla por `idevicescreenshot` (modo
+/// normal, equipo confiado). La ruta sin extensión se
+/// completa con `.png`; otra extensión se rechaza antes de
+/// lanzar nada. Devuelve (ruta final, formato detectado).
+/// El éxito se verifica leyendo el fichero guardado y
+/// comprobando su cabecera PNG/TIFF: si el CLI falla (lo
+/// habitual sin Developer Disk Image montada, porque el
+/// servicio screenshotr no existe), el error lo dice claro
+/// con la pista de la DDI.
+pub fn take_screenshot(
+    udid: Option<&str>,
+    path: &Path,
+) -> Result<(PathBuf, &'static str), ChannelError> {
+    let path = screenshot_output_path(path).map_err(ChannelError::Protocol)?;
+    let Some(tool) = find_tool("idevicescreenshot.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicescreenshot.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = screenshot_args(udid, &path);
+    run_capture(&tool, &args, SHORT_TIMEOUT, "idevicescreenshot")
+        .map_err(|error| ChannelError::Protocol(format!("{error}. {SCREENSHOT_DDI_HINT}")))?;
+    let bytes = std::fs::read(&path).map_err(|error| {
+        ChannelError::Protocol(format!(
+            "idevicescreenshot terminó sin dejar el fichero {}: {error}. {SCREENSHOT_DDI_HINT}",
+            path.display()
+        ))
+    })?;
+    let format = check_screenshot_bytes(&bytes).map_err(ChannelError::Protocol)?;
+    Ok((path, format))
 }
 
 /// Mete el equipo en Recovery (`ideviceenterrecovery`):
@@ -708,5 +829,27 @@ mod tests {
     fn apple_hint_mentions_winget() {
         assert!(APPLE_MOBILE_DEVICE_HINT.contains("winget"));
         assert!(APPLE_MOBILE_DEVICE_HINT.contains("Confiar"));
+    }
+
+    #[test]
+    fn take_screenshot_rejects_non_png_before_invoking() {
+        // La comprobación de la extensión va antes de
+        // buscar idevicescreenshot: no hace falta el
+        // binario para que falle.
+        let error = take_screenshot(None, Path::new("cap.jpg")).expect_err("extensión no png");
+        assert!(error.to_string().contains(".png"), "{error}");
+    }
+
+    #[test]
+    fn power_device_fails_without_tool() {
+        // Sin idevicediagnostics en PATH ni en assets no
+        // hay binario: NotFound, no un falso éxito.
+        if find_tool("idevicediagnostics.exe").is_none() {
+            let error = power_device(None, PowerAction::Restart).expect_err("sin binario");
+            assert!(
+                error.to_string().contains("idevicediagnostics.exe"),
+                "{error}"
+            );
+        }
     }
 }

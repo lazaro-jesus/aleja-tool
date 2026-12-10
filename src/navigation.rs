@@ -179,6 +179,11 @@ impl Section {
                 "iPhone: actualizar/restaurar con IPSW",
                 "iPhone: consultar DFU (irecovery)",
                 "iPhone: entrar a DFU (pasos manuales)",
+                "iPhone: batería (diagnóstico)",
+                "iPhone: almacenamiento",
+                "iPhone: reiniciar",
+                "iPhone: apagar",
+                "iPhone: captura de pantalla",
             ],
         }
     }
@@ -201,14 +206,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_60() {
+    fn console_action_count_is_65() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 6 iPhone = 60.
-        assert_eq!(total, 60);
+        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 11 iPhone = 65.
+        assert_eq!(total, 65);
     }
 
     #[test]
@@ -331,7 +336,7 @@ mod tests {
     #[test]
     fn iphone_holds_info_recovery_restore_and_dfu() {
         let items = Section::Iphone.console_items();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 11);
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("entrar a Recovery")));
         assert!(items.iter().any(|item| item.contains("salir de Recovery")));
@@ -340,6 +345,13 @@ mod tests {
             .any(|item| item.contains("actualizar/restaurar con IPSW")));
         assert!(items.iter().any(|item| item.contains("consultar DFU")));
         assert!(items.iter().any(|item| item.contains("entrar a DFU")));
+        assert!(items.iter().any(|item| item.contains("batería")));
+        assert!(items.iter().any(|item| item.contains("almacenamiento")));
+        assert!(items.iter().any(|item| item.contains("reiniciar")));
+        assert!(items.iter().any(|item| item.contains("apagar")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("captura de pantalla")));
         // Sin bypass: nada de passcode, Activation Lock,
         // MDM ni desbloqueo de operadora en las acciones.
         assert!(!items.iter().any(|item| item.contains("passcode")));

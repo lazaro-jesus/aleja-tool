@@ -5,7 +5,9 @@
 //! (batería por `idevicediagnostics`, almacenamiento por
 //! `ideviceinfo -q com.apple.disk_usage`, reinicio/apagado
 //! por `idevicediagnostics` y captura de pantalla por
-//! `idevicescreenshot`), entrar y salir de Recovery,
+//! `idevicescreenshot`), gestión de apps
+//! (`ideviceinstaller`: listar, instalar/actualizar .ipa
+//! firmado y desinstalar), entrar y salir de Recovery,
 //! actualizar/restaurar con IPSW firmado por Apple
 //! (`idevicerestore`) y comunicación con Recovery/DFU por
 //! `irecovery`. El motor son los ejecutables de
@@ -22,6 +24,9 @@
 //!   IPSW firmado.
 //! - Entrar a DFU es manual (botones del equipo): no hay
 //!   comando por software.
+//! - Solo .ipa firmado: iOS rechaza instalar un paquete
+//!   sin firma válida para el equipo; no hay sideload de
+//!   apps sin firmar ni tiendas alternativas.
 //! - El override del tamaño declarado del cryptex solo
 //!   surte efecto con el idevicerestore con el parche de
 //!   3SENN (ver restore.rs): es una opción, nunca forzado.
@@ -29,6 +34,7 @@
 //!   Support (driver + servicio de Apple) para el modo
 //!   normal; Recovery/DFU van por libusb y no lo necesitan.
 
+pub mod apps;
 pub mod assets;
 pub mod cli;
 pub mod dfu;
@@ -37,11 +43,13 @@ pub mod info;
 pub mod modes;
 pub mod restore;
 
-pub use assets::{extended_ready, missing_extended_files};
+pub use apps::{AppListScope, InstalledApp};
+pub use assets::{apps_ready, extended_ready, missing_apps_files, missing_extended_files};
 pub use cli::{
     apple_mobile_device_status, battery_info, device_info, dfu_query, dfu_send_command,
-    dfu_send_file, enter_recovery, exit_recovery, list_udids, power_device, restore, storage_info,
-    take_screenshot, AppleMobileDeviceStatus, APPLE_MOBILE_DEVICE_HINT,
+    dfu_send_file, enter_recovery, exit_recovery, install_app, list_apps, list_udids, power_device,
+    restore, storage_info, take_screenshot, uninstall_app, upgrade_app, AppleMobileDeviceStatus,
+    APPLE_MOBILE_DEVICE_HINT,
 };
 pub use dfu::dfu_entry_steps;
 pub use diagnostics::PowerAction;

@@ -28,6 +28,10 @@ orden: carpeta junto al `.exe` → `PATH` → `C:\msys64\ucrt64\bin`.
   iOS 9+); requiere la Developer Disk Image montada, si
   no el servicio screenshotr no existe y el comando falla
   (ver «Diagnóstico y batería + captura» abajo).
+- `ideviceinstaller` — listar apps instaladas, instalar
+  y actualizar con un .ipa firmado y desinstalar por
+  bundle id (ver «Apps» abajo). Solo .ipa firmado: iOS
+  rechaza el paquete sin firma válida para el equipo.
 
 Sin bypass de passcode, Activation Lock/iCloud, MDM ni
 desbloqueo de operadora: este motor no burla ninguna
@@ -68,6 +72,7 @@ Vienen de MSYS2 (https://repo.msys2.org/mingw/ucrt64/),
 | Fichero | Paquete MSYS2 |
 |---|---|
 | `idevicerestore.exe` (renombrado desde `x86_64-w64-mingw32-idevicerestore.exe`) | `mingw-w64-ucrt-x86_64-idevicerestore-1.0.0-6` |
+| `ideviceinstaller.exe` | `mingw-w64-ucrt-x86_64-ideviceinstaller-1.1.1-2` |
 | `irecovery.exe`, `libirecovery-1.0.dll` | `mingw-w64-ucrt-x86_64-libirecovery-1.4.0-1` |
 | `libcurl-4.dll` | `mingw-w64-ucrt-x86_64-curl-8.23.0-3` |
 | `libngtcp2-16.dll`, `libngtcp2_crypto_ossl-0.dll` | `mingw-w64-ucrt-x86_64-ngtcp2-1.18.0-1` |
@@ -85,15 +90,16 @@ Linux se extraen con el módulo `zstandard` de Python
 Windows con `pacman -S` en MSYS2 UCRT64 o con
 `tar -I zstd -xf`.
 
-`build.rs` NO descarga estos 14 ficheros: no sabe
+`build.rs` NO descarga estos 15 ficheros: no sabe
 extraer `.pkg.tar.zst`. Hay que ponerlos a mano en
 `assets/libimobiledevice/` (o junto al `.exe`).
 
-## Motor completo: 59 ficheros
+## Motor completo: 60 ficheros
 
-45 del zip jrjr + 14 de MSYS2 = 59 ficheros. El motor
-completo verificado (con tamaños y SHA-256 por fichero)
-está en `~/workspace/user/files/iphone-engine/`
+45 del zip jrjr + 14 de MSYS2 + 1 de MSYS2
+(ideviceinstaller) = 60 ficheros. El motor completo
+verificado (con tamaños y SHA-256 por fichero) está en
+`~/workspace/user/files/iphone-engine/`
 (`files/` + `manifest.json` + `iphone-engine.zip`,
 12.400.702 B) para publicarlo como repo aparte (como
 `qualcomm-loaders` / `mtk-assets`): la creación del repo
@@ -151,6 +157,67 @@ así que no añaden DLLs nuevas.
   En iOS 17+ la DDI se monta con el modo desarrollador
   (ver lote de modo desarrollador/DDI, pendiente).
 
+## Apps (lote 2, 2026-12-10)
+
+Fuentes verificadas contra el código de ideviceinstaller
+1.1.1 (paquete MSYS2
+`mingw-w64-ucrt-x86_64-ideviceinstaller-1.1.1-2`,
+src/ideviceinstaller.c) y contra el binario (strings +
+objdump). El CLI de 1.1.1 es el de banderas cortas
+(`-l`/`-i`/`-U`/`-g`), NO el de subcomandos (`list`,
+`install`, `uninstall`) de las versiones 1.3.0+.
+
+- Paquete: `mingw-w64-ucrt-x86_64-ideviceinstaller-1.1.1-2`
+  (MSYS2 UCRT64, GPL-2.0-or-later). Ejecutable:
+  81.407 B, SHA-256
+  `b2c4e0ffe4964b14eb806dfa313478b7aa5f86a49c75e1eade0a953f2fba23bd`.
+  Cierre verificado con objdump: `libimobiledevice-1.0.dll`,
+  `libplist-2.0.dll` (base) y `libzip.dll` (extendido, ya
+  estaba por idevicerestore); el resto son DLLs del
+  sistema (KERNEL32, UCRT). No añade DLLs nuevas.
+  Va al grupo de apps (ver `src/iphone/assets.rs`):
+  `ideviceinstaller.exe` + `libzip.dll` tienen que estar
+  presentes; sin ellos el panel lo dice claro.
+- Listar: `ideviceinstaller -l -o
+  list_user|list_system|list_all` (por defecto, usuario).
+  Imprime la cabecera `CFBundleIdentifier,
+  CFBundleVersion, CFBundleDisplayName` y una línea por
+  app: `<bundle-id>` + `, "<versión>"` (solo si la app
+  expone CFBundleVersion) + `, "<nombre>"` (si no hay
+  nombre, el bundle id). El parseo está en
+  `src/iphone/apps.rs`.
+- Instalar: `ideviceinstaller -i <ipa>`. El propio CLI
+  abre el .ipa como ZIP, lee `Payload/*.app/Info.plist`
+  (exige CFBundleExecutable y CFBundleIdentifier; el
+  .sinf de `SC_Info/` es opcional: si falta solo avisa),
+  lo sube por AFC a PublicStaging y llama a
+  installation_proxy. Imprime `Copying '...' to device...
+  DONE.`, `Installing '<bundle-id>'` y progreso
+  `Install: <estado> (<n>%)` hasta `Install: Complete`.
+  El tool valida antes el .ipa en el host (existe, ZIP
+  con `Payload/*.app/Info.plist`); el Info.plist suele
+  ser binario (bplist00) y el parser mínimo de plist
+  solo lee XML, así que el bundle id lo da el registro
+  del CLI, no el host.
+- Actualizar: `ideviceinstaller -g <ipa>` (mismo flujo,
+  `Upgrading` / `Upgrade: Complete`).
+- Desinstalar: `ideviceinstaller -U <bundle-id>` (con
+  confirmación en GUI y consola: la app y sus datos se
+  borran). Éxito: `Uninstall: Complete`.
+- En los tres casos el éxito se confirma con la frase
+  `...: Complete`; si algo falla, el CLI escribe
+  `ERROR: ...` por stderr y sale con código 128.
+- Solo .ipa firmado: iOS rechaza instalar un paquete
+  sin firma válida para el equipo (perfil de desarrollo
+  o ad hoc con su UDID). No hay sideload de apps sin
+  firmar ni tiendas alternativas.
+- Caveat: en libimobiledevice hay un bug conocido por
+  el que la transferencia de apps grandes puede abortar
+  por timeout; si una instalación grande falla a mitad,
+  reintentarlo con el equipo despierto y el cable directo.
+- Timeout de instalar/actualizar: 10 min; listar y
+  desinstalar: 30 s (ver `cli.rs`).
+
 ## Cierre de dependencias (verificado con objdump)
 
 - `ideviceinfo.exe` → libimobiledevice-1.0,
@@ -160,6 +227,8 @@ así que no añaden DLLs nuevas.
 - `idevicediagnostics.exe` → libimobiledevice-1.0,
   libplist-2.0. `idevicescreenshot.exe` →
   libimobiledevice-1.0.
+- `ideviceinstaller.exe` → libimobiledevice-1.0,
+  libplist-2.0, libzip.
 - `libimobiledevice-1.0.dll` → glue, plist, ssl-4,
   usbmuxd-2.0. `libusbmuxd-2.0.dll` → glue, plist.
 - `idevicerestore.exe` → libcurl-4, libirecovery-1.0,

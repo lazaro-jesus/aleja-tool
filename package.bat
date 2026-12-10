@@ -9,11 +9,12 @@ rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (81 archivos: da\ + payloads\)
 rem   qualcomm-firehose\... (84 loaders Firehose)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
-rem   libimobiledevice\... (motor base iPhone: 3 ejecutables + 6 DLLs;
+rem   libimobiledevice\... (motor iPhone: base 5 ejecutables + 6 DLLs;
 rem     opcional: si la carpeta no esta, el zip sale sin ella y el
 rem     tool avisa al usar las operaciones iPhone; el motor
-rem     extendido -idevicerestore, irecovery y sus DLLs- no se
-rem     empaqueta todavia, ver docs/iphone-engine.md)
+rem     extendido -idevicerestore, irecovery y sus DLLs- y el de
+rem     apps -ideviceinstaller- se ponen a mano en
+rem     assets\libimobiledevice, ver docs/iphone-engine.md)
 rem El zip se crea con 7z si esta instalado (se busca en PATH y en
 rem C:\Program Files\7-Zip\7z.exe); si no hay 7z, con Compress-Archive.
 rem El .exe busca esas carpetas junto a el; sin ellas no arrancan

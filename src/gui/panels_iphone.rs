@@ -1,15 +1,18 @@
 // panels_iphone.rs — Paneles iPhone de la GUI (egui):
-// información, diagnóstico y batería, Recovery, restore
-// con IPSW y DFU.
+// información, diagnóstico y batería, apps, Recovery,
+// restore con IPSW y DFU.
 //
 // Espejo de menu.rs (iphone_info_action,
 // iphone_battery_action, iphone_storage_action,
 // iphone_power_action, iphone_screenshot_action,
+// iphone_list_apps_action, iphone_install_app_action,
+// iphone_upgrade_app_action, iphone_uninstall_app_action,
 // iphone_enter_recovery_action, iphone_exit_recovery_action,
 // iphone_restore_action, iphone_dfu_query_action,
 // iphone_dfu_entry_action): llaman a las MISMAS APIs de
 // iphone/ (device_info, battery_info, storage_info,
-// power_device, take_screenshot, enter_recovery,
+// power_device, take_screenshot, list_apps, install_app,
+// upgrade_app, uninstall_app, enter_recovery,
 // exit_recovery, restore, dfu_query). Todo el trabajo que
 // bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 //
@@ -33,11 +36,12 @@ use eframe::egui;
 use crate::core::usb_monitor::DeviceMode;
 use crate::gui::app::{panel_button_enabled, row_button, GuiApp, JobOutput};
 use crate::iphone::{
-    apple_mobile_device_status, battery_info, device_info, dfu_entry_steps, dfu_query,
-    dfu_send_command, dfu_send_file, enter_recovery, exit_recovery, extended_ready,
-    is_iphone_device, missing_extended_files, power_device, restore as iphone_restore,
-    storage_info, suggest_cryptex_size_mib, take_screenshot, validate_cryptex_size_mib,
-    AppleMobileDeviceStatus, PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+    apple_mobile_device_status, apps_ready, battery_info, device_info, dfu_entry_steps, dfu_query,
+    dfu_send_command, dfu_send_file, enter_recovery, exit_recovery, extended_ready, install_app,
+    is_iphone_device, list_apps, missing_apps_files, missing_extended_files, power_device,
+    restore as iphone_restore, storage_info, suggest_cryptex_size_mib, take_screenshot,
+    uninstall_app, upgrade_app, validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus,
+    PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
 };
 
 use super::panels_adb::send_line;
@@ -58,6 +62,15 @@ pub struct IphoneState {
     pub dfu_output: Vec<String>,
     /// Salida propia del último job de diagnóstico.
     pub diagnostics_output: Vec<String>,
+    /// Salida propia del último job de apps.
+    pub apps_output: Vec<String>,
+    /// Ruta del .ipa del panel de apps.
+    pub ipa_path: String,
+    /// Bundle id a desinstalar en el panel de apps.
+    pub uninstall_bundle_id: String,
+    /// Bundle id pendiente de confirmar para desinstalar
+    /// (None = sin ventana abierta).
+    pub confirm_uninstall: Option<String>,
     /// Ruta donde guardar la captura de pantalla (.png).
     pub screenshot_path: String,
     /// Acción de energía pendiente de confirmar (reiniciar
@@ -97,6 +110,10 @@ impl Default for IphoneState {
             restore_output: Vec::new(),
             dfu_output: Vec::new(),
             diagnostics_output: Vec::new(),
+            apps_output: Vec::new(),
+            ipa_path: String::new(),
+            uninstall_bundle_id: String::new(),
+            confirm_uninstall: None,
             screenshot_path: "screenshot.png".to_string(),
             confirm_power: None,
             ipsw_path: String::new(),
@@ -170,6 +187,28 @@ fn extended_warning(ui: &mut egui::Ui) {
                 warning_text_color(ui.visuals().dark_mode),
                 format!(
                     "Falta el motor extendido (restore y DFU): {}. Ver docs/iphone-engine.md.",
+                    missing.join(", ")
+                ),
+            );
+        }
+    }
+}
+
+/// Aviso si falta el motor de apps (ideviceinstaller y
+/// libzip.dll): lista lo que falta.
+fn apps_warning(ui: &mut egui::Ui) {
+    if !apps_ready() {
+        let missing = missing_apps_files();
+        if missing.is_empty() {
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                "Falta el motor libimobiledevice (carpeta libimobiledevice/ junto al .exe).",
+            );
+        } else {
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                format!(
+                    "Falta el motor de apps (ideviceinstaller): {}. Ver docs/iphone-engine.md.",
                     missing.join(", ")
                 ),
             );
@@ -738,6 +777,162 @@ fn show_power_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     &tx,
                     &format!("No se pudo {} el iPhone: {error}", action.label()),
                 ),
+            },
+        );
+    }
+}
+
+/// Panel de apps: listar instaladas (`ideviceinstaller
+/// -l`), instalar/actualizar con un .ipa firmado
+/// (`-i`/`-g`) y desinstalar por bundle id (`-U`, con
+/// confirmación: la app y sus datos se borran del
+/// equipo). El equipo tiene que estar en modo normal y
+/// confiado. Solo .ipa firmado para el equipo: iOS
+/// rechaza el paquete sin firma válida.
+pub fn show_iphone_apps(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: aplicaciones");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    amds_warning(app, ui);
+    apps_warning(ui);
+    ui.label("Listar apps instaladas (por defecto, solo las de usuario):");
+    let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+        Ok(device) => device,
+        Err(message) => {
+            ui.label(message);
+            return;
+        }
+    };
+    let busy = app.is_busy();
+    ui.horizontal(|ui| {
+        for scope in [AppListScope::User, AppListScope::System, AppListScope::All] {
+            if panel_button_enabled(ui, !busy && apps_ready(), scope.label()).clicked() {
+                let udid = device.serial_number.clone();
+                app.spawn_job(
+                    "iPhone listar apps",
+                    JobOutput::IphoneApps,
+                    move |tx| match list_apps(udid.as_deref(), scope) {
+                        Ok(apps) => {
+                            if apps.is_empty() {
+                                send_line(&tx, "No hay apps instaladas en este ámbito.");
+                            } else {
+                                for app in apps {
+                                    send_line(&tx, &app.display_line());
+                                }
+                            }
+                        }
+                        Err(error) => send_line(
+                            &tx,
+                            &format!("No se pudieron listar las apps del iPhone: {error}"),
+                        ),
+                    },
+                );
+            }
+        }
+    });
+    ui.separator();
+    ui.label("Paquete .ipa firmado para instalar o actualizar:");
+    pickers::open_file_field(
+        ui,
+        &mut app.iphone_state.ipa_path,
+        pickers::IPA_FILTERS,
+        None,
+    );
+    ui.label("Instalar sube el .ipa al equipo y lo instala; actualizar reinstala encima de la versión que ya hay. La subida dura minutos en paquetes grandes.");
+    ui.horizontal(|ui| {
+        let can_install = apps_ready() && !app.iphone_state.ipa_path.trim().is_empty();
+        if panel_button_enabled(ui, !busy && can_install, "Instalar .ipa").clicked() {
+            let udid = device.serial_number.clone();
+            let ipa = PathBuf::from(app.iphone_state.ipa_path.trim());
+            app.spawn_job("iPhone instalar app", JobOutput::IphoneApps, move |tx| {
+                let mut send = |line: &str| send_line(&tx, line);
+                match install_app(udid.as_deref(), &ipa, &mut send) {
+                    Ok(bundle_id) => send_line(&tx, &format!("App instalada: {bundle_id}.")),
+                    Err(error) => send_line(&tx, &format!("No se pudo instalar el .ipa: {error}")),
+                }
+            });
+        }
+        if panel_button_enabled(ui, !busy && can_install, "Actualizar con este .ipa").clicked() {
+            let udid = device.serial_number.clone();
+            let ipa = PathBuf::from(app.iphone_state.ipa_path.trim());
+            app.spawn_job("iPhone actualizar app", JobOutput::IphoneApps, move |tx| {
+                let mut send = |line: &str| send_line(&tx, line);
+                match upgrade_app(udid.as_deref(), &ipa, &mut send) {
+                    Ok(bundle_id) => send_line(&tx, &format!("App actualizada: {bundle_id}.")),
+                    Err(error) => {
+                        send_line(&tx, &format!("No se pudo actualizar con el .ipa: {error}"))
+                    }
+                }
+            });
+        }
+    });
+    ui.separator();
+    ui.label("Desinstalar app por bundle id (p. ej. com.example.app):");
+    ui.horizontal(|ui| {
+        ui.text_edit_singleline(&mut app.iphone_state.uninstall_bundle_id);
+        if panel_button_enabled(
+            ui,
+            !busy && apps_ready() && !app.iphone_state.uninstall_bundle_id.trim().is_empty(),
+            "Desinstalar",
+        )
+        .clicked()
+        {
+            app.iphone_state.confirm_uninstall =
+                Some(app.iphone_state.uninstall_bundle_id.trim().to_string());
+        }
+    });
+    show_uninstall_confirm_window(app, ui);
+    if app.is_busy() {
+        ui.label("Trabajando… (instalar un .ipa grande dura minutos; Stop lo para)");
+    }
+}
+
+/// Ventana de confirmación de la desinstalación: la app y
+/// sus datos se borran del equipo.
+fn show_uninstall_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let Some(bundle_id) = app.iphone_state.confirm_uninstall.clone() else {
+        return;
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-iphone-uninstall")).show(ui.ctx(), |ui| {
+            ui.heading("Confirmar desinstalación");
+            ui.label(format!("Se va a desinstalar {bundle_id} del iPhone."));
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                "La app y sus datos se borran del equipo.",
+            );
+            ui.horizontal(|ui| {
+                if row_button(ui, "Desinstalar").clicked() {
+                    confirmed = true;
+                }
+                if row_button(ui, "Cancelar").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.iphone_state.confirm_uninstall = None;
+    }
+    if confirmed {
+        let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+            Ok(device) => device,
+            Err(message) => {
+                app.log_line(message);
+                return;
+            }
+        };
+        let udid = device.serial_number.clone();
+        app.spawn_job(
+            "iPhone desinstalar app",
+            JobOutput::IphoneApps,
+            move |tx| match uninstall_app(udid.as_deref(), &bundle_id) {
+                Ok(()) => send_line(&tx, &format!("App desinstalada: {bundle_id}.")),
+                Err(error) => {
+                    send_line(&tx, &format!("No se pudo desinstalar {bundle_id}: {error}"))
+                }
             },
         );
     }

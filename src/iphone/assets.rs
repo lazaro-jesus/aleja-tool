@@ -23,6 +23,11 @@
 //   idevicerestore + irecovery y sus DLLs. Sin ella no
 //   hay restore ni DFU por irecovery: el panel lo dice
 //   claro en vez de fallar a ciegas.
+// - Apps (paquete MSYS2 UCRT64, 1 fichero):
+//   ideviceinstaller. Sin él no hay gestión de apps: el
+//   panel lo dice claro. Su única DLL fuera de la base,
+//   libzip.dll, ya está en el grupo extendido (la usa
+//   también idevicerestore).
 //
 // Los binarios de Apple (Apple Mobile Device Support, el
 // driver usbaapl64) NO se empaquetan: son software
@@ -48,6 +53,13 @@ pub const CORE_TOOLS: &[&str] = &[
 
 /// Ejecutables del motor extendido (restore y DFU).
 pub const RESTORE_TOOLS: &[&str] = &["idevicerestore.exe", "irecovery.exe"];
+
+/// Ejecutables de la gestión de apps (MSYS2 UCRT64,
+/// paquete mingw-w64-ucrt-x86_64-ideviceinstaller-1.1.1-2).
+/// Cierre verificado con objdump: libimobiledevice-1.0,
+/// libplist-2.0 (base) y libzip (extendido); el resto son
+/// DLLs del sistema (KERNEL32, UCRT).
+pub const APPS_TOOLS: &[&str] = &["ideviceinstaller.exe"];
 
 /// DLLs del cierre de dependencias de los 5 ejecutables
 /// base, verificado con objdump sobre el zip jrjr
@@ -122,6 +134,40 @@ pub fn extended_files() -> Vec<&'static str> {
     files
 }
 
+/// Todos los ficheros de apps (solo el ejecutable: su
+/// única DLL fuera de la base, libzip.dll, ya está en el
+/// grupo extendido).
+pub fn apps_files() -> Vec<&'static str> {
+    APPS_TOOLS.to_vec()
+}
+
+/// Ficheros de apps que FALTAN en la carpeta base (por
+/// nombre): el ejecutable y libzip.dll (del grupo
+/// extendido). Vacío = gestión de apps disponible.
+pub fn missing_apps_files() -> Vec<&'static str> {
+    let Ok(dir) = bundled_dir() else {
+        // Sin base no hay apps que comprobar: el
+        // llamador ya informa de la base.
+        return Vec::new();
+    };
+    let mut missing: Vec<&'static str> = Vec::new();
+    for name in apps_files() {
+        if verify_present(&dir.join(name)).is_err() {
+            missing.push(name);
+        }
+    }
+    if verify_present(&dir.join("libzip.dll")).is_err() {
+        missing.push("libzip.dll");
+    }
+    missing
+}
+
+/// True si la gestión de apps está disponible
+/// (ideviceinstaller.exe + libzip.dll presentes).
+pub fn apps_ready() -> bool {
+    bundled_dir().is_ok() && missing_apps_files().is_empty()
+}
+
 /// Carpetas base donde buscar `libimobiledevice/`: junto
 /// al .exe primero (el layout del zip) y luego
 /// `assets/libimobiledevice/` del repo (para correr el
@@ -180,11 +226,12 @@ pub fn extended_ready() -> bool {
     bundled_dir().is_ok() && missing_extended_files().is_empty()
 }
 
-/// Ruta de un ejecutable del motor (base o extendido), por
-/// presencia. Err si el nombre no está en las tablas o si
-/// el fichero falta o está vacío.
+/// Ruta de un ejecutable del motor (base, extendido o
+/// apps), por presencia. Err si el nombre no está en las
+/// tablas o si el fichero falta o está vacío.
 pub fn tool_path(name: &str) -> Result<PathBuf, String> {
-    if !CORE_TOOLS.contains(&name) && !RESTORE_TOOLS.contains(&name) {
+    if !CORE_TOOLS.contains(&name) && !RESTORE_TOOLS.contains(&name) && !APPS_TOOLS.contains(&name)
+    {
         return Err(format!("{name} no está en la tabla de libimobiledevice"));
     }
     resolve_present(&asset_dirs(), name)
@@ -223,6 +270,18 @@ mod tests {
         for name in &base {
             assert!(!extended.contains(name), "{name} está en los dos grupos");
         }
+        // El grupo de apps tampoco comparte ficheros con
+        // los otros dos (libzip.dll se comprueba aparte en
+        // missing_apps_files, no está en APPS_TOOLS).
+        let apps = apps_files();
+        assert_eq!(apps.len(), APPS_TOOLS.len());
+        for name in &apps {
+            assert!(!base.contains(name), "{name} está en base y en apps");
+            assert!(
+                !extended.contains(name),
+                "{name} está en extendido y en apps"
+            );
+        }
     }
 
     #[test]
@@ -252,5 +311,7 @@ mod tests {
     fn core_tools_are_five_and_restore_tools_are_two() {
         assert_eq!(CORE_TOOLS.len(), 5);
         assert_eq!(RESTORE_TOOLS.len(), 2);
+        assert_eq!(APPS_TOOLS.len(), 1);
+        assert_eq!(APPS_TOOLS[0], "ideviceinstaller.exe");
     }
 }

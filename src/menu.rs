@@ -41,13 +41,15 @@ use crate::device_info::{
 };
 use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootScript};
 use crate::iphone::{
-    apple_mobile_device_status, battery_info as iphone_battery_info,
+    apple_mobile_device_status, apps_ready, battery_info as iphone_battery_info,
     device_info as iphone_device_info, dfu_entry_steps, dfu_query,
     enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery, extended_ready,
-    is_iphone_device, list_udids, missing_extended_files, power_device as iphone_power_device,
+    install_app as iphone_install_app, is_iphone_device, list_apps as iphone_list_apps, list_udids,
+    missing_apps_files, missing_extended_files, power_device as iphone_power_device,
     restore as iphone_restore, storage_info as iphone_storage_info,
-    take_screenshot as iphone_take_screenshot, validate_cryptex_size_mib, AppleMobileDeviceStatus,
-    PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+    take_screenshot as iphone_take_screenshot, uninstall_app as iphone_uninstall_app,
+    upgrade_app as iphone_upgrade_app, validate_cryptex_size_mib, AppListScope,
+    AppleMobileDeviceStatus, PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
 };
 use crate::mtk::da::assets::{
     default_da_path, default_da_status, verify_all_assets, DefaultAssetPath, ASSET_FILES,
@@ -263,6 +265,10 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 8) => iphone_power_action(PowerAction::Restart),
         (Section::Iphone, 9) => iphone_power_action(PowerAction::Shutdown),
         (Section::Iphone, 10) => iphone_screenshot_action(),
+        (Section::Iphone, 11) => iphone_list_apps_action(),
+        (Section::Iphone, 12) => iphone_install_app_action(),
+        (Section::Iphone, 13) => iphone_upgrade_app_action(),
+        (Section::Iphone, 14) => iphone_uninstall_app_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -4433,6 +4439,141 @@ fn iphone_screenshot_action() {
     match iphone_take_screenshot(Some(&udid), Path::new(&path)) {
         Ok((saved, format)) => clog!("Captura guardada en {} ({format}).", saved.display()),
         Err(error) => clog!("No se pudo hacer la captura: {error}"),
+    }
+}
+
+/// iPhone: listar apps instaladas por `ideviceinstaller
+/// -l` (modo normal, equipo confiado). Solo lectura.
+fn iphone_list_apps_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let scope = match Select::new()
+        .with_prompt("¿Qué apps listar?")
+        .items(&["Usuario", "Sistema", "Todas"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(0)) => AppListScope::User,
+        Ok(Some(1)) => AppListScope::System,
+        Ok(Some(2)) => AppListScope::All,
+        _ => return,
+    };
+    match iphone_list_apps(Some(&udid), scope) {
+        Ok(apps) => {
+            if apps.is_empty() {
+                clog!("No hay apps instaladas en este ámbito.");
+            } else {
+                for app in apps {
+                    clog!("{}", app.display_line());
+                }
+            }
+        }
+        Err(error) => clog!("No se pudieron listar las apps del iPhone: {error}"),
+    }
+}
+
+/// iPhone: instalar un .ipa firmado por
+/// `ideviceinstaller -i` (modo normal, equipo confiado).
+/// La subida dura minutos en paquetes grandes.
+fn iphone_install_app_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta del .ipa firmado a instalar (vacío = cancelar)");
+    if path.trim().is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_install_app(Some(&udid), Path::new(path.trim()), &mut log) {
+        Ok(bundle_id) => clog!("App instalada: {bundle_id}."),
+        Err(error) => clog!("No se pudo instalar el .ipa: {error}"),
+    }
+}
+
+/// iPhone: actualizar una app ya instalada con un .ipa
+/// firmado (`ideviceinstaller -g`). Mismo flujo que
+/// instalar, con `Upgrading` / `Upgrade: Complete`.
+fn iphone_upgrade_app_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta del .ipa firmado para actualizar (vacío = cancelar)");
+    if path.trim().is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_upgrade_app(Some(&udid), Path::new(path.trim()), &mut log) {
+        Ok(bundle_id) => clog!("App actualizada: {bundle_id}."),
+        Err(error) => clog!("No se pudo actualizar con el .ipa: {error}"),
+    }
+}
+
+/// iPhone: desinstalar una app por su bundle id
+/// (`ideviceinstaller -U`). Pide confirmación: la app y
+/// sus datos se borran del equipo.
+fn iphone_uninstall_app_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let bundle_id = ask("Bundle id a desinstalar (p. ej. com.example.app; vacío = cancelar)");
+    let bundle_id = bundle_id.trim().to_string();
+    if bundle_id.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let confirmed = match Select::new()
+        .with_prompt(format!(
+            "¿Seguro que quieres desinstalar {bundle_id}? La app y sus datos se borran del equipo."
+        ))
+        .items(&["Sí, desinstalar", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_uninstall_app(Some(&udid), &bundle_id) {
+        Ok(()) => clog!("App desinstalada: {bundle_id}."),
+        Err(error) => clog!("No se pudo desinstalar {bundle_id}: {error}"),
     }
 }
 

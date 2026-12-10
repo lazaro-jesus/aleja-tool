@@ -31,6 +31,11 @@ use std::time::{Duration, Instant};
 use crate::core::bulk_channel::ChannelError;
 use crate::core::cancel::cancel_requested;
 
+use super::apps::{
+    install_app_args, install_success_marker, installed_bundle_id, list_apps_args, parse_apps_list,
+    uninstall_app_args, uninstall_success_marker, upgrade_app_args, upgrade_success_marker,
+    validate_bundle_id, validate_ipa, AppListScope, InstalledApp,
+};
 use super::assets;
 use super::dfu::{irecovery_args, parse_irecovery_query_output, DfuQuery, IrecoveryCommand};
 use super::diagnostics::{
@@ -54,6 +59,11 @@ pub const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Tiempo máximo de un restore completo (el flasheo del
 /// IPSW dura minutos).
 pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// Tiempo máximo de instalar/actualizar una app (la
+/// subida del .ipa por AFC y la instalación duran minutos
+/// en paquetes grandes).
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Localiza un ejecutable del motor: carpeta del zip
 /// primero, instalación existente después. None si no hay
@@ -417,6 +427,129 @@ pub fn take_screenshot(
     })?;
     let format = check_screenshot_bytes(&bytes).map_err(ChannelError::Protocol)?;
     Ok((path, format))
+}
+
+/// Apps instaladas por `ideviceinstaller -l` (modo
+/// normal, equipo confiado). El ámbito por defecto es
+/// usuario; `All` lista también las del sistema. Una
+/// lista vacía es válida (un equipo sin apps de usuario
+/// no es un error).
+pub fn list_apps(
+    udid: Option<&str>,
+    scope: AppListScope,
+) -> Result<Vec<InstalledApp>, ChannelError> {
+    let Some(tool) = find_tool("ideviceinstaller.exe") else {
+        return Err(ChannelError::NotFound(
+            "ideviceinstaller.exe no encontrado: falta el motor de apps de iPhone (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = list_apps_args(udid, scope);
+    // Solo stdout: la lista va por stdout y los avisos
+    // por stderr se colarían como apps.
+    let text = run_capture_stdout(&tool, &args, SHORT_TIMEOUT, "ideviceinstaller")?;
+    Ok(parse_apps_list(&text))
+}
+
+/// Instala un .ipa firmado por `ideviceinstaller -i`
+/// (modo normal, equipo confiado). El .ipa se valida en
+/// el host ANTES de tocar el equipo: si no existe, no es
+/// un ZIP o no trae `Payload/*.app/Info.plist`,
+/// ideviceinstaller no se lanza. La salida se retransmite
+/// línea a línea por `on_line` (progreso de la subida y
+/// de la instalación); al terminar se devuelve el bundle
+/// id instalado, leído de la línea `Installing '...'`.
+/// Solo .ipa firmado para el equipo: iOS rechaza el
+/// paquete sin firma válida (el CLI falla con ERROR y
+/// código 128).
+pub fn install_app(
+    udid: Option<&str>,
+    ipa: &Path,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<String, ChannelError> {
+    install_or_upgrade_app(udid, ipa, true, on_line)
+}
+
+/// Actualiza una app ya instalada con un .ipa firmado
+/// (`ideviceinstaller -g`): mismo flujo que install_app
+/// con `Upgrading` / `Upgrade: Complete`.
+pub fn upgrade_app(
+    udid: Option<&str>,
+    ipa: &Path,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<String, ChannelError> {
+    install_or_upgrade_app(udid, ipa, false, on_line)
+}
+
+fn install_or_upgrade_app(
+    udid: Option<&str>,
+    ipa: &Path,
+    install: bool,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<String, ChannelError> {
+    validate_ipa(ipa).map_err(ChannelError::Protocol)?;
+    let Some(tool) = find_tool("ideviceinstaller.exe") else {
+        return Err(ChannelError::NotFound(
+            "ideviceinstaller.exe no encontrado: falta el motor de apps de iPhone (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = if install {
+        install_app_args(udid, ipa)
+    } else {
+        upgrade_app_args(udid, ipa)
+    };
+    let verb = if install { "instalar" } else { "actualizar" };
+    let marker = if install {
+        install_success_marker()
+    } else {
+        upgrade_success_marker()
+    };
+    let lines = run_streaming(
+        &tool,
+        &args,
+        INSTALL_TIMEOUT,
+        "ideviceinstaller",
+        None,
+        on_line,
+    )?;
+    let text = lines.join("\n");
+    if !text.contains(marker) {
+        return Err(ChannelError::Protocol(format!(
+            "ideviceinstaller no confirmó la operación al {verb} {} (falta «{marker}» en la salida)",
+            ipa.display()
+        )));
+    }
+    installed_bundle_id(&text).ok_or_else(|| {
+        ChannelError::Protocol(format!(
+            "ideviceinstaller confirmó la operación al {verb} pero el registro no trae el bundle id instalado"
+        ))
+    })
+}
+
+/// Desinstala una app por su bundle id
+/// (`ideviceinstaller -U`, modo normal, equipo
+/// confiado). El éxito se confirma con `Uninstall:
+/// Complete` en la salida: sin ella, Err aunque el
+/// proceso termine con código 0.
+pub fn uninstall_app(udid: Option<&str>, bundle_id: &str) -> Result<(), ChannelError> {
+    validate_bundle_id(bundle_id).map_err(ChannelError::Protocol)?;
+    let Some(tool) = find_tool("ideviceinstaller.exe") else {
+        return Err(ChannelError::NotFound(
+            "ideviceinstaller.exe no encontrado: falta el motor de apps de iPhone (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = uninstall_app_args(udid, bundle_id);
+    let text = run_capture(&tool, &args, SHORT_TIMEOUT, "ideviceinstaller")?;
+    if text.contains(uninstall_success_marker()) {
+        Ok(())
+    } else {
+        Err(ChannelError::Protocol(format!(
+            "ideviceinstaller no confirmó la desinstalación de {bundle_id} (falta «{}» en la salida)",
+            uninstall_success_marker()
+        )))
+    }
 }
 
 /// Mete el equipo en Recovery (`ideviceenterrecovery`):

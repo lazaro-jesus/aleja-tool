@@ -11,11 +11,12 @@
 #   mtk-da\...         (81 archivos: da\ + payloads\)
 #   qualcomm-firehose\... (84 loaders Firehose)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
-#   libimobiledevice\... (motor base iPhone: 3 ejecutables + 6 DLLs;
+#   libimobiledevice\... (motor iPhone: base 5 ejecutables + 6 DLLs;
 #     opcional: si la carpeta no está, el zip sale sin ella y el
 #     tool avisa al usar las operaciones iPhone; el motor
-#     extendido —idevicerestore, irecovery y sus DLLs— no se
-#     empaqueta todavía, ver docs/iphone-engine.md)
+#     extendido —idevicerestore, irecovery y sus DLLs— y el de
+#     apps —ideviceinstaller— se ponen a mano en
+#     assets\libimobiledevice, ver docs/iphone-engine.md)
 # El zip se crea con 7z si está instalado (se busca en PATH y en
 # C:\Program Files\7-Zip\7z.exe y C:\Program Files (x86)\7-Zip\7z.exe);
 # si no hay 7z, con Compress-Archive.

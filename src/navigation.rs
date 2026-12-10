@@ -184,6 +184,10 @@ impl Section {
                 "iPhone: reiniciar",
                 "iPhone: apagar",
                 "iPhone: captura de pantalla",
+                "iPhone: listar apps",
+                "iPhone: instalar .ipa",
+                "iPhone: actualizar app (.ipa)",
+                "iPhone: desinstalar app",
             ],
         }
     }
@@ -206,14 +210,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_65() {
+    fn console_action_count_is_69() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 11 iPhone = 65.
-        assert_eq!(total, 65);
+        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 15 iPhone = 69.
+        assert_eq!(total, 69);
     }
 
     #[test]
@@ -336,7 +340,7 @@ mod tests {
     #[test]
     fn iphone_holds_info_recovery_restore_and_dfu() {
         let items = Section::Iphone.console_items();
-        assert_eq!(items.len(), 11);
+        assert_eq!(items.len(), 15);
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("entrar a Recovery")));
         assert!(items.iter().any(|item| item.contains("salir de Recovery")));
@@ -352,6 +356,12 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("captura de pantalla")));
+        assert!(items.iter().any(|item| item.contains("listar apps")));
+        assert!(items.iter().any(|item| item.contains("instalar .ipa")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("actualizar app (.ipa)")));
+        assert!(items.iter().any(|item| item.contains("desinstalar app")));
         // Sin bypass: nada de passcode, Activation Lock,
         // MDM ni desbloqueo de operadora en las acciones.
         assert!(!items.iter().any(|item| item.contains("passcode")));

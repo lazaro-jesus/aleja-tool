@@ -45,7 +45,7 @@ pub fn open_adb_shell(
         if cli::has_reconnectable_device(&devices) {
             log("ADB: hay equipo(s) offline o connecting, probando adb reconnect offline (hasta 5 intentos)...");
             for attempt in 1..=5 {
-                if let Err(error) = cli::reconnect_offline(&location.adb) {
+                if let Err(error) = cli::reconnect_offline(&location.adb, serial_hint) {
                     log(&format!("adb reconnect offline falló: {error}"));
                     break;
                 }

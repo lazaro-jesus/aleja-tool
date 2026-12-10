@@ -392,15 +392,6 @@ pub fn shell_with_timeout(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// `adb shell <command>` sin -s (un solo equipo conectado;
-/// adb se queja si hay más de uno).
-// `adb shell` sin -s (un solo equipo): se conserva para la consola.
-#[allow(dead_code)]
-pub fn shell_any(adb: &Path, command: &str) -> Result<String, ChannelError> {
-    let output = run(adb, &["shell", command], Duration::from_secs(60))?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 /// `adb -s <serial> shell getprop <key>`: el valor, None si
 /// viene vacío (la propiedad no existe o no se puede leer).
 // Lectura de propiedades por ADB: se conserva para la consola/GUI.
@@ -432,8 +423,29 @@ pub fn start_server(adb: &Path) -> Result<(), ChannelError> {
 /// cuando un equipo aparece como offline o connecting en
 /// `adb devices` (descubrimiento de Lachi, 2026-12-02 para
 /// offline y 2026-12-10 para connecting).
-pub fn reconnect_offline(adb: &Path) -> Result<(), ChannelError> {
-    run(adb, &["reconnect", "offline"], Duration::from_secs(30))?;
+/// `adb reconnect offline`: reintenta la conexión con los
+/// equipos en estado offline (o connecting: `adb reconnect
+/// connecting` no existe, la sintaxis es `adb reconnect
+/// [device|offline]`).
+///
+/// Con `serial_hint` no vacío, el reconnect va dirigido con
+/// `-s <serial>` a ese equipo y solo a ese: sin -s, el
+/// comando toca TODOS los equipos offline conectados, y si
+/// otro equipo se conecta a mitad de una operación, el
+/// reconnect lo alcanza también (con dos equipos, `adb`
+/// sin -s no sabe hacia dónde va el comando). Con la pista
+/// vacía se conserva el comportamiento global de antes (el
+/// que llama no sabía a qué equipo iba dirigido).
+pub fn reconnect_offline(adb: &Path, serial_hint: &str) -> Result<(), ChannelError> {
+    if serial_hint.is_empty() {
+        run(adb, &["reconnect", "offline"], Duration::from_secs(30))?;
+    } else {
+        run(
+            adb,
+            &["-s", serial_hint, "reconnect", "offline"],
+            Duration::from_secs(30),
+        )?;
+    }
     Ok(())
 }
 

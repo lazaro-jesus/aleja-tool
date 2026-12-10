@@ -175,7 +175,7 @@ pub fn wait_for_adb_device(
                 Probe::Ready(serial) => return Ok(serial),
                 Probe::Seen(state) => {
                     if state.is_reconnectable() {
-                        let _ = cli::reconnect_offline(adb);
+                        let _ = cli::reconnect_offline(adb, serial_hint);
                     }
                     last_seen = Some(state);
                 }

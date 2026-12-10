@@ -146,6 +146,46 @@ pub fn parse_banner(data: &[u8]) -> Result<HashMap<String, String>, MiAssistantE
     Ok(out)
 }
 
+/// Valida la respuesta al CNXN: debe ser un paquete
+/// CNXN (un WRTE con datos `sideload::` no es un
+/// handshake) y su arg1 (maxdata) fija el chunk size: ni
+/// cero ni mayor que el maxdata anunciado en el CNXN (1
+/// MiB). Devuelve el chunk size y las propiedades del
+/// banner `sideload::`.
+fn accept_cnxn(packet: &AdbPacket) -> Result<(usize, HashMap<String, String>), MiAssistantError> {
+    if packet.cmd != CMD_CNXN {
+        return Err(MiAssistantError::Protocol(format!(
+            "expected a CNXN packet during the handshake, got cmd={:#x}",
+            packet.cmd
+        )));
+    }
+    if packet.arg1 == 0 {
+        return Err(MiAssistantError::Protocol(
+            "device announced a maxdata of 0 in the CNXN response".to_string(),
+        ));
+    }
+    if packet.arg1 > ADB_MAX_DATA {
+        return Err(MiAssistantError::Protocol(format!(
+            "device announced a maxdata of {} bytes in the CNXN response, larger than the 1 MiB handshake maximum",
+            packet.arg1
+        )));
+    }
+    let banner = parse_banner(&packet.data)?;
+    Ok((packet.arg1 as usize, banner))
+}
+
+/// Datos de respuesta que aporta un paquete en `adb_cmd`,
+/// si los trae: un WRTE con datos, o cualquier otro
+/// paquete con datos que no sea OKAY ni CLSE. Las
+/// respuestas multi-paquete se concatenan en orden: cada
+/// trozo se añade a lo ya recibido, nunca lo sobrescribe.
+fn adb_cmd_response_data(packet: &AdbPacket) -> &[u8] {
+    match packet.cmd {
+        CMD_OKAY | CMD_CLSE => &[],
+        _ => packet.data.as_slice(),
+    }
+}
+
 /// Conexión ADB por cable con un teléfono en Mi Assistant:
 /// canal bulk + handshake CNXN + banner + chunk size.
 pub struct AdbConnection {
@@ -173,10 +213,9 @@ impl AdbConnection {
             match conn.read_packet() {
                 Ok(packet) => {
                     if packet.data.starts_with(b"sideload::") {
-                        if packet.arg1 > 0 {
-                            conn.chunk_size = packet.arg1 as usize;
-                        }
-                        banner = Some(parse_banner(&packet.data)?);
+                        let (chunk_size, props) = accept_cnxn(&packet)?;
+                        conn.chunk_size = chunk_size;
+                        banner = Some(props);
                         break;
                     }
                     // Otro paquete (p. ej. un CNXN sin banner):
@@ -275,7 +314,7 @@ impl AdbConnection {
     pub fn adb_cmd(&mut self, service: &str) -> Result<String, MiAssistantError> {
         let local_id = self.open_service(service)?;
 
-        let mut response: Option<Vec<u8>> = None;
+        let mut response: Vec<u8> = Vec::new();
         let mut closed = false;
         for _ in 0..ADB_CMD_ATTEMPTS {
             if cancel_requested() {
@@ -299,19 +338,23 @@ impl AdbConnection {
                 CMD_OKAY => {
                     let _ = self.send_packet(CMD_OKAY, packet.arg1, packet.arg0, &[]);
                 }
-                CMD_WRTE if !packet.data.is_empty() => {
-                    response = Some(packet.data.clone());
-                    let _ = self.send_packet(CMD_OKAY, packet.arg1, packet.arg0, &[]);
-                }
                 _ => {
-                    if !packet.data.is_empty() && response.is_none() {
-                        response = Some(packet.data.clone());
+                    // WRTE (u otro paquete con datos): sus
+                    // datos se añaden a la respuesta
+                    // acumulada, en orden; un WRTE no
+                    // sobrescribe los trozos anteriores.
+                    let data = adb_cmd_response_data(&packet);
+                    if !data.is_empty() {
+                        response.extend_from_slice(data);
+                        if packet.cmd == CMD_WRTE {
+                            let _ = self.send_packet(CMD_OKAY, packet.arg1, packet.arg0, &[]);
+                        }
                     }
                 }
             }
         }
 
-        let Some(response) = response else {
+        if response.is_empty() {
             if closed {
                 return Err(MiAssistantError::Protocol(format!(
                     "channel closed before receiving response for: {service}"
@@ -320,7 +363,7 @@ impl AdbConnection {
             return Err(MiAssistantError::Protocol(format!(
                 "no response received for command: {service}"
             )));
-        };
+        }
         let text = String::from_utf8_lossy(&response);
         let text = text.trim_end_matches('\0');
         let text = text.strip_suffix('\n').unwrap_or(text);
@@ -430,5 +473,89 @@ mod tests {
         assert!(parse_banner(b"device::ro.product.model=X").is_err());
         assert!(parse_banner(b"").is_err());
         assert!(parse_banner(b"sideload::").unwrap().is_empty());
+    }
+
+    #[test]
+    fn accept_cnxn_validates_command_and_maxdata() {
+        let banner = b"sideload::ro.product.model=X\x00";
+        // Caso bueno: CNXN con maxdata 64 KiB.
+        let packet = AdbPacket {
+            cmd: CMD_CNXN,
+            arg0: ADB_VERSION,
+            arg1: 64 * 1024,
+            data: banner.to_vec(),
+        };
+        let (chunk_size, props) = accept_cnxn(&packet).unwrap();
+        assert_eq!(chunk_size, 64 * 1024);
+        assert_eq!(props["ro.product.model"], "X");
+        // maxdata exacto de 1 MiB: válido.
+        let packet = AdbPacket {
+            cmd: CMD_CNXN,
+            arg0: ADB_VERSION,
+            arg1: ADB_MAX_DATA,
+            data: banner.to_vec(),
+        };
+        assert_eq!(accept_cnxn(&packet).unwrap().0, ADB_MAX_DATA as usize);
+        // maxdata 0: no es un chunk size válido.
+        let packet = AdbPacket {
+            cmd: CMD_CNXN,
+            arg0: ADB_VERSION,
+            arg1: 0,
+            data: banner.to_vec(),
+        };
+        assert!(accept_cnxn(&packet).is_err());
+        // maxdata mayor de 1 MiB: más de lo anunciado en
+        // el CNXN que se envió.
+        let packet = AdbPacket {
+            cmd: CMD_CNXN,
+            arg0: ADB_VERSION,
+            arg1: 2 * 1024 * 1024,
+            data: banner.to_vec(),
+        };
+        assert!(accept_cnxn(&packet).is_err());
+        // Otro comando con datos `sideload::` no es un
+        // handshake.
+        let packet = AdbPacket {
+            cmd: CMD_WRTE,
+            arg0: 0,
+            arg1: ADB_MAX_DATA,
+            data: banner.to_vec(),
+        };
+        assert!(accept_cnxn(&packet).is_err());
+        // CNXN sin banner válido: error del parseo.
+        let packet = AdbPacket {
+            cmd: CMD_CNXN,
+            arg0: ADB_VERSION,
+            arg1: 1024,
+            data: b"device::ro.product.model=X".to_vec(),
+        };
+        assert!(accept_cnxn(&packet).is_err());
+    }
+
+    #[test]
+    fn adb_cmd_response_data_accumulates_multi_packet_replies() {
+        // Respuesta en 3 WRTE: el contenido completo es la
+        // concatenación en orden, no solo el último trozo.
+        let mut response = Vec::new();
+        for data in [b"ABC".as_slice(), b"DEF".as_slice(), b"G".as_slice()] {
+            let packet = AdbPacket {
+                cmd: CMD_WRTE,
+                arg0: 99,
+                arg1: 1,
+                data: data.to_vec(),
+            };
+            response.extend_from_slice(adb_cmd_response_data(&packet));
+        }
+        assert_eq!(response, b"ABCDEFG");
+        // OKAY y CLSE no aportan datos a la respuesta.
+        for cmd in [CMD_OKAY, CMD_CLSE] {
+            let packet = AdbPacket {
+                cmd,
+                arg0: 0,
+                arg1: 1,
+                data: b"xx".to_vec(),
+            };
+            assert!(adb_cmd_response_data(&packet).is_empty());
+        }
     }
 }

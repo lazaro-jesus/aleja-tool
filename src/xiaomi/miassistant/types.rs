@@ -232,6 +232,13 @@ pub struct RomCandidate {
     pub filename: String,
     /// Enlace de descarga (`https://bigota.d.miui.com/...`).
     pub download_url: String,
+    /// Si el `Erase` de este candidato está verificado
+    /// contra el token RSA descifrado. El `Erase` de la
+    /// respuesta del servidor viene SIN autenticar, así que
+    /// `check_roms` lo deja en `false`: el listado lo muestra
+    /// como indicación sin verificar, y solo el código que
+    /// descifra el token Validate puede ponerlo en `true`.
+    pub erase_verified: bool,
 }
 
 impl RomCandidate {

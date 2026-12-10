@@ -107,10 +107,12 @@ ureq = { version = "3.6.0", default-features = false }
 rsa = "0.10.0"
 # Bigint para el RSA crudo de Xiaomi (xiaomi/miassistant):
 # BoxedUint::pow_mod hace c^e mod n con el módulo impar de la
-# clave pública. crypto-bigint 0.7.12, última estable
-# (crates.io, 2026-12-09); es la dependencia que rsa 0.10 ya
-# trae, aquí promovida a directa.
-crypto-bigint = "0.7"
+# clave pública. Fijado a =0.7.12, la versión exacta que usa
+# rsa 0.10.0 (ver Cargo.lock): si rsa sube su crypto-bigint
+# y esta dependencia directa deriva, los BoxedUint de los
+# dos crates dejan de ser el mismo tipo y el código no
+# compila. Al subir rsa, revisar este pin a la vez.
+crypto-bigint = "=0.7.12"
 # CBC para la validación de Xiaomi (xiaomi/miassistant):
 # AES-128-CBC con PKCS#7 (cifrar el JSON de la petición,
 # descifrar la respuesta del servidor). cbc 0.2.1, última

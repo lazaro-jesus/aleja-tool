@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dialoguer::{Input, Select};
+use dialoguer::{Input, Password, Select};
 
 use crate::adb::apk_manager::{self, ApkEntry};
 use crate::adb::cli::{self, AdbRebootMode};
@@ -42,17 +42,20 @@ use crate::device_info::{
 use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootScript};
 use crate::iphone::syslog::line_matches_text;
 use crate::iphone::{
-    apple_mobile_device_status, apps_ready, battery_info as iphone_battery_info,
+    apple_mobile_device_status, apps_ready, backup_info as iphone_backup_info,
+    battery_info as iphone_battery_info, create_backup as iphone_create_backup,
     device_info as iphone_device_info, dfu_entry_steps, dfu_query,
     download_crash_reports as iphone_download_crash_reports,
     enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery, extended_ready,
-    install_app as iphone_install_app, is_iphone_device, list_apps as iphone_list_apps, list_udids,
-    missing_apps_files, missing_extended_files, power_device as iphone_power_device,
-    restore as iphone_restore, storage_info as iphone_storage_info,
+    install_app as iphone_install_app, is_iphone_device, list_apps as iphone_list_apps,
+    list_local_backups, list_udids, missing_apps_files, missing_extended_files,
+    power_device as iphone_power_device, restore as iphone_restore,
+    restore_backup as iphone_restore_backup, storage_info as iphone_storage_info,
     stream_syslog as iphone_stream_syslog, take_screenshot as iphone_take_screenshot,
     uninstall_app as iphone_uninstall_app, upgrade_app as iphone_upgrade_app,
-    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, CrashOptions, PowerAction,
-    RestoreOptions, SyslogFilter, APPLE_MOBILE_DEVICE_HINT,
+    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, BackupOptions,
+    BackupRestoreOptions, CrashOptions, PowerAction, RestoreOptions, SyslogFilter,
+    APPLE_MOBILE_DEVICE_HINT,
 };
 use crate::mtk::da::assets::{
     default_da_path, default_da_status, verify_all_assets, DefaultAssetPath, ASSET_FILES,
@@ -274,6 +277,10 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 14) => iphone_uninstall_app_action(),
         (Section::Iphone, 15) => iphone_syslog_action(),
         (Section::Iphone, 16) => iphone_crash_reports_action(),
+        (Section::Iphone, 17) => iphone_create_backup_action(),
+        (Section::Iphone, 18) => iphone_list_backups_action(),
+        (Section::Iphone, 19) => iphone_backup_info_action(),
+        (Section::Iphone, 20) => iphone_restore_backup_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -308,6 +315,21 @@ fn ask(prompt: &str) -> String {
         .interact_text()
     {
         Ok(text) => text.trim().to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Pregunta una contraseña sin eco en pantalla (dialoguer
+/// Password). Si se cancela (Esc/Ctrl+C) o la lectura
+/// falla, devuelve vacío. La contraseña NO se recorta: los
+/// espacios forman parte de ella.
+fn ask_password(prompt: &str) -> String {
+    match Password::new()
+        .with_prompt(prompt)
+        .allow_empty_password(true)
+        .interact()
+    {
+        Ok(password) => password,
         Err(_) => String::new(),
     }
 }
@@ -4700,6 +4722,154 @@ fn iphone_crash_reports_action() {
             }
         }
         Err(error) => clog!("No se pudieron bajar los crash reports: {error}"),
+    }
+}
+
+/// iPhone: crear una copia de seguridad local por
+/// `idevicebackup2 backup` (modo normal, equipo
+/// confiado). La copia queda en `<carpeta>/<UDID>/`. Sin
+/// --full es incremental sobre la copia anterior del mismo
+/// equipo. El progreso (`Receiving ... N%`) se imprime al
+/// pasar; la primera copia dura minutos.
+fn iphone_create_backup_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let full = match Select::new()
+        .with_prompt("¿Copia completa (--full) o incremental?")
+        .items(&["Incremental", "Completa (--full)"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(1)) => true,
+        Ok(Some(_)) => false,
+        _ => return,
+    };
+    let dir_path = PathBuf::from(&dir);
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_create_backup(Some(&udid), &dir_path, BackupOptions { full }, &mut log) {
+        Ok(()) => clog!("Backup creado en {}.", dir_path.join(&udid).display()),
+        Err(error) => clog!("No se pudo crear el backup: {error}"),
+    }
+}
+
+/// iPhone: listar las copias de seguridad locales de una
+/// carpeta (`<carpeta>/<UDID>/` con Info.plist y
+/// Manifest.plist). Solo lee el disco: no toca el equipo
+/// ni necesita el motor.
+fn iphone_list_backups_action() {
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let backups = list_local_backups(Path::new(&dir));
+    if backups.is_empty() {
+        clog!("Sin copias de seguridad en {dir}.");
+    } else {
+        clog!("{} copias de seguridad en {dir}:", backups.len());
+        for backup in &backups {
+            clog!("  {}", backup.display_line());
+        }
+    }
+}
+
+/// iPhone: detalles de la última copia de un equipo por
+/// `idevicebackup2 info` (lee el Info.plist de
+/// `<carpeta>/<UDID>/`; no escribe nada en el equipo).
+fn iphone_backup_info_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_backup_info(Some(&udid), Path::new(&dir)) {
+        Ok(info) => {
+            for line in info.display_lines() {
+                clog!("{line}");
+            }
+        }
+        Err(error) => clog!("No se pudo leer la copia de seguridad: {error}"),
+    }
+}
+
+/// iPhone: restaurar una copia de seguridad local por
+/// `idevicebackup2 restore` (modo normal, equipo
+/// confiado). Pide confirmación: el restore sobrescribe
+/// los datos del equipo y lo reinicia al terminar. Si la
+/// copia está cifrada, pide la contraseña (sin eco en
+/// pantalla) y la pasa por BACKUP_PASSWORD, nunca por
+/// argv.
+fn iphone_restore_backup_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let dir_path = PathBuf::from(&dir);
+    let Some(backup) = list_local_backups(&dir_path)
+        .into_iter()
+        .find(|backup| backup.udid == udid)
+    else {
+        clog!("No hay copia de seguridad de ese equipo en {dir}.");
+        return;
+    };
+    for line in backup.info.display_lines() {
+        clog!("{line}");
+    }
+    let confirmed = match Select::new()
+        .with_prompt(
+            "¿Seguro que quieres restaurar esta copia? Sobrescribe los datos del iPhone y lo reinicia.",
+        )
+        .items(&["Sí, restaurar", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    let password = if backup.info.is_encrypted {
+        let password = ask_password("Contraseña del backup cifrado");
+        if password.is_empty() {
+            clog!("Cancelado: el backup está cifrado y no se dio contraseña.");
+            return;
+        }
+        Some(password)
+    } else {
+        None
+    };
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_restore_backup(
+        Some(&udid),
+        &dir_path,
+        BackupRestoreOptions::default(),
+        password.as_deref(),
+        &mut log,
+    ) {
+        Ok(()) => clog!("Restore completado: el iPhone se reinicia."),
+        Err(error) => clog!("No se pudo restaurar el backup: {error}"),
     }
 }
 

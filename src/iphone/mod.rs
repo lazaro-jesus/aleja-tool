@@ -10,13 +10,15 @@
 //! firmado y desinstalar), log en vivo (`idevicesyslog`)
 //! y crash reports (`idevicecrashreport`: copia sin
 //! borrar del equipo, con el `.crash` legible extraído),
-//! entrar y salir de Recovery, actualizar/restaurar con
-//! IPSW firmado por Apple (`idevicerestore`) y
-//! comunicación con Recovery/DFU por `irecovery`. El motor
-//! son los ejecutables de libimobiledevice para Windows
-//! (MinGW/UCRT64) en `assets/libimobiledevice/` (ver
-//! assets.rs y ENGINE.md): mismo patrón que
-//! platform-tools para ADB/Fastboot.
+//! copia de seguridad local (`idevicebackup2`: crear
+//! backup, listar copias, ver detalles y restaurar con
+//! confirmación), entrar y salir de Recovery,
+//! actualizar/restaurar con IPSW firmado por Apple
+//! (`idevicerestore`) y comunicación con Recovery/DFU por
+//! `irecovery`. El motor son los ejecutables de
+//! libimobiledevice para Windows (MinGW/UCRT64) en
+//! `assets/libimobiledevice/` (ver assets.rs y ENGINE.md):
+//! mismo patrón que platform-tools para ADB/Fastboot.
 //!
 //! LÍMITES (por diseño):
 //! - Sin bypass de passcode, sin Activation Lock/iCloud,
@@ -39,6 +41,7 @@
 
 pub mod apps;
 pub mod assets;
+pub mod backup;
 pub mod cli;
 pub mod crash;
 pub mod dfu;
@@ -50,11 +53,15 @@ pub mod syslog;
 
 pub use apps::{AppListScope, InstalledApp};
 pub use assets::{apps_ready, extended_ready, missing_apps_files, missing_extended_files};
+pub use backup::{
+    list_local_backups, BackupInfo, BackupOptions, BackupRestoreOptions, LocalBackup,
+};
 pub use cli::{
-    apple_mobile_device_status, battery_info, device_info, dfu_query, dfu_send_command,
-    dfu_send_file, download_crash_reports, enter_recovery, exit_recovery, install_app, list_apps,
-    list_udids, power_device, restore, storage_info, stream_syslog, take_screenshot, uninstall_app,
-    upgrade_app, AppleMobileDeviceStatus, APPLE_MOBILE_DEVICE_HINT,
+    apple_mobile_device_status, backup_info, battery_info, create_backup, device_info, dfu_query,
+    dfu_send_command, dfu_send_file, download_crash_reports, enter_recovery, exit_recovery,
+    install_app, list_apps, list_backup_files, list_udids, power_device, restore, restore_backup,
+    storage_info, stream_syslog, take_screenshot, uninstall_app, upgrade_app,
+    AppleMobileDeviceStatus, APPLE_MOBILE_DEVICE_HINT,
 };
 pub use crash::{CrashOptions, CrashReport};
 pub use dfu::dfu_entry_steps;

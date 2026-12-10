@@ -35,8 +35,11 @@
 //                   Mi Assistant (submenú con las 18
 //                   acciones de miasst, incluida Wipe EFS)
 //   iPhone:         información, entrar/salir de Recovery,
-//                   actualizar/restaurar con IPSW, DFU
-//                   (iphone/)
+//                   actualizar/restaurar con IPSW, DFU,
+//                   batería, almacenamiento, energía,
+//                   captura, apps, log en vivo, crash reports,
+//                   copia de seguridad (crear, listar,
+//                   detalles, restaurar) (iphone/)
 //
 // La entrada a la GUI no es una acción de ninguna sección:
 // vive en el menú principal de consola.
@@ -59,8 +62,9 @@ pub enum Section {
     Mtk,
     /// Xiaomi: bootloader y entrada a EDL (xiaomi/).
     Xiaomi,
-    /// iPhone/iPad: info, Recovery, restore con IPSW y DFU
-    /// (iphone/).
+    /// iPhone/iPad: info, Recovery, restore con IPSW y DFU,
+    /// diagnóstico, apps, log en vivo, crash reports y
+    /// copia de seguridad (iphone/).
     Iphone,
 }
 
@@ -190,6 +194,10 @@ impl Section {
                 "iPhone: desinstalar app",
                 "iPhone: log en vivo (syslog)",
                 "iPhone: bajar crash reports",
+                "iPhone: crear backup",
+                "iPhone: listar copias de seguridad",
+                "iPhone: detalles de la copia",
+                "iPhone: restaurar backup",
             ],
         }
     }
@@ -212,14 +220,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_71() {
+    fn console_action_count_is_75() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 17 iPhone = 71.
-        assert_eq!(total, 71);
+        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 21 iPhone = 75.
+        assert_eq!(total, 75);
     }
 
     #[test]
@@ -342,7 +350,7 @@ mod tests {
     #[test]
     fn iphone_holds_info_recovery_restore_and_dfu() {
         let items = Section::Iphone.console_items();
-        assert_eq!(items.len(), 17);
+        assert_eq!(items.len(), 21);
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("entrar a Recovery")));
         assert!(items.iter().any(|item| item.contains("salir de Recovery")));
@@ -366,6 +374,12 @@ mod tests {
         assert!(items.iter().any(|item| item.contains("desinstalar app")));
         assert!(items.iter().any(|item| item.contains("log en vivo")));
         assert!(items.iter().any(|item| item.contains("crash reports")));
+        assert!(items.iter().any(|item| item.contains("crear backup")));
+        assert!(items.iter().any(|item| item.contains("listar copias")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("detalles de la copia")));
+        assert!(items.iter().any(|item| item.contains("restaurar backup")));
         // Sin bypass: nada de passcode, Activation Lock,
         // MDM ni desbloqueo de operadora en las acciones.
         assert!(!items.iter().any(|item| item.contains("passcode")));

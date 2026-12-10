@@ -13,10 +13,11 @@
 // Dos grupos (ver ENGINE.md en el repo, con las fuentes
 // exactas y los hashes verificados):
 // - Base (zip jrjr/libimobiledevice-windows, 45 ficheros):
-//   para resolverla bastan los 7 ejecutables que usa el
+//   para resolverla bastan los 8 ejecutables que usa el
 //   módulo (ideviceinfo, idevice_id,
 //   ideviceenterrecovery, idevicediagnostics,
-//   idevicescreenshot, idevicesyslog, idevicecrashreport)
+//   idevicescreenshot, idevicesyslog, idevicecrashreport,
+//   idevicebackup2)
 //   + las 6 DLLs de su cierre de dependencias verificado
 //   con objdump (ver el encabezado de BASE_FILES).
 // - Extendida (paquetes MSYS2 UCRT64, 15 ficheros):
@@ -51,6 +52,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "idevicescreenshot.exe",
     "idevicesyslog.exe",
     "idevicecrashreport.exe",
+    "idevicebackup2.exe",
 ];
 
 /// Ejecutables del motor extendido (restore y DFU).
@@ -63,7 +65,7 @@ pub const RESTORE_TOOLS: &[&str] = &["idevicerestore.exe", "irecovery.exe"];
 /// DLLs del sistema (KERNEL32, UCRT).
 pub const APPS_TOOLS: &[&str] = &["ideviceinstaller.exe"];
 
-/// DLLs del cierre de dependencias de los 7 ejecutables
+/// DLLs del cierre de dependencias de los 8 ejecutables
 /// base, verificado con objdump sobre el zip jrjr
 /// v20261206-74585f8:
 /// - ideviceinfo.exe → libimobiledevice-1.0, libplist-2.0
@@ -75,6 +77,8 @@ pub const APPS_TOOLS: &[&str] = &["ideviceinstaller.exe"];
 /// - idevicesyslog.exe → libimobiledevice-1.0,
 ///   libimobiledevice-glue-1.0, libplist-2.0
 /// - idevicecrashreport.exe → libimobiledevice-1.0,
+///   libimobiledevice-glue-1.0, libplist-2.0
+/// - idevicebackup2.exe → libimobiledevice-1.0,
 ///   libimobiledevice-glue-1.0, libplist-2.0
 /// - libimobiledevice-1.0.dll → glue, plist, ssl-4,
 ///   usbmuxd-2.0
@@ -314,8 +318,8 @@ mod tests {
     }
 
     #[test]
-    fn core_tools_are_seven_and_restore_tools_are_two() {
-        assert_eq!(CORE_TOOLS.len(), 7);
+    fn core_tools_are_eight_and_restore_tools_are_two() {
+        assert_eq!(CORE_TOOLS.len(), 8);
         assert_eq!(RESTORE_TOOLS.len(), 2);
         assert_eq!(APPS_TOOLS.len(), 1);
         assert_eq!(APPS_TOOLS[0], "ideviceinstaller.exe");

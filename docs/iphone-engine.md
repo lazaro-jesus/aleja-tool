@@ -40,6 +40,12 @@ orden: carpeta junto al `.exe` → `PATH` → `C:\msys64\ucrt64\bin`.
   equipo a una carpeta local (copia con `-k`: sin ella
   los MUEVE, borrándolos del equipo; `-e` extrae el
   `.crash` legible). El tool usa siempre `-k -e`.
+- `idevicebackup2` — copia de seguridad local: crear
+  backup (incremental o `--full`), listar las copias
+  de una carpeta, ver detalles (`info`) y restaurar con
+  confirmación (ver «Backup y restore local» abajo).
+  La contraseña de un backup cifrado va por la variable
+  BACKUP_PASSWORD, nunca por argv.
 
 Sin bypass de passcode, Activation Lock/iCloud, MDM ni
 desbloqueo de operadora: este motor no burla ninguna
@@ -56,11 +62,11 @@ seguridad de Apple (ver `src/iphone/mod.rs`).
 - Tamaño: 8.361.754 B
 - SHA-256: `66118d7a2bc991dfa1a978b89f7ea1df92d775df83e41cd9ac8d23c078283de9`
 - El zip trae 45 ficheros planos (sin carpeta interior).
-  De ellos el tool usa 13 (motor base):
+  De ellos el tool usa 14 (motor base):
   - Ejecutables: `ideviceinfo.exe`, `idevice_id.exe`,
     `ideviceenterrecovery.exe`, `idevicediagnostics.exe`,
     `idevicescreenshot.exe`, `idevicesyslog.exe`,
-    `idevicecrashreport.exe`.
+    `idevicecrashreport.exe`, `idevicebackup2.exe`.
   - DLLs: `libimobiledevice-1.0.dll`,
     `libplist-2.0.dll`, `libimobiledevice-glue-1.0.dll`,
     `libssl-4-x64.dll`, `libcrypto-4-x64.dll`,
@@ -70,7 +76,7 @@ seguridad de Apple (ver `src/iphone/mod.rs`).
     `idevicerestore` en runtime para TSS).
 - `build.rs` descarga este zip (fail-soft: solo un
   `cargo:warning`, nunca rompe la compilación) y copia
-  los 13 ficheros base a `assets/libimobiledevice/`.
+  los 14 ficheros base a `assets/libimobiledevice/`.
 
 ### B — Paquetes MSYS2 UCRT64 (motor extendido)
 
@@ -291,6 +297,65 @@ sobre el zip v20261206-74585f8; tamaños y SHA-256 en
   y reconoce `.crash` (extraído, legible) y `.plist`
   (crudo del equipo), ordenados por nombre.
 
+## Backup y restore local (lote 4, 2026-12-10)
+
+Fuentes verificadas contra el binario del zip jrjr
+v20261206-74585f8 (strings + objdump) y el manual de
+idevicebackup2 (libimobiledevice 1.4.0). El CLI viene
+en el zip jrjr (motor base, sin MSYS2) y no añade
+DLLs nuevas (verificado con objdump: solo
+`libimobiledevice-1.0`, `libimobiledevice-glue-1.0` y
+`libplist-2.0`; tamaño 250.028 B, SHA-256
+`4e33cd70eb7286c406518471fcf64912ded608e5491a05789034402e6fba7696`).
+
+- Crear backup: `idevicebackup2 [-u UDID] backup
+  [--full] <carpeta>`. Sin `--full` es incremental
+  sobre la copia anterior del mismo equipo. La copia
+  queda en `<carpeta>/<UDID>/` (Info.plist,
+  Manifest.plist, Status.plist). La carpeta raíz tiene
+  que existir (si no, `ERROR: Backup directory "..."
+  does not exist!`); el tool la crea antes con
+  `create_dir_all`. Progreso por stderr: `Receiving
+  <fichero> <n>% (<x> / <y>)`; al terminar imprime
+  `Backup Successful.` (o `Backup Aborted.` /
+  `Backup Failed (Error Code N).`). El tool exige la
+  frase de éxito aunque el proceso termine con código
+  0. Timeout: 30 min.
+- Restaurar: `idevicebackup2 [-u UDID] restore
+  [--system] [--settings] [--copy] [--remove]
+  [--skip-apps] <carpeta>`. Restaura la última copia
+  correcta del equipo: exige Status.plist con
+  SnapshotState `finished` (si no, `ERROR: Cannot
+  ensure we restore from a successful backup.
+  Aborting.`). Progreso `Sending ...`; al terminar
+  `Restore Successful.` (o `Restore Aborted.` /
+  `Restore Failed (Error Code N).`). El equipo se
+  reinicia al terminar (el tool no expone
+  `--no-reboot`). El restore nunca se lanza sin
+  confirmación explícita del usuario (GUI y consola).
+- Contraseña: si el backup está cifrado, el restore la
+  exige. El tool lo comprueba en el host ANTES de
+  lanzar nada (lee `IsEncrypted` del Info.plist de
+  `<carpeta>/<UDID>/`) y la pasa por la variable de
+  entorno BACKUP_PASSWORD, nunca por argv (el manual
+  desaconseja `--password`: se ve en la lista de
+  procesos). La contraseña de cifrado es la del equipo
+  (se activa con `encryption on`); este lote no la
+  cambia ni la quita.
+- Detalles: `idevicebackup2 info <carpeta>` lee el
+  Info.plist y muestra Device Name, Product Version,
+  Product Type, Serial Number, Target Identifier,
+  Unique Identifier, Last Backup Date, Build Version
+  y si está cifrado. El listado de copias locales
+  (`list_local_backups` en `src/iphone/backup.rs`) no
+  necesita el equipo: recorre la carpeta raíz y cada
+  subcarpeta con Info.plist + Manifest.plist es una
+  copia, con su tamaño y su fecha (la más reciente
+  primero).
+- `list`: ficheros de la última copia en CSV (una fila
+  por fichero); el parseo es genérico (campos
+  entrecomillados con comas dentro).
+
 ## Cierre de dependencias (verificado con objdump)
 
 - `ideviceinfo.exe` → libimobiledevice-1.0,
@@ -305,6 +370,8 @@ sobre el zip v20261206-74585f8; tamaños y SHA-256 en
 - `idevicesyslog.exe`, `idevicecrashreport.exe` →
   libimobiledevice-1.0, libimobiledevice-glue-1.0,
   libplist-2.0.
+- `idevicebackup2.exe` → libimobiledevice-1.0,
+  libimobiledevice-glue-1.0, libplist-2.0.
 - `libimobiledevice-1.0.dll` → glue, plist, ssl-4,
   usbmuxd-2.0. `libusbmuxd-2.0.dll` → glue, plist.
 - `idevicerestore.exe` → libcurl-4, libirecovery-1.0,

@@ -1,6 +1,7 @@
 // panels_iphone.rs — Paneles iPhone de la GUI (egui):
 // información, diagnóstico y batería, apps, log en vivo y
-// crash reports, Recovery, restore con IPSW y DFU.
+// crash reports, copia de seguridad local, Recovery,
+// restore con IPSW y DFU.
 //
 // Espejo de menu.rs (iphone_info_action,
 // iphone_battery_action, iphone_storage_action,
@@ -8,15 +9,19 @@
 // iphone_list_apps_action, iphone_install_app_action,
 // iphone_upgrade_app_action, iphone_uninstall_app_action,
 // iphone_syslog_action, iphone_crash_reports_action,
+// iphone_create_backup_action, iphone_list_backups_action,
+// iphone_backup_info_action, iphone_restore_backup_action,
 // iphone_enter_recovery_action, iphone_exit_recovery_action,
 // iphone_restore_action, iphone_dfu_query_action,
 // iphone_dfu_entry_action): llaman a las MISMAS APIs de
 // iphone/ (device_info, battery_info, storage_info,
 // power_device, take_screenshot, list_apps, install_app,
 // upgrade_app, uninstall_app, stream_syslog,
-// download_crash_reports, enter_recovery,
-// exit_recovery, restore, dfu_query). Todo el trabajo que
-// bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
+// download_crash_reports, create_backup,
+// list_local_backups, backup_info, restore_backup,
+// enter_recovery, exit_recovery, restore, dfu_query). Todo
+// el trabajo que bloquea va por GuiApp::spawn_job, nunca en
+// el hilo de UI.
 //
 // Sin logo de marca (no hay Brand::Apple: el logo no está
 // en logos_data.rs): la cabecera es un título en texto.
@@ -24,10 +29,12 @@
 // comprueba solo al pulsar el botón, no en cada frame
 // (llama a `sc query` en Windows).
 //
-// Solo lectura, salvo entrar/salir de Recovery y el
+// Solo lectura, salvo entrar/salir de Recovery, el
 // restore (que escribe en el equipo con un IPSW firmado
-// por Apple). El borrado (`-e`) pide confirmación modal
-// como el borrado de userdata de Odin. Sin bypass de
+// por Apple) y la restauración de una copia (que
+// sobrescribe los datos del equipo). El borrado (`-e`) y
+// el restore de una copia piden confirmación modal, como
+// el borrado de userdata de Odin. Sin bypass de
 // passcode, Activation Lock, MDM ni desbloqueo de
 // operadora (ver iphone/mod.rs).
 
@@ -36,16 +43,21 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::core::usb_monitor::DeviceMode;
-use crate::gui::app::{panel_button_enabled, row_button, GuiApp, JobOutput};
+use crate::gui::app::{panel_button_enabled, row_button, row_button_enabled, GuiApp, JobOutput};
+use crate::iphone::assets::tool_path;
+use crate::iphone::backup::backup_progress_percent;
+use crate::iphone::diagnostics::format_bytes;
 use crate::iphone::syslog::line_matches_text;
 use crate::iphone::{
-    apple_mobile_device_status, apps_ready, battery_info, device_info, dfu_entry_steps, dfu_query,
-    dfu_send_command, dfu_send_file, download_crash_reports, enter_recovery, exit_recovery,
-    extended_ready, install_app, is_iphone_device, list_apps, missing_apps_files,
-    missing_extended_files, power_device, restore as iphone_restore, storage_info, stream_syslog,
+    apple_mobile_device_status, apps_ready, battery_info, create_backup, device_info,
+    dfu_entry_steps, dfu_query, dfu_send_command, dfu_send_file, download_crash_reports,
+    enter_recovery, exit_recovery, extended_ready, install_app, is_iphone_device, list_apps,
+    list_local_backups, missing_apps_files, missing_extended_files, power_device,
+    restore as iphone_restore, restore_backup, storage_info, stream_syslog,
     suggest_cryptex_size_mib, take_screenshot, uninstall_app, upgrade_app,
-    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, CrashOptions, PowerAction,
-    RestoreOptions, SyslogFilter, APPLE_MOBILE_DEVICE_HINT,
+    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, BackupOptions,
+    BackupRestoreOptions, CrashOptions, LocalBackup, PowerAction, RestoreOptions, SyslogFilter,
+    APPLE_MOBILE_DEVICE_HINT,
 };
 
 use super::panels_adb::send_line;
@@ -72,6 +84,25 @@ pub struct IphoneState {
     pub syslog_output: Vec<String>,
     /// Salida propia del último job de crash reports.
     pub crash_output: Vec<String>,
+    /// Salida propia del último job de copia de seguridad
+    /// (crear o restaurar).
+    pub backup_output: Vec<String>,
+    /// Carpeta raíz de las copias de seguridad locales.
+    pub backup_dir: String,
+    /// Copia completa (--full) en vez de incremental.
+    pub backup_full: bool,
+    /// UDID de la copia local seleccionada en la lista
+    /// (None = ninguna seleccionada).
+    pub backup_selected: Option<String>,
+    /// Opciones del restore de la copia seleccionada.
+    pub backup_restore_options: BackupRestoreOptions,
+    /// Contraseña del backup cifrado (solo se pide si la
+    /// copia seleccionada está cifrada; se borra al lanzar
+    /// el restore, no se queda en el estado).
+    pub backup_password: String,
+    /// Ventana de confirmación del restore de la copia
+    /// abierta.
+    pub confirm_restore_backup: bool,
     /// Proceso del filtro del log en vivo (-p; vacío =
     /// todos los procesos).
     pub syslog_process: String,
@@ -136,6 +167,13 @@ impl Default for IphoneState {
             apps_output: Vec::new(),
             syslog_output: Vec::new(),
             crash_output: Vec::new(),
+            backup_output: Vec::new(),
+            backup_dir: "iphone-backups".to_string(),
+            backup_full: false,
+            backup_selected: None,
+            backup_restore_options: BackupRestoreOptions::default(),
+            backup_password: String::new(),
+            confirm_restore_backup: false,
             syslog_process: String::new(),
             syslog_text: String::new(),
             syslog_quiet: false,
@@ -245,6 +283,33 @@ fn apps_warning(ui: &mut egui::Ui) {
             );
         }
     }
+}
+
+/// Aviso si falta `idevicebackup2.exe` (motor base): sin
+/// él no hay ni crear backup ni restaurar.
+fn backup_warning(ui: &mut egui::Ui) {
+    if !backup_ready() {
+        ui.colored_label(
+            warning_text_color(ui.visuals().dark_mode),
+            "Falta idevicebackup2.exe (motor libimobiledevice): no hay copia de seguridad ni restore. Ver docs/iphone-engine.md.",
+        );
+    }
+}
+
+/// True si está `idevicebackup2.exe` (motor base, en la
+/// tabla de CORE_TOOLS): sin él no hay backup ni restore.
+fn backup_ready() -> bool {
+    tool_path("idevicebackup2.exe").is_ok()
+}
+
+/// Último porcentaje de progreso de la salida del job
+/// (`Receiving ... N%` al crear, `Sending ... N%` al
+/// restaurar): la última línea con porcentaje manda.
+fn last_backup_progress(output: &[String]) -> Option<f64> {
+    output
+        .iter()
+        .rev()
+        .find_map(|line| backup_progress_percent(line))
 }
 
 /// Panel de información: `ideviceinfo` (solo lectura). El
@@ -1136,6 +1201,293 @@ fn show_uninstall_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
                     send_line(&tx, &format!("No se pudo desinstalar {bundle_id}: {error}"))
                 }
             },
+        );
+    }
+}
+
+/// Panel de copia de seguridad local: crear un backup por
+/// `idevicebackup2 backup` (incremental, o completo con
+/// --full), listar las copias locales de la carpeta
+/// (`<carpeta>/<UDID>/` con Info.plist y Manifest.plist,
+/// solo lectura del disco) y restaurar la seleccionada por
+/// `idevicebackup2 restore`, con confirmación explícita
+/// (el restore sobrescribe los datos del equipo y lo
+/// reinicia). La contraseña solo se pide si la copia está
+/// cifrada y va por BACKUP_PASSWORD, nunca por argv. El
+/// equipo tiene que estar en modo normal y confiado para
+/// crear y para restaurar; la lista de copias no necesita
+/// equipo. El progreso (`Receiving`/`Sending ... N%`) se
+/// muestra en streaming (líneas + barra).
+pub fn show_iphone_backup(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: copia de seguridad");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    amds_warning(app, ui);
+    backup_warning(ui);
+    ui.label("Crea una copia de seguridad local del iPhone en la carpeta (<carpeta>/<UDID>/) o restaura una copia que ya haya. Crear es incremental salvo que se marque completa; restaurar sobrescribe los datos del equipo y pide confirmación.");
+    ui.label("Carpeta de backups:");
+    pickers::open_folder_field(ui, &mut app.iphone_state.backup_dir);
+    ui.checkbox(
+        &mut app.iphone_state.backup_full,
+        "Copia completa (--full): fuerza una copia completa en vez de incremental",
+    );
+    let busy = app.is_busy();
+    let root = PathBuf::from(app.iphone_state.backup_dir.trim());
+    match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+        Ok(device) => {
+            if panel_button_enabled(
+                ui,
+                !busy && backup_ready() && !app.iphone_state.backup_dir.trim().is_empty(),
+                "Crear backup",
+            )
+            .clicked()
+            {
+                let udid = device.serial_number.clone();
+                let full = app.iphone_state.backup_full;
+                let root = root.clone();
+                app.spawn_job("iPhone crear backup", JobOutput::IphoneBackup, move |tx| {
+                    let mut send = |line: &str| send_line(&tx, line);
+                    match create_backup(udid.as_deref(), &root, BackupOptions { full }, &mut send) {
+                        Ok(()) => send_line(&tx, "Backup creado."),
+                        Err(error) => {
+                            send_line(&tx, &format!("No se pudo crear el backup: {error}"))
+                        }
+                    }
+                });
+            }
+        }
+        Err(message) => {
+            ui.label(message);
+        }
+    }
+    if let Some(percent) = last_backup_progress(&app.iphone_state.backup_output) {
+        ui.add(
+            egui::ProgressBar::new(((percent / 100.0).clamp(0.0, 1.0)) as f32)
+                .text(format!("Progreso: {percent:.0}%")),
+        );
+    }
+    ui.separator();
+    ui.heading("Copias locales");
+    let backups = list_local_backups(&root);
+    if app.iphone_state.backup_dir.trim().is_empty() {
+        ui.label("Escribe la carpeta de backups para ver las copias locales.");
+    } else if backups.is_empty() {
+        ui.label(format!("Sin copias de seguridad en {}.", root.display()));
+    } else {
+        let selected = app.iphone_state.backup_selected.clone();
+        ui.label(format!("{} copias:", backups.len()));
+        for backup in &backups {
+            let is_selected = selected.as_deref() == Some(backup.udid.as_str());
+            if ui
+                .selectable_label(is_selected, backup.display_line())
+                .clicked()
+            {
+                app.iphone_state.backup_selected = Some(backup.udid.clone());
+            }
+        }
+    }
+    let selected_backup = app
+        .iphone_state
+        .backup_selected
+        .as_ref()
+        .and_then(|udid| backups.iter().find(|backup| &backup.udid == udid));
+    if let Some(backup) = selected_backup {
+        ui.separator();
+        for line in backup.info.display_lines() {
+            ui.label(line);
+        }
+        ui.label(format!("Carpeta: {}", backup.dir.display()));
+        ui.label(format!("Tamaño: {}", format_bytes(backup.size_bytes)));
+        let encrypted = backup.info.is_encrypted;
+        let options = &mut app.iphone_state.backup_restore_options;
+        ui.checkbox(
+            &mut options.system,
+            "Restaurar también los ficheros del sistema (--system)",
+        );
+        ui.checkbox(
+            &mut options.settings,
+            "Restaurar los ajustes del equipo (--settings)",
+        );
+        ui.checkbox(
+            &mut options.copy,
+            "Copiar la carpeta del backup antes de restaurar (--copy)",
+        );
+        ui.checkbox(
+            &mut options.remove,
+            "Borrar del equipo lo que no se restaura (--remove)",
+        );
+        ui.checkbox(
+            &mut options.skip_apps,
+            "No reinstalar las apps tras el restore (--skip-apps)",
+        );
+        if encrypted {
+            ui.label("Contraseña del backup cifrado:");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.iphone_state.backup_password).password(true),
+            );
+        }
+        if panel_button_enabled(ui, !busy && backup_ready(), "Restaurar esta copia").clicked() {
+            match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+                Ok(device) => {
+                    app.pin_confirm_device(Some(&device));
+                    app.iphone_state.confirm_restore_backup = true;
+                }
+                Err(message) => app.log_line(message),
+            }
+        }
+    }
+    show_restore_backup_confirm_window(app, ui);
+    if !app.iphone_state.backup_output.is_empty() {
+        let count = app.iphone_state.backup_output.len();
+        ui.label(format!("{count} líneas:"));
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &app.iphone_state.backup_output {
+                    ui.label(line);
+                }
+            });
+    }
+    if app.is_busy() {
+        ui.label("Trabajando… (crear un backup o restaurar dura minutos; Stop lo para)");
+    }
+}
+
+/// Lanza el job de restore de la copia seleccionada (la
+/// confirmación ya se pidió antes; la contraseña va por
+/// BACKUP_PASSWORD, nunca por argv, y se borra del estado
+/// del panel al lanzar).
+fn start_restore_backup_job(app: &mut GuiApp, backup: LocalBackup) {
+    let root = PathBuf::from(app.iphone_state.backup_dir.trim());
+    let udid = backup.udid.clone();
+    let options = app.iphone_state.backup_restore_options;
+    let password = if backup.info.is_encrypted {
+        let password = app.iphone_state.backup_password.trim().to_string();
+        if password.is_empty() {
+            None
+        } else {
+            Some(password)
+        }
+    } else {
+        None
+    };
+    app.iphone_state.backup_password.clear();
+    app.spawn_job(
+        "iPhone restaurar backup",
+        JobOutput::IphoneBackup,
+        move |tx| {
+            let mut send = |line: &str| send_line(&tx, line);
+            match restore_backup(Some(&udid), &root, options, password.as_deref(), &mut send) {
+                Ok(()) => send_line(&tx, "Restore completado: el iPhone se reinicia."),
+                Err(error) => send_line(&tx, &format!("No se pudo restaurar el backup: {error}")),
+            }
+        },
+    );
+}
+
+/// Ventana de confirmación del restore de una copia: el
+/// restore sobrescribe los datos del iPhone con los de la
+/// copia y lo reinicia al terminar. Si la copia está
+/// cifrada, el botón no se activa hasta escribir la
+/// contraseña en el panel.
+fn show_restore_backup_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if !app.iphone_state.confirm_restore_backup {
+        return;
+    }
+    let root = PathBuf::from(app.iphone_state.backup_dir.trim());
+    let selected = app.iphone_state.backup_selected.clone().and_then(|udid| {
+        list_local_backups(&root)
+            .into_iter()
+            .find(|backup| backup.udid == udid)
+    });
+    let Some(backup) = selected else {
+        // La copia seleccionada ya no está en la carpeta.
+        app.iphone_state.confirm_restore_backup = false;
+        app.log_line("La copia seleccionada ya no está en la carpeta de backups.".to_string());
+        return;
+    };
+    let device_line = app.confirm_device_label();
+    let encrypted = backup.info.is_encrypted;
+    let password_missing = encrypted && app.iphone_state.backup_password.trim().is_empty();
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let response = egui::Modal::new(egui::Id::unique("confirm-iphone-restore-backup")).show(
+        ui.ctx(),
+        |ui| {
+            ui.heading("Confirmar restauración");
+            ui.label(device_line.as_str());
+            ui.label(backup.display_line());
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                "El restore sobrescribe los datos del iPhone con los de la copia. El equipo se reinicia al terminar.",
+            );
+            if encrypted {
+                ui.label("Copia cifrada: la contraseña se escribe en el panel (campo de contraseña).");
+            }
+            if password_missing {
+                ui.colored_label(
+                    error_text_color(ui.visuals().dark_mode),
+                    "Falta la contraseña del backup cifrado.",
+                );
+            }
+            ui.horizontal(|ui| {
+                if row_button_enabled(ui, !password_missing, "Restaurar").clicked() {
+                    confirmed = true;
+                }
+                if row_button(ui, "Cancelar").clicked() {
+                    cancelled = true;
+                }
+            });
+        },
+    );
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.iphone_state.confirm_restore_backup = false;
+    }
+    if confirmed {
+        match app.resolve_pinned_device_in_mode(DeviceMode::IphoneNormal) {
+            Ok(_) => start_restore_backup_job(app, backup),
+            Err(message) => {
+                app.iphone_state.backup_output.push(message.clone());
+                app.log_line(message);
+            }
+        }
+    }
+    if closing {
+        app.clear_confirm_device();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_backup_progress_reads_last_percent_line() {
+        let output = vec![
+            ">>> iPhone crear backup".to_string(),
+            "Receiving foo 42% (1.0 MB / 2.4 MB)".to_string(),
+            "Receiving bar 99.5% (9.9 MB / 10.0 MB)".to_string(),
+            "Backup Successful.".to_string(),
+        ];
+        assert_eq!(last_backup_progress(&output), Some(99.5));
+        assert_eq!(last_backup_progress(&output[..2]), Some(42.0));
+        assert!(last_backup_progress(&["Backup Successful.".to_string()]).is_none());
+        assert!(last_backup_progress(&[]).is_none());
+    }
+
+    #[test]
+    fn backup_state_defaults_to_incremental_without_selection() {
+        let state = IphoneState::default();
+        assert_eq!(state.backup_dir, "iphone-backups");
+        assert!(!state.backup_full);
+        assert!(state.backup_selected.is_none());
+        assert!(!state.confirm_restore_backup);
+        assert!(state.backup_output.is_empty());
+        assert_eq!(
+            state.backup_restore_options,
+            BackupRestoreOptions::default()
         );
     }
 }

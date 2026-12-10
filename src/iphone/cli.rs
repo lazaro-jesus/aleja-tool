@@ -2,7 +2,7 @@
 // libimobiledevice (ideviceinfo, idevice_id,
 // ideviceenterrecovery, idevicerestore, irecovery,
 // idevicediagnostics, idevicescreenshot, ideviceinstaller,
-// idevicesyslog, idevicecrashreport).
+// idevicesyslog, idevicecrashreport, idevicebackup2).
 //
 // Igual que adb/cli.rs: cada llamada es un proceso corto
 // (sin servidor propio: en Windows los CLIs hablan con el
@@ -42,6 +42,11 @@ use super::apps::{
     validate_bundle_id, validate_ipa, AppListScope, InstalledApp,
 };
 use super::assets;
+use super::backup::{
+    backup_args, backup_info_args, backup_list_args, list_local_backups, parse_backup_file_list,
+    parse_backup_info, restore_backup_args, validate_backup_dir, BackupInfo, BackupOptions,
+    BackupRestoreOptions, BACKUP_SUCCESS_MARKER, RESTORE_SUCCESS_MARKER,
+};
 use super::crash::{crash_report_args, list_crash_files, CrashOptions, CrashReport};
 use super::dfu::{irecovery_args, parse_irecovery_query_output, DfuQuery, IrecoveryCommand};
 use super::diagnostics::{
@@ -66,6 +71,11 @@ pub const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Tiempo máximo de un restore completo (el flasheo del
 /// IPSW dura minutos).
 pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// Tiempo máximo de un backup o un restore de backup: una
+/// copia completa de un equipo lleno dura minutos (como el
+/// restore de IPSW).
+pub const BACKUP_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Tiempo máximo de instalar/actualizar una app (la
 /// subida del .ipa por AFC y la instalación duran minutos
@@ -641,6 +651,157 @@ pub fn download_crash_reports(
     Ok(list_crash_files(dir))
 }
 
+/// Copia de seguridad local por `idevicebackup2 backup`
+/// (modo normal, equipo confiado). La carpeta raíz se
+/// crea si no existe (el CLI exige que exista); la copia
+/// queda en `<carpeta>/<UDID>/` (Info.plist,
+/// Manifest.plist, Status.plist). La salida se
+/// retransmite línea a línea por `on_line` (progreso
+/// `Receiving ... N%`); al terminar se exige la frase
+/// `Backup Successful.` en la salida. Sin ella, Err
+/// aunque el proceso termine con código 0.
+pub fn create_backup(
+    udid: Option<&str>,
+    dir: &Path,
+    options: BackupOptions,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(), ChannelError> {
+    let Some(tool) = find_tool("idevicebackup2.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicebackup2.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    std::fs::create_dir_all(dir).map_err(|error| {
+        ChannelError::Protocol(format!(
+            "no se pudo crear la carpeta de backups {}: {error}",
+            dir.display()
+        ))
+    })?;
+    let args = backup_args(udid, dir, options);
+    let lines = run_streaming(
+        &tool,
+        &args,
+        BACKUP_TIMEOUT,
+        "idevicebackup2",
+        None,
+        on_line,
+    )?;
+    let text = lines.join("\n");
+    if text.contains(BACKUP_SUCCESS_MARKER) {
+        Ok(())
+    } else {
+        Err(ChannelError::Protocol(format!(
+            "idevicebackup2 no confirmó el backup en {} (falta «{BACKUP_SUCCESS_MARKER}» en la salida)",
+            dir.display()
+        )))
+    }
+}
+
+/// Restaura la última copia correcta del equipo por
+/// `idevicebackup2 restore` (modo normal, equipo
+/// confiado). La carpeta se valida en el host ANTES de
+/// lanzar nada (Info.plist + Manifest.plist; si el
+/// backup está cifrado hace falta la contraseña, que se
+/// pasa por la variable BACKUP_PASSWORD, nunca por
+/// argv). La salida se retransmite línea a línea por
+/// `on_line` (progreso `Sending ... N%`); al terminar
+/// se exige la frase `Restore Successful.` en la
+/// salida. El equipo se reinicia al terminar (salvo que
+/// el CLI se llame con --no-reboot, que el tool no
+/// expone).
+pub fn restore_backup(
+    udid: Option<&str>,
+    dir: &Path,
+    options: BackupRestoreOptions,
+    password: Option<&str>,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(), ChannelError> {
+    let Some(tool) = find_tool("idevicebackup2.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicebackup2.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    // Sin UDID no se puede validar la carpeta en el host:
+    // si la raíz trae una sola copia, es esa; si trae
+    // varias, hay que elegir el equipo (y si no trae
+    // ninguna, no hay nada que restaurar).
+    let udid = match udid.filter(|udid| !udid.is_empty()) {
+        Some(udid) => udid.to_string(),
+        None => {
+            let backups = list_local_backups(dir);
+            match backups.len() {
+                0 => {
+                    return Err(ChannelError::Protocol(format!(
+                        "no hay copias de seguridad en {}",
+                        dir.display()
+                    )));
+                }
+                1 => backups[0].udid.clone(),
+                _ => {
+                    return Err(ChannelError::Protocol(
+                        "hay varias copias en la carpeta: elige el equipo (UDID) a restaurar"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    };
+    validate_backup_dir(dir, &udid, password).map_err(ChannelError::Protocol)?;
+    let args = restore_backup_args(Some(&udid), dir, options);
+    let env = password.map(|password| ("BACKUP_PASSWORD", password.to_string()));
+    let lines = run_streaming(&tool, &args, BACKUP_TIMEOUT, "idevicebackup2", env, on_line)?;
+    let text = lines.join("\n");
+    if text.contains(RESTORE_SUCCESS_MARKER) {
+        Ok(())
+    } else {
+        Err(ChannelError::Protocol(format!(
+            "idevicebackup2 no confirmó el restore desde {} (falta «{RESTORE_SUCCESS_MARKER}» en la salida)",
+            dir.display()
+        )))
+    }
+}
+
+/// Detalles de la última copia de un equipo por
+/// `idevicebackup2 info` (lee el Info.plist de
+/// `<carpeta>/<UDID>/`; no escribe nada en el equipo).
+/// Sin UDID se usa el equipo conectado.
+pub fn backup_info(udid: Option<&str>, dir: &Path) -> Result<BackupInfo, ChannelError> {
+    let Some(tool) = find_tool("idevicebackup2.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicebackup2.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = backup_info_args(udid, dir);
+    let text = run_capture_stdout(&tool, &args, SHORT_TIMEOUT, "idevicebackup2")?;
+    let info = parse_backup_info(&text);
+    if info.is_empty() {
+        return Err(ChannelError::Protocol(format!(
+            "idevicebackup2 info no devolvió datos de la copia en {}",
+            dir.display()
+        )));
+    }
+    Ok(info)
+}
+
+/// Ficheros de la última copia de un equipo por
+/// `idevicebackup2 list` (CSV, una fila por fichero).
+/// Sin UDID se usa el equipo conectado. Una copia sin
+/// ficheros listados es válida (lista vacía, no error).
+pub fn list_backup_files(udid: Option<&str>, dir: &Path) -> Result<Vec<Vec<String>>, ChannelError> {
+    let Some(tool) = find_tool("idevicebackup2.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicebackup2.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = backup_list_args(udid, dir);
+    let text = run_capture_stdout(&tool, &args, SHORT_TIMEOUT, "idevicebackup2")?;
+    Ok(parse_backup_file_list(&text))
+}
+
 /// Mete el equipo en Recovery (`ideviceenterrecovery`):
 /// el equipo tiene que estar en modo normal y confiado
 /// (emparejado). Después, el equipo aparece como
@@ -1082,6 +1243,11 @@ mod tests {
     #[test]
     fn restore_timeout_is_30_minutes() {
         assert_eq!(RESTORE_TIMEOUT, Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn backup_timeout_is_30_minutes() {
+        assert_eq!(BACKUP_TIMEOUT, Duration::from_secs(1800));
     }
 
     #[test]

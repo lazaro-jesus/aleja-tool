@@ -3,9 +3,10 @@
 // Un JSON pequeño junto al .exe (aleja-settings.json), con
 // el mismo patrón de ruta que el almacén del APK manager
 // (apk_manager::store_path: current_exe -> directorio del
-// trabajo como fallback). Hoy solo guarda el tema; el
-// formato admite más campos sin romper ficheros viejos
-// (todo campo nuevo lleva #[serde(default)]).
+// trabajo como fallback). Hoy guarda el tema y el
+// interruptor global de ADB; el formato admite más campos
+// sin romper ficheros viejos (todo campo nuevo lleva
+// #[serde(default)] o un default explícito).
 
 use std::path::{Path, PathBuf};
 
@@ -22,12 +23,27 @@ pub struct AppSettings {
     /// Tema de la interfaz (por defecto, oscuro: el actual).
     #[serde(default)]
     pub theme: Theme,
+    /// Interruptor global de ADB (por defecto, activado: el
+    /// comportamiento actual). Con ADB apagado, ALEJA no
+    /// lanza adb.exe en todo el programa (ver
+    /// adb::cli::ADB_ENABLED). El default explícito es
+    /// necesario: #[serde(default)] en un bool sería false y
+    /// apagaría ADB en todos los ficheros viejos.
+    #[serde(default = "default_adb_enabled")]
+    pub adb_enabled: bool,
+}
+
+/// ADB activado: el comportamiento actual y el valor de los
+/// ficheros de ajustes viejos, que no traen el campo.
+fn default_adb_enabled() -> bool {
+    true
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
+            adb_enabled: true,
         }
     }
 }
@@ -95,9 +111,27 @@ mod tests {
         let path = test_path();
         let settings = AppSettings {
             theme: Theme::Light,
+            adb_enabled: false,
         };
         settings.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), settings);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_old_file_without_adb_enabled_defaults_to_enabled() {
+        // Ficheros viejos (solo theme) deben seguir con ADB
+        // activado: el comportamiento actual no cambia al
+        // actualizar.
+        let path = test_path();
+        std::fs::write(&path, "{\"theme\":\"Light\"}").unwrap();
+        assert_eq!(
+            AppSettings::load_from(&path),
+            AppSettings {
+                theme: Theme::Light,
+                adb_enabled: true,
+            }
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -115,5 +149,6 @@ mod tests {
     #[test]
     fn settings_default_is_dark() {
         assert_eq!(AppSettings::default().theme, Theme::Dark);
+        assert!(AppSettings::default().adb_enabled);
     }
 }

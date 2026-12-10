@@ -948,6 +948,12 @@ pub struct GuiApp {
     /// arrancar desde aleja-settings.json y se persiste al
     /// cambiarlo con el conmutador de la barra superior.
     pub theme: Theme,
+    /// Interruptor global de ADB (botón "ADB" de la barra
+    /// superior): con ADB apagado, ningún adb.exe se lanza
+    /// en todo el programa (la puerta está en adb::cli::run).
+    /// Se aplica al arrancar desde aleja-settings.json y se
+    /// persiste al cambiarlo con el botón.
+    pub adb_enabled: bool,
     /// Caché de texturas de logos de marca, por marca y tema
     /// (ver gui::logos::GuiApp::brand_texture). Es pub(crate)
     /// porque la caché la gestiona logos.rs, módulo hermano.
@@ -1052,6 +1058,7 @@ impl GuiApp {
             tested_catalog: crate::core::tested_devices::load_embedded().unwrap_or_default(),
             mtk_catalog: crate::mtk::devices::embedded_devices(),
             theme: Theme::default(),
+            adb_enabled: true,
             logos: HashMap::new(),
             devices: Vec::new(),
             selected: None,
@@ -1787,6 +1794,27 @@ impl GuiApp {
                         apply_theme(ui.ctx(), self.theme);
                         AppSettings {
                             theme: self.theme,
+                            adb_enabled: self.adb_enabled,
+                        }
+                        .save();
+                    }
+                    // Interruptor global de ADB: apaga/enciende
+                    // adb.exe en todo el programa (la puerta
+                    // está en adb::cli::run). Con ADB apagado
+                    // ALEJA no lanza ni kill-server, así que no
+                    // interfiere con otros programas que usan
+                    // ADB; los caminos USB directos (nusb, Mi
+                    // Assistant) siguen funcionando. Sin
+                    // confirmación: es reversible con otro clic,
+                    // como el Stop. Persiste en
+                    // aleja-settings.json junto con el tema.
+                    let adb_label = if self.adb_enabled { "ADB: sí" } else { "ADB: no" };
+                    if ui.button(adb_label).clicked() {
+                        self.adb_enabled = !self.adb_enabled;
+                        crate::adb::cli::set_adb_enabled(self.adb_enabled);
+                        AppSettings {
+                            theme: self.theme,
+                            adb_enabled: self.adb_enabled,
                         }
                         .save();
                     }
@@ -2429,7 +2457,9 @@ pub fn run_gui() {
             // El tema guardado (aleja-settings.json; por
             // defecto, oscuro) se aplica antes del primer
             // frame; GuiApp guarda el mismo valor para el
-            // conmutador de la barra superior.
+            // conmutador de la barra superior. Igual con el
+            // interruptor global de ADB: el flag se inicializa
+            // con el valor guardado (por defecto, activado).
             let settings = AppSettings::load();
             apply_theme(&cc.egui_ctx, settings.theme);
             // Fuente del sistema (Segoe UI Variable en
@@ -2438,6 +2468,8 @@ pub fn run_gui() {
             install_system_font(&cc.egui_ctx);
             let mut app = GuiApp::new();
             app.theme = settings.theme;
+            app.adb_enabled = settings.adb_enabled;
+            crate::adb::cli::set_adb_enabled(settings.adb_enabled);
             Ok(Box::new(app))
         }),
     ) {

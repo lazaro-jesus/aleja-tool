@@ -86,8 +86,8 @@ pub enum PostFlashSkipReason {
     /// Apareció como `unauthorized`: falta aceptar el diálogo
     /// "Allow USB debugging" en el teléfono.
     Unauthorized,
-    /// Apareció como `offline` y no respondió ni con
-    /// `adb reconnect offline`.
+    /// Apareció como `offline` o `connecting` y no respondió
+    /// ni con `adb reconnect offline`.
     Offline,
 }
 
@@ -101,7 +101,7 @@ impl PostFlashSkipReason {
             PostFlashSkipReason::Cancelled => "AVISO: diagnóstico post-flash cancelado (Stop). El flash sigue siendo válido.".to_string(),
             PostFlashSkipReason::NotSeen => "AVISO: el equipo no apareció por ADB en 120 s: el diagnóstico no se pudo correr. Si la depuración USB no está activada en el equipo, ADB no puede conectar. El flash sigue siendo válido.".to_string(),
             PostFlashSkipReason::Unauthorized => "AVISO: el equipo apareció por ADB como unauthorized: falta aceptar \"Allow USB debugging\" en el teléfono. El diagnóstico no se pudo correr. El flash sigue siendo válido.".to_string(),
-            PostFlashSkipReason::Offline => "AVISO: el equipo apareció por ADB como offline y no respondió (se probó adb reconnect offline). El diagnóstico no se pudo correr. El flash sigue siendo válido.".to_string(),
+            PostFlashSkipReason::Offline => "AVISO: el equipo apareció por ADB como offline o connecting y no respondió (se probó adb reconnect offline). El diagnóstico no se pudo correr. El flash sigue siendo válido.".to_string(),
         }
     }
 }
@@ -155,8 +155,8 @@ fn probe_devices(listed: &[CliDevice], serial_hint: &str) -> Probe {
 
 /// Espera a que el equipo aparezca por ADB en estado
 /// `device`. Sondea `adb devices` cada 2 s hasta el plazo;
-/// si el equipo se ve `offline`, prueba `adb reconnect
-/// offline` en cada sondeo (patrón de transport.rs). Si se
+/// si el equipo se ve `offline` o `connecting`, prueba
+/// `adb reconnect offline` en cada sondeo (patrón de transport.rs). Si se
 /// pide Stop, se aborta la espera. Devuelve la serie
 /// efectiva o el motivo por el que no se pudo esperar más.
 pub fn wait_for_adb_device(
@@ -174,7 +174,7 @@ pub fn wait_for_adb_device(
             match probe_devices(&listed, serial_hint) {
                 Probe::Ready(serial) => return Ok(serial),
                 Probe::Seen(state) => {
-                    if state == CliDeviceState::Offline {
+                    if state.is_reconnectable() {
                         let _ = cli::reconnect_offline(adb);
                     }
                     last_seen = Some(state);
@@ -189,11 +189,19 @@ pub fn wait_for_adb_device(
         }
         std::thread::sleep(POST_FLASH_POLL_INTERVAL);
     }
-    Err(match last_seen {
+    Err(skip_reason_for_last_seen(last_seen))
+}
+
+/// Motivo de salto por el último estado visto del equipo:
+/// unauthorized y offline/connecting (con reconnect probado)
+/// tienen aviso propio; cualquier otro estado visto (o
+/// ninguno) es NotSeen.
+fn skip_reason_for_last_seen(last_seen: Option<CliDeviceState>) -> PostFlashSkipReason {
+    match last_seen {
         Some(CliDeviceState::Unauthorized) => PostFlashSkipReason::Unauthorized,
-        Some(CliDeviceState::Offline) => PostFlashSkipReason::Offline,
+        Some(state) if state.is_reconnectable() => PostFlashSkipReason::Offline,
         _ => PostFlashSkipReason::NotSeen,
-    })
+    }
 }
 
 /// Parseo de la salida de un `getprop` o de `uname -r`:
@@ -409,6 +417,39 @@ mod tests {
         assert_eq!(
             probe_devices(&only_offline, ""),
             Probe::Seen(CliDeviceState::Offline)
+        );
+    }
+
+    #[test]
+    fn connecting_device_is_seen_and_maps_to_offline_skip_reason() {
+        // Descubrimiento de Lachi, 2026-12-10: un equipo en
+        // `connecting` se recupera con `adb reconnect offline`,
+        // igual que uno offline.
+        let connecting = CliDeviceState::Other("connecting".to_string());
+        let listed = vec![cli_device("LMK4104TIJR4IVYD79", connecting.clone())];
+        assert_eq!(
+            probe_devices(&listed, "LMK4104TIJR4IVYD79"),
+            Probe::Seen(connecting.clone())
+        );
+        assert_eq!(
+            skip_reason_for_last_seen(Some(connecting)),
+            PostFlashSkipReason::Offline
+        );
+        assert_eq!(
+            skip_reason_for_last_seen(Some(CliDeviceState::Offline)),
+            PostFlashSkipReason::Offline
+        );
+        assert_eq!(
+            skip_reason_for_last_seen(Some(CliDeviceState::Unauthorized)),
+            PostFlashSkipReason::Unauthorized
+        );
+        assert_eq!(
+            skip_reason_for_last_seen(Some(CliDeviceState::Other("sideload".to_string()))),
+            PostFlashSkipReason::NotSeen
+        );
+        assert_eq!(
+            skip_reason_for_last_seen(None),
+            PostFlashSkipReason::NotSeen
         );
     }
 }

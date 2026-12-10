@@ -180,6 +180,18 @@ impl CliDeviceState {
             CliDeviceState::Other(state) => state,
         }
     }
+
+    /// ¿Lo recupera `adb reconnect offline`? Los offline sí, y
+    /// los connecting también (descubrimiento de Lachi,
+    /// 2026-12-10: un equipo en `connecting` volvió a `device`
+    /// con `adb reconnect offline`, sin kill-server).
+    pub fn is_reconnectable(&self) -> bool {
+        match self {
+            CliDeviceState::Offline => true,
+            CliDeviceState::Other(state) => state == "connecting",
+            _ => false,
+        }
+    }
 }
 
 /// Un equipo listado por `adb devices`.
@@ -414,11 +426,12 @@ pub fn start_server(adb: &Path) -> Result<(), ChannelError> {
 }
 
 /// `adb reconnect offline`: pide al servidor que reconecte los
-/// equipos en estado offline (también los unauthorized), sin
-/// reiniciar el servidor. Más ligero que kill-server +
-/// start-server; el primer intento cuando un equipo aparece
-/// como offline en `adb devices` (descubrimiento de Lachi,
-/// 2026-12-02).
+/// equipos en estado offline (también los unauthorized), y los
+/// que aparecen como `connecting`, sin reiniciar el servidor.
+/// Más ligero que kill-server + start-server; el primer intento
+/// cuando un equipo aparece como offline o connecting en
+/// `adb devices` (descubrimiento de Lachi, 2026-12-02 para
+/// offline y 2026-12-10 para connecting).
 pub fn reconnect_offline(adb: &Path) -> Result<(), ChannelError> {
     run(adb, &["reconnect", "offline"], Duration::from_secs(30))?;
     Ok(())
@@ -429,6 +442,12 @@ pub fn has_offline_device(devices: &[CliDevice]) -> bool {
     devices
         .iter()
         .any(|device| device.state == CliDeviceState::Offline)
+}
+
+/// ¿Lista `adb devices` algún equipo recuperable con
+/// `adb reconnect offline` (offline o connecting)?
+pub fn has_reconnectable_device(devices: &[CliDevice]) -> bool {
+    devices.iter().any(|device| device.state.is_reconnectable())
 }
 
 /// `adb -s <serial> push <local> <remote>`.
@@ -1230,6 +1249,30 @@ mod tests {
         let devices = parse_devices_output("List of devices attached\nAAA device\n");
         assert!(!has_offline_device(&devices));
         assert!(!has_offline_device(&[]));
+    }
+
+    #[test]
+    fn connecting_state_is_reconnectable() {
+        // Descubrimiento de Lachi, 2026-12-10: un equipo en
+        // `connecting` volvió a `device` con
+        // `adb reconnect offline` (sin kill-server).
+        let devices =
+            parse_devices_output("List of devices attached\nLMK4104TIJR4IVYD79 connecting\n");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            devices[0].state,
+            CliDeviceState::Other("connecting".to_string())
+        );
+        assert!(!devices[0].state.is_connected());
+        assert!(devices[0].state.is_reconnectable());
+        assert!(has_reconnectable_device(&devices));
+        let offline = parse_devices_output("List of devices attached\nAAA offline\n");
+        assert!(has_reconnectable_device(&offline));
+        let usable = parse_devices_output(
+            "List of devices attached\nAAA device\nBBB unauthorized\nCCC sideload\n",
+        );
+        assert!(!has_reconnectable_device(&usable));
+        assert!(!has_reconnectable_device(&[]));
     }
 
     #[test]

@@ -33,16 +33,17 @@ pub fn open_adb_shell(
     let location = cli::find_adb().ok_or_else(|| {
         ChannelError::NotFound("no hay adb.exe incluido ni instalado".to_string())
     })?;
-    // Un equipo en estado offline se recupera con
-    // `adb reconnect offline`, sin reiniciar el servidor
-    // (descubrimiento de Lachi, 2026-12-02). Solo se intenta
-    // si `adb devices` lista algún equipo offline; a veces
-    // hace falta más de una vez, así que se reintenta hasta
-    // 5 veces y solo entonces se pasa a kill-server +
+    // Un equipo en estado offline o connecting se recupera
+    // con `adb reconnect offline`, sin reiniciar el servidor
+    // (descubrimiento de Lachi, 2026-12-02 para offline y
+    // 2026-12-10 para connecting). Solo se intenta si
+    // `adb devices` lista algún equipo en uno de esos estados;
+    // a veces hace falta más de una vez, así que se reintenta
+    // hasta 5 veces y solo entonces se pasa a kill-server +
     // start-server.
     if let Ok(devices) = cli::devices(&location.adb) {
-        if cli::has_offline_device(&devices) {
-            log("ADB: hay equipo(s) offline, probando adb reconnect offline (hasta 5 intentos)...");
+        if cli::has_reconnectable_device(&devices) {
+            log("ADB: hay equipo(s) offline o connecting, probando adb reconnect offline (hasta 5 intentos)...");
             for attempt in 1..=5 {
                 if let Err(error) = cli::reconnect_offline(&location.adb) {
                     log(&format!("adb reconnect offline falló: {error}"));
@@ -50,11 +51,11 @@ pub fn open_adb_shell(
                 }
                 // El equipo tarda un momento en re-enumerar.
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                // ¿Sigue offline el equipo que buscamos?
+                // ¿Sigue offline o connecting el equipo que buscamos?
                 let still_offline = cli::devices(&location.adb)
                     .map(|listed| {
                         listed.iter().any(|device| {
-                            device.state == cli::CliDeviceState::Offline
+                            device.state.is_reconnectable()
                                 && (serial_hint.is_empty() || device.serial == serial_hint)
                         })
                     })
@@ -67,11 +68,11 @@ pub fn open_adb_shell(
                 }
                 if attempt < 5 {
                     log(&format!(
-                        "ADB: el equipo sigue offline tras el intento {attempt}/5, reintentando..."
+                        "ADB: el equipo sigue offline o connecting tras el intento {attempt}/5, reintentando..."
                     ));
                 }
             }
-            log("ADB: el equipo sigue offline tras 5 intentos, pasando a kill-server...");
+            log("ADB: el equipo sigue offline o connecting tras 5 intentos, pasando a kill-server...");
         }
     }
     log("recuperación automática de ADB: adb kill-server + start-server y reintento...");

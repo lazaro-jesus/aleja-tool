@@ -49,6 +49,7 @@ $mtkDir = Join-Path $root "assets\mtk-da"
 $qcomDir = Join-Path $root "assets\qualcomm-firehose"
 $ptDir = Join-Path $root "assets\platform-tools"
 $iphoneDir = Join-Path $root "assets\libimobiledevice"
+$huaweiDir = Join-Path $root "assets\huawei-bootloaders"
 
 if (-not (Test-Path $exe)) {
     throw "No está el ejecutable: $exe (compila primero: cargo build --release)"
@@ -71,6 +72,12 @@ if (-not (Test-Path $ptDir)) {
 # sin él y el tool avisa al usar las operaciones iPhone.
 if (-not (Test-Path $iphoneDir)) {
     Write-Host "Aviso: no está la carpeta libimobiledevice: $iphoneDir (build.rs la descarga en la primera compilación) — el zip saldrá sin las operaciones iPhone"
+}
+# Bootloaders Huawei: OPCIONAL y sin conteo fijo (los aporta
+# el usuario: manifest.xml + imágenes). Si falta, el zip sale
+# sin él y el tool avisa al usar las operaciones Huawei.
+if (-not (Test-Path $huaweiDir)) {
+    Write-Host "Aviso: no está la carpeta huawei-bootloaders: $huaweiDir (la aporta el usuario) — el zip saldrá sin las operaciones Huawei"
 }
 
 $mtkFiles = Get-ChildItem -Recurse -File $mtkDir | Where-Object { $_.Name -ne ".ok" }
@@ -102,6 +109,9 @@ Copy-Item -Recurse -Path $qcomDir -Destination (Join-Path $stage "qualcomm-fireh
 Copy-Item -Recurse -Path $ptDir -Destination (Join-Path $stage "platform-tools") -ErrorAction Stop
 if (Test-Path $iphoneDir) {
     Copy-Item -Recurse -Path $iphoneDir -Destination (Join-Path $stage "libimobiledevice") -ErrorAction Stop
+}
+if (Test-Path $huaweiDir) {
+    Copy-Item -Recurse -Path $huaweiDir -Destination (Join-Path $stage "huawei-bootloaders") -ErrorAction Stop
 }
 Remove-Item -Path (Join-Path $stage "mtk-da\.ok") -ErrorAction SilentlyContinue
 Remove-Item -Path (Join-Path $stage "qualcomm-firehose\.ok") -ErrorAction SilentlyContinue
@@ -138,4 +148,4 @@ Remove-Item -Recurse -Force $stage
 
 $zip = Get-Item $outPath
 Write-Host "Listo: $outPath ($([math]::Round($zip.Length / 1MB, 1)) MB)"
-Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos) + libimobiledevice/ (motor base iPhone, si estaba)"
+Write-Host "Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos) + libimobiledevice/ (motor base iPhone, si estaba) + huawei-bootloaders/ (si estaba)"

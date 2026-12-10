@@ -120,6 +120,7 @@ pub fn models_for_destination(
         | NavDestination::QualcommEdl
         | NavDestination::Spreadtrum
         | NavDestination::AdbFastboot
+        | NavDestination::Huawei
         | NavDestination::Iphone => Vec::new(),
     }
 }

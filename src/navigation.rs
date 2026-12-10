@@ -37,6 +37,9 @@
 //   iPhone:         información, entrar/salir de Recovery,
 //                   actualizar/restaurar con IPSW, DFU
 //                   (iphone/)
+//   Huawei:         unlock bootloader temporal y
+//                   permanente, FRP, flash y backup
+//                   (huawei/)
 //
 // La entrada a la GUI no es una acción de ninguna sección:
 // vive en el menú principal de consola.
@@ -62,11 +65,14 @@ pub enum Section {
     /// iPhone/iPad: info, Recovery, restore con IPSW y DFU
     /// (iphone/).
     Iphone,
+    /// Huawei HiSilicon: unlock bootloader (temporal y
+    /// permanente), FRP, flash y backup (huawei/).
+    Huawei,
 }
 
 impl Section {
     /// Todas las secciones, en el orden del menú principal.
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::General,
         Section::AdbFastboot,
         Section::Samsung,
@@ -75,6 +81,7 @@ impl Section {
         Section::Mtk,
         Section::Xiaomi,
         Section::Iphone,
+        Section::Huawei,
     ];
 
     /// Etiqueta que se muestra en el menú principal de
@@ -89,6 +96,7 @@ impl Section {
             Section::Mtk => "MTK",
             Section::Xiaomi => "Xiaomi",
             Section::Iphone => "iPhone",
+            Section::Huawei => "Huawei",
         }
     }
 
@@ -180,6 +188,19 @@ impl Section {
                 "iPhone: consultar DFU (irecovery)",
                 "iPhone: entrar a DFU (pasos manuales)",
             ],
+            Section::Huawei => &[
+                "Huawei: leer información (fastboot)",
+                "Huawei: unlock temporal (factory fastboot)",
+                "Huawei: unlock permanente (escribir código)",
+                "Huawei: borrar FRP (factory fastboot)",
+                "Huawei: listar particiones (getvar ptable)",
+                "Huawei: flashear partición (con backup)",
+                "Huawei: backup de partición (volcado)",
+                "Huawei: backup de oeminfo",
+                "Huawei: restaurar oeminfo",
+                "Huawei: permitir downgrade (borrar versiones)",
+                "Huawei: verificar bootloaders en disco",
+            ],
         }
     }
 }
@@ -201,14 +222,15 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_60() {
+    fn console_action_count_is_71() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 6 iPhone = 60.
-        assert_eq!(total, 60);
+        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 6 iPhone +
+        // 11 Huawei = 71.
+        assert_eq!(total, 71);
     }
 
     #[test]

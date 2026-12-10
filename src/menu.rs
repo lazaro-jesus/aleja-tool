@@ -4,12 +4,12 @@
 // Selección con flechas y Enter (dialoguer 0.12.0), en DOS
 // NIVELES: el menú principal lista las secciones de
 // navigation.rs (General, ADB / Fastboot, Samsung, Qualcomm
-// EDL, Spreadtrum, MTK, Xiaomi, iPhone); elegir una abre un submenú
+// EDL, Spreadtrum, MTK, Xiaomi, iPhone, Huawei); elegir una abre un submenú
 // con sus acciones + "Volver". Esc en el principal sale; Esc
 // en un submenú vuelve al principal. Solo pregunta, elige y
 // despacha: toda la lógica de cada operación vive en los
 // módulos (adb/ y fastboot/ CLI, samsung/, qualcomm/,
-// spreadtrum/, mtk/, xiaomi/, iphone/, mtk/da/, device_info/),
+// spreadtrum/, mtk/, xiaomi/, iphone/, huawei/, mtk/da/, device_info/),
 // así la futura interfaz gráfica puede llamar a las mismas
 // funciones. Ninguna operación cierra el programa: si algo falla
 // se imprime el error y se vuelve al menú. Sin unwrap/expect/
@@ -255,6 +255,17 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 3) => iphone_restore_action(),
         (Section::Iphone, 4) => iphone_dfu_query_action(),
         (Section::Iphone, 5) => iphone_dfu_entry_action(),
+        (Section::Huawei, 0) => huawei_read_info(),
+        (Section::Huawei, 1) => huawei_temp_unlock(),
+        (Section::Huawei, 2) => huawei_permanent_unlock(),
+        (Section::Huawei, 3) => huawei_wipe_frp(),
+        (Section::Huawei, 4) => huawei_list_partitions(),
+        (Section::Huawei, 5) => huawei_flash_partition(),
+        (Section::Huawei, 6) => huawei_dump_partition(),
+        (Section::Huawei, 7) => huawei_backup_oeminfo(),
+        (Section::Huawei, 8) => huawei_restore_oeminfo(),
+        (Section::Huawei, 9) => huawei_enable_downgrade(),
+        (Section::Huawei, 10) => huawei_verify_assets(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -4554,6 +4565,306 @@ fn iphone_dfu_entry_action() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Acciones Huawei (huawei/): unlock temporal y permanente,
+/// FRP, flash y backup. La lógica vive en el módulo; aquí
+/// solo se preguntan los datos y se imprimen los pasos.
+/// El usuario confirma lo destructivo antes de que se
+/// ejecute nada (unlock permanente, FRP, flash de
+/// particiones críticas).
+fn huawei_log() -> impl FnMut(&str) {
+    |line: &str| clog!("{line}")
+}
+
+/// Elige un conjunto de bootloader de huawei-bootloaders/
+/// con las flechas. None si no hay ninguno o se cancela.
+fn huawei_pick_bootloader_set() -> Option<String> {
+    let sets = crate::huawei::list_bootloader_sets();
+    if sets.is_empty() {
+        clog!("No hay bootloaders en huawei-bootloaders/ (los aporta el usuario: carpeta con manifest.xml + imágenes).");
+        return None;
+    }
+    let items: Vec<String> = sets
+        .iter()
+        .map(|set| format!("{} ({} imágenes)", set.title, set.images.len()))
+        .collect();
+    let selection = Select::new()
+        .with_prompt("Bootloader (board software)")
+        .items(&items)
+        .default(0)
+        .interact_opt();
+    match selection {
+        Ok(Some(index)) => Some(sets[index].name.clone()),
+        _ => None,
+    }
+}
+
+/// Confirmación con flechas (Sí/No, por defecto No).
+fn huawei_confirm(prompt: &str) -> bool {
+    matches!(
+        Select::new()
+            .with_prompt(prompt)
+            .items(&["No, cancelar", "Sí"])
+            .default(0)
+            .interact_opt(),
+        Ok(Some(1))
+    )
+}
+
+/// Huawei: leer información por fastboot (serie, Board ID,
+/// modelo, build, FBLOCK, clave de fábrica).
+fn huawei_read_info() {
+    clog!("Esperando fastboot Huawei (hasta 120 s)...");
+    match crate::huawei::read_info(&mut huawei_log()) {
+        Ok(_) => clog!("Información leída."),
+        Err(error) => clog!("No se pudo leer la información: {error}"),
+    }
+}
+
+/// Huawei: unlock temporal — subir el factory fastboot a
+/// RAM por COM 1.0 y dejar el equipo en fastboot
+/// desbloqueado esa sesión (hasta el reboot).
+fn huawei_temp_unlock() {
+    let Some(set) = huawei_pick_bootloader_set() else {
+        return;
+    };
+    clog!("El equipo debe estar en modo descarga (testpoint + cable).");
+    let visible = crate::huawei::list_com1_ports();
+    if visible.is_empty() {
+        clog!("No se ve ningún COM 1.0 todavía; esperando a que aparezca...");
+    } else {
+        clog!("COM 1.0 visible: {}.", visible.join(", "));
+    }
+    match crate::huawei::temp_unlock(&set, &mut huawei_log()) {
+        Ok(report) => {
+            clog!(
+                "Unlock temporal OK: {} por {} (fastboot listo).",
+                report.bootloader_set,
+                report.port
+            );
+            clog!("El unlock dura hasta que el equipo se reinicie.");
+        }
+        Err(error) => clog!("Unlock temporal falló: {error}"),
+    }
+}
+
+/// Huawei: unlock permanente — unlock temporal + escritura
+/// de FBLOCK/WVLOCK/USRKEY en NVME + `fastboot oem unlock`.
+/// Borra los datos del equipo; pide el código de 16
+/// caracteres y confirmación explícita.
+fn huawei_permanent_unlock() {
+    let Some(set) = huawei_pick_bootloader_set() else {
+        return;
+    };
+    let code = loop {
+        let code = ask("Código de desbloqueo (16 caracteres A-Z0-9): ");
+        if code.is_empty() {
+            return;
+        }
+        match crate::huawei::validate_unlock_code(&code) {
+            Ok(()) => break code,
+            Err(error) => clog!("{error}"),
+        }
+    };
+    let disable_fblock = huawei_confirm("¿Desbloquear FBLOCK (NVME) además de escribir el código?");
+    clog!("AVISO: el unlock permanente BORRA los datos del equipo.");
+    if !huawei_confirm("¿Unlock permanente? (borra los datos)") {
+        clog!("Cancelado.");
+        return;
+    }
+    match crate::huawei::permanent_unlock(&set, &code, disable_fblock, &mut huawei_log()) {
+        Ok(_) => clog!("Unlock permanente: NVME escrito y 'oem unlock' enviado. Confirma en la pantalla del equipo."),
+        Err(error) => clog!("Unlock permanente falló: {error}"),
+    }
+}
+
+/// Huawei: borrar FRP por fastboot (3 pasos: erase frp,
+/// erase config, oem frp-erase). Confirmación explícita.
+fn huawei_wipe_frp() {
+    if !huawei_confirm("¿Borrar FRP? (necesita el factory fastboot cargado)") {
+        clog!("Cancelado.");
+        return;
+    }
+    match crate::huawei::wipe_frp(&mut huawei_log()) {
+        Ok(_) => clog!("FRP borrado."),
+        Err(error) => clog!("Borrado de FRP incompleto: {error}"),
+    }
+}
+
+/// Huawei: listar particiones por `getvar:ptable`.
+fn huawei_list_partitions() {
+    match crate::huawei::list_partitions(&mut huawei_log()) {
+        Ok(_) => {}
+        Err(error) => clog!("No se pudo listar particiones: {error}"),
+    }
+}
+
+/// Huawei: flashear una partición por fastboot, con backup
+/// exacto previo (salvo userdata). Las particiones
+/// críticas exigen confirmación explícita; si el backup no
+/// se puede hacer, no se flashea.
+fn huawei_flash_partition() {
+    let partition = ask("Partición a flashear (p. ej. boot, system): ");
+    if partition.is_empty() {
+        return;
+    }
+    let file = ask("Fichero de imagen: ");
+    if file.is_empty() {
+        return;
+    }
+    if !Path::new(&file).is_file() {
+        clog!("No existe el fichero: {file}");
+        return;
+    }
+    let allow_critical = if crate::huawei::is_critical_partition(&partition) {
+        clog!("AVISO: '{partition}' es una partición crítica.");
+        huawei_confirm(&format!("¿Flashear {partition} con {file}?"))
+    } else {
+        huawei_confirm(&format!("¿Flashear {partition} con {file}?"))
+    };
+    if !allow_critical {
+        clog!("Cancelado.");
+        return;
+    }
+    let backup_dir = PathBuf::from(crate::huawei::BACKUP_DIR);
+    let mut progress = 0u8;
+    match crate::huawei::flash_partition(
+        &partition,
+        Path::new(&file),
+        &backup_dir,
+        allow_critical,
+        &mut huawei_log(),
+        &mut |p| {
+            if p != progress {
+                progress = p;
+                clog!("  backup: {p}%");
+            }
+        },
+    ) {
+        Ok(report) => {
+            clog!("{}", report.output);
+            clog!("Flash de {} OK.", report.partition);
+            if let Some(backup) = report.backup {
+                clog!(
+                    "Backup previo: {} bytes en {}.",
+                    backup.bytes,
+                    backup.path.display()
+                );
+            }
+        }
+        Err(error) => clog!("Flash falló: {error}"),
+    }
+}
+
+/// Huawei: backup de una partición (volcado a fichero por
+/// `oem dump-emmc`, con fallback `oem dump-storage`).
+fn huawei_dump_partition() {
+    let partition = ask("Partición a respaldar (p. ej. oeminfo, frp): ");
+    if partition.is_empty() {
+        return;
+    }
+    let default_path = format!("{}/{}.img", crate::huawei::BACKUP_DIR, partition);
+    let out = ask_or_cancel("Fichero de salida:", &default_path);
+    let Some(out) = out else {
+        return;
+    };
+    if let Some(parent) = Path::new(&out).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut progress = 0u8;
+    match crate::huawei::dump_partition(&partition, Path::new(&out), &mut huawei_log(), &mut |p| {
+        if p != progress {
+            progress = p;
+            clog!("  volcado: {p}%");
+        }
+    }) {
+        Ok(report) => clog!(
+            "Backup de {} OK: {} bytes en {} ({}).",
+            report.partition,
+            report.bytes,
+            report.path.display(),
+            report.method
+        ),
+        Err(error) => clog!("Backup falló: {error}"),
+    }
+}
+
+/// Huawei: backup de oeminfo (versiones y certificados).
+fn huawei_backup_oeminfo() {
+    let default_path = format!("{}/oeminfo.img", crate::huawei::BACKUP_DIR);
+    let out = ask_or_cancel("Fichero de salida:", &default_path);
+    let Some(out) = out else {
+        return;
+    };
+    if let Some(parent) = Path::new(&out).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut progress = 0u8;
+    match crate::huawei::backup_oeminfo(Path::new(&out), &mut huawei_log(), &mut |p| {
+        if p != progress {
+            progress = p;
+            clog!("  volcado: {p}%");
+        }
+    }) {
+        Ok(report) => clog!(
+            "Backup de oeminfo OK: {} bytes en {}.",
+            report.bytes,
+            report.path.display()
+        ),
+        Err(error) => clog!("Backup de oeminfo falló: {error}"),
+    }
+}
+
+/// Huawei: restaurar oeminfo desde un backup.
+fn huawei_restore_oeminfo() {
+    let file = ask("Fichero de backup de oeminfo: ");
+    if file.is_empty() {
+        return;
+    }
+    if !Path::new(&file).is_file() {
+        clog!("No existe el fichero: {file}");
+        return;
+    }
+    if !huawei_confirm("¿Restaurar oeminfo desde este backup?") {
+        clog!("Cancelado.");
+        return;
+    }
+    match crate::huawei::restore_oeminfo(Path::new(&file), &mut huawei_log()) {
+        Ok(_) => clog!("oeminfo restaurado."),
+        Err(error) => clog!("Restaurar oeminfo falló: {error}"),
+    }
+}
+
+/// Huawei: permitir el downgrade borrando las versiones de
+/// oeminfo. Confirmación explícita.
+fn huawei_enable_downgrade() {
+    if !huawei_confirm("¿Permitir downgrade? (borra las versiones guardadas en oeminfo)") {
+        clog!("Cancelado.");
+        return;
+    }
+    match crate::huawei::enable_downgrade(&mut huawei_log()) {
+        Ok(_) => clog!("Downgrade permitido."),
+        Err(error) => clog!("Permitir downgrade incompleto: {error}"),
+    }
+}
+
+/// Huawei: verificar los bootloaders en disco
+/// (huawei-bootloaders/: manifiestos + SHA-1).
+fn huawei_verify_assets() {
+    let results = crate::huawei::verify_assets(&mut huawei_log());
+    let failed = results.iter().filter(|(_, result)| result.is_err()).count();
+    if results.is_empty() {
+        clog!("Sin bootloaders que verificar.");
+    } else if failed == 0 {
+        clog!("Todos los bootloaders verificados.");
+    } else {
+        clog!("{failed} conjunto(s) con fallos.");
     }
 }
 

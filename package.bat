@@ -9,7 +9,7 @@ rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (81 archivos: da\ + payloads\)
 rem   qualcomm-firehose\... (84 loaders Firehose)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
-rem   libimobiledevice\... (motor iPhone: base 5 ejecutables + 6 DLLs;
+rem   libimobiledevice\... (motor iPhone: base 7 ejecutables + 6 DLLs;
 rem     opcional: si la carpeta no esta, el zip sale sin ella y el
 rem     tool avisa al usar las operaciones iPhone; el motor
 rem     extendido -idevicerestore, irecovery y sus DLLs- y el de

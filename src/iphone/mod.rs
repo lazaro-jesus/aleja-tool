@@ -7,13 +7,16 @@
 //! por `idevicediagnostics` y captura de pantalla por
 //! `idevicescreenshot`), gestión de apps
 //! (`ideviceinstaller`: listar, instalar/actualizar .ipa
-//! firmado y desinstalar), entrar y salir de Recovery,
-//! actualizar/restaurar con IPSW firmado por Apple
-//! (`idevicerestore`) y comunicación con Recovery/DFU por
-//! `irecovery`. El motor son los ejecutables de
-//! libimobiledevice para Windows (MinGW/UCRT64) en
-//! `assets/libimobiledevice/` (ver assets.rs y ENGINE.md):
-//! mismo patrón que platform-tools para ADB/Fastboot.
+//! firmado y desinstalar), log en vivo (`idevicesyslog`)
+//! y crash reports (`idevicecrashreport`: copia sin
+//! borrar del equipo, con el `.crash` legible extraído),
+//! entrar y salir de Recovery, actualizar/restaurar con
+//! IPSW firmado por Apple (`idevicerestore`) y
+//! comunicación con Recovery/DFU por `irecovery`. El motor
+//! son los ejecutables de libimobiledevice para Windows
+//! (MinGW/UCRT64) en `assets/libimobiledevice/` (ver
+//! assets.rs y ENGINE.md): mismo patrón que
+//! platform-tools para ADB/Fastboot.
 //!
 //! LÍMITES (por diseño):
 //! - Sin bypass de passcode, sin Activation Lock/iCloud,
@@ -37,24 +40,28 @@
 pub mod apps;
 pub mod assets;
 pub mod cli;
+pub mod crash;
 pub mod dfu;
 pub mod diagnostics;
 pub mod info;
 pub mod modes;
 pub mod restore;
+pub mod syslog;
 
 pub use apps::{AppListScope, InstalledApp};
 pub use assets::{apps_ready, extended_ready, missing_apps_files, missing_extended_files};
 pub use cli::{
     apple_mobile_device_status, battery_info, device_info, dfu_query, dfu_send_command,
-    dfu_send_file, enter_recovery, exit_recovery, install_app, list_apps, list_udids, power_device,
-    restore, storage_info, take_screenshot, uninstall_app, upgrade_app, AppleMobileDeviceStatus,
-    APPLE_MOBILE_DEVICE_HINT,
+    dfu_send_file, download_crash_reports, enter_recovery, exit_recovery, install_app, list_apps,
+    list_udids, power_device, restore, storage_info, stream_syslog, take_screenshot, uninstall_app,
+    upgrade_app, AppleMobileDeviceStatus, APPLE_MOBILE_DEVICE_HINT,
 };
+pub use crash::{CrashOptions, CrashReport};
 pub use dfu::dfu_entry_steps;
 pub use diagnostics::PowerAction;
 pub use modes::is_apple_device;
 pub use restore::{suggest_cryptex_size_mib, validate_cryptex_size_mib, RestoreOptions};
+pub use syslog::{SyslogFilter, SyslogLevel, SyslogLine};
 
 /// True si el VID es de Apple (0x05ac): el equipo es un
 /// iPhone/iPad (o un equipo Apple en general).

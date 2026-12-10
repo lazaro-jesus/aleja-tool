@@ -939,7 +939,7 @@ fn ensure_qualcomm_loaders(dir: &Path) -> Result<(), String> {
 /// reproducible; SHA-256 y tamaño verificados el
 /// 2026-12-06 por descarga directa. El zip trae 45
 /// ficheros planos (sin carpeta interior); de ellos solo
-/// se copian los 11 del motor base (los 5 ejecutables de
+/// se copian los 13 del motor base (los 7 ejecutables de
 /// CORE_TOOLS + las 6 DLLs de BASE_DLLS en
 /// src/iphone/assets.rs). El resto (idevicepair,
 /// idevicebackup, ...) no lo usa el tool. libtatsu.dll
@@ -960,6 +960,8 @@ const LIBIMOBILE_CORE_FILES: &[&str] = &[
     "ideviceenterrecovery.exe",
     "idevicediagnostics.exe",
     "idevicescreenshot.exe",
+    "idevicesyslog.exe",
+    "idevicecrashreport.exe",
     "libimobiledevice-1.0.dll",
     "libplist-2.0.dll",
     "libimobiledevice-glue-1.0.dll",
@@ -969,7 +971,7 @@ const LIBIMOBILE_CORE_FILES: &[&str] = &[
 ];
 
 /// Descarga el zip jrjr (si hace falta), lo verifica por
-/// tamaño y SHA-256 y copia los 11 ficheros base. Fail-soft:
+/// tamaño y SHA-256 y copia los 13 ficheros base. Fail-soft:
 /// el llamador solo avisa con cargo:warning.
 fn ensure_libimobiledevice_core(dir: &Path) -> Result<(), String> {
     let marker = dir.join(".ok");

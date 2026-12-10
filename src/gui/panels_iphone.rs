@@ -1,18 +1,20 @@
 // panels_iphone.rs — Paneles iPhone de la GUI (egui):
-// información, diagnóstico y batería, apps, Recovery,
-// restore con IPSW y DFU.
+// información, diagnóstico y batería, apps, log en vivo y
+// crash reports, Recovery, restore con IPSW y DFU.
 //
 // Espejo de menu.rs (iphone_info_action,
 // iphone_battery_action, iphone_storage_action,
 // iphone_power_action, iphone_screenshot_action,
 // iphone_list_apps_action, iphone_install_app_action,
 // iphone_upgrade_app_action, iphone_uninstall_app_action,
+// iphone_syslog_action, iphone_crash_reports_action,
 // iphone_enter_recovery_action, iphone_exit_recovery_action,
 // iphone_restore_action, iphone_dfu_query_action,
 // iphone_dfu_entry_action): llaman a las MISMAS APIs de
 // iphone/ (device_info, battery_info, storage_info,
 // power_device, take_screenshot, list_apps, install_app,
-// upgrade_app, uninstall_app, enter_recovery,
+// upgrade_app, uninstall_app, stream_syslog,
+// download_crash_reports, enter_recovery,
 // exit_recovery, restore, dfu_query). Todo el trabajo que
 // bloquea va por GuiApp::spawn_job, nunca en el hilo de UI.
 //
@@ -35,13 +37,15 @@ use eframe::egui;
 
 use crate::core::usb_monitor::DeviceMode;
 use crate::gui::app::{panel_button_enabled, row_button, GuiApp, JobOutput};
+use crate::iphone::syslog::line_matches_text;
 use crate::iphone::{
     apple_mobile_device_status, apps_ready, battery_info, device_info, dfu_entry_steps, dfu_query,
-    dfu_send_command, dfu_send_file, enter_recovery, exit_recovery, extended_ready, install_app,
-    is_iphone_device, list_apps, missing_apps_files, missing_extended_files, power_device,
-    restore as iphone_restore, storage_info, suggest_cryptex_size_mib, take_screenshot,
-    uninstall_app, upgrade_app, validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus,
-    PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+    dfu_send_command, dfu_send_file, download_crash_reports, enter_recovery, exit_recovery,
+    extended_ready, install_app, is_iphone_device, list_apps, missing_apps_files,
+    missing_extended_files, power_device, restore as iphone_restore, storage_info, stream_syslog,
+    suggest_cryptex_size_mib, take_screenshot, uninstall_app, upgrade_app,
+    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, CrashOptions, PowerAction,
+    RestoreOptions, SyslogFilter, APPLE_MOBILE_DEVICE_HINT,
 };
 
 use super::panels_adb::send_line;
@@ -64,6 +68,25 @@ pub struct IphoneState {
     pub diagnostics_output: Vec<String>,
     /// Salida propia del último job de apps.
     pub apps_output: Vec<String>,
+    /// Salida propia del último job de log en vivo.
+    pub syslog_output: Vec<String>,
+    /// Salida propia del último job de crash reports.
+    pub crash_output: Vec<String>,
+    /// Proceso del filtro del log en vivo (-p; vacío =
+    /// todos los procesos).
+    pub syslog_process: String,
+    /// Texto del filtro del log en vivo (solo líneas que
+    /// lo contengan; vacío = sin filtro).
+    pub syslog_text: String,
+    /// Excluir procesos ruidosos habituales (-q).
+    pub syslog_quiet: bool,
+    /// Ruta donde guardar el log en vivo (.log).
+    pub syslog_save_path: String,
+    /// Carpeta donde bajar los crash reports.
+    pub crash_dir: String,
+    /// Filtro por nombre de los crash reports (vacío =
+    /// todos).
+    pub crash_filter: String,
     /// Ruta del .ipa del panel de apps.
     pub ipa_path: String,
     /// Bundle id a desinstalar en el panel de apps.
@@ -111,6 +134,14 @@ impl Default for IphoneState {
             dfu_output: Vec::new(),
             diagnostics_output: Vec::new(),
             apps_output: Vec::new(),
+            syslog_output: Vec::new(),
+            crash_output: Vec::new(),
+            syslog_process: String::new(),
+            syslog_text: String::new(),
+            syslog_quiet: false,
+            syslog_save_path: "iphone-syslog.log".to_string(),
+            crash_dir: "crash-reports".to_string(),
+            crash_filter: String::new(),
             ipa_path: String::new(),
             uninstall_bundle_id: String::new(),
             confirm_uninstall: None,
@@ -262,6 +293,177 @@ pub fn show_iphone_info(app: &mut GuiApp, ui: &mut egui::Ui) {
 
 /// Panel de Recovery: entrar (`ideviceenterrecovery`, desde
 /// modo normal y confiado) y salir (`irecovery -n`).
+/// Panel de log en vivo y crash reports: inicia el log
+/// (idevicesyslog, streaming línea a línea hasta que el
+/// usuario lo para con Stop o guarda lo acumulado) y baja
+/// los crash reports del equipo (idevicecrashreport,
+/// copia sin borrar del equipo, con el `.crash` legible
+/// extraído). El log corre sin límite de tiempo: el job
+/// termina al pararlo (Stop llama a request_cancel y
+/// mata al hijo) o al desconectarse el equipo. Las líneas
+/// van al registro (columna de salida) y se ven también
+/// aquí abajo (las últimas 200).
+pub fn show_iphone_syslog(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: log en vivo");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    amds_warning(app, ui);
+    ui.label("Muestra lo que registra el equipo en tiempo real (syslog). Parar con el botón Stop de la barra superior.");
+    let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+        Ok(device) => device,
+        Err(message) => {
+            ui.label(message);
+            return;
+        }
+    };
+    let busy = app.is_busy();
+    ui.label("Filtro por proceso (vacío = todos):");
+    ui.text_edit_singleline(&mut app.iphone_state.syslog_process);
+    ui.label("Filtro por texto (solo líneas que lo contengan; vacío = sin filtro):");
+    ui.text_edit_singleline(&mut app.iphone_state.syslog_text);
+    ui.checkbox(
+        &mut app.iphone_state.syslog_quiet,
+        "Excluir procesos ruidosos habituales (SpringBoard, CommCenter, kernel…)",
+    );
+    ui.horizontal(|ui| {
+        if panel_button_enabled(ui, !busy, "Iniciar log en vivo").clicked() {
+            let udid = device.serial_number.clone();
+            let process = app.iphone_state.syslog_process.trim().to_string();
+            let text = app.iphone_state.syslog_text.trim().to_string();
+            let quiet = app.iphone_state.syslog_quiet;
+            let filter = SyslogFilter {
+                process: if process.is_empty() {
+                    None
+                } else {
+                    Some(process)
+                },
+                exclude: None,
+                quiet,
+                text: if text.is_empty() {
+                    None
+                } else {
+                    Some(text.clone())
+                },
+            };
+            let text_filter = if text.is_empty() { None } else { Some(text) };
+            app.spawn_job("iPhone: log en vivo", JobOutput::IphoneSyslog, move |tx| {
+                let mut lines = 0usize;
+                let mut on_line = |line: &str| {
+                    if line_matches_text(line, text_filter.as_deref()) {
+                        send_line(&tx, line);
+                        lines += 1;
+                    }
+                };
+                match stream_syslog(udid.as_deref(), &filter, None, &mut on_line) {
+                    Ok(_) => send_line(&tx, &format!("Log en vivo parado ({lines} líneas).")),
+                    Err(error) => send_line(&tx, &format!("Error del log en vivo: {error}")),
+                }
+            });
+        }
+        if panel_button_enabled(
+            ui,
+            !busy && !app.iphone_state.syslog_output.is_empty(),
+            "Guardar log en fichero",
+        )
+        .clicked()
+        {
+            let path = PathBuf::from(app.iphone_state.syslog_save_path.trim());
+            let content = app.iphone_state.syslog_output.join("\n");
+            let count = app.iphone_state.syslog_output.len();
+            match std::fs::write(&path, content) {
+                Ok(()) => app.log_line(format!(
+                    "Log guardado en {} ({count} líneas).",
+                    path.display()
+                )),
+                Err(error) => app.log_line(format!(
+                    "No se pudo guardar el log en {}: {error}",
+                    path.display()
+                )),
+            }
+        }
+    });
+    ui.label("Guardar el log en (.log):");
+    pickers::save_file_field(
+        ui,
+        &mut app.iphone_state.syslog_save_path,
+        pickers::LOG_FILTERS,
+        None,
+    );
+    if !app.iphone_state.syslog_output.is_empty() {
+        let count = app.iphone_state.syslog_output.len();
+        ui.label(format!("{count} líneas (se muestran las últimas 200):"));
+        let start = count.saturating_sub(200);
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &app.iphone_state.syslog_output[start..] {
+                    ui.label(line);
+                }
+            });
+    }
+
+    ui.separator();
+    ui.heading("Crash reports");
+    ui.label("Baja los informes de cierre del equipo a una carpeta. No borra nada del equipo (copia) y extrae el informe legible (.crash) de cada uno.");
+    ui.label("Carpeta destino:");
+    pickers::open_folder_field(ui, &mut app.iphone_state.crash_dir);
+    ui.label("Filtro por nombre (vacío = todos):");
+    ui.text_edit_singleline(&mut app.iphone_state.crash_filter);
+    if panel_button_enabled(ui, !busy, "Bajar crash reports").clicked() {
+        let udid = device.serial_number.clone();
+        let dir = PathBuf::from(app.iphone_state.crash_dir.trim());
+        let filter = app.iphone_state.crash_filter.trim().to_string();
+        let options = CrashOptions {
+            keep: true,
+            extract: true,
+            filter: if filter.is_empty() {
+                None
+            } else {
+                Some(filter)
+            },
+        };
+        app.spawn_job(
+            "iPhone: bajar crash reports",
+            JobOutput::IphoneCrash,
+            move |tx| match download_crash_reports(udid.as_deref(), &dir, &options, &mut |line| {
+                send_line(&tx, line);
+            }) {
+                Ok(reports) => {
+                    if reports.is_empty() {
+                        send_line(&tx, "Sin crash reports en el equipo.");
+                    } else {
+                        send_line(
+                            &tx,
+                            &format!("{} crash reports en {}.", reports.len(), dir.display()),
+                        );
+                        for report in &reports {
+                            send_line(&tx, &report.display_line());
+                        }
+                    }
+                }
+                Err(error) => {
+                    send_line(&tx, &format!("Error al bajar crash reports: {error}"));
+                }
+            },
+        );
+    }
+    if !app.iphone_state.crash_output.is_empty() {
+        let count = app.iphone_state.crash_output.len();
+        ui.label(format!("{count} líneas:"));
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for line in &app.iphone_state.crash_output {
+                    ui.label(line);
+                }
+            });
+    }
+    if app.is_busy() {
+        ui.label("Trabajando… (el log en vivo corre hasta pararlo con Stop)");
+    }
+}
+
 pub fn show_iphone_recovery(app: &mut GuiApp, ui: &mut egui::Ui) {
     iphone_header(ui, "iPhone: entrar/salir de Recovery");
     ui.label(selected_device_line(app));

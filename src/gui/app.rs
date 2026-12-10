@@ -154,6 +154,7 @@ pub enum Panel {
     IphoneDfu,
     IphoneDiagnostics,
     IphoneApps,
+    IphoneSyslog,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -329,12 +330,14 @@ pub enum JobOutput {
     IphoneDfu,
     IphoneDiagnostics,
     IphoneApps,
+    IphoneSyslog,
+    IphoneCrash,
 }
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 47] = [
+    pub const ALL: [JobOutput; 49] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -382,6 +385,8 @@ impl JobOutput {
         JobOutput::IphoneDfu,
         JobOutput::IphoneDiagnostics,
         JobOutput::IphoneApps,
+        JobOutput::IphoneSyslog,
+        JobOutput::IphoneCrash,
     ];
 }
 
@@ -557,7 +562,8 @@ impl Panel {
             | Panel::IphoneRestore
             | Panel::IphoneDfu
             | Panel::IphoneDiagnostics
-            | Panel::IphoneApps => Section::Iphone,
+            | Panel::IphoneApps
+            | Panel::IphoneSyslog => Section::Iphone,
         }
     }
 
@@ -646,6 +652,7 @@ impl Panel {
             Panel::IphoneDfu => "iPhone: DFU",
             Panel::IphoneDiagnostics => "iPhone: diagnóstico y batería",
             Panel::IphoneApps => "iPhone: aplicaciones",
+            Panel::IphoneSyslog => "iPhone: log en vivo",
         }
     }
 
@@ -702,6 +709,7 @@ impl Panel {
             Panel::IphoneDfu => "DFU",
             Panel::IphoneDiagnostics => "Diagnóstico",
             Panel::IphoneApps => "Apps",
+            Panel::IphoneSyslog => "Log en vivo",
         }
     }
 }
@@ -875,6 +883,7 @@ impl NavDestination {
                 Panel::IphoneDfu,
                 Panel::IphoneDiagnostics,
                 Panel::IphoneApps,
+                Panel::IphoneSyslog,
             ],
         }
     }
@@ -1321,6 +1330,8 @@ impl GuiApp {
             JobOutput::IphoneDfu => &mut self.iphone_state.dfu_output,
             JobOutput::IphoneDiagnostics => &mut self.iphone_state.diagnostics_output,
             JobOutput::IphoneApps => &mut self.iphone_state.apps_output,
+            JobOutput::IphoneSyslog => &mut self.iphone_state.syslog_output,
+            JobOutput::IphoneCrash => &mut self.iphone_state.crash_output,
         }
     }
 
@@ -1379,6 +1390,8 @@ impl GuiApp {
             JobOutput::IphoneDfu => &self.iphone_state.dfu_output,
             JobOutput::IphoneDiagnostics => &self.iphone_state.diagnostics_output,
             JobOutput::IphoneApps => &self.iphone_state.apps_output,
+            JobOutput::IphoneSyslog => &self.iphone_state.syslog_output,
+            JobOutput::IphoneCrash => &self.iphone_state.crash_output,
         }
     }
 
@@ -1579,6 +1592,7 @@ impl GuiApp {
             Panel::IphoneDfu => panels_iphone::show_iphone_dfu(self, ui),
             Panel::IphoneDiagnostics => panels_iphone::show_iphone_diagnostics(self, ui),
             Panel::IphoneApps => panels_iphone::show_iphone_apps(self, ui),
+            Panel::IphoneSyslog => panels_iphone::show_iphone_syslog(self, ui),
         }
     }
 
@@ -2593,8 +2607,9 @@ mod tests {
         // panel rawprogram (EDL) = 43, + 1 del panel Mi
         // Assistant (fase 4) = 44, + 1 del panel de
         // diagnóstico iPhone (lote 1) = 45, + 1 del panel
-        // de apps iPhone (lote 2) = 46.
-        assert_eq!(total, 46);
+        // de apps iPhone (lote 2) = 46, + 1 del panel de
+        // log en vivo iPhone (lote 3) = 47.
+        assert_eq!(total, 47);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2855,7 +2870,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 47);
+        assert_eq!(super::JobOutput::ALL.len(), 49);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

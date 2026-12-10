@@ -40,16 +40,19 @@ use crate::device_info::{
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
 use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootScript};
+use crate::iphone::syslog::line_matches_text;
 use crate::iphone::{
     apple_mobile_device_status, apps_ready, battery_info as iphone_battery_info,
     device_info as iphone_device_info, dfu_entry_steps, dfu_query,
+    download_crash_reports as iphone_download_crash_reports,
     enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery, extended_ready,
     install_app as iphone_install_app, is_iphone_device, list_apps as iphone_list_apps, list_udids,
     missing_apps_files, missing_extended_files, power_device as iphone_power_device,
     restore as iphone_restore, storage_info as iphone_storage_info,
-    take_screenshot as iphone_take_screenshot, uninstall_app as iphone_uninstall_app,
-    upgrade_app as iphone_upgrade_app, validate_cryptex_size_mib, AppListScope,
-    AppleMobileDeviceStatus, PowerAction, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+    stream_syslog as iphone_stream_syslog, take_screenshot as iphone_take_screenshot,
+    uninstall_app as iphone_uninstall_app, upgrade_app as iphone_upgrade_app,
+    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, CrashOptions, PowerAction,
+    RestoreOptions, SyslogFilter, APPLE_MOBILE_DEVICE_HINT,
 };
 use crate::mtk::da::assets::{
     default_da_path, default_da_status, verify_all_assets, DefaultAssetPath, ASSET_FILES,
@@ -269,6 +272,8 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 12) => iphone_install_app_action(),
         (Section::Iphone, 13) => iphone_upgrade_app_action(),
         (Section::Iphone, 14) => iphone_uninstall_app_action(),
+        (Section::Iphone, 15) => iphone_syslog_action(),
+        (Section::Iphone, 16) => iphone_crash_reports_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -4574,6 +4579,127 @@ fn iphone_uninstall_app_action() {
     match iphone_uninstall_app(Some(&udid), &bundle_id) {
         Ok(()) => clog!("App desinstalada: {bundle_id}."),
         Err(error) => clog!("No se pudo desinstalar {bundle_id}: {error}"),
+    }
+}
+
+/// iPhone: log en vivo (`idevicesyslog`, streaming línea
+/// a línea). Opción 1: volcar N líneas y parar. Opción 2:
+/// seguir el log hasta Ctrl-C (la cancelación mata al
+/// hijo; el log no se guarda en memoria, se imprime al
+/// pasar). El filtro por texto se aplica al mostrar
+/// (igual que en la GUI).
+fn iphone_syslog_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let process = ask("Proceso (vacío = todos; p. ej. SpringBoard)");
+    let process = process.trim();
+    let text = ask("Texto a buscar (vacío = sin filtro)");
+    let text = text.trim();
+    let quiet = match Select::new()
+        .with_prompt("¿Excluir procesos ruidosos habituales (SpringBoard, CommCenter, kernel…)?")
+        .items(&["No", "Sí"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(1)) => true,
+        _ => false,
+    };
+    let mode = match Select::new()
+        .with_prompt("¿Volcar N líneas o seguir el log hasta Ctrl-C?")
+        .items(&["Volcar N líneas", "Seguir hasta Ctrl-C"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(1)) => 1,
+        _ => 0,
+    };
+    let max_lines = if mode == 0 {
+        let count = ask("¿Cuántas líneas? (p. ej. 50)");
+        match count.trim().parse::<usize>() {
+            Ok(count) if count > 0 => Some(count),
+            _ => {
+                clog!("Número no válido.");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let filter = SyslogFilter {
+        process: if process.is_empty() {
+            None
+        } else {
+            Some(process.to_string())
+        },
+        exclude: None,
+        quiet,
+        text: if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        },
+    };
+    let text_filter = filter.text.clone();
+    let mut lines = 0usize;
+    let mut on_line = |line: &str| {
+        if line_matches_text(line, text_filter.as_deref()) {
+            clog!("{line}");
+            lines += 1;
+        }
+    };
+    match iphone_stream_syslog(Some(&udid), &filter, max_lines, &mut on_line) {
+        Ok(count) => {
+            let _ = count;
+            clog!("Log en vivo parado ({lines} líneas).");
+        }
+        Err(error) => clog!("Error del log en vivo: {error}"),
+    }
+}
+
+/// iPhone: bajar los crash reports del equipo
+/// (`idevicecrashreport`) a una carpeta. No borra nada
+/// del equipo (copia con `-k`) y extrae el `.crash`
+/// legible de cada informe (`-e`). Al final lista los
+/// reportes bajados (nombre, tipo y tamaño).
+fn iphone_crash_reports_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta destino (p. ej. crash-reports; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let filter = ask("Filtro por nombre (vacío = todos)");
+    let filter = filter.trim();
+    let options = CrashOptions {
+        keep: true,
+        extract: true,
+        filter: if filter.is_empty() {
+            None
+        } else {
+            Some(filter.to_string())
+        },
+    };
+    let dir_path = PathBuf::from(&dir);
+    match iphone_download_crash_reports(Some(&udid), &dir_path, &options, &mut |line| {
+        clog!("{line}")
+    }) {
+        Ok(reports) => {
+            if reports.is_empty() {
+                clog!("Sin crash reports en el equipo.");
+            } else {
+                clog!("{} crash reports en {dir}:", reports.len());
+                for report in &reports {
+                    clog!("  {}", report.display_line());
+                }
+            }
+        }
+        Err(error) => clog!("No se pudieron bajar los crash reports: {error}"),
     }
 }
 

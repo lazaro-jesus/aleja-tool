@@ -1,14 +1,19 @@
 // cli.rs — operaciones iPhone mediante los CLIs de
 // libimobiledevice (ideviceinfo, idevice_id,
-// ideviceenterrecovery, idevicerestore, irecovery).
+// ideviceenterrecovery, idevicerestore, irecovery,
+// idevicediagnostics, idevicescreenshot, ideviceinstaller,
+// idevicesyslog, idevicecrashreport).
 //
 // Igual que adb/cli.rs: cada llamada es un proceso corto
 // (sin servidor propio: en Windows los CLIs hablan con el
 // servicio Apple Mobile Device en 127.0.0.1:27015), con
 // timeout y cancelación (botón Stop de la GUI mata al
-// hijo). El restore es la excepción: dura minutos y su
-// salida se retransmite línea a línea (run_streaming),
-// para que el panel vea el progreso.
+// hijo). El restore y la instalación de apps son la
+// excepción: duran minutos y su salida se retransmite
+// línea a línea (run_streaming), para que el panel vea el
+// progreso. El log en vivo es otro caso: corre sin
+// límite de tiempo hasta que el usuario lo para
+// (run_streaming_inner con timeout None).
 //
 // Localización de un ejecutable (en orden): carpeta
 // libimobiledevice/ del zip (assets.rs) primero; si falta,
@@ -37,6 +42,7 @@ use super::apps::{
     validate_bundle_id, validate_ipa, AppListScope, InstalledApp,
 };
 use super::assets;
+use super::crash::{crash_report_args, list_crash_files, CrashOptions, CrashReport};
 use super::dfu::{irecovery_args, parse_irecovery_query_output, DfuQuery, IrecoveryCommand};
 use super::diagnostics::{
     battery_gas_gauge_args, battery_ioregentry_args, check_screenshot_bytes, parse_battery_plist,
@@ -48,6 +54,7 @@ use super::restore::{
     cryptex_override_confirmed, idevicerestore_args, validate_ipsw, RestoreOptions,
     CRYPTEX_SIZE_ENV,
 };
+use super::syslog::{syslog_args, SyslogFilter};
 
 /// Tiempo para los comandos cortos (info, listado,
 /// consulta DFU).
@@ -64,6 +71,10 @@ pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(1800);
 /// subida del .ipa por AFC y la instalación duran minutos
 /// en paquetes grandes).
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Tiempo máximo de bajar los crash reports (la copia por
+/// AFC de muchos informes puede tardar minutos).
+pub const CRASH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Localiza un ejecutable del motor: carpeta del zip
 /// primero, instalación existente después. None si no hay
@@ -552,6 +563,84 @@ pub fn uninstall_app(udid: Option<&str>, bundle_id: &str) -> Result<(), ChannelE
     }
 }
 
+/// Log en vivo por `idevicesyslog` (modo normal, equipo
+/// confiado). El proceso vuelca líneas hasta que el
+/// usuario lo para (Stop en la GUI, Ctrl-C en consola),
+/// se desconecta el equipo o se llega a `max_lines`
+/// (None = sin límite: en vivo). Cada línea se
+/// retransmite por `on_line` tal cual (sin filtrar: el
+/// filtro de texto lo aplica el llamador con
+/// line_matches_text). Devuelve el número de líneas
+/// retransmitidas. Que no llegue ninguna línea no es
+/// error: el equipo puede no registrar nada en ese rato.
+pub fn stream_syslog(
+    udid: Option<&str>,
+    filter: &SyslogFilter,
+    max_lines: Option<usize>,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<usize, ChannelError> {
+    filter.validate().map_err(ChannelError::Protocol)?;
+    let Some(tool) = find_tool("idevicesyslog.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicesyslog.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    let args = syslog_args(udid, filter);
+    let outcome = run_streaming_inner(
+        &tool,
+        &args,
+        "idevicesyslog",
+        None,
+        StreamLimits {
+            timeout: None,
+            max_lines,
+        },
+        on_line,
+    )?;
+    Ok(outcome.lines)
+}
+
+/// Crash reports del equipo por `idevicecrashreport`
+/// (modo normal, equipo confiado). La carpeta se crea si
+/// no existe (el CLI exige que exista). Las opciones
+/// seguras (`-k -e`) se copian sin borrarlos del equipo
+/// y se extrae el `.crash` legible (ver crash.rs). La
+/// salida se retransmite línea a línea por `on_line`
+/// (`Copy: <nombre>` por fichero). Devuelve los reportes
+/// bajados (`.crash` y `.plist`), ordenados por nombre.
+/// Sin reportes en el equipo devuelve una lista vacía
+/// (no es error).
+pub fn download_crash_reports(
+    udid: Option<&str>,
+    dir: &Path,
+    options: &CrashOptions,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Vec<CrashReport>, ChannelError> {
+    let Some(tool) = find_tool("idevicecrashreport.exe") else {
+        return Err(ChannelError::NotFound(
+            "idevicecrashreport.exe no encontrado: falta el motor libimobiledevice (ver panel iPhone)"
+                .to_string(),
+        ));
+    };
+    std::fs::create_dir_all(dir).map_err(|error| {
+        ChannelError::Protocol(format!(
+            "no se pudo crear la carpeta de crash reports {}: {error}",
+            dir.display()
+        ))
+    })?;
+    let args = crash_report_args(udid, dir, options);
+    run_streaming(
+        &tool,
+        &args,
+        CRASH_TIMEOUT,
+        "idevicecrashreport",
+        None,
+        on_line,
+    )?;
+    Ok(list_crash_files(dir))
+}
+
 /// Mete el equipo en Recovery (`ideviceenterrecovery`):
 /// el equipo tiene que estar en modo normal y confiado
 /// (emparejado). Después, el equipo aparece como
@@ -688,9 +777,30 @@ pub fn restore(
     })
 }
 
+/// Límites de una ejecución en streaming (ver
+/// run_streaming_inner).
+struct StreamLimits {
+    /// None = sin límite de tiempo (log en vivo: corre
+    /// hasta que el usuario lo para o el hijo termina).
+    timeout: Option<Duration>,
+    /// None = sin límite de líneas.
+    max_lines: Option<usize>,
+}
+
+/// Resultado de una ejecución en streaming.
+struct StreamOutcome {
+    /// Líneas retransmitidas por on_line.
+    lines: usize,
+    /// True si se paró por llegar a max_lines (el hijo
+    /// se mató a propósito, no es un error).
+    stopped_by_max_lines: bool,
+}
+
 /// Ejecuta un programa largo retransmitiendo su salida
 /// línea a línea (stdout y stderr mezclados, en orden de
 /// llegada). Timeout y cancelación como en run_program.
+/// Devuelve todas las líneas (el restore y la instalación
+/// las necesitan para confirmar el éxito por el registro).
 #[allow(clippy::too_many_arguments)]
 fn run_streaming(
     executable: &Path,
@@ -700,6 +810,44 @@ fn run_streaming(
     env: Option<(&str, String)>,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Vec<String>, ChannelError> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut collect = |line: &str| {
+        lines.push(line.to_string());
+        on_line(line);
+    };
+    run_streaming_inner(
+        executable,
+        args,
+        tool,
+        env,
+        StreamLimits {
+            timeout: Some(timeout),
+            max_lines: None,
+        },
+        &mut collect,
+    )?;
+    Ok(lines)
+}
+
+/// Núcleo del streaming (el mismo bucle para el restore,
+/// la instalación y el log en vivo): lanza el proceso,
+/// retransmite sus líneas por on_line y espera a que
+/// termine, a que el usuario lo pare (cancelación) o a
+/// que se agoten los límites. Sin límite de tiempo el
+/// proceso corre indefinidamente (log en vivo); con
+/// max_lines se mata al hijo al llegar y se devuelve Ok.
+/// A diferencia de run_streaming, NO acumula las líneas:
+/// un log en vivo de minutos no cabe en memoria dos
+/// veces (el llamador ya las guarda donde tocan).
+#[allow(clippy::too_many_arguments)]
+fn run_streaming_inner(
+    executable: &Path,
+    args: &[String],
+    tool: &str,
+    env: Option<(&str, String)>,
+    limits: StreamLimits,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<StreamOutcome, ChannelError> {
     let mut command = Command::new(executable);
     command.args(args);
     if let Some((key, value)) = env {
@@ -755,8 +903,8 @@ fn run_streaming(
         });
     }
     drop(tx);
-    let mut lines: Vec<String> = Vec::new();
-    let deadline = Instant::now() + timeout;
+    let mut count: usize = 0;
+    let deadline = limits.timeout.map(|timeout| Instant::now() + timeout);
     // Estado de salida del hijo, si ya se observó: el
     // bucle lo devuelve (sin variable mutable que el
     // compilador marque como no leída).
@@ -764,7 +912,17 @@ fn run_streaming(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 on_line(&line);
-                lines.push(line);
+                count += 1;
+                if let Some(max) = limits.max_lines {
+                    if count >= max {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(StreamOutcome {
+                            lines: count,
+                            stopped_by_max_lines: true,
+                        });
+                    }
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if cancel_requested() {
@@ -772,20 +930,22 @@ fn run_streaming(
                     let _ = child.wait();
                     return Err(ChannelError::Cancelled);
                 }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ChannelError::Protocol(format!(
-                        "{tool} no terminó en {} s",
-                        timeout.as_secs()
-                    )));
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ChannelError::Protocol(format!(
+                            "{tool} no terminó en {} s",
+                            limits.timeout.map(|t| t.as_secs()).unwrap_or(0)
+                        )));
+                    }
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         // Terminó: vaciar lo que quede.
                         while let Ok(line) = rx.try_recv() {
                             on_line(&line);
-                            lines.push(line);
+                            count += 1;
                         }
                         break Some(status);
                     }
@@ -840,7 +1000,10 @@ fn run_streaming(
             status.code().unwrap_or(-1)
         )));
     }
-    Ok(lines)
+    Ok(StreamOutcome {
+        lines: count,
+        stopped_by_max_lines: false,
+    })
 }
 
 /// Estado del requisito previo de Apple en Windows:
@@ -984,5 +1147,31 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn stream_syslog_rejects_invalid_filter_before_invoking() {
+        // La validación va antes de buscar idevicesyslog:
+        // proceso y exclusión a la vez fallan sin lanzar
+        // nada (el binario no hace falta para que falle).
+        let filter = SyslogFilter {
+            process: Some("SpringBoard".to_string()),
+            exclude: Some("kernel".to_string()),
+            quiet: false,
+            text: None,
+        };
+        let mut lines = Vec::new();
+        let mut on_line = |line: &str| lines.push(line.to_string());
+        let error = stream_syslog(None, &filter, None, &mut on_line).expect_err("filtro inválido");
+        assert!(
+            error.to_string().contains("no se pueden usar a la vez"),
+            "{error}"
+        );
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn crash_timeout_is_five_minutes() {
+        assert_eq!(CRASH_TIMEOUT, Duration::from_secs(300));
     }
 }

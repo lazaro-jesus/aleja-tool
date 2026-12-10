@@ -32,6 +32,14 @@ orden: carpeta junto al `.exe` → `PATH` → `C:\msys64\ucrt64\bin`.
   y actualizar con un .ipa firmado y desinstalar por
   bundle id (ver «Apps» abajo). Solo .ipa firmado: iOS
   rechaza el paquete sin firma válida para el equipo.
+- `idevicesyslog` — log en vivo (streaming línea a línea
+  hasta que el usuario lo para; filtro por proceso `-p`,
+  exclusión `-e`, `-q` para los procesos ruidosos
+  habituales). Sin límite de tiempo.
+- `idevicecrashreport` — bajar los crash reports del
+  equipo a una carpeta local (copia con `-k`: sin ella
+  los MUEVE, borrándolos del equipo; `-e` extrae el
+  `.crash` legible). El tool usa siempre `-k -e`.
 
 Sin bypass de passcode, Activation Lock/iCloud, MDM ni
 desbloqueo de operadora: este motor no burla ninguna
@@ -48,10 +56,11 @@ seguridad de Apple (ver `src/iphone/mod.rs`).
 - Tamaño: 8.361.754 B
 - SHA-256: `66118d7a2bc991dfa1a978b89f7ea1df92d775df83e41cd9ac8d23c078283de9`
 - El zip trae 45 ficheros planos (sin carpeta interior).
-  De ellos el tool usa 11 (motor base):
+  De ellos el tool usa 13 (motor base):
   - Ejecutables: `ideviceinfo.exe`, `idevice_id.exe`,
     `ideviceenterrecovery.exe`, `idevicediagnostics.exe`,
-    `idevicescreenshot.exe`.
+    `idevicescreenshot.exe`, `idevicesyslog.exe`,
+    `idevicecrashreport.exe`.
   - DLLs: `libimobiledevice-1.0.dll`,
     `libplist-2.0.dll`, `libimobiledevice-glue-1.0.dll`,
     `libssl-4-x64.dll`, `libcrypto-4-x64.dll`,
@@ -61,7 +70,7 @@ seguridad de Apple (ver `src/iphone/mod.rs`).
     `idevicerestore` en runtime para TSS).
 - `build.rs` descarga este zip (fail-soft: solo un
   `cargo:warning`, nunca rompe la compilación) y copia
-  los 11 ficheros base a `assets/libimobiledevice/`.
+  los 13 ficheros base a `assets/libimobiledevice/`.
 
 ### B — Paquetes MSYS2 UCRT64 (motor extendido)
 
@@ -218,6 +227,70 @@ objdump). El CLI de 1.1.1 es el de banderas cortas
 - Timeout de instalar/actualizar: 10 min; listar y
   desinstalar: 30 s (ver `cli.rs`).
 
+## Log en vivo + crash reports (lote 3, 2026-12-10)
+
+Fuentes verificadas contra el código de libimobiledevice
+(rama 1.4.0, `tools/idevicesyslog.c` y
+`tools/idevicecrashreport.c`), no contra el estudio web.
+Los dos CLIs vienen en el zip jrjr (motor base, sin
+MSYS2) y no añaden DLLs nuevas (verificado con objdump
+sobre el zip v20261206-74585f8; tamaños y SHA-256 en
+`src/iphone/assets.rs`).
+
+- Log en vivo: `idevicesyslog [OPCIONES]` vuelca el
+  syslog del equipo a stdout hasta que se mata el
+  proceso. Opciones: `-u UDID`, `-p PROCESO` (prefijo
+  del nombre del proceso; varios separados por `|`;
+  un número es un PID), `-e PROCESO` (excluye, misma
+  sintaxis; incompatible con `-p`), `-q` (excluye la
+  lista de procesos ruidosos habituales: SpringBoard,
+  CommCenter, kernel, etc.), `--syslog-relay`,
+  `pidlist`. El tool expone proceso, exclusión, `-q`
+  y un filtro de texto propio (subcadena, sin
+  mayúsculas: el CLI no filtra por texto).
+- Formato de línea: `Mmm dd HH:MM:SS <equipo>
+  <proceso>[<pid>] <Nivel>: <mensaje>` (la marca de
+  tiempo ocupa 16 caracteres, con espacios en las
+  posiciones 3, 6 y 15); niveles `<Notice>:`,
+  `<Error>:`, `<Warning>:`, `<Debug>:`. Líneas de
+  menos de 16 caracteres se imprimen tal cual. La
+  salida va coloreada (ANSI) cuando hay terminal; el
+  tool quita los códigos ANSI al parsear (`strip_ansi`
+  en `src/iphone/syslog.rs`, con el parser mínimo de
+  línea: marca, equipo, proceso, pid, nivel y mensaje).
+- El streaming no acumula: `run_streaming` se partió
+  en un núcleo (`run_streaming_inner`, con timeout
+  opcional y `max_lines` opcional) que retransmite
+  línea a línea sin guardarlas; el log en vivo corre
+  sin límite de tiempo y con `max_lines` opcional
+  (volcar N líneas), y el llamador guarda las líneas
+  donde tocan (salida del panel / registro de
+  consola). Parar con Stop (GUI) o Ctrl-C (consola)
+  mata al hijo por la cancelación global.
+- Crash reports: `idevicecrashreport [OPCIONES]
+  DIRECTORIO` mueve los informes del equipo a una
+  carpeta local. Opciones: `-u UDID`, `-e` (extrae el
+  `description` de cada `.plist` a un `.crash`
+  aparte), `-k` (copia sin borrar del equipo; sin
+  `-k` los MUEVE), `-f NOMBRE` (subcadena sensible a
+  mayúsculas sobre la ruta del equipo), `--remove-all`
+  (borra todos los logs del equipo: el tool NO lo
+  expone nunca). El tool usa siempre `-k -e`: bajar
+  reportes no borra nada del equipo.
+- Por cada fichero imprime `Copy: <nombre>` (con
+  `-k`) o `Move: <nombre>` (sin ella), relativo a la
+  carpeta destino. Sin reportes sale con código 0 y
+  sin error. La carpeta destino tiene que existir: el
+  CLI falla si no existe (el tool la crea antes con
+  `create_dir_all`). La copia es recursiva (el equipo
+  guarda los informes en subcarpetas por tipo); el
+  sufijo `.synced` se quita y `:` se guarda como `-`
+  en Windows. Timeout: 5 min.
+- El listado de lo bajado (`list_crash_files` en
+  `src/iphone/crash.rs`) recorre la carpeta recursivo
+  y reconoce `.crash` (extraído, legible) y `.plist`
+  (crudo del equipo), ordenados por nombre.
+
 ## Cierre de dependencias (verificado con objdump)
 
 - `ideviceinfo.exe` → libimobiledevice-1.0,
@@ -229,6 +302,9 @@ objdump). El CLI de 1.1.1 es el de banderas cortas
   libimobiledevice-1.0.
 - `ideviceinstaller.exe` → libimobiledevice-1.0,
   libplist-2.0, libzip.
+- `idevicesyslog.exe`, `idevicecrashreport.exe` →
+  libimobiledevice-1.0, libimobiledevice-glue-1.0,
+  libplist-2.0.
 - `libimobiledevice-1.0.dll` → glue, plist, ssl-4,
   usbmuxd-2.0. `libusbmuxd-2.0.dll` → glue, plist.
 - `idevicerestore.exe` → libcurl-4, libirecovery-1.0,

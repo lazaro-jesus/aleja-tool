@@ -11,7 +11,7 @@
 #   mtk-da\...         (81 archivos: da\ + payloads\)
 #   qualcomm-firehose\... (84 loaders Firehose)
 #   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
-#   libimobiledevice\... (motor iPhone: base 5 ejecutables + 6 DLLs;
+#   libimobiledevice\... (motor iPhone: base 7 ejecutables + 6 DLLs;
 #     opcional: si la carpeta no está, el zip sale sin ella y el
 #     tool avisa al usar las operaciones iPhone; el motor
 #     extendido —idevicerestore, irecovery y sus DLLs— y el de

@@ -46,6 +46,11 @@
 //                      vigilancia.
 //   panels_xiaomi.rs   Xiaomi: estado del bootloader,
 //                      anti-rollback y entrada a EDL.
+//   panels_miassistant.rs Xiaomi: modo Mi Assistant
+//                      (recovery → Connect with
+//                      MiAssistant): Read Info, ROMs, flash,
+//                      formats, FRP, Wipe EFS, reboots,
+//                      minidump, List/Pull File.
 //   panels_iphone.rs   iPhone: información, Recovery,
 //                      restore con IPSW y DFU.
 //   panels_tested_devices.rs catálogo local persistente de equipos probados.
@@ -80,6 +85,7 @@ pub mod panels_edl;
 pub mod panels_edl_firehose;
 pub mod panels_frp;
 pub mod panels_iphone;
+pub mod panels_miassistant;
 pub mod panels_mtk;
 pub mod panels_mtk_erase;
 pub mod panels_mtk_seccfg;

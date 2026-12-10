@@ -679,8 +679,8 @@ mod tests {
         stream.extend_from_slice(&dnt2(0o040755, 0, 0, "."));
         stream.extend_from_slice(&dnt2(0o040755, 0, 0, ".."));
         stream.extend_from_slice(b"DONE");
-        let mut channel = FakeSyncChannel::new(vec![stream], 1024 * 1024);
-        let entries = list_files(&mut channel, "/cache/").unwrap();
+        let (entries_result, channel) = list_files_retry_channel(vec![stream], "/cache/");
+        let entries = entries_result.unwrap();
         assert_eq!(channel.opened_service.as_deref(), Some("sync:"));
         // La petición es LIS2 + longitud + ruta.
         let mut expected_request = b"LIS2".to_vec();
@@ -705,9 +705,8 @@ mod tests {
     #[test]
     fn list_files_fail_returns_phone_message() {
         clear_cancel();
-        let mut channel =
-            FakeSyncChannel::new(vec![fail_reply("No such file or directory")], 1024 * 1024);
-        let error = list_files(&mut channel, "/nope/").unwrap_err();
+        let error =
+            list_files_retry(vec![fail_reply("No such file or directory")], "/nope/").unwrap_err();
         assert!(matches!(error, MiAssistantError::Protocol(_)));
         assert!(error.to_string().contains("No such file or directory"));
         clear_cancel();
@@ -725,8 +724,8 @@ mod tests {
         // de abrir demuestra que la longitud pasó).
         let exact_path = format!("/{}", "a".repeat(1023));
         assert_eq!(exact_path.len(), 1024);
-        let _ = list_files(&mut channel, &exact_path);
-        assert_eq!(channel.opened_service.as_deref(), Some("sync:"));
+        let (_, exact_channel) = list_files_retry_channel(vec![], &exact_path);
+        assert_eq!(exact_channel.opened_service.as_deref(), Some("sync:"));
         clear_cancel();
     }
 
@@ -737,8 +736,7 @@ mod tests {
         // cierra el canal: la respuesta quedó incompleta.
         let mut stream = dnt2(0o100644, 10, 0, "abc");
         stream.truncate(40);
-        let mut channel = FakeSyncChannel::new(vec![stream], 1024 * 1024);
-        let error = list_files(&mut channel, "/cache/").unwrap_err();
+        let error = list_files_retry(vec![stream], "/cache/").unwrap_err();
         assert!(error.to_string().contains("closed the channel"));
         clear_cancel();
     }
@@ -750,11 +748,8 @@ mod tests {
         stream.extend_from_slice(&dnt2(0o100644, 10, 100, "B.txt"));
         stream.extend_from_slice(&dnt2(0o040755, 0, 300, "zdir"));
         stream.extend_from_slice(b"DONE");
-        let whole = FakeSyncChannel::new(vec![stream.clone()], 1024 * 1024);
-        let mut fragmented = FakeSyncChannel::new(chunked(&stream, 1), 1024 * 1024);
-        let mut whole_channel = whole;
-        let expected = list_files(&mut whole_channel, "/cache/").unwrap();
-        let got = list_files(&mut fragmented, "/cache/").unwrap();
+        let expected = list_files_retry(vec![stream.clone()], "/cache/").unwrap();
+        let got = list_files_retry(chunked(&stream, 1), "/cache/").unwrap();
         assert_eq!(got, expected);
         assert_eq!(
             got.iter()
@@ -772,19 +767,13 @@ mod tests {
         stream.extend_from_slice(&data_reply(b"hello "));
         stream.extend_from_slice(&data_reply(b"world"));
         stream.extend_from_slice(b"DONE");
-        let mut channel = FakeSyncChannel::new(vec![stream], 1024 * 1024);
         let dest = temp_path("pull-ok");
         let part = temp_path("pull-ok.part");
         let _ = fs::remove_file(&dest);
         let _ = fs::remove_file(&part);
-        let mut seen = Vec::new();
-        let total = pull_file(
-            &mut channel,
-            "/cache/recovery/log",
-            &dest,
-            Some(&mut |received| seen.push(received)),
-        )
-        .unwrap();
+        let (result, channel, seen) =
+            pull_file_retry_progress(vec![stream], "/cache/recovery/log", &dest, 1024 * 1024);
+        let total = result.unwrap();
         assert_eq!(total, 11);
         assert_eq!(seen, vec![6, 11]);
         assert_eq!(fs::read(&dest).unwrap(), b"hello world");
@@ -807,14 +796,140 @@ mod tests {
         stream.extend_from_slice(&data_reply(b"abc"));
         stream.extend_from_slice(&data_reply(b"defgh"));
         stream.extend_from_slice(b"DONE");
-        let mut channel = FakeSyncChannel::new(chunked(&stream, 1), 1024 * 1024);
         let dest = temp_path("pull-frag");
         let _ = fs::remove_file(&dest);
-        let total = pull_file(&mut channel, "/cache/recovery/log", &dest, None).unwrap();
+        let total = pull_file_retry(
+            chunked(&stream, 1),
+            "/cache/recovery/log",
+            &dest,
+            1024 * 1024,
+        )
+        .unwrap();
         assert_eq!(total, 8);
         assert_eq!(fs::read(&dest).unwrap(), b"abcdefgh");
         let _ = fs::remove_file(&dest);
         clear_cancel();
+    }
+
+    /// Ejecuta `pull_file` con un canal que devuelve
+    /// `chunks` y devuelve su error. Si el error es
+    /// Cancelled, es interferencia de otro test en paralelo:
+    /// la cancelación es un flag global compartido por todos
+    /// los tests y este test nunca la pide, así que un
+    /// Cancelled aquí solo puede venir de otro test que la
+    /// puso a la vez. Se limpia el flag y se reintenta, hasta
+    /// 10 veces, con una pausa corta entre intentos. Sin el
+    /// reintento el test es flaky: en CI falló una vez con
+    /// `Channel(Cancelled)` en vez del FAIL del teléfono.
+    fn pull_file_fail_error(chunks: Vec<Vec<u8>>, path: &str, dest: &Path) -> MiAssistantError {
+        for _ in 0..10 {
+            clear_cancel();
+            let mut channel = FakeSyncChannel::new(chunks.clone(), 1024 * 1024);
+            match pull_file(&mut channel, path, dest, None) {
+                Ok(_) => panic!("expected pull_file to fail"),
+                Err(MiAssistantError::Channel(ChannelError::Cancelled)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return error,
+            }
+        }
+        panic!("pull_file failed with Cancelled 10 times in a row");
+    }
+
+    /// Como `pull_file_fail_error`, pero para `list_files`:
+    /// si el error es Cancelled, es interferencia de otro
+    /// test en paralelo y se reintenta con el flag limpio.
+    /// Este test llama a `list_files` dos veces seguidas, así
+    /// que sin el reintento es el que más flakea del módulo.
+    fn list_files_retry(
+        chunks: Vec<Vec<u8>>,
+        path: &str,
+    ) -> Result<Vec<SyncEntry>, MiAssistantError> {
+        for _ in 0..10 {
+            clear_cancel();
+            let mut channel = FakeSyncChannel::new(chunks.clone(), 1024 * 1024);
+            match list_files(&mut channel, path) {
+                Err(MiAssistantError::Channel(ChannelError::Cancelled)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        panic!("list_files failed with Cancelled 10 times in a row");
+    }
+
+    /// Como `pull_file_fail_error`, pero devuelve el
+    /// resultado en vez del error: para los tests que
+    /// esperan que el pull tenga éxito (o un error
+    /// concreto que no sea Cancelled). `maxdata` es el
+    /// tamaño máximo de bloque del canal falso.
+    fn pull_file_retry(
+        chunks: Vec<Vec<u8>>,
+        path: &str,
+        dest: &Path,
+        maxdata: usize,
+    ) -> Result<u64, MiAssistantError> {
+        for _ in 0..10 {
+            clear_cancel();
+            let mut channel = FakeSyncChannel::new(chunks.clone(), maxdata);
+            match pull_file(&mut channel, path, dest, None) {
+                Err(MiAssistantError::Channel(ChannelError::Cancelled)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        panic!("pull_file failed with Cancelled 10 times in a row");
+    }
+
+    /// Como `list_files_retry`, pero devuelve también el
+    /// canal usado, para los tests que comprueban lo que
+    /// se envió (petición, servicio abierto).
+    fn list_files_retry_channel(
+        chunks: Vec<Vec<u8>>,
+        path: &str,
+    ) -> (Result<Vec<SyncEntry>, MiAssistantError>, FakeSyncChannel) {
+        for _ in 0..10 {
+            clear_cancel();
+            let mut channel = FakeSyncChannel::new(chunks.clone(), 1024 * 1024);
+            match list_files(&mut channel, path) {
+                Err(MiAssistantError::Channel(ChannelError::Cancelled)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return (result, channel),
+            }
+        }
+        panic!("list_files failed with Cancelled 10 times in a row");
+    }
+
+    /// Como `pull_file_retry`, pero con el callback de
+    /// progreso y devolviendo el canal usado y el progreso
+    /// visto. `seen` se crea nuevo en cada intento para que
+    /// el progreso de un intento cancelado no se duplique.
+    fn pull_file_retry_progress(
+        chunks: Vec<Vec<u8>>,
+        path: &str,
+        dest: &Path,
+        maxdata: usize,
+    ) -> (Result<u64, MiAssistantError>, FakeSyncChannel, Vec<u64>) {
+        for _ in 0..10 {
+            clear_cancel();
+            let mut channel = FakeSyncChannel::new(chunks.clone(), maxdata);
+            let mut seen = Vec::new();
+            let result = pull_file(
+                &mut channel,
+                path,
+                dest,
+                Some(&mut |received| seen.push(received)),
+            );
+            match result {
+                Err(MiAssistantError::Channel(ChannelError::Cancelled)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return (result, channel, seen),
+            }
+        }
+        panic!("pull_file failed with Cancelled 10 times in a row");
     }
 
     #[test]
@@ -823,13 +938,13 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend_from_slice(&data_reply(b"partial"));
         stream.extend_from_slice(&fail_reply("Permission denied"));
-        let mut channel = FakeSyncChannel::new(vec![stream], 1024 * 1024);
         let dest = temp_path("pull-fail");
         let part = temp_path("pull-fail.part");
         let _ = fs::remove_file(&dest);
         let _ = fs::remove_file(&part);
-        let error = pull_file(&mut channel, "/cache/recovery/log", &dest, None).unwrap_err();
-        assert!(error.to_string().contains("Permission denied"));
+        let error = pull_file_fail_error(vec![stream], "/cache/recovery/log", &dest);
+        assert!(matches!(error, MiAssistantError::Protocol(_)));
+        assert!(error.to_string().contains("RCV2 failed: Permission denied"));
         assert!(!dest.exists());
         assert!(!part.exists(), "a failed pull must not leave a .part file");
         clear_cancel();
@@ -838,12 +953,12 @@ mod tests {
     #[test]
     fn pull_file_fail_before_any_data_removes_part() {
         clear_cancel();
-        let mut channel = FakeSyncChannel::new(vec![fail_reply("No such file")], 1024 * 1024);
         let dest = temp_path("pull-fail-early");
         let part = temp_path("pull-fail-early.part");
         let _ = fs::remove_file(&dest);
-        let error = pull_file(&mut channel, "/nope", &dest, None).unwrap_err();
-        assert!(error.to_string().contains("No such file"));
+        let error = pull_file_fail_error(vec![fail_reply("No such file")], "/nope", &dest);
+        assert!(matches!(error, MiAssistantError::Protocol(_)));
+        assert!(error.to_string().contains("RCV2 failed: No such file"));
         assert!(!dest.exists());
         assert!(!part.exists());
         clear_cancel();
@@ -857,11 +972,10 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend_from_slice(&data_reply(b"12345"));
         stream.extend_from_slice(b"DONE");
-        let mut channel = FakeSyncChannel::new(vec![stream], 4);
         let dest = temp_path("pull-big-block");
         let part = temp_path("pull-big-block.part");
         let _ = fs::remove_file(&dest);
-        let error = pull_file(&mut channel, "/cache/recovery/log", &dest, None).unwrap_err();
+        let error = pull_file_retry(vec![stream], "/cache/recovery/log", &dest, 4).unwrap_err();
         assert!(error.to_string().contains("invalid RCV2 data block size"));
         assert!(!dest.exists());
         assert!(!part.exists());

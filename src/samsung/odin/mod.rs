@@ -782,6 +782,15 @@ impl FlashProgressTracker {
         self.report();
     }
 
+    /// Rebobina los bytes contados hasta `before` (solo hacia
+    /// atrás): al reintentar un slice tras un fallo, los trozos
+    /// ya confirmados por el intento fallido no se cuentan dos
+    /// veces (el display se satura al 100% igualmente, pero la
+    /// contabilidad queda exacta).
+    fn rewind_written(&mut self, before: u64) {
+        self.written_done = self.written_done.min(before);
+    }
+
     fn finish_partition(&mut self) {
         self.completed_bytes = self.completed_bytes.saturating_add(self.display_total);
         self.partitions_done += 1;
@@ -1171,9 +1180,9 @@ impl OdinSession {
     /// escritura una sola vez. set_total_bytes es una caja de
     /// comando idempotente (solo anuncia el total), así que
     /// reintentarla es seguro. Cualquier otro error, o un fallo
-    /// del reintento, se propaga sin más intentos; las demás
-    /// escrituras del flasheo no pasan por aquí y no se
-    /// reintentan.
+    /// del reintento, se propaga sin más intentos. Los slices
+    /// tienen su propio reintento (flash_slice y
+    /// flash_lz4_slice): este solo cubre el anuncio del total.
     fn set_total_bytes_with_reopen_retry(&mut self, total_bytes: u64) -> Result<(), ChannelError> {
         match self.set_total_bytes(total_bytes) {
             Ok(()) => Ok(()),
@@ -2267,7 +2276,64 @@ impl OdinSession {
         }
     }
 
+    /// Bytes escritos ya contados de la partición actual
+    /// (para rebobinarlos si un slice se reintenta).
+    fn written_before_slice(&self) -> u64 {
+        self.flash_progress
+            .as_ref()
+            .map(|tracker| tracker.written_done)
+            .unwrap_or(0)
+    }
+
+    /// Paso común del reintento de slice: rebobina el progreso
+    /// contado por el intento fallido (para no contar los
+    /// trozos dos veces) y reabre el transporte. El que llama
+    /// reintenta el slice una sola vez; si la reapertura falla,
+    /// la sesión quedó sin puerto y el error lo dice claro.
+    fn reopen_for_slice_retry(&mut self, written_before: u64) -> Result<(), ChannelError> {
+        if let Some(tracker) = &mut self.flash_progress {
+            tracker.rewind_written(written_before);
+        }
+        // reopen_transport devuelve si el puerto se reabrió
+        // de verdad (en bulk es no-op y devuelve false): aquí
+        // solo importa que no fallara.
+        self.reopen_transport().map(|_| ())
+    }
+
+    /// Flashea un slice de como máximo 30 MiB de una partición,
+    /// con UN reintento tras reapertura si el intento falla
+    /// porque el puerto murió (acceso denegado o E/S abortada
+    /// por el SO, error 995 del log 2026-12-09 19:47 UTC en el
+    /// A136U: dos flasheos cortados a mitad, uno al empezar
+    /// `super` y otro tras completarlo, al empezar `dpm_1`).
+    /// El reintento es a nivel de slice porque el slice
+    /// empieza con TRANSMIT begin (0x66/0x00) + anuncio
+    /// (0x66/0x02), que reinicia el estado del slice en LOKE,
+    /// el contenido reenviado es idéntico (mismos bytes en los
+    /// mismos offsets) y el intento fallido nunca llegó a la
+    /// confirmación (0x66/0x03), así que el slice no quedó
+    /// confirmado a medias. Un `Cancelled` (Stop) pasa tal
+    /// cual, sin reintento. Los errores de protocolo (chunk
+    /// rechazado por LOKE, índice mal) NO se reintentan: el
+    /// equipo contestó y el problema no es el tubo.
     fn flash_slice(
+        &mut self,
+        entry: &PitEntry,
+        slice: &[u8],
+        is_last: bool,
+    ) -> Result<(), ChannelError> {
+        let written_before = self.written_before_slice();
+        match self.flash_slice_attempt(entry, slice, is_last) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_access_denied() || error.is_io_aborted() => {
+                self.reopen_for_slice_retry(written_before)?;
+                self.flash_slice_attempt(entry, slice, is_last)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn flash_slice_attempt(
         &mut self,
         entry: &PitEntry,
         slice: &[u8],
@@ -2291,11 +2357,34 @@ impl OdinSession {
             .map_err(|error| Self::slice_partial_write_error(entry, error))
     }
 
+    /// Como flash_slice, pero para un slice LZ4 comprimido
+    /// (passthrough): mismo reintento único tras reapertura
+    /// ante acceso denegado o E/S abortada (error 995), mismo
+    /// motivo (begin 0x66/0x05 + anuncio 0x66/0x06 reinician
+    /// el slice en LOKE y el intento fallido nunca llegó a la
+    /// confirmación 0x66/0x07).
+    fn flash_lz4_slice(
+        &mut self,
+        entry: &PitEntry,
+        slice: &Lz4CompressedSlice<'_>,
+        is_last: bool,
+    ) -> Result<(), ChannelError> {
+        let written_before = self.written_before_slice();
+        match self.flash_lz4_slice_attempt(entry, slice, is_last) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_access_denied() || error.is_io_aborted() => {
+                self.reopen_for_slice_retry(written_before)?;
+                self.flash_lz4_slice_attempt(entry, slice, is_last)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Flashea un slice LZ4 comprimido (ver flash_lz4_compressed):
     /// inicio 0x66/0x05, anuncio 0x66/0x06 con el tamaño comprimido
     /// EXACTO y el descomprimido, trozos con ACK como en el camino
     /// crudo, y confirmación 0x66/0x07 con el tamaño DESCOMPRIMIDO.
-    fn flash_lz4_slice(
+    fn flash_lz4_slice_attempt(
         &mut self,
         entry: &PitEntry,
         slice: &Lz4CompressedSlice<'_>,
@@ -2647,6 +2736,11 @@ pub(crate) mod fake_transport {
         fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
         fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
         fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
+        /// Mensaje de error con el que fallan las escrituras
+        /// programadas (None = acceso denegado, el de siempre):
+        /// para modelar el error 995 del SO ("I/O operation
+        /// aborted") del log 2026-12-09 19:47 UTC.
+        fail_write_message: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         write_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Puerto serie exclusivo que este fake mantiene abierto
         /// (None = sin modelo de exclusividad, comportamiento de
@@ -2667,6 +2761,7 @@ pub(crate) mod fake_transport {
         fail_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
         fail_writes: std::sync::Arc<std::sync::Mutex<usize>>,
         fail_write_index: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
+        fail_write_message: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     }
 
     impl FakeTransportControls {
@@ -2700,6 +2795,16 @@ pub(crate) mod fake_transport {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = index;
         }
+
+        /// Mensaje con el que fallan las escrituras programadas
+        /// (None = acceso denegado): para modelar el error 995
+        /// del SO en vez del acceso denegado.
+        pub(crate) fn set_fail_write_message(&self, message: Option<String>) {
+            *self
+                .fail_write_message
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = message;
+        }
     }
 
     impl Drop for FakeOdinTransport {
@@ -2721,6 +2826,7 @@ pub(crate) mod fake_transport {
                 fail_reopen: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_writes: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 fail_write_index: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                fail_write_message: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 write_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 port_name: None,
                 port_registry: ExclusivePortRegistry::default(),
@@ -2765,6 +2871,7 @@ pub(crate) mod fake_transport {
                 fail_reopen: std::sync::Arc::clone(&self.fail_reopen),
                 fail_writes: std::sync::Arc::clone(&self.fail_writes),
                 fail_write_index: std::sync::Arc::clone(&self.fail_write_index),
+                fail_write_message: std::sync::Arc::clone(&self.fail_write_message),
             }
         }
     }
@@ -2785,11 +2892,18 @@ pub(crate) mod fake_transport {
                 .fail_writes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Mensaje del fallo programado: el personalizado si
+            // el test lo puso (p. ej. el error 995 del SO) o el
+            // acceso denegado de siempre.
+            let fail_message = self
+                .fail_write_message
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Access is denied. (os error 5)".to_string());
             if *fail_writes > 0 {
                 *fail_writes -= 1;
-                return Err(ChannelError::Usb(
-                    "Access is denied. (os error 5)".to_string(),
-                ));
+                return Err(ChannelError::Usb(fail_message));
             }
             if *self
                 .fail_write_index
@@ -2797,9 +2911,7 @@ pub(crate) mod fake_transport {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 == Some(index)
             {
-                return Err(ChannelError::Usb(
-                    "Access is denied. (os error 5)".to_string(),
-                ));
+                return Err(ChannelError::Usb(fail_message));
             }
             Ok(())
         }

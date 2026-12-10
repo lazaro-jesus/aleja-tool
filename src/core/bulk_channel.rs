@@ -96,17 +96,40 @@ impl ChannelError {
     /// que es el fallo que se ve cuando otro programa (SamFw, Odin,
     /// otra instancia) tiene el COM abierto en exclusiva, o cuando
     /// el handle del puerto serie murió mientras la sesión Odin
-    /// esperaba (log 2026-11-20 12:19 UTC, A505G). Solo mira el
-    /// texto del error Usb; un fallo de protocolo de LOKE no es
-    /// acceso denegado aunque también corte la escritura.
+    /// esperaba (log 2026-11-20 12:19 UTC, A505G). Mira el texto
+    /// del error Usb Y del Protocol que lo envuelve (los errores
+    /// de slice pasan por slice_partial_write_error, que los
+    /// convierte a Protocol sin borrar el texto original); un
+    /// fallo de protocolo de LOKE no es acceso denegado aunque
+    /// también corte la escritura.
     pub fn is_access_denied(&self) -> bool {
-        match self {
-            ChannelError::Usb(message) => {
-                let lower = message.to_lowercase();
-                lower.contains("access is denied") || lower.contains("os error 5")
-            }
-            _ => false,
-        }
+        let message = match self {
+            ChannelError::Usb(message) | ChannelError::Protocol(message) => message,
+            _ => return false,
+        };
+        let lower = message.to_lowercase();
+        lower.contains("access is denied") || lower.contains("os error 5")
+    }
+
+    /// True si el sistema operativo abortó una E/S en curso: en
+    /// Windows es el error 995 ("The I/O operation has been
+    /// aborted because of either a thread exit or an application
+    /// request"), el fallo de los dos flasheos del A136U (log
+    /// 2026-12-09 19:47 UTC): el puerto COM se cayó a mitad del
+    /// flasheo y la transferencia serie quedó abortada. El
+    /// sufijo "(os error 995)" lo pone Rust y no depende del
+    /// idioma del sistema; el texto del mensaje sí puede
+    /// variar. Como is_access_denied, mira también el texto
+    /// del Protocol que envuelve al Usb original (los errores
+    /// de slice se envuelven en slice_partial_write_error).
+    /// Un `Cancelled` (Stop) es otra variante y nunca pasa
+    /// por aquí.
+    pub fn is_io_aborted(&self) -> bool {
+        let message = match self {
+            ChannelError::Usb(message) | ChannelError::Protocol(message) => message,
+            _ => return false,
+        };
+        message.to_lowercase().contains("os error 995")
     }
 }
 

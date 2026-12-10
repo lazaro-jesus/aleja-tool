@@ -1865,24 +1865,106 @@ fn zero_overwrite_reopen_failure_is_clear_and_writes_nothing() {
 }
 
 #[test]
-fn zero_overwrite_later_write_failure_is_not_retried() {
-    // El reintento cubre SOLO la primera escritura
-    // (set_total_bytes). Si falla una escritura posterior
-    // (aquí la 0x66/0x00), el error se propaga sin reabrir
-    // de nuevo: solo la reapertura proactiva queda contada.
+fn zero_overwrite_slice_begin_failure_is_retried_once() {
+    // Antes, el reintento cubría SOLO la primera escritura
+    // (set_total_bytes): si fallaba la 0x66/0x00, el error se
+    // propagaba sin reabrir. Ahora el slice entero se
+    // reintenta una vez tras reapertura (log 2026-12-09
+    // 19:47 UTC, A136U): el overwrite completa, el contador
+    // de reaperturas es 2 (proactiva + reintento) y la caja
+    // 0x66/0x00 queda registrada dos veces (el intento y el
+    // reintento).
     let parsed = parse_pit(&a505g_pit_bytes()).unwrap();
     let frp = parsed.find_entry("frp").unwrap().clone();
     let mut replies = one_partition_flash_replies();
     replies.push(odin_response(ODIN_CMD_CLOSE, 0));
-    let (mut session, written, controls) = fake_session_with_controls(replies);
+    let (mut session, written, controls, _registry) =
+        fake_exclusive_session_with_controls(replies);
     // Escrituras del transporte: 0 "DVIF", 1 "ODIN", 2 y 3
     // inicio de sesión, 4 set_total_bytes, 5 la 0x66/0x00.
     controls.set_fail_write_index(Some(5));
-    let result = session.overwrite_partitions_with_zeros_and_reboot(&[frp]);
+    let outcome = session
+        .overwrite_partitions_with_zeros_and_reboot(&[frp])
+        .unwrap();
+    assert!(outcome.port_reopened);
+    assert_eq!(controls.reopen_count(), 2);
+    assert!(outcome.reboot_sent);
+    let bytes = written_bytes(&written);
+    // "DVIF" + "ODIN" + inicio (2) + set_total + 0x66/0x00
+    // fallida + 0x66/0x00 reintentada + resto: 9 cajas + 1 MiB.
+    assert_eq!(bytes.len(), 8 + 9 * ODIN_REQUEST_SIZE + 1_048_576);
+    assert_eq!(written_box(&bytes, 2), (0x64, 0x02));
+    assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
+    assert_eq!(written_box(&bytes, 4), (0x66, 0x00));
+    assert_eq!(written_box(&bytes, 5), (0x66, 0x02));
+}
+
+#[test]
+fn slice_chunk_aborted_io_is_retried_once() {
+    // El error 995 del SO ("I/O operation aborted", log
+    // 2026-12-09 19:47 UTC, A136U) a mitad de un slice: el
+    // trozo falla, se reabre el transporte UNA vez y el
+    // slice entero se reenvía (mismos bytes, mismo
+    // anuncio). El flasheo completa y solo se contó una
+    // reapertura (flash_zeros no hace reapertura proactiva).
+    // El fallo llega envuelto en "partial write..." (Protocol),
+    // así que el test cubre también que is_io_aborted mira
+    // el texto del Protocol que envuelve al Usb original.
+    let replies = vec![
+        odin_response(ODIN_CMD_SESSION, 0),
+        odin_response(ODIN_CMD_TRANSMIT, 0),
+        odin_response(ODIN_CMD_TRANSMIT, 0),
+        odin_response(ODIN_CMD_TRANSMIT, 0),
+        odin_response(ODIN_CMD_TRANSMIT, 0),
+        odin_response(ODIN_STREAMING_CHUNK_ACK, 0),
+        odin_response(ODIN_CMD_TRANSMIT, 0),
+    ];
+    let (mut session, written, controls) = fake_session_with_controls(replies);
+    // Escrituras: 0 "DVIF", 1 "ODIN", 2 y 3 inicio, 4
+    // set_total, 5 begin, 6 anuncio, 7 primer trozo.
+    controls.set_fail_write_index(Some(7));
+    controls.set_fail_write_message(Some(
+        "The I/O operation has been aborted because of either a thread exit or an application request. (os error 995)"
+            .to_string(),
+    ));
+    session
+        .flash_zeros(&super_entry(), 300)
+        .expect("slice retry after aborted I/O must complete");
+    assert_eq!(controls.reopen_count(), 1);
+    let bytes = written_bytes(&written);
+    // Inicio (2) + set_total + begin + anuncio + trozo
+    // fallido (1 MiB) + begin reintentado + anuncio
+    // reintentado + trozo reintentado (1 MiB) + commit:
+    // 8 cajas + 2 MiB.
+    assert_eq!(bytes.len(), 8 + 8 * ODIN_REQUEST_SIZE + 2 * 1_048_576);
+    let retry_begin = 8 + 5 * ODIN_REQUEST_SIZE + 1_048_576;
+    assert_eq!(box_at(&bytes, retry_begin), (ODIN_CMD_TRANSMIT, 0x00));
+    let retry_announce = retry_begin + ODIN_REQUEST_SIZE;
+    assert_eq!(box_at(&bytes, retry_announce), (ODIN_CMD_TRANSMIT, 0x02));
+    assert_eq!(int_data_at(&bytes, retry_announce, 0), 131_072);
+    let commit = retry_announce + ODIN_REQUEST_SIZE + 1_048_576;
+    assert_eq!(box_at(&bytes, commit), (ODIN_CMD_TRANSMIT, 0x03));
+    assert_eq!(int_data_at(&bytes, commit, 1), 300);
+}
+
+#[test]
+fn slice_retry_gives_up_when_reopen_fails() {
+    // Si la reapertura del reintento falla (COM ocupado por
+    // SamFw/Odin tras soltar nuestro handle), el error de
+    // reapertura se propaga tal cual — que la sesión quedó
+    // sin puerto — y no se escribe nada más: solo quedan
+    // las cajas hasta la 0x66/0x00 fallida, sin reintento.
+    let (mut session, written, controls) = fake_session_with_controls(flash_300b_replies());
+    controls.set_fail_reopen(true);
+    // Escrituras: 0 "DVIF", 1 "ODIN", 2 y 3 inicio, 4
+    // set_total, 5 la 0x66/0x00.
+    controls.set_fail_write_index(Some(5));
+    let result = session.flash_zeros(&super_entry(), 300);
     assert!(result.is_err());
     let message = result.unwrap_err().to_string();
+    assert!(message.contains("SamFw"), "unexpected error: {message}");
     assert!(
-        message.contains("Access is denied"),
+        message.contains("lost its port"),
         "unexpected error: {message}"
     );
     assert_eq!(controls.reopen_count(), 1);
@@ -1890,6 +1972,34 @@ fn zero_overwrite_later_write_failure_is_not_retried() {
     // "DVIF" + "ODIN" + inicio (2) + set_total + 0x66/0x00 fallida.
     assert_eq!(bytes.len(), 8 + 4 * ODIN_REQUEST_SIZE);
     assert_eq!(written_box(&bytes, 3), (0x66, 0x00));
+}
+
+#[test]
+fn io_aborted_and_access_denied_match_wrapped_protocol() {
+    // Los errores de slice se envuelven en Protocol
+    // ("partial write to partition ...: USB error: ..."),
+    // así que los detectores de reintento tienen que mirar
+    // también el texto del Protocol, no solo el Usb. Un
+    // error de protocolo de LOKE no es ni uno ni otro.
+    let aborted = crate::core::bulk_channel::ChannelError::Protocol(
+        "partial write to partition frp (id 7): USB error: The I/O operation has been aborted because of either a thread exit or an application request. (os error 995); previous slices committed, reflash recommended"
+            .to_string(),
+    );
+    assert!(aborted.is_io_aborted());
+    assert!(!aborted.is_access_denied());
+    let denied = crate::core::bulk_channel::ChannelError::Protocol(
+        "partial write to partition frp (id 7): USB error: Access is denied. (os error 5); previous slices committed, reflash recommended"
+            .to_string(),
+    );
+    assert!(denied.is_access_denied());
+    assert!(!denied.is_io_aborted());
+    let loke = crate::core::bulk_channel::ChannelError::Protocol(
+        "LOKE error on command 0x66/0x02: -1 (unknown)".to_string(),
+    );
+    assert!(!loke.is_io_aborted());
+    assert!(!loke.is_access_denied());
+    assert!(!crate::core::bulk_channel::ChannelError::Cancelled.is_io_aborted());
+    assert!(!crate::core::bulk_channel::ChannelError::Cancelled.is_access_denied());
 }
 
 #[test]

@@ -50,10 +50,11 @@ use crate::iphone::{
     create_backup as iphone_create_backup, device_info as iphone_device_info, dfu_entry_steps,
     dfu_query, download_crash_reports as iphone_download_crash_reports,
     download_file as iphone_afc_download_file, enter_recovery as iphone_enter_recovery,
-    exit_recovery as iphone_exit_recovery, extended_ready, install_app as iphone_install_app,
-    is_iphone_device, list_app_documents as iphone_afc_list_app_documents,
-    list_apps as iphone_list_apps, list_local_backups, list_udids, missing_apps_files,
-    missing_extended_files, power_device as iphone_power_device, restore as iphone_restore,
+    exit_recovery as iphone_exit_recovery, extended_ready,
+    generate_report as iphone_generate_report, install_app as iphone_install_app, is_iphone_device,
+    list_app_documents as iphone_afc_list_app_documents, list_apps as iphone_list_apps,
+    list_local_backups, list_udids, missing_apps_files, missing_extended_files,
+    power_device as iphone_power_device, restore as iphone_restore,
     restore_backup as iphone_restore_backup, storage_info as iphone_storage_info,
     stream_syslog as iphone_stream_syslog, take_screenshot as iphone_take_screenshot,
     uninstall_app as iphone_uninstall_app, upgrade_app as iphone_upgrade_app,
@@ -291,6 +292,7 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 24) => iphone_afc_make_dir_action(),
         (Section::Iphone, 25) => iphone_afc_remove_action(),
         (Section::Iphone, 26) => iphone_afc_list_app_documents_action(),
+        (Section::Iphone, 27) => iphone_report_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -5097,6 +5099,42 @@ fn iphone_afc_list_app_documents_action() {
             }
         }
         Err(error) => clog!("No se pudo listar {path} (Documents de {bundle_id}): {error}"),
+    }
+}
+
+/// iPhone: informe de verificación (lote 6): reúne modelo,
+/// iOS, batería, almacenamiento, apps, copias locales y
+/// estado del motor en un documento Markdown. Lo que no se
+/// puede leer se marca como aviso, no se inventa. Pregunta
+/// si se guarda en un fichero .md.
+fn iphone_report_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de copias de seguridad locales (p. ej. iphone-backups; vacío = no comprobar copias)");
+    let dir = dir.trim().to_string();
+    let report = iphone_generate_report(Some(&udid), Path::new(&dir));
+    for line in report.display_lines() {
+        clog!("{line}");
+    }
+    if report.is_ok() {
+        clog!("Veredicto: todo correcto.");
+    } else {
+        clog!(
+            "Veredicto: {} avisos (ver el resumen del informe).",
+            report.warnings.len()
+        );
+    }
+    let path = ask("Guardar el informe en un fichero .md (ruta; vacío = no guardar)");
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return;
+    }
+    let content = report.to_markdown();
+    match std::fs::write(&path, content) {
+        Ok(()) => clog!("Informe guardado en {path}."),
+        Err(error) => clog!("No se pudo guardar el informe en {path}: {error}"),
     }
 }
 

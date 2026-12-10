@@ -15,7 +15,11 @@
 //! confirmación), archivos y fotos por AFC (cliente en
 //! Rust con el crate `idevice`: listar, bajar y subir en
 //! `/var/mobile/Media` y Documents de apps por House
-//! Arrest), entrar y salir de Recovery,
+//! Arrest), informe de verificación (`report.rs`: reúne
+//! modelo, iOS, batería, almacenamiento, apps, copias
+//! locales y estado del motor en un documento Markdown,
+//! con avisos cuando algo no se puede leer), entrar y salir
+//! de Recovery,
 //! actualizar/restaurar con IPSW firmado por Apple
 //! (`idevicerestore`) y comunicación con Recovery/DFU por
 //! `irecovery`. El motor son los ejecutables de
@@ -52,6 +56,7 @@ pub mod dfu;
 pub mod diagnostics;
 pub mod info;
 pub mod modes;
+pub mod report;
 pub mod restore;
 pub mod syslog;
 
@@ -68,14 +73,15 @@ pub use backup::{
 pub use cli::{
     apple_mobile_device_status, backup_info, battery_info, create_backup, device_info, dfu_query,
     dfu_send_command, dfu_send_file, download_crash_reports, enter_recovery, exit_recovery,
-    install_app, list_apps, list_backup_files, list_udids, power_device, restore, restore_backup,
-    storage_info, stream_syslog, take_screenshot, uninstall_app, upgrade_app,
+    generate_report, install_app, list_apps, list_backup_files, list_udids, power_device, restore,
+    restore_backup, storage_info, stream_syslog, take_screenshot, uninstall_app, upgrade_app,
     AppleMobileDeviceStatus, APPLE_MOBILE_DEVICE_HINT,
 };
 pub use crash::{CrashOptions, CrashReport};
 pub use dfu::dfu_entry_steps;
 pub use diagnostics::PowerAction;
 pub use modes::is_apple_device;
+pub use report::{EngineCheck, VerificationReport};
 pub use restore::{suggest_cryptex_size_mib, validate_cryptex_size_mib, RestoreOptions};
 pub use syslog::{SyslogFilter, SyslogLevel, SyslogLine};
 

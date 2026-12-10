@@ -15,6 +15,7 @@
 // iphone_afc_upload_action, iphone_afc_make_dir_action,
 // iphone_afc_remove_action,
 // iphone_afc_list_app_documents_action,
+// iphone_report_action,
 // iphone_enter_recovery_action, iphone_exit_recovery_action,
 // iphone_restore_action, iphone_dfu_query_action,
 // iphone_dfu_entry_action): llaman a las MISMAS APIs de
@@ -62,8 +63,8 @@ use crate::iphone::{
     afc_list_dir, afc_make_dir, afc_remove_entry, afc_upload_file, apple_mobile_device_status,
     apps_ready, battery_info, create_backup, device_info, dfu_entry_steps, dfu_query,
     dfu_send_command, dfu_send_file, download_crash_reports, download_file as afc_download_file,
-    enter_recovery, exit_recovery, extended_ready, install_app, is_iphone_device, list_apps,
-    list_local_backups, missing_apps_files, missing_extended_files, power_device,
+    enter_recovery, exit_recovery, extended_ready, generate_report, install_app, is_iphone_device,
+    list_apps, list_local_backups, missing_apps_files, missing_extended_files, power_device,
     restore as iphone_restore, restore_backup, storage_info, stream_syslog,
     suggest_cryptex_size_mib, take_screenshot, uninstall_app, upgrade_app,
     validate_cryptex_size_mib, AfcEntry, AppListScope, AppleMobileDeviceStatus, BackupOptions,
@@ -184,6 +185,14 @@ pub struct IphoneState {
     /// Ruta remota pendiente de confirmar para borrar (None
     /// = sin ventana abierta).
     pub confirm_remove_afc: Option<String>,
+    /// Salida propia del último informe de verificación
+    /// (el Markdown, por líneas).
+    pub report_output: Vec<String>,
+    /// Ruta donde guardar el informe de verificación (.md).
+    pub report_path: String,
+    /// Carpeta de copias de seguridad locales que comprueba
+    /// el informe.
+    pub report_backup_dir: String,
     /// Último estado comprobado del requisito de Apple
     /// (None = aún no comprobado en esta sesión).
     pub amds_status: Option<AppleMobileDeviceStatus>,
@@ -236,6 +245,9 @@ impl Default for IphoneState {
             afc_upload_path: String::new(),
             afc_new_dir: String::new(),
             confirm_remove_afc: None,
+            report_output: Vec::new(),
+            report_path: "informe-iphone.md".to_string(),
+            report_backup_dir: "iphone-backups".to_string(),
             amds_status: None,
         }
     }
@@ -1913,6 +1925,81 @@ fn show_afc_remove_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Panel del informe de verificación: reúne en un
+/// documento Markdown lo que ALEJA ya comprueba del
+/// equipo (modelo, iOS, batería, almacenamiento, apps,
+/// copias locales y estado del motor). Lo que no se puede
+/// leer se marca como aviso, no se inventa (ver
+/// iphone/report.rs). El equipo tiene que estar en modo
+/// normal y confiado.
+pub fn show_iphone_report(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: informe de verificación");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    amds_warning(app, ui);
+    ui.label("Genera el informe con las comprobaciones del equipo y el estado del motor; el resumen dice «todo correcto» solo si no hay ningún aviso.");
+    let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+        Ok(device) => device,
+        Err(message) => {
+            ui.label(message);
+            return;
+        }
+    };
+    let busy = app.is_busy();
+    ui.label("Carpeta de copias de seguridad locales que comprueba el informe:");
+    pickers::open_folder_field(ui, &mut app.iphone_state.report_backup_dir);
+    if panel_button_enabled(ui, !busy, "Generar informe").clicked() {
+        let udid = device.serial_number.clone();
+        let backup_dir = PathBuf::from(app.iphone_state.report_backup_dir.trim());
+        app.spawn_job("iPhone informe", JobOutput::IphoneReport, move |tx| {
+            let report = generate_report(udid.as_deref(), &backup_dir);
+            for line in report.display_lines() {
+                send_line(&tx, &line);
+            }
+        });
+    }
+    ui.label("Guardar el informe (.md):");
+    pickers::save_file_field(
+        ui,
+        &mut app.iphone_state.report_path,
+        pickers::MD_FILTERS,
+        None,
+    );
+    if panel_button_enabled(
+        ui,
+        !busy
+            && !app.iphone_state.report_output.is_empty()
+            && !app.iphone_state.report_path.trim().is_empty(),
+        "Guardar informe",
+    )
+    .clicked()
+    {
+        let path = PathBuf::from(app.iphone_state.report_path.trim());
+        let content = app.iphone_state.report_output.join("\n");
+        match std::fs::write(&path, content) {
+            Ok(()) => app.log_line(format!("Informe guardado en {}.", path.display())),
+            Err(error) => app.log_line(format!(
+                "No se pudo guardar el informe en {}: {error}",
+                path.display()
+            )),
+        }
+    }
+    if !app.iphone_state.report_output.is_empty() {
+        let count = app.iphone_state.report_output.len();
+        ui.label(format!("{count} líneas:"));
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for line in &app.iphone_state.report_output {
+                    ui.label(line);
+                }
+            });
+    }
+    if app.is_busy() {
+        ui.label("Trabajando…");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1956,6 +2043,14 @@ mod tests {
         assert!(state.afc_new_dir.is_empty());
         assert!(state.confirm_remove_afc.is_none());
         assert!(state.afc_output.is_empty());
+    }
+
+    #[test]
+    fn report_state_defaults_to_markdown_path_and_backups_dir() {
+        let state = IphoneState::default();
+        assert!(state.report_output.is_empty());
+        assert_eq!(state.report_path, "informe-iphone.md");
+        assert_eq!(state.report_backup_dir, "iphone-backups");
     }
 
     #[test]

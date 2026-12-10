@@ -206,6 +206,7 @@ impl Section {
                 "iPhone: crear carpeta (AFC)",
                 "iPhone: borrar entrada (AFC)",
                 "iPhone: listar Documents de una app (AFC)",
+                "iPhone: informe de verificación",
             ],
         }
     }
@@ -228,14 +229,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_81() {
+    fn console_action_count_is_82() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 27 iPhone = 81.
-        assert_eq!(total, 81);
+        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 28 iPhone = 82.
+        assert_eq!(total, 82);
     }
 
     #[test]
@@ -358,7 +359,7 @@ mod tests {
     #[test]
     fn iphone_holds_info_recovery_restore_and_dfu() {
         let items = Section::Iphone.console_items();
-        assert_eq!(items.len(), 27);
+        assert_eq!(items.len(), 28);
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("entrar a Recovery")));
         assert!(items.iter().any(|item| item.contains("salir de Recovery")));
@@ -406,6 +407,9 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.contains("listar Documents de una app")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("informe de verificación")));
         // Sin bypass: nada de passcode, Activation Lock,
         // MDM ni desbloqueo de operadora en las acciones.
         assert!(!items.iter().any(|item| item.contains("passcode")));

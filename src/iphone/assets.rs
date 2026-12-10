@@ -215,6 +215,28 @@ pub fn bundled_dir() -> Result<PathBuf, String> {
     dir_with_all_files_in(&asset_dirs(), &base_files())
 }
 
+/// Herramientas base que FALTAN (por nombre). Vacío =
+/// motor base completo. A diferencia de
+/// missing_extended_files, aquí la ausencia de la carpeta
+/// base significa que faltan TODAS (el informe no debe
+/// afirmar que el motor está completo sin haberlo
+/// comprobado): cada herramienta se busca en todas las
+/// carpetas base, no solo en la que tiene todos los
+/// ficheros.
+pub fn missing_core_tools() -> Vec<&'static str> {
+    missing_core_tools_in(&asset_dirs())
+}
+
+/// Variante testeable de missing_core_tools con las
+/// carpetas dadas (ver dir_with_all_files_in).
+fn missing_core_tools_in(dirs: &[PathBuf]) -> Vec<&'static str> {
+    CORE_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| resolve_present(dirs, name).is_err())
+        .collect()
+}
+
 /// Ficheros extendidos que FALTAN en la carpeta base (por
 /// nombre). Vacío = motor completo (restore y DFU
 /// disponibles).
@@ -323,5 +345,25 @@ mod tests {
         assert_eq!(RESTORE_TOOLS.len(), 2);
         assert_eq!(APPS_TOOLS.len(), 1);
         assert_eq!(APPS_TOOLS[0], "ideviceinstaller.exe");
+    }
+
+    #[test]
+    fn missing_core_tools_lists_absent_tools_only() {
+        let dir = test_dir("missing-core");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = vec![dir.clone()];
+        // Sin nada: faltan las 8.
+        assert_eq!(missing_core_tools_in(&dirs).len(), CORE_TOOLS.len());
+        // Con una presente: faltan 7 y no está en la lista.
+        write_file(&dir, "ideviceinfo.exe", b"x");
+        let missing = missing_core_tools_in(&dirs);
+        assert_eq!(missing.len(), CORE_TOOLS.len() - 1);
+        assert!(!missing.contains(&"ideviceinfo.exe"));
+        assert!(missing.contains(&"idevice_id.exe"));
+        // Sin carpetas: faltan todas (el informe no afirma
+        // que el motor está completo sin comprobarlo).
+        assert_eq!(missing_core_tools_in(&[]).len(), CORE_TOOLS.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

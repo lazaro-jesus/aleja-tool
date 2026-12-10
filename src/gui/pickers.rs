@@ -43,6 +43,9 @@ pub const ZIP_FILTERS: FileFilters<'static> =
 pub const LOG_FILTERS: FileFilters<'static> =
     &[("Log files", &["log", "txt"]), ("All files", &["*"])];
 
+/// Informe de verificación del iPhone (.md).
+pub const MD_FILTERS: FileFilters<'static> = &[("Markdown", &["md"]), ("All files", &["*"])];
+
 /// Firmware Samsung (.lz4).
 pub const LZ4_FILTERS: FileFilters<'static> = &[("LZ4 firmware", &["lz4"]), ("All files", &["*"])];
 

@@ -415,6 +415,53 @@ de breaking changes hasta 0.2.0.
   1–4); los tests cubren las partes puras (rutas,
   orden, errores).
 
+## Informe de verificación (lote 6, 2026-12-10)
+
+Último lote de la serie estilo 3uTools. Reúne en un solo
+documento Markdown lo que ALEJA ya sabe comprobar del
+equipo, sin duplicar lógica: `src/iphone/report.rs`
+agrega los datos y los renderiza; `cli::generate_report`
+llama a las APIs que ya existen (`device_info`,
+`battery_info`, `storage_info`, `list_apps` de usuario y
+`list_local_backups`) y construye el informe con lo que
+cada una devolvió o con su error.
+
+- Secciones: equipo (modelo, iOS, activación), batería
+  (salud, ciclos), almacenamiento, apps instaladas de
+  usuario, copias de seguridad locales de ese equipo y
+  estado del motor (base, extendido, apps, Apple Mobile
+  Device Support).
+- Avisos (el informe no inventa datos): cada comprobación
+  que no se puede leer queda como aviso con su motivo
+  (sin equipo, sin batería, sin almacenamiento, sin
+  apps); además avisa si la activación no es «Activated»,
+  si la salud de la batería baja del 80 %, si el espacio
+  libre para datos baja del 10 % de la capacidad total,
+  si no hay copia local en la carpeta indicada y si falta
+  parte del motor o el requisito de Apple. El resumen dice
+  «TODO CORRECTO» solo si no hay ningún aviso.
+- Fecha de generación en UTC (`core::file_log::
+  format_display_timestamp`, sin dependencias nuevas).
+- GUI: panel «iPhone: informe» (generar, ver y guardar
+  en .md). Consola: «iPhone: informe de verificación»
+  (imprime el informe y pregunta si se guarda).
+- Sin teléfono en la VM: la generación real solo se puede
+  probar en hardware; los tests cubren el render con
+  datos falsos y la generación sin equipo (avisos).
+
+## Guía de ramdisk (docs/iphone-ramdisk.md)
+
+Guía de trabajo con ramdisk en iPhone (2026-12-10,
+verificada contra `idevicerestore/src/recovery.c`,
+`iDescriptor/src/firmware/flash.rs` y
+`palera1n/docs/palera1n.1`): RestoreRamDisk firmado (el
+que ALEJA ya usa vía `idevicerestore`) y ramdisk SSH
+personalizado (estilo UnlockTool: DFU → ramdisk → SSH
+puerto 44 → montar Data → copia de ficheros). Es
+conocimiento de referencia, no una función de la
+herramienta: el ramdisk personalizado exige checkm8, que
+está fuera de los límites de ALEJA.
+
 ## Cierre de dependencias (verificado con objdump)
 
 - `ideviceinfo.exe` → libimobiledevice-1.0,

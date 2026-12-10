@@ -31,10 +31,11 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::bulk_channel::ChannelError;
 use crate::core::cancel::cancel_requested;
+use crate::core::file_log::format_display_timestamp;
 
 use super::apps::{
     install_app_args, install_success_marker, installed_bundle_id, list_apps_args, parse_apps_list,
@@ -55,6 +56,7 @@ use super::diagnostics::{
     BatteryInfo, PowerAction, StorageInfo, BATTERY_IOREG_ENTRIES, SCREENSHOT_DDI_HINT,
 };
 use super::info::{parse_ideviceinfo_output, IphoneInfo};
+use super::report::{EngineCheck, VerificationReport};
 use super::restore::{
     cryptex_override_confirmed, idevicerestore_args, validate_ipsw, RestoreOptions,
     CRYPTEX_SIZE_ENV,
@@ -1167,6 +1169,77 @@ fn run_streaming_inner(
     })
 }
 
+/// Informe de verificación del equipo (lote 6): reúne
+/// modelo, iOS, batería, almacenamiento, apps de usuario,
+/// copias locales y estado del motor. Cada comprobación que
+/// falla se queda como aviso con su motivo, NO tumba el
+/// informe: un informe con avisos sigue siendo un informe
+/// (ver report.rs). Sin equipo conectado, todas las lecturas
+/// del equipo fallan y el informe lo dice.
+pub fn generate_report(udid: Option<&str>, backup_dir: &Path) -> VerificationReport {
+    let generated_at = format_display_timestamp(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    );
+    let (info, info_error) = match device_info(udid) {
+        Ok(info) => (Some(info), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let (battery, battery_error) = match battery_info(udid) {
+        Ok(battery) => (Some(battery), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let (storage, storage_error) = match storage_info(udid) {
+        Ok(storage) => (Some(storage), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let (apps, apps_error) = match list_apps(udid, AppListScope::User) {
+        Ok(apps) => (Some(apps), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let mut local_backups = list_local_backups(backup_dir);
+    if let Some(udid) = udid {
+        if !udid.is_empty() {
+            local_backups.retain(|backup| backup.udid == udid);
+        }
+    }
+    // Sin motor base no se puede afirmar nada del extendido:
+    // todo él falta también (ver assets::missing_core_tools).
+    let missing_core = assets::missing_core_tools();
+    let missing_extended = if missing_core.is_empty() {
+        assets::missing_extended_files()
+    } else {
+        assets::extended_files()
+    };
+    let engine = EngineCheck {
+        missing_core_tools: missing_core.iter().map(|name| name.to_string()).collect(),
+        missing_extended_files: missing_extended
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
+        apps_ready: assets::apps_ready(),
+        apple_mobile_device: apple_mobile_device_status(),
+    };
+    VerificationReport::new(
+        generated_at,
+        udid.filter(|udid| !udid.is_empty())
+            .map(|udid| udid.to_string()),
+        info,
+        info_error,
+        battery,
+        battery_error,
+        storage,
+        storage_error,
+        apps,
+        apps_error,
+        local_backups,
+        backup_dir.to_path_buf(),
+        engine,
+    )
+}
+
 /// Estado del requisito previo de Apple en Windows:
 /// Apple Mobile Device Support (driver + servicio).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1339,5 +1412,21 @@ mod tests {
     #[test]
     fn crash_timeout_is_five_minutes() {
         assert_eq!(CRASH_TIMEOUT, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn generate_report_without_device_reports_warnings() {
+        // Sin equipo conectado, las lecturas del equipo
+        // fallan y el informe lo dice con avisos, sin
+        // tumbarse: el informe se genera igual.
+        let report = generate_report(None, Path::new("iphone-backups"));
+        assert!(!report.generated_at.is_empty());
+        assert!(!report.is_ok());
+        assert!(report.info.is_none());
+        assert!(report.battery.is_none());
+        assert!(report.storage.is_none());
+        assert!(report.apps.is_none());
+        assert!(report.summary_line().starts_with("AVISOS"));
+        assert!(!report.display_lines().is_empty());
     }
 }

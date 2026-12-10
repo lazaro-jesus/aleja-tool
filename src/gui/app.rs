@@ -158,6 +158,7 @@ pub enum Panel {
     IphoneSyslog,
     IphoneBackup,
     IphoneFiles,
+    IphoneReport,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -348,12 +349,13 @@ pub enum JobOutput {
     IphoneCrash,
     IphoneBackup,
     IphoneFiles,
+    IphoneReport,
 }
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 51] = [
+    pub const ALL: [JobOutput; 52] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -405,6 +407,7 @@ impl JobOutput {
         JobOutput::IphoneCrash,
         JobOutput::IphoneBackup,
         JobOutput::IphoneFiles,
+        JobOutput::IphoneReport,
     ];
 }
 
@@ -583,7 +586,8 @@ impl Panel {
             | Panel::IphoneApps
             | Panel::IphoneSyslog
             | Panel::IphoneBackup
-            | Panel::IphoneFiles => Section::Iphone,
+            | Panel::IphoneFiles
+            | Panel::IphoneReport => Section::Iphone,
         }
     }
 
@@ -675,6 +679,7 @@ impl Panel {
             Panel::IphoneSyslog => "iPhone: log en vivo",
             Panel::IphoneBackup => "iPhone: copia de seguridad",
             Panel::IphoneFiles => "iPhone: archivos",
+            Panel::IphoneReport => "iPhone: informe de verificación",
         }
     }
 
@@ -734,6 +739,7 @@ impl Panel {
             Panel::IphoneSyslog => "Log en vivo",
             Panel::IphoneBackup => "Copia de seguridad",
             Panel::IphoneFiles => "Archivos",
+            Panel::IphoneReport => "Informe",
         }
     }
 }
@@ -910,6 +916,7 @@ impl NavDestination {
                 Panel::IphoneSyslog,
                 Panel::IphoneBackup,
                 Panel::IphoneFiles,
+                Panel::IphoneReport,
             ],
         }
     }
@@ -1360,6 +1367,7 @@ impl GuiApp {
             JobOutput::IphoneCrash => &mut self.iphone_state.crash_output,
             JobOutput::IphoneBackup => &mut self.iphone_state.backup_output,
             JobOutput::IphoneFiles => &mut self.iphone_state.afc_output,
+            JobOutput::IphoneReport => &mut self.iphone_state.report_output,
         }
     }
 
@@ -1422,6 +1430,7 @@ impl GuiApp {
             JobOutput::IphoneCrash => &self.iphone_state.crash_output,
             JobOutput::IphoneBackup => &self.iphone_state.backup_output,
             JobOutput::IphoneFiles => &self.iphone_state.afc_output,
+            JobOutput::IphoneReport => &self.iphone_state.report_output,
         }
     }
 
@@ -1633,6 +1642,7 @@ impl GuiApp {
             Panel::IphoneSyslog => panels_iphone::show_iphone_syslog(self, ui),
             Panel::IphoneBackup => panels_iphone::show_iphone_backup(self, ui),
             Panel::IphoneFiles => panels_iphone::show_iphone_files(self, ui),
+            Panel::IphoneReport => panels_iphone::show_iphone_report(self, ui),
         }
     }
 
@@ -2622,6 +2632,7 @@ mod tests {
                 Panel::IphoneSyslog,
                 Panel::IphoneBackup,
                 Panel::IphoneFiles,
+                Panel::IphoneReport,
             ]
         );
     }
@@ -2669,8 +2680,9 @@ mod tests {
         // de apps iPhone (lote 2) = 46, + 1 del panel de
         // log en vivo iPhone (lote 3) = 47, + 1 del panel
         // de copia de seguridad iPhone (lote 4) = 48, + 1 del
-        // panel de archivos iPhone por AFC (lote 5) = 49.
-        assert_eq!(total, 49);
+        // panel de archivos iPhone por AFC (lote 5) = 49, + 1 del
+        // panel de informe de verificación iPhone (lote 6) = 50.
+        assert_eq!(total, 50);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2931,7 +2943,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 51);
+        assert_eq!(super::JobOutput::ALL.len(), 52);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

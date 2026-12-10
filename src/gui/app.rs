@@ -81,6 +81,7 @@ use crate::gui::{
     panels_mtk_erase, panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd,
     panels_tested_devices, panels_xiaomi,
 };
+use crate::iphone::AfcEntry;
 use crate::mtk::da_chain::MtkTableKind;
 use crate::mtk::devices::MtkDevice;
 use crate::navigation::Section;
@@ -156,6 +157,7 @@ pub enum Panel {
     IphoneApps,
     IphoneSyslog,
     IphoneBackup,
+    IphoneFiles,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -219,6 +221,15 @@ pub enum JobEvent {
     /// Apps instaladas listadas por el job (panel de apps
     /// del equipo por ADB): sustituye al listado del panel.
     DeviceApps(Vec<DeviceApp>),
+    /// El listado AFC empieza de nuevo: vaciar la lista del
+    /// panel antes de rellenarla (un reintento no duplica
+    /// entradas).
+    AfcEntriesBegin,
+    /// Entradas de un directorio AFC listadas por el job
+    /// (panel de archivos del iPhone): sustituye al listado
+    /// del panel. Como `DeviceApps`, no deja línea: el job
+    /// ya registra el conteo por `send_line`.
+    AfcEntries(Vec<AfcEntry>),
     /// Ruta del respaldo del PIT guardado por el flujo PIT
     /// alias FRP (7.6) en vivo: el panel la guarda en su
     /// estado para la verificación posterior.
@@ -253,6 +264,8 @@ impl JobEvent {
             )),
             JobEvent::MtkPartitions { .. } => None,
             JobEvent::DeviceApps(_) => None,
+            JobEvent::AfcEntriesBegin => None,
+            JobEvent::AfcEntries(_) => None,
             JobEvent::AtManualReply { .. } => None,
             JobEvent::PitAliasBackup(path) => Some(format!("PIT alias backup: {}", path.display())),
             JobEvent::FrpAtPhase(phase) => Some(phase.log_line()),
@@ -334,12 +347,13 @@ pub enum JobOutput {
     IphoneSyslog,
     IphoneCrash,
     IphoneBackup,
+    IphoneFiles,
 }
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 50] = [
+    pub const ALL: [JobOutput; 51] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -390,6 +404,7 @@ impl JobOutput {
         JobOutput::IphoneSyslog,
         JobOutput::IphoneCrash,
         JobOutput::IphoneBackup,
+        JobOutput::IphoneFiles,
     ];
 }
 
@@ -567,7 +582,8 @@ impl Panel {
             | Panel::IphoneDiagnostics
             | Panel::IphoneApps
             | Panel::IphoneSyslog
-            | Panel::IphoneBackup => Section::Iphone,
+            | Panel::IphoneBackup
+            | Panel::IphoneFiles => Section::Iphone,
         }
     }
 
@@ -658,6 +674,7 @@ impl Panel {
             Panel::IphoneApps => "iPhone: aplicaciones",
             Panel::IphoneSyslog => "iPhone: log en vivo",
             Panel::IphoneBackup => "iPhone: copia de seguridad",
+            Panel::IphoneFiles => "iPhone: archivos",
         }
     }
 
@@ -716,6 +733,7 @@ impl Panel {
             Panel::IphoneApps => "Apps",
             Panel::IphoneSyslog => "Log en vivo",
             Panel::IphoneBackup => "Copia de seguridad",
+            Panel::IphoneFiles => "Archivos",
         }
     }
 }
@@ -891,6 +909,7 @@ impl NavDestination {
                 Panel::IphoneApps,
                 Panel::IphoneSyslog,
                 Panel::IphoneBackup,
+                Panel::IphoneFiles,
             ],
         }
     }
@@ -1340,6 +1359,7 @@ impl GuiApp {
             JobOutput::IphoneSyslog => &mut self.iphone_state.syslog_output,
             JobOutput::IphoneCrash => &mut self.iphone_state.crash_output,
             JobOutput::IphoneBackup => &mut self.iphone_state.backup_output,
+            JobOutput::IphoneFiles => &mut self.iphone_state.afc_output,
         }
     }
 
@@ -1401,6 +1421,7 @@ impl GuiApp {
             JobOutput::IphoneSyslog => &self.iphone_state.syslog_output,
             JobOutput::IphoneCrash => &self.iphone_state.crash_output,
             JobOutput::IphoneBackup => &self.iphone_state.backup_output,
+            JobOutput::IphoneFiles => &self.iphone_state.afc_output,
         }
     }
 
@@ -1505,6 +1526,14 @@ impl GuiApp {
             JobEvent::DeviceApps(apps) if target == JobOutput::DeviceApps => {
                 self.device_apps_state.apps = apps.clone();
             }
+            JobEvent::AfcEntriesBegin if target == JobOutput::IphoneFiles => {
+                self.iphone_state.afc_entries.clear();
+                self.iphone_state.afc_selected = None;
+            }
+            JobEvent::AfcEntries(entries) if target == JobOutput::IphoneFiles => {
+                self.iphone_state.afc_entries = entries.clone();
+                self.iphone_state.afc_selected = None;
+            }
             JobEvent::PitAliasBackup(path) if target == JobOutput::OdinPitAlias => {
                 self.samsung_state.pit_alias_backup = Some(path.clone());
             }
@@ -1603,6 +1632,7 @@ impl GuiApp {
             Panel::IphoneApps => panels_iphone::show_iphone_apps(self, ui),
             Panel::IphoneSyslog => panels_iphone::show_iphone_syslog(self, ui),
             Panel::IphoneBackup => panels_iphone::show_iphone_backup(self, ui),
+            Panel::IphoneFiles => panels_iphone::show_iphone_files(self, ui),
         }
     }
 
@@ -2591,6 +2621,7 @@ mod tests {
                 Panel::IphoneApps,
                 Panel::IphoneSyslog,
                 Panel::IphoneBackup,
+                Panel::IphoneFiles,
             ]
         );
     }
@@ -2637,8 +2668,9 @@ mod tests {
         // diagnóstico iPhone (lote 1) = 45, + 1 del panel
         // de apps iPhone (lote 2) = 46, + 1 del panel de
         // log en vivo iPhone (lote 3) = 47, + 1 del panel
-        // de copia de seguridad iPhone (lote 4) = 48.
-        assert_eq!(total, 48);
+        // de copia de seguridad iPhone (lote 4) = 48, + 1 del
+        // panel de archivos iPhone por AFC (lote 5) = 49.
+        assert_eq!(total, 49);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2899,7 +2931,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 50);
+        assert_eq!(super::JobOutput::ALL.len(), 51);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

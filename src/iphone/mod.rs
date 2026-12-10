@@ -12,7 +12,10 @@
 //! borrar del equipo, con el `.crash` legible extraído),
 //! copia de seguridad local (`idevicebackup2`: crear
 //! backup, listar copias, ver detalles y restaurar con
-//! confirmación), entrar y salir de Recovery,
+//! confirmación), archivos y fotos por AFC (cliente en
+//! Rust con el crate `idevice`: listar, bajar y subir en
+//! `/var/mobile/Media` y Documents de apps por House
+//! Arrest), entrar y salir de Recovery,
 //! actualizar/restaurar con IPSW firmado por Apple
 //! (`idevicerestore`) y comunicación con Recovery/DFU por
 //! `irecovery`. El motor son los ejecutables de
@@ -39,6 +42,7 @@
 //!   Support (driver + servicio de Apple) para el modo
 //!   normal; Recovery/DFU van por libusb y no lo necesitan.
 
+pub mod afc;
 pub mod apps;
 pub mod assets;
 pub mod backup;
@@ -51,6 +55,11 @@ pub mod modes;
 pub mod restore;
 pub mod syslog;
 
+pub use afc::{
+    device_info as afc_device_info, download_file, list_app_documents, list_dir as afc_list_dir,
+    make_dir as afc_make_dir, remove_entry as afc_remove_entry, upload_file as afc_upload_file,
+    AfcEntry, AFC_ROOT, PHOTOS_DIR,
+};
 pub use apps::{AppListScope, InstalledApp};
 pub use assets::{apps_ready, extended_ready, missing_apps_files, missing_extended_files};
 pub use backup::{

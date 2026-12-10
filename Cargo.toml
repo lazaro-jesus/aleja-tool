@@ -183,6 +183,23 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] 
 # menos código y menos peso en el binario). 0.25.10 es la
 # última estable (crates.io, 2026-11-26; MIT/Apache-2.0).
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
+# Cliente AFC (archivos/fotos del iPhone) con el crate `idevice` 0.1.68
+# (jkcoxson, MIT, Rust puro: usbmuxd + lockdown + AFC sin C ni FFI;
+# ver src/iphone/afc.rs y docs/iphone-engine.md, lote 5). Pin exacto
+# =0.1.68: el autor avisa de breaking changes hasta 0.2.0.
+# default-features = false + features mínimas: `afc` (servicio
+# com.apple.afc: listar/bajar/subir), `house_arrest` (contenedores
+# de apps por com.apple.mobile.house_arrest), `usbmuxd` (conexión
+# a Apple Mobile Device Service en 127.0.0.1:27015) y `rustcrypto`
+# (cripto en Rust puro para el TLS del pairing: sin ring ni
+# aws-lc en el árbol, el cross-build Windows-GNU no necesita
+# compilador C). Verificado en la sonda /tmp/idevice-probe:
+# `cargo check --target x86_64-pc-windows-gnu` 0 errores.
+# tokio es el runtime que usa `idevice` (async): ALEJA crea un
+# runtime current-thread por operación y hace block_on desde el
+# código síncrono (mismo patrón de hilos que los jobs de la GUI).
+idevice = { version = "=0.1.68", default-features = false, features = ["afc", "house_arrest", "usbmuxd", "rustcrypto"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 # APIs de consola de Windows para el arranque (src/main.rs,
 # módulo console_startup, solo cfg(windows)): AttachConsole /
 # AllocConsole / SetStdHandle para anexar la consola del padre

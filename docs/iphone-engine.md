@@ -356,6 +356,65 @@ DLLs nuevas (verificado con objdump: solo
   por fichero); el parseo es genérico (campos
   entrecomillados con comas dentro).
 
+## Archivos y fotos por AFC (lote 5, 2026-12-10)
+
+No hay CLI AFC estándar en Windows (libimobiledevice no
+trae `ideviceafc`; en Linux/macOS el acceso es por
+`ifuse`, que en Windows exigiría WinFSP, un instalador
+externo). Decisión: **cliente AFC en Rust con el crate
+`idevice` 0.1.68** (jkcoxson, MIT, Rust puro: usbmuxd +
+lockdown + TLS + AFC, sin C ni FFI). Alternativas
+descartadas: portar a mano usbmuxd + lockdown + pairing
++ TLS + AFC desde pymobiledevice3 (no cabe en un lote) y
+envolver la DLL C con libloading (duplica lo que el crate
+ya hace). El crate compila para x86_64-pc-windows-gnu
+con cripto en Rust puro (feature `rustcrypto`: sin ring
+ni aws-lc en el árbol, verificado en la sonda
+/tmp/idevice-probe). Pin exacto `=0.1.68`: el autor avisa
+de breaking changes hasta 0.2.0.
+
+- Flujo: `UsbmuxdConnection::default()` (en Windows es
+  TCP 127.0.0.1:27015, Apple Mobile Device Service, igual
+  que los CLIs) → `get_device(udid)` o el único conectado
+  → `to_provider(addr, "ALEJA Tool")` → `AfcClient::connect`
+  (lockdown + `start_service("com.apple.afc")`; el registro
+  de pairing lo entrega el propio usbmuxd). Todo en un
+  runtime tokio current-thread por operación, con
+  `block_on` desde el código síncrono (ver `afc.rs`).
+- Raíz: `/var/mobile/Media` (fotos en `/DCIM`, música en
+  `/iTunes_Control/Music`). Las rutas remotas se
+  normalizan y `..` se rechaza: nada sale de la raíz.
+- Listar: `list_dir` + `get_file_info` por entrada
+  (`st_ifmt`: `S_IFDIR` / `S_IFREG` / `S_IFLNK`; si la
+  info de una entrada falla, sale igual como fichero sin
+  tamaño ni fecha). Orden: directorios primero, luego por
+  nombre sin distinguir mayúsculas. Espacio:
+  `get_device_info` (total/libre).
+- Bajar: `open` en `RdOnly`, trozos de 1 MiB con
+  cancelación entre ellos, progreso (bajados, total);
+  escribe en `<destino>.part` y renombra al terminar (si
+  falla o se para, no queda un fichero a medias). Subir:
+  `open` en `WrOnly` (crea o trunca), trozos de 1 MiB;
+  si el destino termina en `/`, se le añade el nombre del
+  fichero local. Timeout de transferencia: 30 min.
+- Contenedores de apps: House Arrest
+  (`com.apple.mobile.house_arrest`):
+  `vend_documents(bundle_id)` devuelve un `AfcClient`
+  sobre Documents; mismo listado y bajada que Media.
+- Errores honestos (ver `map_idevice_error`): equipo
+  bloqueado → desbloquear; sin pairing → confiar en el
+  ordenador; sin AMDS → el aviso de instalación; sin
+  equipo → usbmuxd. Borrar solo ficheros o directorios
+  vacíos, y solo lo pide el llamador con confirmación
+  (GUI/consola); el módulo no confirma nada.
+- Miniaturas de fotos: NO en este lote (las fotos son
+  HEIC/JPEG y el visor exigiría decodificar en la GUI);
+  queda como trabajo aparte.
+- Sin teléfono en la VM: la bajada/subida real solo se
+  puede probar en hardware (pendiente, como los lotes
+  1–4); los tests cubren las partes puras (rutas,
+  orden, errores).
+
 ## Cierre de dependencias (verificado con objdump)
 
 - `ideviceinfo.exe` → libimobiledevice-1.0,

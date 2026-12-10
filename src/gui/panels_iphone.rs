@@ -11,6 +11,10 @@
 // iphone_syslog_action, iphone_crash_reports_action,
 // iphone_create_backup_action, iphone_list_backups_action,
 // iphone_backup_info_action, iphone_restore_backup_action,
+// iphone_afc_list_dir_action, iphone_afc_download_action,
+// iphone_afc_upload_action, iphone_afc_make_dir_action,
+// iphone_afc_remove_action,
+// iphone_afc_list_app_documents_action,
 // iphone_enter_recovery_action, iphone_exit_recovery_action,
 // iphone_restore_action, iphone_dfu_query_action,
 // iphone_dfu_entry_action): llaman a las MISMAS APIs de
@@ -19,7 +23,10 @@
 // upgrade_app, uninstall_app, stream_syslog,
 // download_crash_reports, create_backup,
 // list_local_backups, backup_info, restore_backup,
-// enter_recovery, exit_recovery, restore, dfu_query). Todo
+// afc_list_dir, afc_download_file, afc_upload_file,
+// afc_make_dir, afc_remove_entry, list_app_documents,
+// download_app_file, enter_recovery, exit_recovery,
+// restore, dfu_query). Todo
 // el trabajo que bloquea va por GuiApp::spawn_job, nunca en
 // el hilo de UI.
 //
@@ -39,28 +46,32 @@
 // operadora (ver iphone/mod.rs).
 
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 
 use eframe::egui;
 
 use crate::core::usb_monitor::DeviceMode;
-use crate::gui::app::{panel_button_enabled, row_button, row_button_enabled, GuiApp, JobOutput};
+use crate::gui::app::{
+    panel_button_enabled, row_button, row_button_enabled, GuiApp, JobEvent, JobOutput,
+};
 use crate::iphone::assets::tool_path;
 use crate::iphone::backup::backup_progress_percent;
 use crate::iphone::diagnostics::format_bytes;
 use crate::iphone::syslog::line_matches_text;
 use crate::iphone::{
-    apple_mobile_device_status, apps_ready, battery_info, create_backup, device_info,
-    dfu_entry_steps, dfu_query, dfu_send_command, dfu_send_file, download_crash_reports,
+    afc_list_dir, afc_make_dir, afc_remove_entry, afc_upload_file, apple_mobile_device_status,
+    apps_ready, battery_info, create_backup, device_info, dfu_entry_steps, dfu_query,
+    dfu_send_command, dfu_send_file, download_crash_reports, download_file as afc_download_file,
     enter_recovery, exit_recovery, extended_ready, install_app, is_iphone_device, list_apps,
     list_local_backups, missing_apps_files, missing_extended_files, power_device,
     restore as iphone_restore, restore_backup, storage_info, stream_syslog,
     suggest_cryptex_size_mib, take_screenshot, uninstall_app, upgrade_app,
-    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, BackupOptions,
+    validate_cryptex_size_mib, AfcEntry, AppListScope, AppleMobileDeviceStatus, BackupOptions,
     BackupRestoreOptions, CrashOptions, LocalBackup, PowerAction, RestoreOptions, SyslogFilter,
-    APPLE_MOBILE_DEVICE_HINT,
+    AFC_ROOT, APPLE_MOBILE_DEVICE_HINT, PHOTOS_DIR,
 };
 
-use super::panels_adb::send_line;
+use super::panels_adb::{send_event, send_line};
 use super::panels_devices::{selected_device_in_mode, selected_device_line};
 use super::pickers;
 use super::theme::{error_text_color, warning_text_color};
@@ -151,6 +162,28 @@ pub struct IphoneState {
     pub dfu_file: String,
     /// Pasos de entrada a DFU para iPhone con botón Home.
     pub dfu_home_button: bool,
+    /// Salida propia del último job de archivos por AFC
+    /// (listar, bajar, subir, crear carpeta, borrar).
+    pub afc_output: Vec<String>,
+    /// Ruta actual del panel de archivos por AFC (raíz =
+    /// `/var/mobile/Media`).
+    pub afc_path: String,
+    /// Entradas del último listado AFC de `afc_path`
+    /// (directorios primero, ya ordenadas).
+    pub afc_entries: Vec<AfcEntry>,
+    /// Ruta remota de la entrada seleccionada en el listado
+    /// AFC (None = ninguna seleccionada).
+    pub afc_selected: Option<String>,
+    /// Carpeta local donde bajar los ficheros del panel de
+    /// archivos.
+    pub afc_download_dir: String,
+    /// Ruta del fichero local a subir al panel de archivos.
+    pub afc_upload_path: String,
+    /// Nombre de la carpeta nueva del panel de archivos.
+    pub afc_new_dir: String,
+    /// Ruta remota pendiente de confirmar para borrar (None
+    /// = sin ventana abierta).
+    pub confirm_remove_afc: Option<String>,
     /// Último estado comprobado del requisito de Apple
     /// (None = aún no comprobado en esta sesión).
     pub amds_status: Option<AppleMobileDeviceStatus>,
@@ -195,6 +228,14 @@ impl Default for IphoneState {
             dfu_command: "reboot".to_string(),
             dfu_file: String::new(),
             dfu_home_button: false,
+            afc_output: Vec::new(),
+            afc_path: AFC_ROOT.to_string(),
+            afc_entries: Vec::new(),
+            afc_selected: None,
+            afc_download_dir: "iphone-files".to_string(),
+            afc_upload_path: String::new(),
+            afc_new_dir: String::new(),
+            confirm_remove_afc: None,
             amds_status: None,
         }
     }
@@ -1459,6 +1500,419 @@ fn show_restore_backup_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Filtros del diálogo de subida: cualquier fichero local
+/// vale para subir por AFC.
+const AFC_UPLOAD_FILTERS: pickers::FileFilters<'static> = &[("All files", &["*"])];
+
+/// Une un nombre a su directorio padre remoto (`/` +
+/// `DCIM` → `/DCIM`).
+fn afc_join_path(parent: &str, name: &str) -> String {
+    if parent == AFC_ROOT {
+        format!("{AFC_ROOT}{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+/// Ruta padre de una ruta remota (`/DCIM/100APPLE` →
+/// `/DCIM`; la raíz es su propio padre).
+fn afc_parent_path(path: &str) -> String {
+    match path.trim_end_matches('/').rsplit_once('/') {
+        Some(("", _)) | None => AFC_ROOT.to_string(),
+        Some((parent, _)) => parent.to_string(),
+    }
+}
+
+/// Línea que muestra una entrada AFC en el listado:
+/// `[DIR] nombre` para directorios, `nombre — tamaño ·
+/// fecha` para ficheros.
+fn afc_entry_display(entry: &AfcEntry) -> String {
+    if entry.is_dir {
+        format!("[DIR] {}", entry.name)
+    } else {
+        match &entry.modified {
+            Some(modified) => format!("{} — {} · {modified}", entry.name, format_bytes(entry.size)),
+            None => format!("{} — {}", entry.name, format_bytes(entry.size)),
+        }
+    }
+}
+
+/// Manda el listado de una ruta AFC al panel: primero
+/// `AfcEntriesBegin` (vacía la lista) y luego `AfcEntries`
+/// con las entradas; el conteo va por línea de texto.
+fn afc_send_list(tx: &Sender<JobEvent>, udid: Option<&str>, path: &str) {
+    send_event(tx, JobEvent::AfcEntriesBegin);
+    match afc_list_dir(udid, path) {
+        Ok(entries) => {
+            send_line(tx, &format!("{} entradas en {path}.", entries.len()));
+            send_event(tx, JobEvent::AfcEntries(entries));
+        }
+        Err(error) => send_line(tx, &format!("No se pudo listar {path}: {error}")),
+    }
+}
+
+/// Lanza el job que lista una ruta AFC en el panel.
+fn spawn_afc_list_job(app: &mut GuiApp, udid: Option<&str>, path: &str) {
+    let udid = udid.map(str::to_string);
+    let path = path.to_string();
+    app.spawn_job(
+        "iPhone listar archivos",
+        JobOutput::IphoneFiles,
+        move |tx| afc_send_list(&tx, udid.as_deref(), &path),
+    );
+}
+
+/// Lanza el job que baja un fichero del equipo a la
+/// carpeta local. El progreso se registra cada 10% (o al
+/// terminar), no por trozo, para no inundar la salida.
+fn spawn_afc_download_job(
+    app: &mut GuiApp,
+    udid: Option<&str>,
+    entry: &AfcEntry,
+    dest_dir: &PathBuf,
+) {
+    let udid = udid.map(str::to_string);
+    let remote = entry.path.clone();
+    let name = entry.name.clone();
+    let local = dest_dir.join(&name);
+    app.spawn_job("iPhone bajar fichero", JobOutput::IphoneFiles, move |tx| {
+        let mut last_pct = 0u64;
+        let mut progress = |done: u64, total: u64| {
+            let pct = if total == 0 {
+                100
+            } else {
+                done.saturating_mul(100) / total
+            };
+            if pct >= last_pct + 10 || pct == 100 {
+                last_pct = pct;
+                send_line(
+                    &tx,
+                    &format!("Bajando {name}: {pct}% ({done} / {total} bytes)"),
+                );
+            }
+        };
+        match afc_download_file(udid.as_deref(), &remote, &local, &mut progress) {
+            Ok(bytes) => send_line(
+                &tx,
+                &format!(
+                    "Fichero bajado: {} ({}).",
+                    local.display(),
+                    format_bytes(bytes)
+                ),
+            ),
+            Err(error) => send_line(&tx, &format!("No se pudo bajar {remote}: {error}")),
+        }
+    });
+}
+
+/// Lanza el job que sube un fichero local a la ruta
+/// remota (si termina en `/`, se le añade el nombre
+/// local). Al terminar, relista la carpeta.
+fn spawn_afc_upload_job(app: &mut GuiApp, udid: Option<&str>, local: &PathBuf, remote_dir: &str) {
+    let udid = udid.map(str::to_string);
+    let local = local.to_path_buf();
+    let remote_dir = remote_dir.to_string();
+    app.spawn_job("iPhone subir fichero", JobOutput::IphoneFiles, move |tx| {
+        let name = local
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let remote = if remote_dir == AFC_ROOT {
+            AFC_ROOT.to_string()
+        } else {
+            format!("{remote_dir}/")
+        };
+        let mut last_pct = 0u64;
+        let mut progress = |done: u64, total: u64| {
+            let pct = if total == 0 {
+                100
+            } else {
+                done.saturating_mul(100) / total
+            };
+            if pct >= last_pct + 10 || pct == 100 {
+                last_pct = pct;
+                send_line(
+                    &tx,
+                    &format!("Subiendo {name}: {pct}% ({done} / {total} bytes)"),
+                );
+            }
+        };
+        match afc_upload_file(udid.as_deref(), &local, &remote, &mut progress) {
+            Ok(bytes) => {
+                send_line(
+                    &tx,
+                    &format!(
+                        "Fichero subido: {} ({}).",
+                        afc_join_path(&remote_dir, &name),
+                        format_bytes(bytes)
+                    ),
+                );
+                afc_send_list(&tx, udid.as_deref(), &remote_dir);
+            }
+            Err(error) => send_line(
+                &tx,
+                &format!("No se pudo subir {}: {error}", local.display()),
+            ),
+        }
+    });
+}
+
+/// Lanza el job que crea una carpeta remota. Al terminar,
+/// relista la carpeta padre.
+fn spawn_afc_make_dir_job(app: &mut GuiApp, udid: Option<&str>, path: &str) {
+    let udid = udid.map(str::to_string);
+    let path = path.to_string();
+    app.spawn_job("iPhone crear carpeta", JobOutput::IphoneFiles, move |tx| {
+        let parent = afc_parent_path(&path);
+        match afc_make_dir(udid.as_deref(), &path) {
+            Ok(()) => {
+                send_line(&tx, &format!("Carpeta creada: {path}."));
+                afc_send_list(&tx, udid.as_deref(), &parent);
+            }
+            Err(error) => send_line(&tx, &format!("No se pudo crear {path}: {error}")),
+        }
+    });
+}
+
+/// Lanza el job que borra una entrada remota (la
+/// confirmación ya se pidió antes). Al terminar, relista
+/// la carpeta padre.
+fn spawn_afc_remove_job(app: &mut GuiApp, udid: Option<&str>, path: &str) {
+    let udid = udid.map(str::to_string);
+    let path = path.to_string();
+    app.spawn_job("iPhone borrar entrada", JobOutput::IphoneFiles, move |tx| {
+        let parent = afc_parent_path(&path);
+        match afc_remove_entry(udid.as_deref(), &path) {
+            Ok(()) => {
+                send_line(&tx, &format!("Entrada borrada: {path}."));
+                afc_send_list(&tx, udid.as_deref(), &parent);
+            }
+            Err(error) => send_line(&tx, &format!("No se pudo borrar {path}: {error}")),
+        }
+    });
+}
+
+/// Panel de archivos y fotos por AFC: lista el área de
+/// medios (`/var/mobile/Media`, fotos en `/DCIM`), baja
+/// ficheros a una carpeta local, sube ficheros a la ruta
+/// actual, crea carpetas y borra entradas (ficheros o
+/// carpetas vacías) con confirmación explícita. El listado
+/// es estructurado (`JobEvent::AfcEntries`); la salida de
+/// texto (errores, progreso) va a `afc_output`. Sin
+/// miniaturas de fotos en este lote (ver
+/// docs/iphone-engine.md).
+pub fn show_iphone_files(app: &mut GuiApp, ui: &mut egui::Ui) {
+    iphone_header(ui, "iPhone: archivos");
+    ui.label(selected_device_line(app));
+    iphone_warning(app, ui);
+    amds_warning(app, ui);
+    ui.label("Archivos del área de medios (/var/mobile/Media): fotos en /DCIM, música en /iTunes_Control/Music. Sin miniaturas en este lote: las fotos se bajan como ficheros. Borrar solo quita ficheros o carpetas vacías, y siempre pide confirmación.");
+    let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+        Ok(device) => device,
+        Err(message) => {
+            ui.label(message);
+            return;
+        }
+    };
+    let busy = app.is_busy();
+    ui.horizontal(|ui| {
+        ui.label("Ruta:");
+        ui.text_edit_singleline(&mut app.iphone_state.afc_path);
+        if panel_button_enabled(ui, !busy, "Listar").clicked() {
+            let udid = device.serial_number.clone();
+            let path = app.iphone_state.afc_path.trim().to_string();
+            let path = if path.is_empty() {
+                AFC_ROOT.to_string()
+            } else {
+                path
+            };
+            app.iphone_state.afc_path = path.clone();
+            spawn_afc_list_job(app, udid.as_deref(), &path);
+        }
+        if panel_button_enabled(ui, !busy, "Ir a /DCIM").clicked() {
+            let udid = device.serial_number.clone();
+            app.iphone_state.afc_path = PHOTOS_DIR.to_string();
+            spawn_afc_list_job(app, udid.as_deref(), PHOTOS_DIR);
+        }
+        if panel_button_enabled(ui, !busy, "Ir a raíz").clicked() {
+            let udid = device.serial_number.clone();
+            app.iphone_state.afc_path = AFC_ROOT.to_string();
+            spawn_afc_list_job(app, udid.as_deref(), AFC_ROOT);
+        }
+        let at_root = app.iphone_state.afc_path.trim() == AFC_ROOT;
+        if panel_button_enabled(ui, !busy && !at_root, "Subir un nivel").clicked() {
+            let udid = device.serial_number.clone();
+            let parent = afc_parent_path(&app.iphone_state.afc_path);
+            app.iphone_state.afc_path = parent.clone();
+            spawn_afc_list_job(app, udid.as_deref(), &parent);
+        }
+    });
+    ui.separator();
+    let entries = app.iphone_state.afc_entries.clone();
+    if entries.is_empty() {
+        ui.label("Sin entradas: pulsa «Listar» para ver el contenido de la ruta.");
+    } else {
+        ui.label(format!("{} entradas:", entries.len()));
+        let selected = app.iphone_state.afc_selected.clone();
+        egui::ScrollArea::vertical()
+            .max_height(260.0)
+            .show(ui, |ui| {
+                for entry in &entries {
+                    ui.horizontal(|ui| {
+                        let is_selected = selected.as_deref() == Some(entry.path.as_str());
+                        if ui
+                            .selectable_label(is_selected, afc_entry_display(entry))
+                            .clicked()
+                        {
+                            app.iphone_state.afc_selected = Some(entry.path.clone());
+                        }
+                        if entry.is_dir && row_button(ui, "Entrar").clicked() {
+                            let udid = device.serial_number.clone();
+                            app.iphone_state.afc_path = entry.path.clone();
+                            let path = entry.path.clone();
+                            spawn_afc_list_job(app, udid.as_deref(), &path);
+                        }
+                    });
+                }
+            });
+    }
+    let selected_entry = app
+        .iphone_state
+        .afc_selected
+        .clone()
+        .and_then(|path| entries.iter().find(|entry| entry.path == path).cloned());
+    ui.separator();
+    ui.label("Carpeta local para bajar:");
+    pickers::open_folder_field(ui, &mut app.iphone_state.afc_download_dir);
+    ui.horizontal(|ui| {
+        let can_download = matches!(&selected_entry, Some(entry) if !entry.is_dir);
+        if panel_button_enabled(ui, !busy && can_download, "Bajar la seleccionada").clicked() {
+            if let Some(entry) = &selected_entry {
+                let udid = device.serial_number.clone();
+                let download_dir = app.iphone_state.afc_download_dir.trim();
+                let dest = if download_dir.is_empty() {
+                    PathBuf::from("iphone-files")
+                } else {
+                    PathBuf::from(download_dir)
+                };
+                spawn_afc_download_job(app, udid.as_deref(), entry, &dest);
+            }
+        }
+        if panel_button_enabled(
+            ui,
+            !busy && selected_entry.is_some(),
+            "Borrar la seleccionada",
+        )
+        .clicked()
+        {
+            if let Some(entry) = &selected_entry {
+                app.iphone_state.confirm_remove_afc = Some(entry.path.clone());
+            }
+        }
+    });
+    ui.separator();
+    ui.label("Subir un fichero local a la ruta actual:");
+    pickers::open_file_field(
+        ui,
+        &mut app.iphone_state.afc_upload_path,
+        AFC_UPLOAD_FILTERS,
+        None,
+    );
+    if panel_button_enabled(
+        ui,
+        !busy && !app.iphone_state.afc_upload_path.trim().is_empty(),
+        "Subir fichero",
+    )
+    .clicked()
+    {
+        let udid = device.serial_number.clone();
+        let local = PathBuf::from(app.iphone_state.afc_upload_path.trim());
+        let remote_dir = app.iphone_state.afc_path.trim().to_string();
+        let remote_dir = if remote_dir.is_empty() {
+            AFC_ROOT.to_string()
+        } else {
+            remote_dir
+        };
+        spawn_afc_upload_job(app, udid.as_deref(), &local, &remote_dir);
+    }
+    ui.label("Crear carpeta en la ruta actual:");
+    ui.horizontal(|ui| {
+        ui.text_edit_singleline(&mut app.iphone_state.afc_new_dir);
+        if panel_button_enabled(
+            ui,
+            !busy && !app.iphone_state.afc_new_dir.trim().is_empty(),
+            "Crear carpeta",
+        )
+        .clicked()
+        {
+            let udid = device.serial_number.clone();
+            let name = app.iphone_state.afc_new_dir.trim().to_string();
+            let path = afc_join_path(&app.iphone_state.afc_path, &name);
+            app.iphone_state.afc_new_dir.clear();
+            spawn_afc_make_dir_job(app, udid.as_deref(), &path);
+        }
+    });
+    show_afc_remove_confirm_window(app, ui);
+    if !app.iphone_state.afc_output.is_empty() {
+        let count = app.iphone_state.afc_output.len();
+        ui.label(format!("{count} líneas:"));
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &app.iphone_state.afc_output {
+                    ui.label(line);
+                }
+            });
+    }
+    if app.is_busy() {
+        ui.label("Trabajando… (bajar o subir un fichero grande dura minutos; Stop lo para)");
+    }
+}
+
+/// Ventana de confirmación del borrado de una entrada AFC:
+/// solo se borran ficheros o carpetas vacías, y el borrado
+/// no se puede deshacer.
+fn show_afc_remove_confirm_window(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let Some(path) = app.iphone_state.confirm_remove_afc.clone() else {
+        return;
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let response =
+        egui::Modal::new(egui::Id::unique("confirm-iphone-remove-afc")).show(ui.ctx(), |ui| {
+            ui.heading("Confirmar borrado");
+            ui.label(format!("Se va a borrar {path} del iPhone."));
+            ui.colored_label(
+                warning_text_color(ui.visuals().dark_mode),
+                "Solo se borran ficheros o carpetas vacías. El borrado no se puede deshacer.",
+            );
+            ui.horizontal(|ui| {
+                if row_button(ui, "Borrar").clicked() {
+                    confirmed = true;
+                }
+                if row_button(ui, "Cancelar").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    let closing = confirmed || cancelled || response.should_close();
+    if closing {
+        app.iphone_state.confirm_remove_afc = None;
+    }
+    if confirmed {
+        let device = match selected_device_in_mode(app, DeviceMode::IphoneNormal) {
+            Ok(device) => device,
+            Err(message) => {
+                app.log_line(message);
+                return;
+            }
+        };
+        let udid = device.serial_number.clone();
+        spawn_afc_remove_job(app, udid.as_deref(), &path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1488,6 +1942,51 @@ mod tests {
         assert_eq!(
             state.backup_restore_options,
             BackupRestoreOptions::default()
+        );
+    }
+
+    #[test]
+    fn afc_state_defaults_to_root_without_entries() {
+        let state = IphoneState::default();
+        assert_eq!(state.afc_path, "/");
+        assert!(state.afc_entries.is_empty());
+        assert!(state.afc_selected.is_none());
+        assert_eq!(state.afc_download_dir, "iphone-files");
+        assert!(state.afc_upload_path.is_empty());
+        assert!(state.afc_new_dir.is_empty());
+        assert!(state.confirm_remove_afc.is_none());
+        assert!(state.afc_output.is_empty());
+    }
+
+    #[test]
+    fn afc_join_and_parent_paths() {
+        assert_eq!(afc_join_path("/", "DCIM"), "/DCIM");
+        assert_eq!(afc_join_path("/DCIM", "100APPLE"), "/DCIM/100APPLE");
+        assert_eq!(afc_parent_path("/DCIM/100APPLE"), "/DCIM");
+        assert_eq!(afc_parent_path("/DCIM"), "/");
+        assert_eq!(afc_parent_path("/"), "/");
+    }
+
+    #[test]
+    fn afc_entry_display_marks_dirs_and_sizes_files() {
+        let dir = AfcEntry {
+            name: "DCIM".to_string(),
+            path: "/DCIM".to_string(),
+            is_dir: true,
+            size: 0,
+            modified: None,
+        };
+        assert_eq!(afc_entry_display(&dir), "[DIR] DCIM");
+        let file = AfcEntry {
+            name: "IMG_0001.HEIC".to_string(),
+            path: "/DCIM/IMG_0001.HEIC".to_string(),
+            is_dir: false,
+            size: 5_242_880,
+            modified: Some("2026-12-10 10:00:00".to_string()),
+        };
+        assert_eq!(
+            afc_entry_display(&file),
+            "IMG_0001.HEIC — 5.0 MiB · 2026-12-10 10:00:00"
         );
     }
 }

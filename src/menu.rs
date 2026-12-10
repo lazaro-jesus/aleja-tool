@@ -40,20 +40,24 @@ use crate::device_info::{
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
 use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootScript};
+use crate::iphone::diagnostics::format_bytes;
 use crate::iphone::syslog::line_matches_text;
 use crate::iphone::{
-    apple_mobile_device_status, apps_ready, backup_info as iphone_backup_info,
-    battery_info as iphone_battery_info, create_backup as iphone_create_backup,
-    device_info as iphone_device_info, dfu_entry_steps, dfu_query,
-    download_crash_reports as iphone_download_crash_reports,
-    enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery, extended_ready,
-    install_app as iphone_install_app, is_iphone_device, list_apps as iphone_list_apps,
-    list_local_backups, list_udids, missing_apps_files, missing_extended_files,
-    power_device as iphone_power_device, restore as iphone_restore,
+    afc_device_info as iphone_afc_device_info, afc_list_dir as iphone_afc_list_dir,
+    afc_make_dir as iphone_afc_make_dir, afc_remove_entry as iphone_afc_remove_entry,
+    afc_upload_file as iphone_afc_upload_file, apple_mobile_device_status, apps_ready,
+    backup_info as iphone_backup_info, battery_info as iphone_battery_info,
+    create_backup as iphone_create_backup, device_info as iphone_device_info, dfu_entry_steps,
+    dfu_query, download_crash_reports as iphone_download_crash_reports,
+    download_file as iphone_afc_download_file, enter_recovery as iphone_enter_recovery,
+    exit_recovery as iphone_exit_recovery, extended_ready, install_app as iphone_install_app,
+    is_iphone_device, list_app_documents as iphone_afc_list_app_documents,
+    list_apps as iphone_list_apps, list_local_backups, list_udids, missing_apps_files,
+    missing_extended_files, power_device as iphone_power_device, restore as iphone_restore,
     restore_backup as iphone_restore_backup, storage_info as iphone_storage_info,
     stream_syslog as iphone_stream_syslog, take_screenshot as iphone_take_screenshot,
     uninstall_app as iphone_uninstall_app, upgrade_app as iphone_upgrade_app,
-    validate_cryptex_size_mib, AppListScope, AppleMobileDeviceStatus, BackupOptions,
+    validate_cryptex_size_mib, AfcEntry, AppListScope, AppleMobileDeviceStatus, BackupOptions,
     BackupRestoreOptions, CrashOptions, PowerAction, RestoreOptions, SyslogFilter,
     APPLE_MOBILE_DEVICE_HINT,
 };
@@ -281,6 +285,12 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 18) => iphone_list_backups_action(),
         (Section::Iphone, 19) => iphone_backup_info_action(),
         (Section::Iphone, 20) => iphone_restore_backup_action(),
+        (Section::Iphone, 21) => iphone_afc_list_dir_action(),
+        (Section::Iphone, 22) => iphone_afc_download_action(),
+        (Section::Iphone, 23) => iphone_afc_upload_action(),
+        (Section::Iphone, 24) => iphone_afc_make_dir_action(),
+        (Section::Iphone, 25) => iphone_afc_remove_action(),
+        (Section::Iphone, 26) => iphone_afc_list_app_documents_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -4870,6 +4880,223 @@ fn iphone_restore_backup_action() {
     ) {
         Ok(()) => clog!("Restore completado: el iPhone se reinicia."),
         Err(error) => clog!("No se pudo restaurar el backup: {error}"),
+    }
+}
+
+/// Línea que muestra una entrada AFC en consola:
+/// `[DIR] nombre` para directorios, `nombre — tamaño ·
+/// fecha` para ficheros.
+fn afc_entry_console_line(entry: &AfcEntry) -> String {
+    if entry.is_dir {
+        format!("[DIR] {}", entry.name)
+    } else {
+        match &entry.modified {
+            Some(modified) => format!("{} — {} · {modified}", entry.name, format_bytes(entry.size)),
+            None => format!("{} — {}", entry.name, format_bytes(entry.size)),
+        }
+    }
+}
+
+/// iPhone: listar un directorio del área de medios por AFC
+/// (modo normal, equipo confiado). Solo lectura. Muestra
+/// también el espacio libre del área de medios.
+fn iphone_afc_list_dir_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask_or_cancel("Ruta remota a listar", "/");
+    let Some(path) = path else {
+        clog!("Cancelado.");
+        return;
+    };
+    if let Ok(info) = iphone_afc_device_info(Some(&udid)) {
+        clog!(
+            "Espacio del área de medios: {} libres de {}.",
+            format_bytes(info.free_bytes),
+            format_bytes(info.total_bytes)
+        );
+    }
+    match iphone_afc_list_dir(Some(&udid), &path) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                clog!("Sin entradas en {path}.");
+            } else {
+                for entry in &entries {
+                    clog!("{}", afc_entry_console_line(entry));
+                }
+            }
+        }
+        Err(error) => clog!("No se pudo listar {path}: {error}"),
+    }
+}
+
+/// iPhone: bajar un fichero del área de medios por AFC a
+/// una ruta local (modo normal, equipo confiado). El
+/// progreso se muestra cada 10% (o al terminar).
+fn iphone_afc_download_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let remote = ask("Ruta remota del fichero (p. ej. /DCIM/IMG_0001.HEIC; vacío = cancelar)");
+    let remote = remote.trim().to_string();
+    if remote.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let default_local = remote
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("fichero")
+        .to_string();
+    let local = ask_or_cancel("Ruta local donde guardar", &default_local);
+    let Some(local) = local else {
+        clog!("Cancelado.");
+        return;
+    };
+    let name = default_local.clone();
+    let mut last_pct = 0u64;
+    let mut progress = |done: u64, total: u64| {
+        let pct = if total == 0 {
+            100
+        } else {
+            done.saturating_mul(100) / total
+        };
+        if pct >= last_pct + 10 || pct == 100 {
+            last_pct = pct;
+            clog!("Bajando {name}: {pct}% ({done} / {total} bytes)");
+        }
+    };
+    match iphone_afc_download_file(Some(&udid), &remote, Path::new(&local), &mut progress) {
+        Ok(bytes) => clog!("Fichero bajado: {local} ({}).", format_bytes(bytes)),
+        Err(error) => clog!("No se pudo bajar {remote}: {error}"),
+    }
+}
+
+/// iPhone: subir un fichero local al área de medios por AFC
+/// (modo normal, equipo confiado). Si el destino remoto
+/// termina en `/`, se le añade el nombre del fichero
+/// local. El progreso se muestra cada 10% (o al terminar).
+fn iphone_afc_upload_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let local = ask("Ruta del fichero local a subir (vacío = cancelar)");
+    let local = local.trim().to_string();
+    if local.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let remote = ask_or_cancel("Ruta remota de destino (p. ej. /DCIM/; Enter = /)", "/");
+    let Some(remote) = remote else {
+        clog!("Cancelado.");
+        return;
+    };
+    let name = local
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&local)
+        .to_string();
+    let mut last_pct = 0u64;
+    let mut progress = |done: u64, total: u64| {
+        let pct = if total == 0 {
+            100
+        } else {
+            done.saturating_mul(100) / total
+        };
+        if pct >= last_pct + 10 || pct == 100 {
+            last_pct = pct;
+            clog!("Subiendo {name}: {pct}% ({done} / {total} bytes)");
+        }
+    };
+    match iphone_afc_upload_file(Some(&udid), Path::new(&local), &remote, &mut progress) {
+        Ok(bytes) => clog!("Fichero subido: {remote} ({}).", format_bytes(bytes)),
+        Err(error) => clog!("No se pudo subir {local}: {error}"),
+    }
+}
+
+/// iPhone: crear una carpeta en el área de medios por AFC
+/// (modo normal, equipo confiado). Un solo nivel: el padre
+/// tiene que existir.
+fn iphone_afc_make_dir_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta remota de la carpeta nueva (p. ej. /Fotos; vacío = cancelar)");
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_afc_make_dir(Some(&udid), &path) {
+        Ok(()) => clog!("Carpeta creada: {path}."),
+        Err(error) => clog!("No se pudo crear {path}: {error}"),
+    }
+}
+
+/// iPhone: borrar un fichero o una carpeta vacía del área
+/// de medios por AFC (modo normal, equipo confiado). Pide
+/// confirmación tecleando YES: el borrado no se puede
+/// deshacer.
+fn iphone_afc_remove_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta remota a borrar (vacío = cancelar)");
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let confirm = ask(&format!(
+        "Escribe YES para confirmar el borrado de {path} (cualquier otra cosa cancela)"
+    ));
+    if confirm != "YES" {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_afc_remove_entry(Some(&udid), &path) {
+        Ok(()) => clog!("Entrada borrada: {path}."),
+        Err(error) => clog!("No se pudo borrar {path}: {error}"),
+    }
+}
+
+/// iPhone: listar un directorio de los Documents de una app
+/// por House Arrest (modo normal, equipo confiado). Solo
+/// lectura.
+fn iphone_afc_list_app_documents_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let bundle_id = ask("Bundle id de la app (p. ej. com.example.app; vacío = cancelar)");
+    let bundle_id = bundle_id.trim().to_string();
+    if bundle_id.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let path = ask_or_cancel("Ruta dentro de Documents", "/");
+    let Some(path) = path else {
+        clog!("Cancelado.");
+        return;
+    };
+    match iphone_afc_list_app_documents(Some(&udid), &bundle_id, &path) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                clog!("Sin entradas en {path} (Documents de {bundle_id}).");
+            } else {
+                for entry in &entries {
+                    clog!("{}", afc_entry_console_line(entry));
+                }
+            }
+        }
+        Err(error) => clog!("No se pudo listar {path} (Documents de {bundle_id}): {error}"),
     }
 }
 

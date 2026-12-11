@@ -161,7 +161,7 @@ zip = { version = "9.8", default-features = false, features = ["deflate"] }
 # inertes: el backend de winit es el nativo y sus dependencias
 # x11/wayland van con cfg(unix), así que el cross-build
 # Windows-GNU no las toca.
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
 # Diálogo nativo de ficheros (rfd 0.18.0, última estable
 # 2026-11-21 en crates.io, MIT, MSRV 1.92): el botón
 # "Browse…" de los campos de ruta de los paneles

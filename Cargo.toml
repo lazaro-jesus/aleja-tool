@@ -89,14 +89,12 @@ sha1 = "0.11"
 # es base64 del RSA cifrado. base64 0.23.1, última estable
 # (crates.io, 2026-12-09).
 base64 = "0.23.1"
-# Cliente HTTP en Rust puro para la validación de Xiaomi
+# Cliente HTTPS en Rust puro para la validación de Xiaomi
 # (xiaomi/miassistant/server.rs): POST a update.miui.com
-# (HTTP plano, sin TLS). ureq 3.6.0, última estable
-# (crates.io, 2026-12-09). default-features = false: sin TLS
-# (la validación es HTTP plano y ALEJA no descarga ROMs),
-# sin gzip/JSON/cookies — el cross-build Windows-GNU no
-# necesita nada nativo (sin ring/OpenSSL).
-ureq = { version = "3.6.0", default-features = false }
+# por HTTPS. ureq 3.6.0, última estable
+# (crates.io, 2026-12-09). Solo se activa Rustls y sus raíces
+# webpki; sin gzip/JSON/cookies ni dependencias de OpenSSL.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 # RSA para el token Validate de Xiaomi
 # (xiaomi/miassistant/server.rs): parsea la clave pública PEM
 # embebida y expone n/e. El descifrado es RSA crudo (c^e mod n

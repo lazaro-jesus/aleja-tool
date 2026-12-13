@@ -11,8 +11,8 @@
 //
 // El teléfono no instala nada que Xiaomi no haya aprobado
 // para ese equipo. La aprobación se pide antes de transferir:
-//   1. POST http://update.miui.com/updates/miotaV3.php
-//      (HTTP plano, como lo hace miasst), cabeceras
+//   1. POST https://update.miui.com/updates/miotaV3.php
+//      (HTTPS; el protocolo de aplicación coincide con miasst), cabeceras
 //      User-Agent: MiTunes_UserAgent_v3.0 y Content-Type:
 //      application/x-www-form-urlencoded, cuerpo
 //      q=<base64(AES-128-CBC(JSON))>&t=&s=1.
@@ -54,8 +54,8 @@ use serde_json::{json, Value};
 
 use super::types::{DeviceInfo, MiAssistantError, RomCandidate};
 
-/// Endpoint de validación (HTTP plano, como miasst).
-pub const VALIDATION_URL: &str = "http://update.miui.com/updates/miotaV3.php";
+/// Endpoint de validación protegido por TLS.
+pub const VALIDATION_URL: &str = "https://update.miui.com/updates/miotaV3.php";
 /// User-Agent que espera el servidor.
 pub const VALIDATION_USER_AGENT: &str = "MiTunes_UserAgent_v3.0";
 /// Clave AES-128 de la validación (dato del protocolo).
@@ -156,6 +156,7 @@ pub fn validate_request(info: &DeviceInfo, md5: &str) -> Result<Value, MiAssista
     let body = format!("q={q_escaped}&t=&s=1");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
+        .https_only(true)
         .build()
         .into();
     let mut response = agent

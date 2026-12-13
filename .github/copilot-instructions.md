@@ -47,4 +47,9 @@
 - For every Rust change, at minimum run `cargo fmt --check` and `cargo check`.
 - Use `cargo build` for changes affecting startup, Windows console handling, GUI dependencies, or packaging.
 - Do not claim hardware verification when no real device testing was possible. Preserve existing "not tested on hardware" caveats and add a new caveat when behavior is only model/parsing-based.
+
+## Graphify
+
+- `graphify-out/graph.json` and `graphify-out/GRAPH_REPORT.md` are a structural index of the Rust code, not a source of truth. For broad architecture questions, use the local Graphify CLI (`graphify query`, `graphify path`, or `graphify explain`) when available, then verify findings against source files.
+- Rebuild the graph after structural code changes with `graphify extract . --code-only --cargo`. Keep extraction code-only; do not send project files to a semantic model.
 - Do not remove or hide warnings; investigate whether a change introduces a new warning. The existing repository already has a baseline of dead-code warnings.

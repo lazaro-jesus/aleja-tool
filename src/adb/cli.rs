@@ -14,26 +14,32 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::cancel::cancel_requested;
 
-/// Interruptor global de ADB. Fastboot usa una puerta
-/// independiente y permanece disponible aunque se desactive ADB.
-static ADB_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Interruptor global de ADB: con ADB apagado, ningún
+/// adb.exe se lanza en el programa. Fastboot usa una puerta
+/// independiente; los caminos USB directos tampoco dependen de adb.exe.
+/// El valor vive en aleja-settings.json y lo pone la GUI al arrancar.
+static ADB_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Activa o desactiva la ejecución de `adb.exe` en toda la app.
 pub fn set_adb_enabled(enabled: bool) {
-    ADB_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    ADB_ENABLED.store(enabled, Ordering::SeqCst);
 }
 
 /// Indica si las operaciones que lanzan `adb.exe` están activadas.
 pub fn adb_enabled() -> bool {
-    ADB_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+    ADB_ENABLED.load(Ordering::SeqCst)
 }
 
+/// Candado para los tests que tocan el flag global de ADB:
+/// los tests corren en paralelo y el flag es global, así
+/// que los tests que lo cambian deben serializarse con él.
 #[cfg(test)]
 pub(crate) static ADB_FLAG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1127,6 +1133,10 @@ impl AdbShell for CliShell {
 /// sin eso, una salida mayor que el buffer del pipe (64 KiB)
 /// bloquearía al hijo y el timeout no llegaría nunca.
 fn run(adb: &Path, args: &[&str], timeout: Duration) -> Result<Output, ChannelError> {
+    // Puerta global de ADB (botón "ADB" de la barra
+    // superior): con ADB apagado no se lanza adb.exe en
+    // absoluto — ni kill-server, ni devices, ni shell — para
+    // no interferir con otros programas que usan ADB.
     if !adb_enabled() {
         return Err(ChannelError::Protocol(
             "ADB está deshabilitado: actívalo con el botón ADB de la barra superior para usar funciones ADB"
@@ -1325,6 +1335,51 @@ mod tests {
         );
         assert!(!has_reconnectable_device(&usable));
         assert!(!has_reconnectable_device(&[]));
+    }
+
+    /// Restaura el flag global de ADB al salir del test (los
+    /// tests corren en paralelo y el flag es global).
+    struct AdbEnabledGuard(bool);
+
+    impl AdbEnabledGuard {
+        fn new(enabled: bool) -> Self {
+            let previous = adb_enabled();
+            set_adb_enabled(enabled);
+            Self(previous)
+        }
+    }
+
+    impl Drop for AdbEnabledGuard {
+        fn drop(&mut self) {
+            set_adb_enabled(self.0);
+        }
+    }
+
+    #[test]
+    fn adb_disabled_gate_blocks_run() {
+        // Serializado con los demás tests del flag global.
+        let _lock = ADB_FLAG_TEST_LOCK.lock().unwrap();
+        // Apagado: run() rechaza sin lanzar adb.exe (aquí ni
+        // siquiera existe un adb en esa ruta: la puerta es lo
+        // que responde, no el spawn).
+        {
+            let _guard = AdbEnabledGuard::new(false);
+            let error = reconnect_offline(Path::new("adb"), "").unwrap_err();
+            assert!(
+                error.to_string().contains("deshabilitado"),
+                "error: {error}"
+            );
+        }
+        // Encendido: el mismo camino intenta lanzar adb y
+        // falla por spawn (no existe), no por la puerta.
+        {
+            let _guard = AdbEnabledGuard::new(true);
+            let error = reconnect_offline(Path::new("adb-inexistente-aleja"), "").unwrap_err();
+            assert!(
+                !error.to_string().contains("deshabilitado"),
+                "error: {error}"
+            );
+        }
     }
 
     #[test]

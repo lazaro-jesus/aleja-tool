@@ -37,6 +37,10 @@ pub const ADB_INTERFACE_PROTOCOL: u8 = 0x01;
 /// Mata el servidor adb si hay un adb localizable. Si no hay
 /// adb en el PC no hay nada que matar: no es un error. Nunca
 /// se corre `adb devices` después: revive el servidor.
+/// Con el interruptor global de ADB apagado tampoco se toca
+/// adb.exe: la apertura sigue por USB directo, igual que
+/// cuando no hay adb en el PC (si otro servidor tiene el
+/// equipo, la apertura fallará con Access denied honesto).
 pub fn kill_adb_server_before_open() -> Result<(), MiAssistantError> {
     if !crate::adb::cli::adb_enabled() {
         return Ok(());

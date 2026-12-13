@@ -3,8 +3,10 @@
 // Un JSON pequeño junto al .exe (aleja-settings.json), con
 // el mismo patrón de ruta que el almacén del APK manager
 // (apk_manager::store_path: current_exe -> directorio del
-// trabajo como fallback). El formato admite campos nuevos sin
-// romper ficheros viejos.
+// trabajo como fallback). Hoy guarda el tema y el
+// interruptor global de ADB; el formato admite más campos
+// sin romper ficheros viejos (todo campo nuevo lleva
+// #[serde(default)] o un default explícito).
 
 use std::path::{Path, PathBuf};
 
@@ -21,11 +23,18 @@ pub struct AppSettings {
     /// Tema de la interfaz (por defecto, oscuro: el actual).
     #[serde(default)]
     pub theme: Theme,
-    /// Si ADB está habilitado (por defecto conserva el comportamiento anterior).
+    /// Interruptor global de ADB (por defecto, activado: el
+    /// comportamiento actual). Con ADB apagado, ALEJA no
+    /// lanza adb.exe en todo el programa (ver
+    /// adb::cli::ADB_ENABLED). El default explícito es
+    /// necesario: #[serde(default)] en un bool sería false y
+    /// apagaría ADB en todos los ficheros viejos.
     #[serde(default = "default_adb_enabled")]
     pub adb_enabled: bool,
 }
 
+/// ADB activado: el comportamiento actual y el valor de los
+/// ficheros de ajustes viejos, que no traen el campo.
 fn default_adb_enabled() -> bool {
     true
 }
@@ -111,6 +120,9 @@ mod tests {
 
     #[test]
     fn old_settings_default_adb_to_enabled() {
+        // Ficheros viejos (solo theme) deben seguir con ADB
+        // activado: el comportamiento actual no cambia al
+        // actualizar.
         let path = test_path();
         std::fs::write(&path, "{\"theme\":\"Light\"}").unwrap();
         assert_eq!(

@@ -28,7 +28,7 @@ nusb = "0.2.9"
 # libusb1-sys lo compila estático desde sus fuentes (vendored) y
 # la DLL queda sin uso en runtime — ver el README.
 rusb = "0.9.4"
-futures-lite = "2.6.1"
+futures-lite = "2.7.0"
 # SHA-256 para el hash de seccfg y para verificar la copia caché
 # de platform-tools embebida.
 sha2 = "0.11"
@@ -47,11 +47,11 @@ aes = "0.9"
 # 4.10.0 está yanked. Sin default-features: libudev es solo de Linux
 # y esta herramienta es solo para Windows.
 serialport = { version = "4.10.1", default-features = false }
-# Menú de consola con selección por flechas (dialoguer 0.12.0,
+# Menú de consola con selección por flechas (dialoguer 0.12.1,
 # última estable 2026-11-17 en crates.io; trae console 0.16).
 # Funciona en CMD de Windows con las flechas y Enter; Esc
 # cancela y vuelve al menú.
-dialoguer = "0.12.0"
+dialoguer = "0.12.1"
 # LZ4 frame para el flasheo Odin de .img.lz4 (samsung/odin.rs):
 # los .lz4 de firmware Samsung son frames LZ4 (magic 0x184D2204),
 # no bloques puros (samloader-rs, odin/src/firmware.rs). 0.14.2 es

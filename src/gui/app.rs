@@ -948,6 +948,8 @@ pub struct GuiApp {
     /// arrancar desde aleja-settings.json y se persiste al
     /// cambiarlo con el conmutador de la barra superior.
     pub theme: Theme,
+    /// Interruptor global de ADB, persistido en ajustes.
+    pub adb_enabled: bool,
     /// Caché de texturas de logos de marca, por marca y tema
     /// (ver gui::logos::GuiApp::brand_texture). Es pub(crate)
     /// porque la caché la gestiona logos.rs, módulo hermano.
@@ -1052,6 +1054,7 @@ impl GuiApp {
             tested_catalog: crate::core::tested_devices::load_embedded().unwrap_or_default(),
             mtk_catalog: crate::mtk::devices::embedded_devices(),
             theme: Theme::default(),
+            adb_enabled: true,
             logos: HashMap::new(),
             devices: Vec::new(),
             selected: None,
@@ -1787,6 +1790,17 @@ impl GuiApp {
                         apply_theme(ui.ctx(), self.theme);
                         AppSettings {
                             theme: self.theme,
+                            adb_enabled: self.adb_enabled,
+                        }
+                        .save();
+                    }
+                    let adb_label = if self.adb_enabled { "ADB: sí" } else { "ADB: no" };
+                    if ui.button(adb_label).clicked() {
+                        self.adb_enabled = !self.adb_enabled;
+                        crate::adb::cli::set_adb_enabled(self.adb_enabled);
+                        AppSettings {
+                            theme: self.theme,
+                            adb_enabled: self.adb_enabled,
                         }
                         .save();
                     }
@@ -2438,6 +2452,8 @@ pub fn run_gui() {
             install_system_font(&cc.egui_ctx);
             let mut app = GuiApp::new();
             app.theme = settings.theme;
+            app.adb_enabled = settings.adb_enabled;
+            crate::adb::cli::set_adb_enabled(settings.adb_enabled);
             Ok(Box::new(app))
         }),
     ) {

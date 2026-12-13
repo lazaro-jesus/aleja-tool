@@ -20,6 +20,23 @@ use crate::adb::transport::AdbShell;
 use crate::core::bulk_channel::ChannelError;
 use crate::core::cancel::cancel_requested;
 
+/// Interruptor global de ADB. Fastboot usa una puerta
+/// independiente y permanece disponible aunque se desactive ADB.
+static ADB_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Activa o desactiva la ejecución de `adb.exe` en toda la app.
+pub fn set_adb_enabled(enabled: bool) {
+    ADB_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Indica si las operaciones que lanzan `adb.exe` están activadas.
+pub fn adb_enabled() -> bool {
+    ADB_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) static ADB_FLAG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// De dónde salió el adb.exe que se está usando (para el
 /// registro: el usuario ve qué camino funcionó).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1110,6 +1127,12 @@ impl AdbShell for CliShell {
 /// sin eso, una salida mayor que el buffer del pipe (64 KiB)
 /// bloquearía al hijo y el timeout no llegaría nunca.
 fn run(adb: &Path, args: &[&str], timeout: Duration) -> Result<Output, ChannelError> {
+    if !adb_enabled() {
+        return Err(ChannelError::Protocol(
+            "ADB está deshabilitado: actívalo con el botón ADB de la barra superior para usar funciones ADB"
+                .to_string(),
+        ));
+    }
     run_program(adb, args, timeout, "adb")
 }
 
@@ -1225,6 +1248,23 @@ fn run_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adb_disabled_gate_rejects_before_spawning_process() {
+        let _lock = ADB_FLAG_TEST_LOCK.lock().unwrap();
+        let was_enabled = adb_enabled();
+        set_adb_enabled(false);
+        let result = run(
+            Path::new("adb-must-not-be-launched"),
+            &["devices"],
+            Duration::from_secs(1),
+        );
+        set_adb_enabled(was_enabled);
+        assert!(matches!(
+            result,
+            Err(ChannelError::Protocol(message)) if message.contains("deshabilitado")
+        ));
+    }
 
     #[test]
     fn parse_devices_typical() {

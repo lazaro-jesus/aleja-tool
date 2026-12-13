@@ -105,9 +105,11 @@ pub fn aes_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, MiAssistantError> {
 
 /// JSON de la petición de validación para un equipo y un MD5
 /// (con `pkg: ""` el servidor lista todas las ROMs aprobadas).
-pub fn validation_payload(info: &DeviceInfo, md5: &str) -> Value {
-    let zone: i64 = info.romzone.trim().parse().unwrap_or(0);
-    json!({
+pub fn validation_payload(info: &DeviceInfo, md5: &str) -> Result<Value, MiAssistantError> {
+    let zone: i64 = info.romzone.trim().parse().map_err(|error| {
+        MiAssistantError::Protocol(format!("invalid ROM zone {:?}: {error}", info.romzone))
+    })?;
+    Ok(json!({
         "d": info.device,
         "v": info.version,
         "c": info.codebase,
@@ -117,12 +119,12 @@ pub fn validation_payload(info: &DeviceInfo, md5: &str) -> Value {
         "f": "1",
         "options": { "zone": zone },
         "pkg": md5,
-    })
+    }))
 }
 
 /// Cuerpo `q=` de la petición: base64 del JSON cifrado.
 pub fn encrypt_request(info: &DeviceInfo, md5: &str) -> Result<String, MiAssistantError> {
-    let payload = serde_json::to_vec(&validation_payload(info, md5))?;
+    let payload = serde_json::to_vec(&validation_payload(info, md5)?)?;
     Ok(BASE64.encode(aes_encrypt(&payload)))
 }
 
@@ -543,10 +545,9 @@ mod tests {
 
     #[test]
     fn aes_roundtrip_with_validation_key() {
-        let payload = serde_json::to_vec(&validation_payload(
-            &test_info(),
-            "93ea2232ed0000000000000000000000",
-        ))
+        let payload = serde_json::to_vec(
+            &validation_payload(&test_info(), "93ea2232ed0000000000000000000000").unwrap(),
+        )
         .unwrap();
         let ciphertext = aes_encrypt(&payload);
         assert_ne!(ciphertext, payload);
@@ -569,7 +570,7 @@ mod tests {
 
     #[test]
     fn validation_payload_matches_miasst_shape() {
-        let payload = validation_payload(&test_info(), "deadbeef");
+        let payload = validation_payload(&test_info(), "deadbeef").unwrap();
         assert_eq!(payload["d"], "tanzanite");
         assert_eq!(payload["v"], "OS2.0.210.0.VOGMIXM");
         assert_eq!(payload["c"], "15");
@@ -579,6 +580,20 @@ mod tests {
         assert_eq!(payload["f"], "1");
         assert_eq!(payload["options"]["zone"], 1);
         assert_eq!(payload["pkg"], "deadbeef");
+    }
+
+    #[test]
+    fn validation_payload_rejects_missing_or_malformed_rom_zone() {
+        for romzone in ["", "not-a-number", "1.5"] {
+            let info = DeviceInfo {
+                romzone: romzone.to_string(),
+                ..test_info()
+            };
+            assert!(matches!(
+                validation_payload(&info, "deadbeef"),
+                Err(MiAssistantError::Protocol(_))
+            ));
+        }
     }
 
     #[test]

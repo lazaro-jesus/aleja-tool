@@ -3,9 +3,8 @@
 // Un JSON pequeño junto al .exe (aleja-settings.json), con
 // el mismo patrón de ruta que el almacén del APK manager
 // (apk_manager::store_path: current_exe -> directorio del
-// trabajo como fallback). Hoy solo guarda el tema; el
-// formato admite más campos sin romper ficheros viejos
-// (todo campo nuevo lleva #[serde(default)]).
+// trabajo como fallback). El formato admite campos nuevos sin
+// romper ficheros viejos.
 
 use std::path::{Path, PathBuf};
 
@@ -22,12 +21,20 @@ pub struct AppSettings {
     /// Tema de la interfaz (por defecto, oscuro: el actual).
     #[serde(default)]
     pub theme: Theme,
+    /// Si ADB está habilitado (por defecto conserva el comportamiento anterior).
+    #[serde(default = "default_adb_enabled")]
+    pub adb_enabled: bool,
+}
+
+fn default_adb_enabled() -> bool {
+    true
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
+            adb_enabled: true,
         }
     }
 }
@@ -95,9 +102,24 @@ mod tests {
         let path = test_path();
         let settings = AppSettings {
             theme: Theme::Light,
+            adb_enabled: false,
         };
         settings.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), settings);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_settings_default_adb_to_enabled() {
+        let path = test_path();
+        std::fs::write(&path, "{\"theme\":\"Light\"}").unwrap();
+        assert_eq!(
+            AppSettings::load_from(&path),
+            AppSettings {
+                theme: Theme::Light,
+                adb_enabled: true,
+            }
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -115,5 +137,6 @@ mod tests {
     #[test]
     fn settings_default_is_dark() {
         assert_eq!(AppSettings::default().theme, Theme::Dark);
+        assert!(AppSettings::default().adb_enabled);
     }
 }

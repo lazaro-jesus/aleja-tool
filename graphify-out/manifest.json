@@ -12,10 +12,10 @@
     "semantic_hash": "78cb65fe4debd16fe1e2b3556c1bed74"
   },
   "Cargo.toml": {
-    "mtime": 1797158542.8236732,
-    "seen": 1797158972.1535356,
-    "ast_hash": "77cf31218ce61ffd340a230f080da11d",
-    "semantic_hash": "77cf31218ce61ffd340a230f080da11d"
+    "mtime": 1797167314.4590447,
+    "seen": 1797167527.006087,
+    "ast_hash": "4a08a16c1c39ae8df7a01ca8fc9f7c40",
+    "semantic_hash": "4a08a16c1c39ae8df7a01ca8fc9f7c40"
   },
   "assets/mtk-devices.json": {
     "mtime": 1797158543.0077245,
@@ -39,16 +39,16 @@
     "ast_empty": true
   },
   "build.rs": {
-    "mtime": 1797158543.0107222,
-    "seen": 1797158972.1539946,
-    "ast_hash": "a0ba182bfbeebb035fc8f2cec49626e8",
-    "semantic_hash": "a0ba182bfbeebb035fc8f2cec49626e8"
+    "mtime": 1797167314.4590447,
+    "seen": 1797167527.0074446,
+    "ast_hash": "cceadc5a857d4d5cf5cd7714276fbd58",
+    "semantic_hash": "cceadc5a857d4d5cf5cd7714276fbd58"
   },
   "package.ps1": {
-    "mtime": 1797158543.026726,
-    "seen": 1797158972.1544814,
-    "ast_hash": "2891819fa210d92527c6a269931c3754",
-    "semantic_hash": "2891819fa210d92527c6a269931c3754"
+    "mtime": 1797167314.4673657,
+    "seen": 1797167527.0074508,
+    "ast_hash": "ac14b1873cf4968a49a5e683103ffc5c",
+    "semantic_hash": "ac14b1873cf4968a49a5e683103ffc5c"
   },
   "src/adb/apk_icon.rs": {
     "mtime": 1797158543.0287256,
@@ -69,10 +69,10 @@
     "semantic_hash": "22bbaa8707ac1c564e29176e30f1858b"
   },
   "src/adb/cli.rs": {
-    "mtime": 1797158543.0357282,
-    "seen": 1797158972.1610804,
-    "ast_hash": "ca17161abacb142612a8710da5dfb393",
-    "semantic_hash": "ca17161abacb142612a8710da5dfb393"
+    "mtime": 1797167314.4694006,
+    "seen": 1797167527.0088148,
+    "ast_hash": "30a0c7ce2c24d1396a5d1a6e89c732b3",
+    "semantic_hash": "30a0c7ce2c24d1396a5d1a6e89c732b3"
   },
   "src/adb/device_apps.rs": {
     "mtime": 1797158543.037729,
@@ -261,16 +261,16 @@
     "semantic_hash": "ef9163659216b4d0ef23c40db8cebd29"
   },
   "src/gui/app.rs": {
-    "mtime": 1797158542.8646789,
-    "seen": 1797158972.180879,
-    "ast_hash": "dc44f4c0d32a8c312364337332317e9a",
-    "semantic_hash": "dc44f4c0d32a8c312364337332317e9a"
+    "mtime": 1797167314.473496,
+    "seen": 1797167527.0239024,
+    "ast_hash": "956e11a3817d412787bac9a2f1b945c2",
+    "semantic_hash": "956e11a3817d412787bac9a2f1b945c2"
   },
   "src/gui/logos.rs": {
-    "mtime": 1797158542.8656797,
-    "seen": 1797158972.1813412,
-    "ast_hash": "262e44d8d619f2866afd93d8dc181d69",
-    "semantic_hash": "262e44d8d619f2866afd93d8dc181d69"
+    "mtime": 1797167314.4748187,
+    "seen": 1797167527.0239098,
+    "ast_hash": "6ac8543b5fdcfae48a9c0c20dfc018c3",
+    "semantic_hash": "6ac8543b5fdcfae48a9c0c20dfc018c3"
   },
   "src/gui/logos_data.rs": {
     "mtime": 1797158542.8776817,
@@ -279,16 +279,16 @@
     "semantic_hash": "cbde47e8293a3ce05625e1dccbb82e0c"
   },
   "src/gui/mod.rs": {
-    "mtime": 1797158542.8786829,
-    "seen": 1797158972.1836228,
-    "ast_hash": "cc2c4b995d6a4451d7728c322854c259",
-    "semantic_hash": "cc2c4b995d6a4451d7728c322854c259"
+    "mtime": 1797167314.4748187,
+    "seen": 1797167527.0242872,
+    "ast_hash": "392bb8c4ee8f527180d58957c25e0631",
+    "semantic_hash": "392bb8c4ee8f527180d58957c25e0631"
   },
   "src/gui/models_column.rs": {
-    "mtime": 1797158542.881682,
-    "seen": 1797158972.1841614,
-    "ast_hash": "0c3ec3d44ad5dab12210e22505663fad",
-    "semantic_hash": "0c3ec3d44ad5dab12210e22505663fad"
+    "mtime": 1797167314.4773562,
+    "seen": 1797167527.024293,
+    "ast_hash": "21cde8a7d0c78c7ef70b962f26546e31",
+    "semantic_hash": "21cde8a7d0c78c7ef70b962f26546e31"
   },
   "src/gui/panels_adb.rs": {
     "mtime": 1797158542.8826826,
@@ -333,10 +333,10 @@
     "semantic_hash": "7a240749ab24dee5d37203dcd6920752"
   },
   "src/gui/panels_iphone.rs": {
-    "mtime": 1797158542.9767194,
-    "seen": 1797158972.1881592,
-    "ast_hash": "ea0e938ccd438ea9ac94a0b792425cef",
-    "semantic_hash": "ea0e938ccd438ea9ac94a0b792425cef"
+    "mtime": 1797167314.6055307,
+    "seen": 1797167527.0291424,
+    "ast_hash": "f5ddead63927b8848f1fc6a86fcdf0f3",
+    "semantic_hash": "f5ddead63927b8848f1fc6a86fcdf0f3"
   },
   "src/gui/panels_miassistant.rs": {
     "mtime": 1797158542.9787192,
@@ -393,16 +393,16 @@
     "semantic_hash": "1bfc2382168d4f161878824b468973a3"
   },
   "src/gui/pickers.rs": {
-    "mtime": 1797158543.1147394,
-    "seen": 1797158972.1952782,
-    "ast_hash": "f630ec31321685f3b6f5027fd98cca82",
-    "semantic_hash": "f630ec31321685f3b6f5027fd98cca82"
+    "mtime": 1797167314.6090782,
+    "seen": 1797167527.0331395,
+    "ast_hash": "bb09166451e8411c638e813b71813376",
+    "semantic_hash": "bb09166451e8411c638e813b71813376"
   },
   "src/gui/settings.rs": {
-    "mtime": 1797158543.1157992,
-    "seen": 1797158972.1956503,
-    "ast_hash": "0e53b2febd008e00a7665be84813c986",
-    "semantic_hash": "0e53b2febd008e00a7665be84813c986"
+    "mtime": 1797167314.6090782,
+    "seen": 1797167527.033145,
+    "ast_hash": "6a600e4aca17277e81927dd1d4481a47",
+    "semantic_hash": "6a600e4aca17277e81927dd1d4481a47"
   },
   "src/gui/stepper.rs": {
     "mtime": 1797158543.11874,
@@ -411,28 +411,28 @@
     "semantic_hash": "7183fdad3e3986444b66a37054c2e92f"
   },
   "src/gui/theme.rs": {
-    "mtime": 1797158543.119742,
-    "seen": 1797158972.1964004,
-    "ast_hash": "6d7d331a41f3e0131eca25fce49dcdd7",
-    "semantic_hash": "6d7d331a41f3e0131eca25fce49dcdd7"
+    "mtime": 1797167314.611616,
+    "seen": 1797167527.03357,
+    "ast_hash": "a9d56730fe4265012d2b88f58885bd98",
+    "semantic_hash": "a9d56730fe4265012d2b88f58885bd98"
   },
   "src/iphone/assets.rs": {
-    "mtime": 1797158543.120741,
-    "seen": 1797158972.1967325,
-    "ast_hash": "83b907c2d7837b0e7b4217d97d9137ed",
-    "semantic_hash": "83b907c2d7837b0e7b4217d97d9137ed"
+    "mtime": 1797167314.6267474,
+    "seen": 1797167527.0336318,
+    "ast_hash": "2708758b3efa9e424cd87912fc309cee",
+    "semantic_hash": "2708758b3efa9e424cd87912fc309cee"
   },
   "src/iphone/cli.rs": {
-    "mtime": 1797158543.12274,
-    "seen": 1797158972.1977277,
-    "ast_hash": "90502b4537f37f418e8cfff2cfa18fdc",
-    "semantic_hash": "90502b4537f37f418e8cfff2cfa18fdc"
+    "mtime": 1797167314.6292849,
+    "seen": 1797167527.0336401,
+    "ast_hash": "793eed113afcbd7b76b49522da243e4b",
+    "semantic_hash": "793eed113afcbd7b76b49522da243e4b"
   },
   "src/iphone/dfu.rs": {
-    "mtime": 1797158543.124252,
-    "seen": 1797158972.198238,
-    "ast_hash": "9ece6e23d57a63b7c5f7d16fa8f9fadf",
-    "semantic_hash": "9ece6e23d57a63b7c5f7d16fa8f9fadf"
+    "mtime": 1797167314.6313264,
+    "seen": 1797167527.0336485,
+    "ast_hash": "83fb210624d015486a3dc2916c4f1cbf",
+    "semantic_hash": "83fb210624d015486a3dc2916c4f1cbf"
   },
   "src/iphone/info.rs": {
     "mtime": 1797158543.1252518,
@@ -441,10 +441,10 @@
     "semantic_hash": "6a87ab2bdf4a81bb9b0f1ef07545b88f"
   },
   "src/iphone/mod.rs": {
-    "mtime": 1797158543.2043042,
-    "seen": 1797158972.1989155,
-    "ast_hash": "d38db68761db7b510d5b99e62c35154d",
-    "semantic_hash": "d38db68761db7b510d5b99e62c35154d"
+    "mtime": 1797167314.6313264,
+    "seen": 1797167527.0340896,
+    "ast_hash": "9bbf8da28ecf68291ecb3a2386c4dd8b",
+    "semantic_hash": "9bbf8da28ecf68291ecb3a2386c4dd8b"
   },
   "src/iphone/modes.rs": {
     "mtime": 1797158542.7976754,
@@ -459,16 +459,16 @@
     "semantic_hash": "e9e2d0501efb82ff046fe3377a2cdbc4"
   },
   "src/main.rs": {
-    "mtime": 1797158542.801671,
-    "seen": 1797158972.2017505,
-    "ast_hash": "15776fa16545940056165f47de9dd8bf",
-    "semantic_hash": "15776fa16545940056165f47de9dd8bf"
+    "mtime": 1797167314.6401925,
+    "seen": 1797167527.0349524,
+    "ast_hash": "df8a0a1aeef2f692c6f046d36959cc21",
+    "semantic_hash": "df8a0a1aeef2f692c6f046d36959cc21"
   },
   "src/menu.rs": {
-    "mtime": 1797158542.8046699,
-    "seen": 1797158972.202157,
-    "ast_hash": "4da3fb511d863abeb5d19a3ca9b7d56d",
-    "semantic_hash": "4da3fb511d863abeb5d19a3ca9b7d56d"
+    "mtime": 1797167314.8448951,
+    "seen": 1797167527.034958,
+    "ast_hash": "3be5b7fb8581923baecf5551329c669a",
+    "semantic_hash": "3be5b7fb8581923baecf5551329c669a"
   },
   "src/mtk/bcb.rs": {
     "mtime": 1797158542.8066711,
@@ -657,10 +657,10 @@
     "semantic_hash": "256101fe3f62000c17f5abe6d3c2fd60"
   },
   "src/navigation.rs": {
-    "mtime": 1797158543.080734,
-    "seen": 1797158972.2290967,
-    "ast_hash": "4a2cc90b72e44db43c896a0e367a7677",
-    "semantic_hash": "4a2cc90b72e44db43c896a0e367a7677"
+    "mtime": 1797167314.8448951,
+    "seen": 1797167527.0737758,
+    "ast_hash": "7cea5779efb57122413ae480ea61317e",
+    "semantic_hash": "7cea5779efb57122413ae480ea61317e"
   },
   "src/qualcomm/firehose.rs": {
     "mtime": 1797158543.0827334,
@@ -861,10 +861,10 @@
     "semantic_hash": "c786991826cd9e1e2f9d1157b66d21b0"
   },
   "src/samsung/odin/tests.rs": {
-    "mtime": 1797158543.226308,
-    "seen": 1797158972.254082,
-    "ast_hash": "e63eaed4068009fd90578d22e319a9c2",
-    "semantic_hash": "e63eaed4068009fd90578d22e319a9c2"
+    "mtime": 1797167314.8509347,
+    "seen": 1797167527.0944786,
+    "ast_hash": "f3968732ec8182acbfd967a72540e60f",
+    "semantic_hash": "f3968732ec8182acbfd967a72540e60f"
   },
   "src/samsung/scatter.rs": {
     "mtime": 1797158543.2273088,
@@ -885,10 +885,10 @@
     "semantic_hash": "2cbd4e7bb2c1b8a93178458871facd2d"
   },
   "src/samsung/wpd.rs": {
-    "mtime": 1797158543.2313097,
-    "seen": 1797158972.2554305,
-    "ast_hash": "7f8382f3c0e2c43773ef3532f8d3437b",
-    "semantic_hash": "7f8382f3c0e2c43773ef3532f8d3437b"
+    "mtime": 1797167314.8529632,
+    "seen": 1797167527.1304126,
+    "ast_hash": "ff3ba8f9471075539d992edbebb10049",
+    "semantic_hash": "ff3ba8f9471075539d992edbebb10049"
   },
   "src/samsung/wpd_com.rs": {
     "mtime": 1797158543.2323096,
@@ -963,10 +963,10 @@
     "semantic_hash": "20a61111c1e91105a6aa8e23c940c7d8"
   },
   "src/xiaomi/miassistant/server.rs": {
-    "mtime": 1797158543.330325,
-    "seen": 1797158972.2670798,
-    "ast_hash": "3930b25273b8a7fb7d8d4ac942c27f8f",
-    "semantic_hash": "3930b25273b8a7fb7d8d4ac942c27f8f"
+    "mtime": 1797167314.8832462,
+    "seen": 1797167527.1364734,
+    "ast_hash": "5e2d0f1217678e5fdc343501523851fa",
+    "semantic_hash": "5e2d0f1217678e5fdc343501523851fa"
   },
   "src/xiaomi/miassistant/sideload.rs": {
     "mtime": 1797158543.3323245,
@@ -981,10 +981,10 @@
     "semantic_hash": "5ef4da8de2399a7fa3ddb1a6bbc11ae9"
   },
   "src/xiaomi/miassistant/transport.rs": {
-    "mtime": 1797158543.3343246,
-    "seen": 1797158972.268388,
-    "ast_hash": "af816d442fcd322538dd7b50778dfb12",
-    "semantic_hash": "af816d442fcd322538dd7b50778dfb12"
+    "mtime": 1797167314.8832462,
+    "seen": 1797167527.1375115,
+    "ast_hash": "ffc88843ae1ccd18fb3ee39efa3619ae",
+    "semantic_hash": "ffc88843ae1ccd18fb3ee39efa3619ae"
   },
   "src/xiaomi/miassistant/types.rs": {
     "mtime": 1797158543.3383265,
@@ -1003,5 +1003,101 @@
     "seen": 1797160542.8499167,
     "ast_hash": "278a39729294f2be6f56acd23246ef6c",
     "semantic_hash": "278a39729294f2be6f56acd23246ef6c"
+  },
+  "src/gui/panels_huawei.rs": {
+    "mtime": 1797167314.4793923,
+    "seen": 1797167527.0291355,
+    "ast_hash": "e9fa3a139df3f13a2b53fdb6a6f6e05e",
+    "semantic_hash": "e9fa3a139df3f13a2b53fdb6a6f6e05e"
+  },
+  "src/huawei/assets.rs": {
+    "mtime": 1797167314.611616,
+    "seen": 1797167527.0335758,
+    "ast_hash": "a9b01dfdbdcec29d24bc06031440d723",
+    "semantic_hash": "a9b01dfdbdcec29d24bc06031440d723"
+  },
+  "src/huawei/detect.rs": {
+    "mtime": 1797167314.611616,
+    "seen": 1797167527.033582,
+    "ast_hash": "99d358ab26ca93a93f7d10331e1bdbf3",
+    "semantic_hash": "99d358ab26ca93a93f7d10331e1bdbf3"
+  },
+  "src/huawei/fastboot_usb.rs": {
+    "mtime": 1797167314.611616,
+    "seen": 1797167527.0335865,
+    "ast_hash": "5a948d01fe0a33c4f94a383376ea7e25",
+    "semantic_hash": "5a948d01fe0a33c4f94a383376ea7e25"
+  },
+  "src/huawei/manifest.rs": {
+    "mtime": 1797167314.616147,
+    "seen": 1797167527.0336003,
+    "ast_hash": "fed81cdce78c3d3da0599df818962fa4",
+    "semantic_hash": "fed81cdce78c3d3da0599df818962fa4"
+  },
+  "src/huawei/mod.rs": {
+    "mtime": 1797167314.616147,
+    "seen": 1797167527.033605,
+    "ast_hash": "5bc43dadc992df27eb25f954574bf683",
+    "semantic_hash": "5bc43dadc992df27eb25f954574bf683"
+  },
+  "src/huawei/nvme.rs": {
+    "mtime": 1797167314.6191738,
+    "seen": 1797167527.0336092,
+    "ast_hash": "af09fa24be91f4b56157488acafeff36",
+    "semantic_hash": "af09fa24be91f4b56157488acafeff36"
+  },
+  "src/huawei/procedures.rs": {
+    "mtime": 1797167314.6191738,
+    "seen": 1797167527.033614,
+    "ast_hash": "c3f934a6b63895ad5aab815f861a84e4",
+    "semantic_hash": "c3f934a6b63895ad5aab815f861a84e4"
+  },
+  "src/huawei/vcom.rs": {
+    "mtime": 1797167314.6212044,
+    "seen": 1797167527.0336182,
+    "ast_hash": "500b35721307ae30e819f47351201e9a",
+    "semantic_hash": "500b35721307ae30e819f47351201e9a"
+  },
+  "src/iphone/afc.rs": {
+    "mtime": 1797167314.6212044,
+    "seen": 1797167527.033623,
+    "ast_hash": "559d0860dc543e05654be808a04969ba",
+    "semantic_hash": "559d0860dc543e05654be808a04969ba"
+  },
+  "src/iphone/apps.rs": {
+    "mtime": 1797167314.6212044,
+    "seen": 1797167527.033627,
+    "ast_hash": "d71d969110f730beb5f19536cbe9f902",
+    "semantic_hash": "d71d969110f730beb5f19536cbe9f902"
+  },
+  "src/iphone/backup.rs": {
+    "mtime": 1797167314.6267474,
+    "seen": 1797167527.0336359,
+    "ast_hash": "b28c812b68f0d7af79fbad58545838ca",
+    "semantic_hash": "b28c812b68f0d7af79fbad58545838ca"
+  },
+  "src/iphone/crash.rs": {
+    "mtime": 1797167314.6313264,
+    "seen": 1797167527.033644,
+    "ast_hash": "bd004cf23a4e53fbabd4b3a4e0b693f3",
+    "semantic_hash": "bd004cf23a4e53fbabd4b3a4e0b693f3"
+  },
+  "src/iphone/diagnostics.rs": {
+    "mtime": 1797167314.6313264,
+    "seen": 1797167527.0336525,
+    "ast_hash": "31b0dae96bef3e3f51526981e51e14e8",
+    "semantic_hash": "31b0dae96bef3e3f51526981e51e14e8"
+  },
+  "src/iphone/report.rs": {
+    "mtime": 1797167314.6373596,
+    "seen": 1797167527.0345225,
+    "ast_hash": "22fb3dfc448b0c28f3fe5b0b65b8c8aa",
+    "semantic_hash": "22fb3dfc448b0c28f3fe5b0b65b8c8aa"
+  },
+  "src/iphone/syslog.rs": {
+    "mtime": 1797167314.6373596,
+    "seen": 1797167527.0349462,
+    "ast_hash": "80d21ad963eaf04fba3997509ee01294",
+    "semantic_hash": "80d21ad963eaf04fba3997509ee01294"
   }
 }

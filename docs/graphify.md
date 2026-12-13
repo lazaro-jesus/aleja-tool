@@ -15,9 +15,12 @@ Instala el CLI oficial de Graphify en tu entorno de desarrollo y ejecuta desde l
 ```powershell
 uv tool install graphifyy
 graphify extract . --code-only --cargo
+graphify cluster-only .
 ```
 
-Usa el mismo comando después de cambios estructurales. `--code-only` evita la extracción semántica y `--cargo` añade las relaciones entre crates definidas en `Cargo.toml`. Conserva `graph.json` y `GRAPH_REPORT.md` en los commits; la caché se puede regenerar.
+Ejecuta ambos comandos después de cambios estructurales para actualizar el grafo y el informe. `--code-only` evita la extracción semántica y `--cargo` añade las relaciones entre crates definidas en `Cargo.toml`. Conserva `graph.json` y `GRAPH_REPORT.md` en los commits; la caché se puede regenerar.
+
+Sin un backend LLM configurado, los nombres de comunidad del informe permanecen genéricos (`Community N`); el grafo estructural se genera igualmente de forma local.
 
 ## Consultar
 

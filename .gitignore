@@ -1,5 +1,8 @@
 # Build output (se regenera con `cargo build`; no se sube al repo)
 /target
+# Graphify's extraction cache is machine-local; keep the graph and report tracked.
+/graphify-out/cache/
+/graphify-out/.graphify_*
 
 # Copias de seguridad de rustfmt
 **/*.rs.bk

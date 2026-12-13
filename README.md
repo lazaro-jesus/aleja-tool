@@ -88,6 +88,14 @@ desde una terminal (ver Arranque).
 Cada sonda imprime además la información del equipo leída en
 ese modo (modelo, serie, versiones).
 
+## Grafo del código (Graphify)
+
+El repositorio incluye un grafo estructural local de los módulos Rust
+en `graphify-out/graph.json` y su resumen en
+`graphify-out/GRAPH_REPORT.md`. Para regenerarlo o consultarlo, ver
+[docs/graphify.md](docs/graphify.md). La extracción es solo de código:
+no usa modelos ni envía el código del proyecto a servicios externos.
+
 ## Empaquetar (zip)
 
 El `.exe` no lleva los binarios dentro: viajan en el zip junto a

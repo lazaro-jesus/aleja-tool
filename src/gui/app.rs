@@ -1329,6 +1329,7 @@ impl GuiApp {
         self.busy = Some(label.to_string());
         self.job_output = Some(target);
         self.output_for_mut(target).clear();
+        crate::core::file_log::clear_global_log_tail();
         self.log_job_event(JobEvent::Log(format!(">>> {label}")));
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -2069,11 +2070,11 @@ impl GuiApp {
         ))
     }
 
-    /// Columna de salida: la cola en memoria del registro
-    /// de la sesión (últimas 300 líneas; el archivo
-    /// completo queda en el log). El ScrollArea se queda
-    /// abajo (stick_to_bottom) para seguir el trabajo en
-    /// curso. El resumen del último trabajo NO se repite
+    /// Columna de salida: la cola en memoria del trabajo
+    /// actual (últimas 300 líneas; el archivo conserva el
+    /// registro completo de la sesión). El ScrollArea se
+    /// queda abajo (stick_to_bottom) para seguir el trabajo
+    /// en curso. El resumen del último trabajo NO se repite
     /// aquí: ya está en la barra superior (y en la Portada,
     /// con su salida).
     fn show_output_column(&self, ui: &mut egui::Ui) {

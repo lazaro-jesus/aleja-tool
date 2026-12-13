@@ -106,9 +106,17 @@ Linux se extraen con el módulo `zstandard` de Python
 Windows con `pacman -S` en MSYS2 UCRT64 o con
 `tar -I zstd -xf`.
 
-`build.rs` NO descarga estos 15 ficheros: no sabe
-extraer `.pkg.tar.zst`. Hay que ponerlos a mano en
-`assets/libimobiledevice/` (o junto al `.exe`).
+`build.rs` descarga y verifica automáticamente los paquetes
+necesarios para la gestión de apps (`ideviceinstaller`,
+`libzip`, `bzip2`, `xz` y `zlib`) y extrae solo estos ficheros:
+`ideviceinstaller.exe`, `libzip.dll`, `libbz2-1.dll`,
+`liblzma-5.dll` y `zlib1.dll`. Las versiones, tamaños y SHA-256
+de los paquetes y archivos están fijados en `build.rs`. Si la
+descarga falla, la compilación continúa con un aviso y el panel
+indica qué archivos faltan. Los demás paquetes del motor
+extendido (`idevicerestore` y `irecovery`) siguen siendo
+opcionales y se ponen a mano en `assets/libimobiledevice/`
+(o junto al `.exe`).
 
 ## Motor completo: 60 ficheros
 

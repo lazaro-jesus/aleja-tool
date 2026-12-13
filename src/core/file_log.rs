@@ -20,10 +20,9 @@
 //     the global functions directly. The global logger is
 //     initialized ONCE in main(), before dispatching to GUI
 //     or console.
-//   * GUI: GuiApp::log_line funnels every line shown in the
-//     Registro panel through write_global_line, so the file
-//     gets exactly the lines shown on screen (plus the single
-//     session header written at init).
+//   * GUI: GuiApp::log_line funnels every line through
+//     write_global_line. The file keeps the full session; the
+//     visible output tail is reset when each new job starts.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -292,11 +291,20 @@ pub fn write_global_line(line: &str) {
     }
 }
 
+/// Clear only the in-memory output shown in the GUI. The
+/// session file remains a complete history.
+pub fn clear_global_log_tail() {
+    if let Some(lock) = LOG_TAIL.get() {
+        if let Ok(mut tail) = lock.lock() {
+            tail.clear();
+        }
+    }
+}
+
 /// Cola en memoria de las últimas líneas del registro
 /// (capada): la columna de Salida de la GUI muestra esto,
-/// no el archivo. Vive aparte del FileLog porque el
-/// registro en disco no se puede releer con el mismo
-/// coste en cada frame.
+/// no el archivo. Vive aparte del FileLog y puede limpiarse
+/// al empezar un trabajo sin perder el registro en disco.
 const LOG_TAIL_CAP: usize = 300;
 static LOG_TAIL: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 
@@ -422,6 +430,20 @@ mod tests {
         assert!(!redacted.contains("354462102486010"));
         assert!(!redacted.contains("R28M326Z4AB"));
         assert_eq!(redacted.matches("[REDACTED]").count(), 4);
+    }
+
+    #[test]
+    fn clearing_output_tail_removes_prior_operation_lines() {
+        let tail = LOG_TAIL.get_or_init(|| Mutex::new(VecDeque::new()));
+        {
+            let mut tail = tail.lock().unwrap();
+            tail.clear();
+            tail.push_back("old operation".to_string());
+        }
+
+        assert_eq!(global_log_tail(), vec!["old operation".to_string()]);
+        clear_global_log_tail();
+        assert!(global_log_tail().is_empty());
     }
 
     #[test]

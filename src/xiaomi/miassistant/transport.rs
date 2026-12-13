@@ -37,7 +37,14 @@ pub const ADB_INTERFACE_PROTOCOL: u8 = 0x01;
 /// Mata el servidor adb si hay un adb localizable. Si no hay
 /// adb en el PC no hay nada que matar: no es un error. Nunca
 /// se corre `adb devices` después: revive el servidor.
+/// Con el interruptor global de ADB apagado tampoco se toca
+/// adb.exe: la apertura sigue por USB directo, igual que
+/// cuando no hay adb en el PC (si otro servidor tiene el
+/// equipo, la apertura fallará con Access denied honesto).
 pub fn kill_adb_server_before_open() -> Result<(), MiAssistantError> {
+    if !crate::adb::cli::adb_enabled() {
+        return Ok(());
+    }
     let Some(location) = find_adb().or_else(find_installed_adb) else {
         return Ok(());
     };
@@ -95,5 +102,15 @@ mod tests {
         // Si algún día lo hay, el kill-server real también
         // debe dar Ok (o el error del canal, nunca un pánico).
         let _ = kill_adb_server_before_open();
+    }
+
+    #[test]
+    fn kill_server_is_skipped_when_adb_is_disabled() {
+        let _lock = crate::adb::cli::ADB_FLAG_TEST_LOCK.lock().unwrap();
+        let was_enabled = crate::adb::cli::adb_enabled();
+        crate::adb::cli::set_adb_enabled(false);
+        let result = kill_adb_server_before_open();
+        crate::adb::cli::set_adb_enabled(was_enabled);
+        assert!(result.is_ok());
     }
 }

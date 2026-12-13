@@ -1878,8 +1878,7 @@ fn zero_overwrite_slice_begin_failure_is_retried_once() {
     let frp = parsed.find_entry("frp").unwrap().clone();
     let mut replies = one_partition_flash_replies();
     replies.push(odin_response(ODIN_CMD_CLOSE, 0));
-    let (mut session, written, controls, _registry) =
-        fake_exclusive_session_with_controls(replies);
+    let (mut session, written, controls, _registry) = fake_exclusive_session_with_controls(replies);
     // Escrituras del transporte: 0 "DVIF", 1 "ODIN", 2 y 3
     // inicio de sesión, 4 set_total_bytes, 5 la 0x66/0x00.
     controls.set_fail_write_index(Some(5));

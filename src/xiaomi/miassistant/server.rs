@@ -11,8 +11,8 @@
 //
 // El teléfono no instala nada que Xiaomi no haya aprobado
 // para ese equipo. La aprobación se pide antes de transferir:
-//   1. POST http://update.miui.com/updates/miotaV3.php
-//      (HTTP plano, como lo hace miasst), cabeceras
+//   1. POST https://update.miui.com/updates/miotaV3.php
+//      (HTTPS; el protocolo de aplicación coincide con miasst), cabeceras
 //      User-Agent: MiTunes_UserAgent_v3.0 y Content-Type:
 //      application/x-www-form-urlencoded, cuerpo
 //      q=<base64(AES-128-CBC(JSON))>&t=&s=1.
@@ -54,8 +54,8 @@ use serde_json::{json, Value};
 
 use super::types::{DeviceInfo, MiAssistantError, RomCandidate};
 
-/// Endpoint de validación (HTTP plano, como miasst).
-pub const VALIDATION_URL: &str = "http://update.miui.com/updates/miotaV3.php";
+/// Endpoint de validación protegido por TLS.
+pub const VALIDATION_URL: &str = "https://update.miui.com/updates/miotaV3.php";
 /// User-Agent que espera el servidor.
 pub const VALIDATION_USER_AGENT: &str = "MiTunes_UserAgent_v3.0";
 /// Clave AES-128 de la validación (dato del protocolo).
@@ -105,9 +105,11 @@ pub fn aes_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, MiAssistantError> {
 
 /// JSON de la petición de validación para un equipo y un MD5
 /// (con `pkg: ""` el servidor lista todas las ROMs aprobadas).
-pub fn validation_payload(info: &DeviceInfo, md5: &str) -> Value {
-    let zone: i64 = info.romzone.trim().parse().unwrap_or(0);
-    json!({
+pub fn validation_payload(info: &DeviceInfo, md5: &str) -> Result<Value, MiAssistantError> {
+    let zone: i64 = info.romzone.trim().parse().map_err(|error| {
+        MiAssistantError::Protocol(format!("invalid ROM zone {:?}: {error}", info.romzone))
+    })?;
+    Ok(json!({
         "d": info.device,
         "v": info.version,
         "c": info.codebase,
@@ -117,12 +119,12 @@ pub fn validation_payload(info: &DeviceInfo, md5: &str) -> Value {
         "f": "1",
         "options": { "zone": zone },
         "pkg": md5,
-    })
+    }))
 }
 
 /// Cuerpo `q=` de la petición: base64 del JSON cifrado.
 pub fn encrypt_request(info: &DeviceInfo, md5: &str) -> Result<String, MiAssistantError> {
-    let payload = serde_json::to_vec(&validation_payload(info, md5))?;
+    let payload = serde_json::to_vec(&validation_payload(info, md5)?)?;
     Ok(BASE64.encode(aes_encrypt(&payload)))
 }
 
@@ -154,6 +156,7 @@ pub fn validate_request(info: &DeviceInfo, md5: &str) -> Result<Value, MiAssista
     let body = format!("q={q_escaped}&t=&s=1");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
+        .https_only(true)
         .build()
         .into();
     let mut response = agent
@@ -543,10 +546,9 @@ mod tests {
 
     #[test]
     fn aes_roundtrip_with_validation_key() {
-        let payload = serde_json::to_vec(&validation_payload(
-            &test_info(),
-            "93ea2232ed0000000000000000000000",
-        ))
+        let payload = serde_json::to_vec(
+            &validation_payload(&test_info(), "93ea2232ed0000000000000000000000").unwrap(),
+        )
         .unwrap();
         let ciphertext = aes_encrypt(&payload);
         assert_ne!(ciphertext, payload);
@@ -569,7 +571,7 @@ mod tests {
 
     #[test]
     fn validation_payload_matches_miasst_shape() {
-        let payload = validation_payload(&test_info(), "deadbeef");
+        let payload = validation_payload(&test_info(), "deadbeef").unwrap();
         assert_eq!(payload["d"], "tanzanite");
         assert_eq!(payload["v"], "OS2.0.210.0.VOGMIXM");
         assert_eq!(payload["c"], "15");
@@ -579,6 +581,20 @@ mod tests {
         assert_eq!(payload["f"], "1");
         assert_eq!(payload["options"]["zone"], 1);
         assert_eq!(payload["pkg"], "deadbeef");
+    }
+
+    #[test]
+    fn validation_payload_rejects_missing_or_malformed_rom_zone() {
+        for romzone in ["", "not-a-number", "1.5"] {
+            let info = DeviceInfo {
+                romzone: romzone.to_string(),
+                ..test_info()
+            };
+            assert!(matches!(
+                validation_payload(&info, "deadbeef"),
+                Err(MiAssistantError::Protocol(_))
+            ));
+        }
     }
 
     #[test]

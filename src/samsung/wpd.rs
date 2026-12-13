@@ -817,10 +817,10 @@ mod tests {
 
     #[test]
     fn rescue_returns_none_without_wpd() {
-        // Sin WPD (Linux, o Windows sin dispositivos) el
-        // rescate no encuentra nada y devuelve None.
-        assert!(read_wpd_info_for_usb_device(0x04e8, 0x6860, Some("R58M1234567")).is_none());
-        assert!(read_wpd_info_for_usb_device(0x04e8, 0x6860, None).is_none());
+        // Prueba la ausencia de dispositivos sin depender del hardware conectado.
+        let no_devices: Vec<String> = Vec::new();
+        let read = |_pnp_id: &str| Err(ChannelError::NotFound("device not present".to_string()));
+        assert!(rescue_wpd_info(&no_devices, 0x04e8, 0x6860, Some("R58M1234567"), read,).is_none());
     }
 
     fn wpd_info_with_serial(pnp_id: &str, serial: &str) -> WpdDeviceInfo {

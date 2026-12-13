@@ -3,11 +3,9 @@
 //
 // `irecovery` habla con el equipo en Recovery o DFU por
 // USB (libusb, no por el servicio de Apple): consulta el
-// estado (`-q`), reinicia a modo normal (`-n`, salida de
-// Recovery), resetea el cliente USB (`-r`) y envía un
-// comando iBoot (`-c "cmd"`) o un fichero (`-f`, p. ej.
-// iBSS/iBEC de un IPSW firmado: es lo que hace un restore
-// por dentro).
+// estado (`-q`) y reinicia a modo normal (`-n`, salida de
+// Recovery). No expone comandos iBoot arbitrarios ni envío
+// de ficheros: el restore firmado se limita a idevicerestore.
 //
 // LÍMITES (por diseño, no por falta de implementación):
 // - Entrar a DFU es MANUAL (combinación de botones del
@@ -119,28 +117,14 @@ pub fn parse_irecovery_query_output(text: &str) -> DfuQuery {
     query
 }
 
-/// Un comando de `irecovery` que el módulo puede ejecutar.
-/// Sin `-k` (payload de exploit) ni `-s` (shell
-/// interactiva): ver el encabezado.
+/// Comandos de `irecovery` limitados a consulta o salida de
+/// Recovery. No incluye escritura de ficheros ni comandos iBoot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IrecoveryCommand {
     /// `-q`: consultar el estado del equipo.
     Query,
-    /// `-m`: imprimir el modo actual. Aún sin uso: la
-    /// consulta es `-q` (que ya incluye el modo).
-    #[allow(dead_code)]
-    Mode,
     /// `-n`: reiniciar a modo normal (salir de Recovery).
     RebootToNormal,
-    /// `-r`: reset del cliente USB. Aún sin uso: la salida
-    /// de Recovery es `-n`.
-    #[allow(dead_code)]
-    Reset,
-    /// `-c "cmd"`: un comando iBoot (p. ej. "reboot").
-    SendCommand(String),
-    /// `-f <fichero>`: enviar un fichero al equipo (solo
-    /// iBSS/iBEC de un IPSW firmado).
-    SendFile(std::path::PathBuf),
 }
 
 /// Argumentos de `irecovery` para el comando, sin el
@@ -156,17 +140,7 @@ pub fn irecovery_args(command: &IrecoveryCommand, ecid: Option<&str>) -> Vec<Str
     }
     match command {
         IrecoveryCommand::Query => args.push("-q".to_string()),
-        IrecoveryCommand::Mode => args.push("-m".to_string()),
         IrecoveryCommand::RebootToNormal => args.push("-n".to_string()),
-        IrecoveryCommand::Reset => args.push("-r".to_string()),
-        IrecoveryCommand::SendCommand(command) => {
-            args.push("-c".to_string());
-            args.push(command.clone());
-        }
-        IrecoveryCommand::SendFile(path) => {
-            args.push("-f".to_string());
-            args.push(path.to_string_lossy().into_owned());
-        }
     }
     args
 }
@@ -241,17 +215,6 @@ BDID: 0x02
         assert_eq!(
             irecovery_args(&IrecoveryCommand::RebootToNormal, Some("0x1234")),
             vec!["-i", "0x1234", "-n"]
-        );
-        assert_eq!(
-            irecovery_args(&IrecoveryCommand::SendCommand("reboot".to_string()), None),
-            vec!["-c", "reboot"]
-        );
-        assert_eq!(
-            irecovery_args(
-                &IrecoveryCommand::SendFile(std::path::PathBuf::from("iBSS.d83ap.RELEASE.im4p")),
-                None
-            ),
-            vec!["-f", "iBSS.d83ap.RELEASE.im4p"]
         );
     }
 

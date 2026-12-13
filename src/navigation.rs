@@ -35,8 +35,13 @@
 //                   Mi Assistant (submenú con las 18
 //                   acciones de miasst, incluida Wipe EFS)
 //   iPhone:         información, entrar/salir de Recovery,
-//                   actualizar/restaurar con IPSW, DFU
-//                   (iphone/)
+//                   actualizar/restaurar con IPSW, DFU,
+//                   batería, almacenamiento, energía,
+//                   captura, apps, log en vivo, crash reports,
+//                   copia de seguridad (crear, listar,
+//                   detalles, restaurar), archivos y fotos por
+//                   AFC (listar, bajar, subir, crear carpeta,
+//                   borrar, Documents de una app) (iphone/)
 //
 // La entrada a la GUI no es una acción de ninguna sección:
 // vive en el menú principal de consola.
@@ -59,8 +64,9 @@ pub enum Section {
     Mtk,
     /// Xiaomi: bootloader y entrada a EDL (xiaomi/).
     Xiaomi,
-    /// iPhone/iPad: info, Recovery, restore con IPSW y DFU
-    /// (iphone/).
+    /// iPhone/iPad: info, Recovery, restore con IPSW y DFU,
+    /// diagnóstico, apps, log en vivo, crash reports,
+    /// copia de seguridad y archivos por AFC (iphone/).
     Iphone,
 }
 
@@ -179,6 +185,28 @@ impl Section {
                 "iPhone: actualizar/restaurar con IPSW",
                 "iPhone: consultar DFU (irecovery)",
                 "iPhone: entrar a DFU (pasos manuales)",
+                "iPhone: batería (diagnóstico)",
+                "iPhone: almacenamiento",
+                "iPhone: reiniciar",
+                "iPhone: apagar",
+                "iPhone: captura de pantalla",
+                "iPhone: listar apps",
+                "iPhone: instalar .ipa",
+                "iPhone: actualizar app (.ipa)",
+                "iPhone: desinstalar app",
+                "iPhone: log en vivo (syslog)",
+                "iPhone: bajar crash reports",
+                "iPhone: crear backup",
+                "iPhone: listar copias de seguridad",
+                "iPhone: detalles de la copia",
+                "iPhone: restaurar backup",
+                "iPhone: listar archivos (AFC)",
+                "iPhone: bajar fichero (AFC)",
+                "iPhone: subir fichero (AFC)",
+                "iPhone: crear carpeta (AFC)",
+                "iPhone: borrar entrada (AFC)",
+                "iPhone: listar Documents de una app (AFC)",
+                "iPhone: informe de verificación",
             ],
         }
     }
@@ -201,14 +229,14 @@ mod tests {
     }
 
     #[test]
-    fn console_action_count_is_60() {
+    fn console_action_count_is_82() {
         let total: usize = Section::ALL
             .iter()
             .map(|section| section.console_items().len())
             .sum();
         // 3 general + 9 ADB/Fastboot + 19 Samsung + 8 EDL +
-        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 6 iPhone = 60.
-        assert_eq!(total, 60);
+        // 4 Spreadtrum + 7 MTK + 4 Xiaomi + 28 iPhone = 82.
+        assert_eq!(total, 82);
     }
 
     #[test]
@@ -331,7 +359,7 @@ mod tests {
     #[test]
     fn iphone_holds_info_recovery_restore_and_dfu() {
         let items = Section::Iphone.console_items();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 28);
         assert!(items.iter().any(|item| item.contains("leer información")));
         assert!(items.iter().any(|item| item.contains("entrar a Recovery")));
         assert!(items.iter().any(|item| item.contains("salir de Recovery")));
@@ -340,6 +368,48 @@ mod tests {
             .any(|item| item.contains("actualizar/restaurar con IPSW")));
         assert!(items.iter().any(|item| item.contains("consultar DFU")));
         assert!(items.iter().any(|item| item.contains("entrar a DFU")));
+        assert!(items.iter().any(|item| item.contains("batería")));
+        assert!(items.iter().any(|item| item.contains("almacenamiento")));
+        assert!(items.iter().any(|item| item.contains("reiniciar")));
+        assert!(items.iter().any(|item| item.contains("apagar")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("captura de pantalla")));
+        assert!(items.iter().any(|item| item.contains("listar apps")));
+        assert!(items.iter().any(|item| item.contains("instalar .ipa")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("actualizar app (.ipa)")));
+        assert!(items.iter().any(|item| item.contains("desinstalar app")));
+        assert!(items.iter().any(|item| item.contains("log en vivo")));
+        assert!(items.iter().any(|item| item.contains("crash reports")));
+        assert!(items.iter().any(|item| item.contains("crear backup")));
+        assert!(items.iter().any(|item| item.contains("listar copias")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("detalles de la copia")));
+        assert!(items.iter().any(|item| item.contains("restaurar backup")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("listar archivos (AFC)")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("bajar fichero (AFC)")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("subir fichero (AFC)")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("crear carpeta (AFC)")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("borrar entrada (AFC)")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("listar Documents de una app")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("informe de verificación")));
         // Sin bypass: nada de passcode, Activation Lock,
         // MDM ni desbloqueo de operadora en las acciones.
         assert!(!items.iter().any(|item| item.contains("passcode")));

@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dialoguer::{Input, Select};
+use dialoguer::{Input, Password, Select};
 
 use crate::adb::apk_manager::{self, ApkEntry};
 use crate::adb::cli::{self, AdbRebootMode};
@@ -40,11 +40,27 @@ use crate::device_info::{
     read_samsung_device_info, read_samsung_download_info, read_spd_info,
 };
 use crate::fastboot::{diagnose_after_flash, FastbootCli, FastbootScript};
+use crate::iphone::diagnostics::format_bytes;
+use crate::iphone::syslog::line_matches_text;
 use crate::iphone::{
-    apple_mobile_device_status, device_info as iphone_device_info, dfu_entry_steps, dfu_query,
-    enter_recovery as iphone_enter_recovery, exit_recovery as iphone_exit_recovery, extended_ready,
-    is_iphone_device, list_udids, missing_extended_files, restore as iphone_restore,
-    validate_cryptex_size_mib, AppleMobileDeviceStatus, RestoreOptions, APPLE_MOBILE_DEVICE_HINT,
+    afc_device_info as iphone_afc_device_info, afc_list_dir as iphone_afc_list_dir,
+    afc_make_dir as iphone_afc_make_dir, afc_remove_entry as iphone_afc_remove_entry,
+    afc_upload_file as iphone_afc_upload_file, apple_mobile_device_status, apps_ready,
+    backup_info as iphone_backup_info, battery_info as iphone_battery_info,
+    create_backup as iphone_create_backup, device_info as iphone_device_info, dfu_entry_steps,
+    dfu_query, download_crash_reports as iphone_download_crash_reports,
+    download_file as iphone_afc_download_file, enter_recovery as iphone_enter_recovery,
+    exit_recovery as iphone_exit_recovery, extended_ready,
+    generate_report as iphone_generate_report, install_app as iphone_install_app, is_iphone_device,
+    list_app_documents as iphone_afc_list_app_documents, list_apps as iphone_list_apps,
+    list_local_backups, list_udids, missing_apps_files, missing_extended_files,
+    power_device as iphone_power_device, restore as iphone_restore,
+    restore_backup as iphone_restore_backup, storage_info as iphone_storage_info,
+    stream_syslog as iphone_stream_syslog, take_screenshot as iphone_take_screenshot,
+    uninstall_app as iphone_uninstall_app, upgrade_app as iphone_upgrade_app,
+    validate_cryptex_size_mib, AfcEntry, AppListScope, AppleMobileDeviceStatus, BackupOptions,
+    BackupRestoreOptions, CrashOptions, PowerAction, RestoreOptions, SyslogFilter,
+    APPLE_MOBILE_DEVICE_HINT,
 };
 use crate::mtk::da::assets::{
     default_da_path, default_da_status, verify_all_assets, DefaultAssetPath, ASSET_FILES,
@@ -255,6 +271,28 @@ fn run_section_action(section: Section, index: usize, frp14_attempts: &mut Frp14
         (Section::Iphone, 3) => iphone_restore_action(),
         (Section::Iphone, 4) => iphone_dfu_query_action(),
         (Section::Iphone, 5) => iphone_dfu_entry_action(),
+        (Section::Iphone, 6) => iphone_battery_action(),
+        (Section::Iphone, 7) => iphone_storage_action(),
+        (Section::Iphone, 8) => iphone_power_action(PowerAction::Restart),
+        (Section::Iphone, 9) => iphone_power_action(PowerAction::Shutdown),
+        (Section::Iphone, 10) => iphone_screenshot_action(),
+        (Section::Iphone, 11) => iphone_list_apps_action(),
+        (Section::Iphone, 12) => iphone_install_app_action(),
+        (Section::Iphone, 13) => iphone_upgrade_app_action(),
+        (Section::Iphone, 14) => iphone_uninstall_app_action(),
+        (Section::Iphone, 15) => iphone_syslog_action(),
+        (Section::Iphone, 16) => iphone_crash_reports_action(),
+        (Section::Iphone, 17) => iphone_create_backup_action(),
+        (Section::Iphone, 18) => iphone_list_backups_action(),
+        (Section::Iphone, 19) => iphone_backup_info_action(),
+        (Section::Iphone, 20) => iphone_restore_backup_action(),
+        (Section::Iphone, 21) => iphone_afc_list_dir_action(),
+        (Section::Iphone, 22) => iphone_afc_download_action(),
+        (Section::Iphone, 23) => iphone_afc_upload_action(),
+        (Section::Iphone, 24) => iphone_afc_make_dir_action(),
+        (Section::Iphone, 25) => iphone_afc_remove_action(),
+        (Section::Iphone, 26) => iphone_afc_list_app_documents_action(),
+        (Section::Iphone, 27) => iphone_report_action(),
         // Índice fuera de rango: no debería pasar (el submenú
         // solo ofrece los índices de console_items), pero si
         // pasa, se ignora en vez de cerrar el programa.
@@ -289,6 +327,21 @@ fn ask(prompt: &str) -> String {
         .interact_text()
     {
         Ok(text) => text.trim().to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Pregunta una contraseña sin eco en pantalla (dialoguer
+/// Password). Si se cancela (Esc/Ctrl+C) o la lectura
+/// falla, devuelve vacío. La contraseña NO se recorta: los
+/// espacios forman parte de ella.
+fn ask_password(prompt: &str) -> String {
+    match Password::new()
+        .with_prompt(prompt)
+        .allow_empty_password(true)
+        .interact()
+    {
+        Ok(password) => password,
         Err(_) => String::new(),
     }
 }
@@ -4343,6 +4396,760 @@ fn iphone_info_action() {
     }
 }
 
+/// iPhone: batería por `idevicediagnostics` (modo normal,
+/// equipo confiado). Solo lectura.
+fn iphone_battery_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    match iphone_battery_info(Some(&udid)) {
+        Ok(battery) => {
+            for line in battery.display_lines() {
+                clog!("{line}");
+            }
+        }
+        Err(error) => clog!("No se pudo leer la batería del iPhone: {error}"),
+    }
+}
+
+/// iPhone: almacenamiento por `ideviceinfo -q
+/// com.apple.disk_usage` (modo normal, equipo confiado).
+/// Solo lectura.
+fn iphone_storage_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    match iphone_storage_info(Some(&udid)) {
+        Ok(storage) => {
+            for line in storage.display_lines() {
+                clog!("{line}");
+            }
+            clog!("Nota: en iOS 17 los valores de libre que reporta el equipo no coinciden con los que muestra Ajustes; se muestran los dos sin elegir uno.");
+        }
+        Err(error) => clog!("No se pudo leer el almacenamiento del iPhone: {error}"),
+    }
+}
+
+/// iPhone: reiniciar o apagar por `idevicediagnostics`.
+/// Pide confirmación: el equipo se reinicia o se apaga.
+fn iphone_power_action(action: PowerAction) {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let confirmed = match Select::new()
+        .with_prompt(format!(
+            "¿Seguro que quieres {} el iPhone? Se pierde el trabajo sin guardar.",
+            action.label()
+        ))
+        .items(&["Sí", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_power_device(Some(&udid), action) {
+        Ok(()) => clog!("Orden de {} enviada.", action.label()),
+        Err(error) => clog!("No se pudo {} el iPhone: {error}", action.label()),
+    }
+}
+
+/// iPhone: captura de pantalla por `idevicescreenshot`
+/// (modo normal, equipo confiado). Requiere la Developer
+/// Disk Image montada; sin ella el comando falla y lo dice.
+fn iphone_screenshot_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta donde guardar la captura (.png; vacío = screenshot.png)");
+    let path = if path.trim().is_empty() {
+        "screenshot.png".to_string()
+    } else {
+        path.trim().to_string()
+    };
+    match iphone_take_screenshot(Some(&udid), Path::new(&path)) {
+        Ok((saved, format)) => clog!("Captura guardada en {} ({format}).", saved.display()),
+        Err(error) => clog!("No se pudo hacer la captura: {error}"),
+    }
+}
+
+/// iPhone: listar apps instaladas por `ideviceinstaller
+/// -l` (modo normal, equipo confiado). Solo lectura.
+fn iphone_list_apps_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let scope = match Select::new()
+        .with_prompt("¿Qué apps listar?")
+        .items(&["Usuario", "Sistema", "Todas"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(0)) => AppListScope::User,
+        Ok(Some(1)) => AppListScope::System,
+        Ok(Some(2)) => AppListScope::All,
+        _ => return,
+    };
+    match iphone_list_apps(Some(&udid), scope) {
+        Ok(apps) => {
+            if apps.is_empty() {
+                clog!("No hay apps instaladas en este ámbito.");
+            } else {
+                for app in apps {
+                    clog!("{}", app.display_line());
+                }
+            }
+        }
+        Err(error) => clog!("No se pudieron listar las apps del iPhone: {error}"),
+    }
+}
+
+/// iPhone: instalar un .ipa firmado por
+/// `ideviceinstaller -i` (modo normal, equipo confiado).
+/// La subida dura minutos en paquetes grandes.
+fn iphone_install_app_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta del .ipa firmado a instalar (vacío = cancelar)");
+    if path.trim().is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_install_app(Some(&udid), Path::new(path.trim()), &mut log) {
+        Ok(bundle_id) => clog!("App instalada: {bundle_id}."),
+        Err(error) => clog!("No se pudo instalar el .ipa: {error}"),
+    }
+}
+
+/// iPhone: actualizar una app ya instalada con un .ipa
+/// firmado (`ideviceinstaller -g`). Mismo flujo que
+/// instalar, con `Upgrading` / `Upgrade: Complete`.
+fn iphone_upgrade_app_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta del .ipa firmado para actualizar (vacío = cancelar)");
+    if path.trim().is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_upgrade_app(Some(&udid), Path::new(path.trim()), &mut log) {
+        Ok(bundle_id) => clog!("App actualizada: {bundle_id}."),
+        Err(error) => clog!("No se pudo actualizar con el .ipa: {error}"),
+    }
+}
+
+/// iPhone: desinstalar una app por su bundle id
+/// (`ideviceinstaller -U`). Pide confirmación: la app y
+/// sus datos se borran del equipo.
+fn iphone_uninstall_app_action() {
+    warn_apple_prerequisite();
+    if !apps_ready() {
+        clog!(
+            "Falta el motor de apps (ideviceinstaller.exe y libzip.dll): {}",
+            missing_apps_files().join(", ")
+        );
+        return;
+    }
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let bundle_id = ask("Bundle id a desinstalar (p. ej. com.example.app; vacío = cancelar)");
+    let bundle_id = bundle_id.trim().to_string();
+    if bundle_id.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let confirmed = match Select::new()
+        .with_prompt(format!(
+            "¿Seguro que quieres desinstalar {bundle_id}? La app y sus datos se borran del equipo."
+        ))
+        .items(&["Sí, desinstalar", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_uninstall_app(Some(&udid), &bundle_id) {
+        Ok(()) => clog!("App desinstalada: {bundle_id}."),
+        Err(error) => clog!("No se pudo desinstalar {bundle_id}: {error}"),
+    }
+}
+
+/// iPhone: log en vivo (`idevicesyslog`, streaming línea
+/// a línea). Opción 1: volcar N líneas y parar. Opción 2:
+/// seguir el log hasta Ctrl-C (la cancelación mata al
+/// hijo; el log no se guarda en memoria, se imprime al
+/// pasar). El filtro por texto se aplica al mostrar
+/// (igual que en la GUI).
+fn iphone_syslog_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let process = ask("Proceso (vacío = todos; p. ej. SpringBoard)");
+    let process = process.trim();
+    let text = ask("Texto a buscar (vacío = sin filtro)");
+    let text = text.trim();
+    let quiet = match Select::new()
+        .with_prompt("¿Excluir procesos ruidosos habituales (SpringBoard, CommCenter, kernel…)?")
+        .items(&["No", "Sí"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(1)) => true,
+        _ => false,
+    };
+    let mode = match Select::new()
+        .with_prompt("¿Volcar N líneas o seguir el log hasta Ctrl-C?")
+        .items(&["Volcar N líneas", "Seguir hasta Ctrl-C"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(1)) => 1,
+        _ => 0,
+    };
+    let max_lines = if mode == 0 {
+        let count = ask("¿Cuántas líneas? (p. ej. 50)");
+        match count.trim().parse::<usize>() {
+            Ok(count) if count > 0 => Some(count),
+            _ => {
+                clog!("Número no válido.");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let filter = SyslogFilter {
+        process: if process.is_empty() {
+            None
+        } else {
+            Some(process.to_string())
+        },
+        exclude: None,
+        quiet,
+        text: if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        },
+    };
+    let text_filter = filter.text.clone();
+    let mut lines = 0usize;
+    let mut on_line = |line: &str| {
+        if line_matches_text(line, text_filter.as_deref()) {
+            clog!("{line}");
+            lines += 1;
+        }
+    };
+    match iphone_stream_syslog(Some(&udid), &filter, max_lines, &mut on_line) {
+        Ok(count) => {
+            let _ = count;
+            clog!("Log en vivo parado ({lines} líneas).");
+        }
+        Err(error) => clog!("Error del log en vivo: {error}"),
+    }
+}
+
+/// iPhone: bajar los crash reports del equipo
+/// (`idevicecrashreport`) a una carpeta. No borra nada
+/// del equipo (copia con `-k`) y extrae el `.crash`
+/// legible de cada informe (`-e`). Al final lista los
+/// reportes bajados (nombre, tipo y tamaño).
+fn iphone_crash_reports_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta destino (p. ej. crash-reports; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let filter = ask("Filtro por nombre (vacío = todos)");
+    let filter = filter.trim();
+    let options = CrashOptions {
+        keep: true,
+        extract: true,
+        filter: if filter.is_empty() {
+            None
+        } else {
+            Some(filter.to_string())
+        },
+    };
+    let dir_path = PathBuf::from(&dir);
+    match iphone_download_crash_reports(Some(&udid), &dir_path, &options, &mut |line| {
+        clog!("{line}")
+    }) {
+        Ok(reports) => {
+            if reports.is_empty() {
+                clog!("Sin crash reports en el equipo.");
+            } else {
+                clog!("{} crash reports en {dir}:", reports.len());
+                for report in &reports {
+                    clog!("  {}", report.display_line());
+                }
+            }
+        }
+        Err(error) => clog!("No se pudieron bajar los crash reports: {error}"),
+    }
+}
+
+/// iPhone: crear una copia de seguridad local por
+/// `idevicebackup2 backup` (modo normal, equipo
+/// confiado). La copia queda en `<carpeta>/<UDID>/`. Sin
+/// --full es incremental sobre la copia anterior del mismo
+/// equipo. El progreso (`Receiving ... N%`) se imprime al
+/// pasar; la primera copia dura minutos.
+fn iphone_create_backup_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let full = match Select::new()
+        .with_prompt("¿Copia completa (--full) o incremental?")
+        .items(&["Incremental", "Completa (--full)"])
+        .default(0)
+        .interact_opt()
+    {
+        Ok(Some(1)) => true,
+        Ok(Some(_)) => false,
+        _ => return,
+    };
+    let dir_path = PathBuf::from(&dir);
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_create_backup(Some(&udid), &dir_path, BackupOptions { full }, &mut log) {
+        Ok(()) => clog!("Backup creado en {}.", dir_path.join(&udid).display()),
+        Err(error) => clog!("No se pudo crear el backup: {error}"),
+    }
+}
+
+/// iPhone: listar las copias de seguridad locales de una
+/// carpeta (`<carpeta>/<UDID>/` con Info.plist y
+/// Manifest.plist). Solo lee el disco: no toca el equipo
+/// ni necesita el motor.
+fn iphone_list_backups_action() {
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let backups = list_local_backups(Path::new(&dir));
+    if backups.is_empty() {
+        clog!("Sin copias de seguridad en {dir}.");
+    } else {
+        clog!("{} copias de seguridad en {dir}:", backups.len());
+        for backup in &backups {
+            clog!("  {}", backup.display_line());
+        }
+    }
+}
+
+/// iPhone: detalles de la última copia de un equipo por
+/// `idevicebackup2 info` (lee el Info.plist de
+/// `<carpeta>/<UDID>/`; no escribe nada en el equipo).
+fn iphone_backup_info_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_backup_info(Some(&udid), Path::new(&dir)) {
+        Ok(info) => {
+            for line in info.display_lines() {
+                clog!("{line}");
+            }
+        }
+        Err(error) => clog!("No se pudo leer la copia de seguridad: {error}"),
+    }
+}
+
+/// iPhone: restaurar una copia de seguridad local por
+/// `idevicebackup2 restore` (modo normal, equipo
+/// confiado). Pide confirmación: el restore sobrescribe
+/// los datos del equipo y lo reinicia al terminar. Si la
+/// copia está cifrada, pide la contraseña (sin eco en
+/// pantalla) y la pasa por BACKUP_PASSWORD, nunca por
+/// argv.
+fn iphone_restore_backup_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de backups (p. ej. iphone-backups; vacío = cancelar)");
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let dir_path = PathBuf::from(&dir);
+    let Some(backup) = list_local_backups(&dir_path)
+        .into_iter()
+        .find(|backup| backup.udid == udid)
+    else {
+        clog!("No hay copia de seguridad de ese equipo en {dir}.");
+        return;
+    };
+    for line in backup.info.display_lines() {
+        clog!("{line}");
+    }
+    let confirmed = match Select::new()
+        .with_prompt(
+            "¿Seguro que quieres restaurar esta copia? Sobrescribe los datos del iPhone y lo reinicia.",
+        )
+        .items(&["Sí, restaurar", "No, cancelar"])
+        .default(1)
+        .interact_opt()
+    {
+        Ok(Some(0)) => true,
+        _ => false,
+    };
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
+    }
+    let password = if backup.info.is_encrypted {
+        let password = ask_password("Contraseña del backup cifrado");
+        if password.is_empty() {
+            clog!("Cancelado: el backup está cifrado y no se dio contraseña.");
+            return;
+        }
+        Some(password)
+    } else {
+        None
+    };
+    let mut log = |line: &str| clog!("{line}");
+    match iphone_restore_backup(
+        Some(&udid),
+        &dir_path,
+        BackupRestoreOptions::default(),
+        password.as_deref(),
+        &mut log,
+    ) {
+        Ok(()) => clog!("Restore completado: el iPhone se reinicia."),
+        Err(error) => clog!("No se pudo restaurar el backup: {error}"),
+    }
+}
+
+/// Línea que muestra una entrada AFC en consola:
+/// `[DIR] nombre` para directorios, `nombre — tamaño ·
+/// fecha` para ficheros.
+fn afc_entry_console_line(entry: &AfcEntry) -> String {
+    if entry.is_dir {
+        format!("[DIR] {}", entry.name)
+    } else {
+        match &entry.modified {
+            Some(modified) => format!("{} — {} · {modified}", entry.name, format_bytes(entry.size)),
+            None => format!("{} — {}", entry.name, format_bytes(entry.size)),
+        }
+    }
+}
+
+/// iPhone: listar un directorio del área de medios por AFC
+/// (modo normal, equipo confiado). Solo lectura. Muestra
+/// también el espacio libre del área de medios.
+fn iphone_afc_list_dir_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask_or_cancel("Ruta remota a listar", "/");
+    let Some(path) = path else {
+        clog!("Cancelado.");
+        return;
+    };
+    if let Ok(info) = iphone_afc_device_info(Some(&udid)) {
+        clog!(
+            "Espacio del área de medios: {} libres de {}.",
+            format_bytes(info.free_bytes),
+            format_bytes(info.total_bytes)
+        );
+    }
+    match iphone_afc_list_dir(Some(&udid), &path) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                clog!("Sin entradas en {path}.");
+            } else {
+                for entry in &entries {
+                    clog!("{}", afc_entry_console_line(entry));
+                }
+            }
+        }
+        Err(error) => clog!("No se pudo listar {path}: {error}"),
+    }
+}
+
+/// iPhone: bajar un fichero del área de medios por AFC a
+/// una ruta local (modo normal, equipo confiado). El
+/// progreso se muestra cada 10% (o al terminar).
+fn iphone_afc_download_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let remote = ask("Ruta remota del fichero (p. ej. /DCIM/IMG_0001.HEIC; vacío = cancelar)");
+    let remote = remote.trim().to_string();
+    if remote.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let default_local = remote
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("fichero")
+        .to_string();
+    let local = ask_or_cancel("Ruta local donde guardar", &default_local);
+    let Some(local) = local else {
+        clog!("Cancelado.");
+        return;
+    };
+    let name = default_local.clone();
+    let mut last_pct = 0u64;
+    let mut progress = |done: u64, total: u64| {
+        let pct = if total == 0 {
+            100
+        } else {
+            done.saturating_mul(100) / total
+        };
+        if pct >= last_pct + 10 || pct == 100 {
+            last_pct = pct;
+            clog!("Bajando {name}: {pct}% ({done} / {total} bytes)");
+        }
+    };
+    match iphone_afc_download_file(Some(&udid), &remote, Path::new(&local), &mut progress) {
+        Ok(bytes) => clog!("Fichero bajado: {local} ({}).", format_bytes(bytes)),
+        Err(error) => clog!("No se pudo bajar {remote}: {error}"),
+    }
+}
+
+/// iPhone: subir un fichero local al área de medios por AFC
+/// (modo normal, equipo confiado). Si el destino remoto
+/// termina en `/`, se le añade el nombre del fichero
+/// local. El progreso se muestra cada 10% (o al terminar).
+fn iphone_afc_upload_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let local = ask("Ruta del fichero local a subir (vacío = cancelar)");
+    let local = local.trim().to_string();
+    if local.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let remote = ask_or_cancel("Ruta remota de destino (p. ej. /DCIM/; Enter = /)", "/");
+    let Some(remote) = remote else {
+        clog!("Cancelado.");
+        return;
+    };
+    let name = local
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&local)
+        .to_string();
+    let remote_path = if remote.ends_with('/') {
+        format!("{remote}{name}")
+    } else {
+        remote.clone()
+    };
+    let confirm = ask(&format!(
+        "Se subirá {local} a {remote_path}; si existe, se reemplazará. Escribe YES para confirmar"
+    ));
+    if confirm != "YES" {
+        clog!("Cancelado.");
+        return;
+    }
+    let mut last_pct = 0u64;
+    let mut progress = |done: u64, total: u64| {
+        let pct = if total == 0 {
+            100
+        } else {
+            done.saturating_mul(100) / total
+        };
+        if pct >= last_pct + 10 || pct == 100 {
+            last_pct = pct;
+            clog!("Subiendo {name}: {pct}% ({done} / {total} bytes)");
+        }
+    };
+    match iphone_afc_upload_file(Some(&udid), Path::new(&local), &remote, &mut progress) {
+        Ok(bytes) => clog!("Fichero subido: {remote} ({}).", format_bytes(bytes)),
+        Err(error) => clog!("No se pudo subir {local}: {error}"),
+    }
+}
+
+/// iPhone: crear una carpeta en el área de medios por AFC
+/// (modo normal, equipo confiado). Un solo nivel: el padre
+/// tiene que existir.
+fn iphone_afc_make_dir_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta remota de la carpeta nueva (p. ej. /Fotos; vacío = cancelar)");
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_afc_make_dir(Some(&udid), &path) {
+        Ok(()) => clog!("Carpeta creada: {path}."),
+        Err(error) => clog!("No se pudo crear {path}: {error}"),
+    }
+}
+
+/// iPhone: borrar un fichero o una carpeta vacía del área
+/// de medios por AFC (modo normal, equipo confiado). Pide
+/// confirmación tecleando YES: el borrado no se puede
+/// deshacer.
+fn iphone_afc_remove_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let path = ask("Ruta remota a borrar (vacío = cancelar)");
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let confirm = ask(&format!(
+        "Escribe YES para confirmar el borrado de {path} (cualquier otra cosa cancela)"
+    ));
+    if confirm != "YES" {
+        clog!("Cancelado.");
+        return;
+    }
+    match iphone_afc_remove_entry(Some(&udid), &path) {
+        Ok(()) => clog!("Entrada borrada: {path}."),
+        Err(error) => clog!("No se pudo borrar {path}: {error}"),
+    }
+}
+
+/// iPhone: listar un directorio de los Documents de una app
+/// por House Arrest (modo normal, equipo confiado). Solo
+/// lectura.
+fn iphone_afc_list_app_documents_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let bundle_id = ask("Bundle id de la app (p. ej. com.example.app; vacío = cancelar)");
+    let bundle_id = bundle_id.trim().to_string();
+    if bundle_id.is_empty() {
+        clog!("Cancelado.");
+        return;
+    }
+    let path = ask_or_cancel("Ruta dentro de Documents", "/");
+    let Some(path) = path else {
+        clog!("Cancelado.");
+        return;
+    };
+    match iphone_afc_list_app_documents(Some(&udid), &bundle_id, &path) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                clog!("Sin entradas en {path} (Documents de {bundle_id}).");
+            } else {
+                for entry in &entries {
+                    clog!("{}", afc_entry_console_line(entry));
+                }
+            }
+        }
+        Err(error) => clog!("No se pudo listar {path} (Documents de {bundle_id}): {error}"),
+    }
+}
+
+/// iPhone: informe de verificación (lote 6): reúne modelo,
+/// iOS, batería, almacenamiento, apps, copias locales y
+/// estado del motor en un documento Markdown. Lo que no se
+/// puede leer se marca como aviso, no se inventa. Pregunta
+/// si se guarda en un fichero .md.
+fn iphone_report_action() {
+    warn_apple_prerequisite();
+    let Some(udid) = pick_iphone_udid() else {
+        return;
+    };
+    let dir = ask("Carpeta de copias de seguridad locales (p. ej. iphone-backups; vacío = no comprobar copias)");
+    let dir = dir.trim().to_string();
+    let report = iphone_generate_report(Some(&udid), Path::new(&dir));
+    for line in report.display_lines() {
+        clog!("{line}");
+    }
+    if report.is_ok() {
+        clog!("Veredicto: todo correcto.");
+    } else {
+        clog!(
+            "Veredicto: {} avisos (ver el resumen del informe).",
+            report.warnings.len()
+        );
+    }
+    let path = ask("Guardar el informe en un fichero .md (ruta; vacío = no guardar)");
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return;
+    }
+    let content = report.to_markdown();
+    match std::fs::write(&path, content) {
+        Ok(()) => clog!("Informe guardado en {path}."),
+        Err(error) => clog!("No se pudo guardar el informe en {path}: {error}"),
+    }
+}
+
 /// iPhone: entrar a Recovery (`ideviceenterrecovery`).
 /// El equipo tiene que estar en modo normal y confiado.
 fn iphone_enter_recovery_action() {
@@ -4375,8 +5182,9 @@ fn iphone_exit_recovery_action() {
 
 /// iPhone: actualizar/restaurar con IPSW firmado por Apple
 /// (`idevicerestore`). El equipo tiene que estar en
-/// Recovery. La actualización por defecto preserva datos;
-/// el borrado (`-e`) se confirma aparte. El override del
+/// Recovery. Tanto actualizar como borrar requieren
+/// confirmación antes de escribir; el borrado (`-e`) destruye
+/// los datos. El override del
 /// tamaño declarado del cryptex es opt-in y solo surte
 /// efecto con el idevicerestore con el parche de 3SENN
 /// (ver iphone/restore.rs).
@@ -4421,20 +5229,28 @@ fn iphone_restore_action() {
         Ok(Some(1)) => true,
         _ => return,
     };
-    if erase {
-        let confirmed = match Select::new()
-            .with_prompt("El borrado DESTRUYE todos los datos del iPhone. ¿Seguro?")
-            .items(&["Sí, borrar todo", "No, cancelar"])
+    let (confirm_prompt, confirm_action) = if erase {
+        (
+            "El borrado DESTRUYE todos los datos del iPhone. ¿Confirmas?",
+            "Sí, borrar todo",
+        )
+    } else {
+        (
+            "Se escribirá iOS desde el IPSW firmado. ¿Confirmas la actualización?",
+            "Sí, actualizar",
+        )
+    };
+    let confirmed = matches!(
+        Select::new()
+            .with_prompt(confirm_prompt)
+            .items(&[confirm_action, "No, cancelar"])
             .default(1)
-            .interact_opt()
-        {
-            Ok(Some(0)) => true,
-            _ => false,
-        };
-        if !confirmed {
-            clog!("Cancelado.");
-            return;
-        }
+            .interact_opt(),
+        Ok(Some(0))
+    );
+    if !confirmed {
+        clog!("Cancelado.");
+        return;
     }
     // Override del cryptex (opt-in): vacío = sin override
     // (comportamiento upstream). Solo tiene sentido si el

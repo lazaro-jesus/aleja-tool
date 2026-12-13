@@ -13,15 +13,22 @@
 // Dos grupos (ver ENGINE.md en el repo, con las fuentes
 // exactas y los hashes verificados):
 // - Base (zip jrjr/libimobiledevice-windows, 45 ficheros):
-//   para resolverla bastan los 3 ejecutables que usa el
+//   para resolverla bastan los 8 ejecutables que usa el
 //   módulo (ideviceinfo, idevice_id,
-//   ideviceenterrecovery) + las 6 DLLs de su cierre de
-//   dependencias verificado con objdump (ver el
-//   encabezado de BASE_FILES).
+//   ideviceenterrecovery, idevicediagnostics,
+//   idevicescreenshot, idevicesyslog, idevicecrashreport,
+//   idevicebackup2)
+//   + las 6 DLLs de su cierre de dependencias verificado
+//   con objdump (ver el encabezado de BASE_FILES).
 // - Extendida (paquetes MSYS2 UCRT64, 15 ficheros):
 //   idevicerestore + irecovery y sus DLLs. Sin ella no
 //   hay restore ni DFU por irecovery: el panel lo dice
 //   claro en vez de fallar a ciegas.
+// - Apps (paquete MSYS2 UCRT64, 1 fichero):
+//   ideviceinstaller. Sin él no hay gestión de apps: el
+//   panel lo dice claro. Su única DLL fuera de la base,
+//   libzip.dll, ya está en el grupo extendido (la usa
+//   también idevicerestore).
 //
 // Los binarios de Apple (Apple Mobile Device Support, el
 // driver usbaapl64) NO se empaquetan: son software
@@ -41,17 +48,38 @@ pub const CORE_TOOLS: &[&str] = &[
     "ideviceinfo.exe",
     "idevice_id.exe",
     "ideviceenterrecovery.exe",
+    "idevicediagnostics.exe",
+    "idevicescreenshot.exe",
+    "idevicesyslog.exe",
+    "idevicecrashreport.exe",
+    "idevicebackup2.exe",
 ];
 
 /// Ejecutables del motor extendido (restore y DFU).
 pub const RESTORE_TOOLS: &[&str] = &["idevicerestore.exe", "irecovery.exe"];
 
-/// DLLs del cierre de dependencias de los 3 ejecutables
+/// Ejecutables de la gestión de apps (MSYS2 UCRT64,
+/// paquete mingw-w64-ucrt-x86_64-ideviceinstaller-1.1.1-2).
+/// Cierre verificado con objdump: libimobiledevice-1.0,
+/// libplist-2.0 (base) y libzip (extendido); el resto son
+/// DLLs del sistema (KERNEL32, UCRT).
+pub const APPS_TOOLS: &[&str] = &["ideviceinstaller.exe"];
+
+/// DLLs del cierre de dependencias de los 8 ejecutables
 /// base, verificado con objdump sobre el zip jrjr
 /// v20261206-74585f8:
 /// - ideviceinfo.exe → libimobiledevice-1.0, libplist-2.0
 /// - idevice_id.exe, ideviceenterrecovery.exe →
 ///   libimobiledevice-1.0
+/// - idevicediagnostics.exe → libimobiledevice-1.0,
+///   libplist-2.0
+/// - idevicescreenshot.exe → libimobiledevice-1.0
+/// - idevicesyslog.exe → libimobiledevice-1.0,
+///   libimobiledevice-glue-1.0, libplist-2.0
+/// - idevicecrashreport.exe → libimobiledevice-1.0,
+///   libimobiledevice-glue-1.0, libplist-2.0
+/// - idevicebackup2.exe → libimobiledevice-1.0,
+///   libimobiledevice-glue-1.0, libplist-2.0
 /// - libimobiledevice-1.0.dll → glue, plist, ssl-4,
 ///   usbmuxd-2.0
 /// - libusbmuxd-2.0.dll → glue, plist
@@ -116,6 +144,40 @@ pub fn extended_files() -> Vec<&'static str> {
     files
 }
 
+/// Todos los ficheros de apps (solo el ejecutable: su
+/// única DLL fuera de la base, libzip.dll, ya está en el
+/// grupo extendido).
+pub fn apps_files() -> Vec<&'static str> {
+    APPS_TOOLS.to_vec()
+}
+
+/// Ficheros de apps que FALTAN en la carpeta base (por
+/// nombre): el ejecutable y libzip.dll (del grupo
+/// extendido). Vacío = gestión de apps disponible.
+pub fn missing_apps_files() -> Vec<&'static str> {
+    let Ok(dir) = bundled_dir() else {
+        // Sin base no hay apps que comprobar: el
+        // llamador ya informa de la base.
+        return Vec::new();
+    };
+    let mut missing: Vec<&'static str> = Vec::new();
+    for name in apps_files() {
+        if verify_present(&dir.join(name)).is_err() {
+            missing.push(name);
+        }
+    }
+    if verify_present(&dir.join("libzip.dll")).is_err() {
+        missing.push("libzip.dll");
+    }
+    missing
+}
+
+/// True si la gestión de apps está disponible
+/// (ideviceinstaller.exe + libzip.dll presentes).
+pub fn apps_ready() -> bool {
+    bundled_dir().is_ok() && missing_apps_files().is_empty()
+}
+
 /// Carpetas base donde buscar `libimobiledevice/`: junto
 /// al .exe primero (el layout del zip) y luego
 /// `assets/libimobiledevice/` del repo (para correr el
@@ -153,6 +215,28 @@ pub fn bundled_dir() -> Result<PathBuf, String> {
     dir_with_all_files_in(&asset_dirs(), &base_files())
 }
 
+/// Herramientas base que FALTAN (por nombre). Vacío =
+/// motor base completo. A diferencia de
+/// missing_extended_files, aquí la ausencia de la carpeta
+/// base significa que faltan TODAS (el informe no debe
+/// afirmar que el motor está completo sin haberlo
+/// comprobado): cada herramienta se busca en todas las
+/// carpetas base, no solo en la que tiene todos los
+/// ficheros.
+pub fn missing_core_tools() -> Vec<&'static str> {
+    missing_core_tools_in(&asset_dirs())
+}
+
+/// Variante testeable de missing_core_tools con las
+/// carpetas dadas (ver dir_with_all_files_in).
+fn missing_core_tools_in(dirs: &[PathBuf]) -> Vec<&'static str> {
+    CORE_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| resolve_present(dirs, name).is_err())
+        .collect()
+}
+
 /// Ficheros extendidos que FALTAN en la carpeta base (por
 /// nombre). Vacío = motor completo (restore y DFU
 /// disponibles).
@@ -174,11 +258,12 @@ pub fn extended_ready() -> bool {
     bundled_dir().is_ok() && missing_extended_files().is_empty()
 }
 
-/// Ruta de un ejecutable del motor (base o extendido), por
-/// presencia. Err si el nombre no está en las tablas o si
-/// el fichero falta o está vacío.
+/// Ruta de un ejecutable del motor (base, extendido o
+/// apps), por presencia. Err si el nombre no está en las
+/// tablas o si el fichero falta o está vacío.
 pub fn tool_path(name: &str) -> Result<PathBuf, String> {
-    if !CORE_TOOLS.contains(&name) && !RESTORE_TOOLS.contains(&name) {
+    if !CORE_TOOLS.contains(&name) && !RESTORE_TOOLS.contains(&name) && !APPS_TOOLS.contains(&name)
+    {
         return Err(format!("{name} no está en la tabla de libimobiledevice"));
     }
     resolve_present(&asset_dirs(), name)
@@ -217,6 +302,18 @@ mod tests {
         for name in &base {
             assert!(!extended.contains(name), "{name} está en los dos grupos");
         }
+        // El grupo de apps tampoco comparte ficheros con
+        // los otros dos (libzip.dll se comprueba aparte en
+        // missing_apps_files, no está en APPS_TOOLS).
+        let apps = apps_files();
+        assert_eq!(apps.len(), APPS_TOOLS.len());
+        for name in &apps {
+            assert!(!base.contains(name), "{name} está en base y en apps");
+            assert!(
+                !extended.contains(name),
+                "{name} está en extendido y en apps"
+            );
+        }
     }
 
     #[test]
@@ -243,8 +340,30 @@ mod tests {
     }
 
     #[test]
-    fn core_tools_are_three_and_restore_tools_are_two() {
-        assert_eq!(CORE_TOOLS.len(), 3);
+    fn core_tools_are_eight_and_restore_tools_are_two() {
+        assert_eq!(CORE_TOOLS.len(), 8);
         assert_eq!(RESTORE_TOOLS.len(), 2);
+        assert_eq!(APPS_TOOLS.len(), 1);
+        assert_eq!(APPS_TOOLS[0], "ideviceinstaller.exe");
+    }
+
+    #[test]
+    fn missing_core_tools_lists_absent_tools_only() {
+        let dir = test_dir("missing-core");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = vec![dir.clone()];
+        // Sin nada: faltan las 8.
+        assert_eq!(missing_core_tools_in(&dirs).len(), CORE_TOOLS.len());
+        // Con una presente: faltan 7 y no está en la lista.
+        write_file(&dir, "ideviceinfo.exe", b"x");
+        let missing = missing_core_tools_in(&dirs);
+        assert_eq!(missing.len(), CORE_TOOLS.len() - 1);
+        assert!(!missing.contains(&"ideviceinfo.exe"));
+        assert!(missing.contains(&"idevice_id.exe"));
+        // Sin carpetas: faltan todas (el informe no afirma
+        // que el motor está completo sin comprobarlo).
+        assert_eq!(missing_core_tools_in(&[]).len(), CORE_TOOLS.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

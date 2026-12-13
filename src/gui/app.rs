@@ -32,7 +32,7 @@
 //                   show_mi_assistant
 //   panels_iphone:  IphoneState, show_iphone_info,
 //                   show_iphone_recovery, show_iphone_restore,
-//                   show_iphone_dfu
+//                   show_iphone_dfu, show_iphone_backup
 //   panels_tested_devices: persistent lab device catalog
 //
 // Los trabajos largos (conectar, flashear, ...) nunca corren
@@ -83,6 +83,7 @@ use crate::gui::{
     panels_mtk_erase, panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd,
     panels_tested_devices, panels_xiaomi,
 };
+use crate::iphone::AfcEntry;
 use crate::mtk::da_chain::MtkTableKind;
 use crate::mtk::devices::MtkDevice;
 use crate::navigation::Section;
@@ -154,6 +155,12 @@ pub enum Panel {
     IphoneRecovery,
     IphoneRestore,
     IphoneDfu,
+    IphoneDiagnostics,
+    IphoneApps,
+    IphoneSyslog,
+    IphoneBackup,
+    IphoneFiles,
+    IphoneReport,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -217,6 +224,15 @@ pub enum JobEvent {
     /// Apps instaladas listadas por el job (panel de apps
     /// del equipo por ADB): sustituye al listado del panel.
     DeviceApps(Vec<DeviceApp>),
+    /// El listado AFC empieza de nuevo: vaciar la lista del
+    /// panel antes de rellenarla (un reintento no duplica
+    /// entradas).
+    AfcEntriesBegin,
+    /// Entradas de un directorio AFC listadas por el job
+    /// (panel de archivos del iPhone): sustituye al listado
+    /// del panel. Como `DeviceApps`, no deja línea: el job
+    /// ya registra el conteo por `send_line`.
+    AfcEntries(Vec<AfcEntry>),
     /// Ruta del respaldo del PIT guardado por el flujo PIT
     /// alias FRP (7.6) en vivo: el panel la guarda en su
     /// estado para la verificación posterior.
@@ -251,6 +267,8 @@ impl JobEvent {
             )),
             JobEvent::MtkPartitions { .. } => None,
             JobEvent::DeviceApps(_) => None,
+            JobEvent::AfcEntriesBegin => None,
+            JobEvent::AfcEntries(_) => None,
             JobEvent::AtManualReply { .. } => None,
             JobEvent::PitAliasBackup(path) => Some(format!("PIT alias backup: {}", path.display())),
             JobEvent::FrpAtPhase(phase) => Some(phase.log_line()),
@@ -327,12 +345,19 @@ pub enum JobOutput {
     IphoneRecovery,
     IphoneRestore,
     IphoneDfu,
+    IphoneDiagnostics,
+    IphoneApps,
+    IphoneSyslog,
+    IphoneCrash,
+    IphoneBackup,
+    IphoneFiles,
+    IphoneReport,
 }
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 45] = [
+    pub const ALL: [JobOutput; 52] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -378,6 +403,13 @@ impl JobOutput {
         JobOutput::IphoneRecovery,
         JobOutput::IphoneRestore,
         JobOutput::IphoneDfu,
+        JobOutput::IphoneDiagnostics,
+        JobOutput::IphoneApps,
+        JobOutput::IphoneSyslog,
+        JobOutput::IphoneCrash,
+        JobOutput::IphoneBackup,
+        JobOutput::IphoneFiles,
+        JobOutput::IphoneReport,
     ];
 }
 
@@ -548,9 +580,16 @@ impl Panel {
             Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl | Panel::MiAssistant => {
                 Section::Xiaomi
             }
-            Panel::IphoneInfo | Panel::IphoneRecovery | Panel::IphoneRestore | Panel::IphoneDfu => {
-                Section::Iphone
-            }
+            Panel::IphoneInfo
+            | Panel::IphoneRecovery
+            | Panel::IphoneRestore
+            | Panel::IphoneDfu
+            | Panel::IphoneDiagnostics
+            | Panel::IphoneApps
+            | Panel::IphoneSyslog
+            | Panel::IphoneBackup
+            | Panel::IphoneFiles
+            | Panel::IphoneReport => Section::Iphone,
         }
     }
 
@@ -637,6 +676,12 @@ impl Panel {
             Panel::IphoneRecovery => "iPhone: entrar/salir de Recovery",
             Panel::IphoneRestore => "iPhone: actualizar/restaurar con IPSW",
             Panel::IphoneDfu => "iPhone: DFU",
+            Panel::IphoneDiagnostics => "iPhone: diagnóstico y batería",
+            Panel::IphoneApps => "iPhone: aplicaciones",
+            Panel::IphoneSyslog => "iPhone: log en vivo",
+            Panel::IphoneBackup => "iPhone: copia de seguridad",
+            Panel::IphoneFiles => "iPhone: archivos",
+            Panel::IphoneReport => "iPhone: informe de verificación",
         }
     }
 
@@ -691,6 +736,12 @@ impl Panel {
             Panel::IphoneRecovery => "Recovery",
             Panel::IphoneRestore => "Restore",
             Panel::IphoneDfu => "DFU",
+            Panel::IphoneDiagnostics => "Diagnóstico",
+            Panel::IphoneApps => "Apps",
+            Panel::IphoneSyslog => "Log en vivo",
+            Panel::IphoneBackup => "Copia de seguridad",
+            Panel::IphoneFiles => "Archivos",
+            Panel::IphoneReport => "Informe",
         }
     }
 }
@@ -862,6 +913,12 @@ impl NavDestination {
                 Panel::IphoneRecovery,
                 Panel::IphoneRestore,
                 Panel::IphoneDfu,
+                Panel::IphoneDiagnostics,
+                Panel::IphoneApps,
+                Panel::IphoneSyslog,
+                Panel::IphoneBackup,
+                Panel::IphoneFiles,
+                Panel::IphoneReport,
             ],
         }
     }
@@ -1309,6 +1366,13 @@ impl GuiApp {
             JobOutput::IphoneRecovery => &mut self.iphone_state.recovery_output,
             JobOutput::IphoneRestore => &mut self.iphone_state.restore_output,
             JobOutput::IphoneDfu => &mut self.iphone_state.dfu_output,
+            JobOutput::IphoneDiagnostics => &mut self.iphone_state.diagnostics_output,
+            JobOutput::IphoneApps => &mut self.iphone_state.apps_output,
+            JobOutput::IphoneSyslog => &mut self.iphone_state.syslog_output,
+            JobOutput::IphoneCrash => &mut self.iphone_state.crash_output,
+            JobOutput::IphoneBackup => &mut self.iphone_state.backup_output,
+            JobOutput::IphoneFiles => &mut self.iphone_state.afc_output,
+            JobOutput::IphoneReport => &mut self.iphone_state.report_output,
         }
     }
 
@@ -1365,6 +1429,13 @@ impl GuiApp {
             JobOutput::IphoneRecovery => &self.iphone_state.recovery_output,
             JobOutput::IphoneRestore => &self.iphone_state.restore_output,
             JobOutput::IphoneDfu => &self.iphone_state.dfu_output,
+            JobOutput::IphoneDiagnostics => &self.iphone_state.diagnostics_output,
+            JobOutput::IphoneApps => &self.iphone_state.apps_output,
+            JobOutput::IphoneSyslog => &self.iphone_state.syslog_output,
+            JobOutput::IphoneCrash => &self.iphone_state.crash_output,
+            JobOutput::IphoneBackup => &self.iphone_state.backup_output,
+            JobOutput::IphoneFiles => &self.iphone_state.afc_output,
+            JobOutput::IphoneReport => &self.iphone_state.report_output,
         }
     }
 
@@ -1469,6 +1540,14 @@ impl GuiApp {
             JobEvent::DeviceApps(apps) if target == JobOutput::DeviceApps => {
                 self.device_apps_state.apps = apps.clone();
             }
+            JobEvent::AfcEntriesBegin if target == JobOutput::IphoneFiles => {
+                self.iphone_state.afc_entries.clear();
+                self.iphone_state.afc_selected = None;
+            }
+            JobEvent::AfcEntries(entries) if target == JobOutput::IphoneFiles => {
+                self.iphone_state.afc_entries = entries.clone();
+                self.iphone_state.afc_selected = None;
+            }
             JobEvent::PitAliasBackup(path) if target == JobOutput::OdinPitAlias => {
                 self.samsung_state.pit_alias_backup = Some(path.clone());
             }
@@ -1563,6 +1642,12 @@ impl GuiApp {
             Panel::IphoneRecovery => panels_iphone::show_iphone_recovery(self, ui),
             Panel::IphoneRestore => panels_iphone::show_iphone_restore(self, ui),
             Panel::IphoneDfu => panels_iphone::show_iphone_dfu(self, ui),
+            Panel::IphoneDiagnostics => panels_iphone::show_iphone_diagnostics(self, ui),
+            Panel::IphoneApps => panels_iphone::show_iphone_apps(self, ui),
+            Panel::IphoneSyslog => panels_iphone::show_iphone_syslog(self, ui),
+            Panel::IphoneBackup => panels_iphone::show_iphone_backup(self, ui),
+            Panel::IphoneFiles => panels_iphone::show_iphone_files(self, ui),
+            Panel::IphoneReport => panels_iphone::show_iphone_report(self, ui),
         }
     }
 
@@ -2558,6 +2643,26 @@ mod tests {
     }
 
     #[test]
+    fn iphone_panels_are_in_the_iphone_section() {
+        let iphone = panels_in(Section::Iphone);
+        assert_eq!(
+            iphone,
+            vec![
+                Panel::IphoneInfo,
+                Panel::IphoneRecovery,
+                Panel::IphoneRestore,
+                Panel::IphoneDfu,
+                Panel::IphoneDiagnostics,
+                Panel::IphoneApps,
+                Panel::IphoneSyslog,
+                Panel::IphoneBackup,
+                Panel::IphoneFiles,
+                Panel::IphoneReport,
+            ]
+        );
+    }
+
+    #[test]
     fn samsung_panels_include_frp_and_odin() {
         let samsung = panels_in(Section::Samsung);
         assert!(samsung.contains(&Panel::Mtp));
@@ -2572,7 +2677,7 @@ mod tests {
         assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 8 destinos cubren los 44 paneles, cada uno en un
+    /// Los 8 destinos cubren los 45 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
@@ -2595,10 +2700,14 @@ mod tests {
         // Total de paneles: 38 antes del módulo iPhone + 4 del
         // iPhone (info, Recovery, restore, DFU) = 42, + 1 del
         // panel rawprogram (EDL) = 43, + 1 del panel Mi
-        // Assistant (fase 4) = 44. El lote del iPhone
-        // (1accfddf) añadió los paneles sin actualizar esta
-        // constante; se corrige aquí (solo el test).
-        assert_eq!(total, 44);
+        // Assistant (fase 4) = 44, + 1 del panel de
+        // diagnóstico iPhone (lote 1) = 45, + 1 del panel
+        // de apps iPhone (lote 2) = 46, + 1 del panel de
+        // log en vivo iPhone (lote 3) = 47, + 1 del panel
+        // de copia de seguridad iPhone (lote 4) = 48, + 1 del
+        // panel de archivos iPhone por AFC (lote 5) = 49, + 1 del
+        // panel de informe de verificación iPhone (lote 6) = 50.
+        assert_eq!(total, 50);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2859,7 +2968,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 45);
+        assert_eq!(super::JobOutput::ALL.len(), 52);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

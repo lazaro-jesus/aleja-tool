@@ -36,7 +36,7 @@
 // cli::apple_mobile_device_status). Tampoco se empaquetan
 // IPSW (firmware firmado por Apple, uno por modelo).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::core::assets::{bundled_dirs, resolve_present, verify_present};
 
@@ -61,9 +61,11 @@ pub const RESTORE_TOOLS: &[&str] = &["idevicerestore.exe", "irecovery.exe"];
 /// Ejecutables de la gestión de apps (MSYS2 UCRT64,
 /// paquete mingw-w64-ucrt-x86_64-ideviceinstaller-1.1.1-2).
 /// Cierre verificado con objdump: libimobiledevice-1.0,
-/// libplist-2.0 (base) y libzip (extendido); el resto son
-/// DLLs del sistema (KERNEL32, UCRT).
+/// libplist-2.0 (base), libzip, libbz2-1, liblzma-5 y zlib1.
 pub const APPS_TOOLS: &[&str] = &["ideviceinstaller.exe"];
+
+/// DLLs adicionales necesarias para cargar ideviceinstaller.
+pub const APPS_DLLS: &[&str] = &["libzip.dll", "libbz2-1.dll", "liblzma-5.dll", "zlib1.dll"];
 
 /// DLLs del cierre de dependencias de los 8 ejecutables
 /// base, verificado con objdump sobre el zip jrjr
@@ -144,36 +146,31 @@ pub fn extended_files() -> Vec<&'static str> {
     files
 }
 
-/// Todos los ficheros de apps (solo el ejecutable: su
-/// única DLL fuera de la base, libzip.dll, ya está en el
-/// grupo extendido).
+/// Ejecutable y cierre de DLLs del motor de apps.
 pub fn apps_files() -> Vec<&'static str> {
-    APPS_TOOLS.to_vec()
+    APPS_TOOLS.iter().chain(APPS_DLLS).copied().collect()
 }
 
 /// Ficheros de apps que FALTAN en la carpeta base (por
-/// nombre): el ejecutable y libzip.dll (del grupo
-/// extendido). Vacío = gestión de apps disponible.
+/// nombre). Vacío = gestión de apps disponible.
 pub fn missing_apps_files() -> Vec<&'static str> {
     let Ok(dir) = bundled_dir() else {
         // Sin base no hay apps que comprobar: el
         // llamador ya informa de la base.
         return Vec::new();
     };
-    let mut missing: Vec<&'static str> = Vec::new();
-    for name in apps_files() {
-        if verify_present(&dir.join(name)).is_err() {
-            missing.push(name);
-        }
-    }
-    if verify_present(&dir.join("libzip.dll")).is_err() {
-        missing.push("libzip.dll");
-    }
-    missing
+    missing_apps_files_in(&dir)
+}
+
+fn missing_apps_files_in(dir: &Path) -> Vec<&'static str> {
+    apps_files()
+        .into_iter()
+        .filter(|name| verify_present(&dir.join(name)).is_err())
+        .collect()
 }
 
 /// True si la gestión de apps está disponible
-/// (ideviceinstaller.exe + libzip.dll presentes).
+/// (ideviceinstaller.exe y sus DLLs presentes).
 pub fn apps_ready() -> bool {
     bundled_dir().is_ok() && missing_apps_files().is_empty()
 }
@@ -302,17 +299,15 @@ mod tests {
         for name in &base {
             assert!(!extended.contains(name), "{name} está en los dos grupos");
         }
-        // El grupo de apps tampoco comparte ficheros con
-        // los otros dos (libzip.dll se comprueba aparte en
-        // missing_apps_files, no está en APPS_TOOLS).
+        // El ejecutable de apps no comparte archivos con
+        // los otros grupos; sus DLLs son dependencias runtime.
         let apps = apps_files();
-        assert_eq!(apps.len(), APPS_TOOLS.len());
+        assert_eq!(apps.len(), APPS_TOOLS.len() + APPS_DLLS.len());
         for name in &apps {
             assert!(!base.contains(name), "{name} está en base y en apps");
-            assert!(
-                !extended.contains(name),
-                "{name} está en extendido y en apps"
-            );
+            if APPS_TOOLS.contains(name) {
+                assert!(!extended.contains(name), "{name} está en apps y extendido");
+            }
         }
     }
 
@@ -345,6 +340,21 @@ mod tests {
         assert_eq!(RESTORE_TOOLS.len(), 2);
         assert_eq!(APPS_TOOLS.len(), 1);
         assert_eq!(APPS_TOOLS[0], "ideviceinstaller.exe");
+        assert_eq!(APPS_DLLS.len(), 4);
+    }
+
+    #[test]
+    fn missing_apps_files_requires_the_full_runtime_dependency_set() {
+        let dir = test_dir("missing-app-deps");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(missing_apps_files_in(&dir), apps_files());
+
+        for name in apps_files() {
+            write_file(&dir, name, b"x");
+        }
+        assert!(missing_apps_files_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

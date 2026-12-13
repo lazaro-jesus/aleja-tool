@@ -227,6 +227,8 @@ winres = "0.1.12"
 # libimobiledevice con el crate (Rust puro) en Windows, porque el
 # Expand-Archive de windows-latest falla (CI run #21, 2026-12-08).
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
+tar = "0.4"
+zstd = "0.13"
 
 # Solo para los tests: generar un par de claves RSA de prueba
 # para los tokens Validate de Xiaomi (xiaomi/miassistant):

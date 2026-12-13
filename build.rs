@@ -45,6 +45,7 @@
 // un fichero hay que subirlo al repo Y actualizar su hash aquí.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -125,20 +126,20 @@ fn main() {
         );
     }
 
-    // Motor base libimobiledevice (iPhone): OPCIONAL como
-    // los loaders Qualcomm — el tool compila y funciona sin
-    // él (las operaciones iPhone avisan de que faltan los
-    // binarios). Un fallo NO rompe la compilación: solo
-    // avisa. Solo descarga los 14 ficheros base (8
-    // ejecutables + 6 DLLs) del zip jrjr; el motor
-    // extendido (idevicerestore, irecovery y sus DLLs) NO
-    // se descarga aquí: son paquetes MSYS2 .pkg.tar.zst y
-    // build.rs no los extrae (ver docs/iphone-engine.md).
+    // Motores iPhone: opcionales. Un fallo de descarga no
+    // rompe la compilación; el panel informa qué herramientas
+    // faltan. Se prepara el motor base desde el zip jrjr y el
+    // motor de apps desde paquetes MSYS2 UCRT64 verificados.
     let iphone_dir = manifest_dir.join("assets").join("libimobiledevice");
     if let Err(error) = ensure_libimobiledevice_core(&iphone_dir) {
         println!(
             "cargo:warning=build.rs: motor base iPhone no preparado: {error} (descarga el zip jrjr a mano y pon los 14 ficheros base en {} y recompila)",
             iphone_dir.display(),
+        );
+    }
+    if let Err(error) = ensure_libimobiledevice_apps(&iphone_dir) {
+        println!(
+            "cargo:warning=build.rs: motor de apps iPhone no preparado: {error} (gestión de apps no disponible; ver docs/iphone-engine.md)"
         );
     }
 }
@@ -952,6 +953,81 @@ const LIBIMOBILE_ZIP_SIZE: u64 = 8_361_754;
 const LIBIMOBILE_ZIP_SHA256: &str =
     "66118d7a2bc991dfa1a978b89f7ea1df92d775df83e41cd9ac8d23c078283de9";
 
+const MSYS2_UCRT64_BASE_URL: &str = "https://repo.msys2.org/mingw/ucrt64/";
+
+#[derive(Clone, Copy)]
+struct VerifiedAsset {
+    name: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+struct Msys2Package {
+    archive: &'static str,
+    size: u64,
+    sha256: &'static str,
+    files: &'static [VerifiedAsset],
+}
+
+const IPHONE_APP_INSTALLER: &[VerifiedAsset] = &[VerifiedAsset {
+    name: "ideviceinstaller.exe",
+    size: 81_407,
+    sha256: "b2c4e0ffe4964b14eb806dfa313478b7aa5f86a49c75e1eade0a953f2fba23bd",
+}];
+const IPHONE_APP_LIBZIP: &[VerifiedAsset] = &[VerifiedAsset {
+    name: "libzip.dll",
+    size: 169_044,
+    sha256: "f55da9e1f87309b7f882c9f08839595b6732af783771b4d378ca2ffe75218815",
+}];
+const IPHONE_APP_BZIP2: &[VerifiedAsset] = &[VerifiedAsset {
+    name: "libbz2-1.dll",
+    size: 107_741,
+    sha256: "1790bf6473c9d48db14c1f0ee8124142327556d281299ea2a72ee361118ee01a",
+}];
+const IPHONE_APP_XZ: &[VerifiedAsset] = &[VerifiedAsset {
+    name: "liblzma-5.dll",
+    size: 190_842,
+    sha256: "90c5bf14d5d4effd1539807758553e0cf6cb843ef496f067dba05a216fc9980d",
+}];
+const IPHONE_APP_ZLIB: &[VerifiedAsset] = &[VerifiedAsset {
+    name: "zlib1.dll",
+    size: 190_835,
+    sha256: "aa658771fb152b095eda1614d8bde798efb92324b6f4a0c99c743cd96b67ac90",
+}];
+
+const IPHONE_APP_PACKAGES: &[Msys2Package] = &[
+    Msys2Package {
+        archive: "mingw-w64-ucrt-x86_64-ideviceinstaller-1.1.1-2-any.pkg.tar.zst",
+        size: 38_500,
+        sha256: "9316914c76a8cdfb33ac8d1e8bf63dfbe5db9a1badbe035459abc6365e4bb509",
+        files: IPHONE_APP_INSTALLER,
+    },
+    Msys2Package {
+        archive: "mingw-w64-ucrt-x86_64-libzip-1.12.1-1-any.pkg.tar.zst",
+        size: 334_152,
+        sha256: "77fd59f31beb00bd7871a387bd0610c863d3c6cf9505344b4a6cd90e7521063e",
+        files: IPHONE_APP_LIBZIP,
+    },
+    Msys2Package {
+        archive: "mingw-w64-ucrt-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+        size: 94_396,
+        sha256: "f03a2174034ddd2d96cecd34f617c5f8e2ef86c812b8d2bb3b8875257f2c8bfa",
+        files: IPHONE_APP_BZIP2,
+    },
+    Msys2Package {
+        archive: "mingw-w64-ucrt-x86_64-xz-5.8.5-1-any.pkg.tar.zst",
+        size: 1_136_875,
+        sha256: "7e4c5483916e2e8419c0804a570ddc1cf1e437f4ec88e245d8c4ebad8e30102d",
+        files: IPHONE_APP_XZ,
+    },
+    Msys2Package {
+        archive: "mingw-w64-ucrt-x86_64-zlib-1.4-2-any.pkg.tar.zst",
+        size: 889_083,
+        sha256: "172541cf5e2391a402f092104988699b0163129d22be1d6b4b201bfb84af6fcf",
+        files: IPHONE_APP_ZLIB,
+    },
+];
+
 /// Ficheros base del zip jrjr que se copian a
 /// assets/libimobiledevice/ (mismo orden y nombres que
 /// src/iphone/assets.rs: CORE_TOOLS + BASE_DLLS).
@@ -973,7 +1049,7 @@ const LIBIMOBILE_CORE_FILES: &[&str] = &[
 ];
 
 /// Descarga el zip jrjr (si hace falta), lo verifica por
-/// tamaño y SHA-256 y copia los 13 ficheros base. Fail-soft:
+/// tamaño y SHA-256 y copia los 14 ficheros base. Fail-soft:
 /// el llamador solo avisa con cargo:warning.
 fn ensure_libimobiledevice_core(dir: &Path) -> Result<(), String> {
     let marker = dir.join(".ok");
@@ -1008,6 +1084,134 @@ fn ensure_libimobiledevice_core(dir: &Path) -> Result<(), String> {
     let _ = fs::remove_file(&zip_path);
     fs::write(&marker, format!("{LIBIMOBILE_ZIP_URL}\n"))
         .map_err(|error| format!("escribir marcador {marker:?}: {error}"))?;
+    Ok(())
+}
+
+/// Descarga y extrae solo el cierre runtime de
+/// ideviceinstaller desde paquetes oficiales MSYS2 UCRT64.
+/// Los paquetes y cada DLL extraída se validan por tamaño y
+/// SHA-256; cualquier error es fail-soft en el llamador.
+fn ensure_libimobiledevice_apps(dir: &Path) -> Result<(), String> {
+    let required_files: Vec<VerifiedAsset> = IPHONE_APP_PACKAGES
+        .iter()
+        .flat_map(|package| package.files.iter().copied())
+        .collect();
+    if required_files
+        .iter()
+        .all(|asset| file_verified(&dir.join(asset.name), asset.size, asset.sha256))
+    {
+        return Ok(());
+    }
+
+    fs::create_dir_all(dir).map_err(|error| format!("crear {dir:?}: {error}"))?;
+    let tmp_dir = dir.join("tmp-msys2-app-engine");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|error| format!("crear {tmp_dir:?}: {error}"))?;
+
+    let result = (|| {
+        let extracted_dir = tmp_dir.join("files");
+        fs::create_dir_all(&extracted_dir)
+            .map_err(|error| format!("crear {extracted_dir:?}: {error}"))?;
+
+        for package in IPHONE_APP_PACKAGES {
+            let archive_path = tmp_dir.join(package.archive);
+            let url = format!("{MSYS2_UCRT64_BASE_URL}{}", package.archive);
+            download(&url, &archive_path)?;
+            if !file_verified(&archive_path, package.size, package.sha256) {
+                let _ = fs::remove_file(&archive_path);
+                return Err(format!(
+                    "el paquete {} no coincide (tamaño o SHA-256)",
+                    package.archive
+                ));
+            }
+            extract_msys2_package(&archive_path, &extracted_dir, package)?;
+        }
+
+        for asset in &required_files {
+            let from = extracted_dir.join(asset.name);
+            if !file_verified(&from, asset.size, asset.sha256) {
+                let actual_size = fs::metadata(&from)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or_default();
+                let actual_sha256 =
+                    sha256_hex(&from).unwrap_or_else(|_| "no disponible".to_string());
+                return Err(format!(
+                    "el fichero extraído {} no coincide (esperado: {} bytes, {}; obtenido: {} bytes, {})",
+                    asset.name, asset.size, asset.sha256, actual_size, actual_sha256
+                ));
+            }
+        }
+        for asset in &required_files {
+            let from = extracted_dir.join(asset.name);
+            let to = dir.join(asset.name);
+            fs::copy(&from, &to).map_err(|error| format!("copiar {from:?} a {to:?}: {error}"))?;
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+/// Extrae únicamente ficheros explícitamente permitidos desde
+/// ucrt64/bin; nunca desempaqueta rutas del archivo directamente.
+fn extract_msys2_package(
+    archive_path: &Path,
+    destination: &Path,
+    package: &Msys2Package,
+) -> Result<(), String> {
+    let file = fs::File::open(archive_path)
+        .map_err(|error| format!("abrir paquete {archive_path:?}: {error}"))?;
+    let decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|error| format!("descomprimir {}: {error}", package.archive))?;
+    let mut archive = tar::Archive::new(decoder);
+    let mut found = vec![false; package.files.len()];
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("leer tabla tar de {}: {error}", package.archive))?;
+
+    for entry in entries {
+        let mut entry =
+            entry.map_err(|error| format!("leer entrada de {}: {error}", package.archive))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|error| format!("leer ruta de {}: {error}", package.archive))?;
+        let normalized_path = path.to_string_lossy().replace('\\', "/");
+        for (index, asset) in package.files.iter().enumerate() {
+            if normalized_path != format!("ucrt64/bin/{}", asset.name) {
+                continue;
+            }
+            if found[index] {
+                return Err(format!(
+                    "{} aparece más de una vez en {}",
+                    asset.name, package.archive
+                ));
+            }
+            let output_path = destination.join(asset.name);
+            let mut output = fs::File::create(&output_path)
+                .map_err(|error| format!("crear {output_path:?}: {error}"))?;
+            io::copy(&mut entry, &mut output)
+                .map_err(|error| format!("extraer {}: {error}", asset.name))?;
+            found[index] = true;
+        }
+    }
+
+    let missing: Vec<&str> = package
+        .files
+        .iter()
+        .zip(found)
+        .filter_map(|(asset, found)| (!found).then_some(asset.name))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "faltan {} en {}",
+            missing.join(", "),
+            package.archive
+        ));
+    }
     Ok(())
 }
 

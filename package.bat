@@ -9,12 +9,12 @@ rem   libusb-1.0.dll   (para rusb: el transporte MTK por filtro libusb-win32)
 rem   mtk-da\...         (81 archivos: da\ + payloads\)
 rem   qualcomm-firehose\... (84 loaders Firehose)
 rem   platform-tools\... (adb.exe, fastboot.exe + 2 DLLs)
-rem   libimobiledevice\... (motor iPhone: base 7 ejecutables + 6 DLLs;
-rem     opcional: si la carpeta no esta, el zip sale sin ella y el
-rem     tool avisa al usar las operaciones iPhone; el motor
-rem     extendido -idevicerestore, irecovery y sus DLLs- y el de
-rem     apps -ideviceinstaller- se ponen a mano en
-rem     assets\libimobiledevice, ver docs/iphone-engine.md)
+rem   libimobiledevice\... (motor iPhone: base 8 ejecutables + 6 DLLs;
+rem     opcional: si la carpeta no esta tras compilar, revisa el aviso
+rem     de build.rs; el tool avisa al usar las operaciones iPhone; build.rs
+rem     prepara el motor de apps automáticamente. El motor
+rem     extendido -idevicerestore, irecovery y sus DLLs- se
+rem     pone a mano en assets\libimobiledevice (ver docs/iphone-engine.md)
 rem   huawei-bootloaders\... (bootloaders Huawei de board
 rem     software que aporta el usuario: manifest.xml +
 rem     imagenes; opcional: si la carpeta no esta, el zip
@@ -75,7 +75,7 @@ rem extendido no existe como unidad descargable todavia, asi
 rem que el numero de ficheros varia). Si falta, el zip sale
 rem sin el y el tool avisa al usar las operaciones iPhone.
 if not exist "%IPHONEDIR%" (
-  echo Aviso: no esta la carpeta libimobiledevice: %IPHONEDIR% - build.rs la descarga en la primera compilacion; el zip saldra sin las operaciones iPhone
+  echo Aviso: no se preparo la carpeta libimobiledevice: %IPHONEDIR% - revisa el aviso de build.rs; el zip saldra sin las operaciones iPhone
 )
 
 set MTKCOUNT=0
@@ -150,4 +150,4 @@ rmdir /S /Q "%STAGE%"
 
 for %%F in ("%OUTZIP%") do set ZSIZE=%%~zF
 echo Listo: %OUTZIP% (%ZSIZE% bytes)
-echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos) + libimobiledevice/ (si estaba) + huawei-bootloaders/ (si estaba)
+echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos) + libimobiledevice/ (si estaba, apps si se descargaron) + huawei-bootloaders/ (si estaba)

@@ -138,7 +138,7 @@ pub(super) fn apply_github_dark(ctx: &egui::Context) {
     visuals.window_fill = surface;
     visuals.faint_bg_color = surface;
     visuals.extreme_bg_color = egui::Color32::from_rgb(1, 4, 9);
-    visuals.code_bg_color = surface;
+    visuals.code.bg_color = surface;
     visuals.hyperlink_color = egui::Color32::from_rgb(88, 166, 255);
     visuals.warn_fg_color = egui::Color32::from_rgb(210, 153, 34);
     visuals.error_fg_color = egui::Color32::from_rgb(248, 81, 73);
@@ -189,7 +189,7 @@ pub fn apply_fluent_light(ctx: &egui::Context) {
     visuals.window_fill = surface;
     visuals.faint_bg_color = surface;
     visuals.extreme_bg_color = background;
-    visuals.code_bg_color = surface;
+    visuals.code.bg_color = surface;
     visuals.hyperlink_color = egui::Color32::from_rgb(0, 103, 184);
     visuals.warn_fg_color = egui::Color32::from_rgb(157, 93, 0);
     visuals.error_fg_color = egui::Color32::from_rgb(196, 43, 28);

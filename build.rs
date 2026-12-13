@@ -74,6 +74,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/mtk-da");
     println!("cargo:rerun-if-changed=assets/qualcomm-firehose");
     println!("cargo:rerun-if-changed=assets/libimobiledevice");
+    println!("cargo:rerun-if-changed=assets/huawei-bootloaders");
     println!("cargo:rerun-if-changed=assets/aleja-icon.ico");
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo provides CARGO_CFG_TARGET_OS");

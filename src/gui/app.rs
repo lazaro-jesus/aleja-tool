@@ -64,6 +64,7 @@ use crate::gui::panels_devices::DevicesState;
 use crate::gui::panels_edl::EdlState;
 use crate::gui::panels_frp::FrpAtPhase;
 use crate::gui::panels_frp::FrpState;
+use crate::gui::panels_huawei::HuaweiState;
 use crate::gui::panels_iphone::IphoneState;
 use crate::gui::panels_miassistant::MiAssistantState;
 use crate::gui::panels_mtk::MtkState;
@@ -79,7 +80,7 @@ use crate::gui::theme::{
 };
 use crate::gui::{
     panels_adb, panels_apk_manager, panels_device_apps, panels_devices, panels_edl,
-    panels_edl_firehose, panels_frp, panels_iphone, panels_miassistant, panels_mtk,
+    panels_edl_firehose, panels_frp, panels_huawei, panels_iphone, panels_miassistant, panels_mtk,
     panels_mtk_erase, panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd,
     panels_tested_devices, panels_xiaomi,
 };
@@ -161,6 +162,7 @@ pub enum Panel {
     IphoneBackup,
     IphoneFiles,
     IphoneReport,
+    Huawei,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -352,12 +354,13 @@ pub enum JobOutput {
     IphoneBackup,
     IphoneFiles,
     IphoneReport,
+    Huawei,
 }
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 52] = [
+    pub const ALL: [JobOutput; 53] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -410,6 +413,7 @@ impl JobOutput {
         JobOutput::IphoneBackup,
         JobOutput::IphoneFiles,
         JobOutput::IphoneReport,
+        JobOutput::Huawei,
     ];
 }
 
@@ -590,6 +594,7 @@ impl Panel {
             | Panel::IphoneBackup
             | Panel::IphoneFiles
             | Panel::IphoneReport => Section::Iphone,
+            Panel::Huawei => Section::Huawei,
         }
     }
 
@@ -612,6 +617,7 @@ impl Panel {
                 Section::Mtk => NavDestination::Mtk,
                 Section::Xiaomi => NavDestination::Xiaomi,
                 Section::Iphone => NavDestination::Iphone,
+                Section::Huawei => NavDestination::Huawei,
                 // General no llega aquí: sus paneles están
                 // cubiertos arriba (Portada y Dispositivos
                 // probados). Si un panel nuevo cae en
@@ -682,6 +688,7 @@ impl Panel {
             Panel::IphoneBackup => "iPhone: copia de seguridad",
             Panel::IphoneFiles => "iPhone: archivos",
             Panel::IphoneReport => "iPhone: informe de verificación",
+            Panel::Huawei => "Huawei: HiSilicon",
         }
     }
 
@@ -742,6 +749,7 @@ impl Panel {
             Panel::IphoneBackup => "Copia de seguridad",
             Panel::IphoneFiles => "Archivos",
             Panel::IphoneReport => "Informe",
+            Panel::Huawei => "Huawei",
         }
     }
 }
@@ -750,7 +758,7 @@ impl Panel {
 /// paneles que se muestra como una sola entrada. Antes la
 /// barra lateral tenía 9 destinos y los paneles del
 /// destino activo se cambiaban con la tira de pestañas del
-/// panel central; ahora la fila superior lista los 8
+/// panel central; ahora la fila superior lista los 10
 /// destinos como pestañas (NavDestination::ALL) y la
 /// columna 3 lista las operaciones del destino. General se
 /// parte en dos destinos (Portada y Dispositivos
@@ -778,12 +786,15 @@ pub enum NavDestination {
     /// iPhone/iPad: información, Recovery, restore con IPSW
     /// y DFU.
     Iphone,
+    /// Huawei HiSilicon: unlock bootloader, FRP, flash y
+    /// backup.
+    Huawei,
 }
 
 impl NavDestination {
     /// Todos los destinos, en el orden de la fila superior
     /// de pestañas.
-    pub const ALL: [NavDestination; 9] = [
+    pub const ALL: [NavDestination; 10] = [
         NavDestination::Portada,
         NavDestination::TestedDevices,
         NavDestination::AdbFastboot,
@@ -793,6 +804,7 @@ impl NavDestination {
         NavDestination::Mtk,
         NavDestination::Xiaomi,
         NavDestination::Iphone,
+        NavDestination::Huawei,
     ];
 
     /// Etiqueta larga del destino: la muestran la cabecera
@@ -808,6 +820,7 @@ impl NavDestination {
             NavDestination::Mtk => "MTK",
             NavDestination::Xiaomi => "Xiaomi",
             NavDestination::Iphone => "iPhone",
+            NavDestination::Huawei => "Huawei",
         }
     }
 
@@ -826,6 +839,7 @@ impl NavDestination {
             NavDestination::Mtk => "MTK",
             NavDestination::Xiaomi => "Xiaomi",
             NavDestination::Iphone => "iPhone",
+            NavDestination::Huawei => "Huawei",
         }
     }
 
@@ -920,6 +934,7 @@ impl NavDestination {
                 Panel::IphoneFiles,
                 Panel::IphoneReport,
             ],
+            NavDestination::Huawei => &[Panel::Huawei],
         }
     }
 
@@ -1046,6 +1061,8 @@ pub struct GuiApp {
     pub miassistant_state: MiAssistantState,
     /// Estado de los paneles iPhone.
     pub iphone_state: IphoneState,
+    /// Estado del panel Huawei.
+    pub huawei_state: HuaweiState,
     /// Catálogo persistente de dispositivos comprobados en laboratorio.
     pub tested_devices_state: TestedDevicesState,
     /// Puerto serie Samsung elegido en la barra superior
@@ -1128,6 +1145,7 @@ impl GuiApp {
             xiaomi_state: XiaomiState::default(),
             miassistant_state: MiAssistantState::default(),
             iphone_state: IphoneState::default(),
+            huawei_state: HuaweiState::default(),
             tested_devices_state: TestedDevicesState::default(),
             port_selection: PortSelection::default(),
             samsung_ports: Vec::new(),
@@ -1373,6 +1391,7 @@ impl GuiApp {
             JobOutput::IphoneBackup => &mut self.iphone_state.backup_output,
             JobOutput::IphoneFiles => &mut self.iphone_state.afc_output,
             JobOutput::IphoneReport => &mut self.iphone_state.report_output,
+            JobOutput::Huawei => &mut self.huawei_state.output,
         }
     }
 
@@ -1436,6 +1455,7 @@ impl GuiApp {
             JobOutput::IphoneBackup => &self.iphone_state.backup_output,
             JobOutput::IphoneFiles => &self.iphone_state.afc_output,
             JobOutput::IphoneReport => &self.iphone_state.report_output,
+            JobOutput::Huawei => &self.huawei_state.output,
         }
     }
 
@@ -1648,6 +1668,7 @@ impl GuiApp {
             Panel::IphoneBackup => panels_iphone::show_iphone_backup(self, ui),
             Panel::IphoneFiles => panels_iphone::show_iphone_files(self, ui),
             Panel::IphoneReport => panels_iphone::show_iphone_report(self, ui),
+            Panel::Huawei => panels_huawei::show_huawei(self, ui),
         }
     }
 
@@ -2677,12 +2698,12 @@ mod tests {
         assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 8 destinos cubren los 45 paneles, cada uno en un
+    /// Los 10 destinos cubren los 51 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
     fn destinations_cover_every_panel_once() {
-        assert_eq!(super::NavDestination::ALL.len(), 9);
+        assert_eq!(super::NavDestination::ALL.len(), 10);
         let mut seen: HashSet<Panel> = HashSet::new();
         let mut total = 0;
         for destination in super::NavDestination::ALL {
@@ -2700,14 +2721,9 @@ mod tests {
         // Total de paneles: 38 antes del módulo iPhone + 4 del
         // iPhone (info, Recovery, restore, DFU) = 42, + 1 del
         // panel rawprogram (EDL) = 43, + 1 del panel Mi
-        // Assistant (fase 4) = 44, + 1 del panel de
-        // diagnóstico iPhone (lote 1) = 45, + 1 del panel
-        // de apps iPhone (lote 2) = 46, + 1 del panel de
-        // log en vivo iPhone (lote 3) = 47, + 1 del panel
-        // de copia de seguridad iPhone (lote 4) = 48, + 1 del
-        // panel de archivos iPhone por AFC (lote 5) = 49, + 1 del
-        // panel de informe de verificación iPhone (lote 6) = 50.
-        assert_eq!(total, 50);
+        // Assistant (fase 4) = 44, + 6 paneles iPhone
+        // posteriores = 50, + 1 panel Huawei = 51.
+        assert_eq!(total, 51);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2733,7 +2749,7 @@ mod tests {
 
     /// Reparto de paneles por destino: Portada 3,
     /// Probados 1, ADB/Fastboot 4, Samsung 10, Qualcomm 6,
-    /// Spreadtrum 6, MTK 6, Xiaomi 4 = 40.
+    /// Spreadtrum 6, MTK 6, Xiaomi 4, iPhone 10, Huawei 1 = 51.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
@@ -2745,6 +2761,8 @@ mod tests {
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);
         assert_eq!(count(super::NavDestination::Xiaomi), 4);
+        assert_eq!(count(super::NavDestination::Iphone), 10);
+        assert_eq!(count(super::NavDestination::Huawei), 1);
     }
 
     /// Las etiquetas de los destinos son únicas (la fila
@@ -2968,7 +2986,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 52);
+        assert_eq!(super::JobOutput::ALL.len(), 53);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

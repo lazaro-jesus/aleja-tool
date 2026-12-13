@@ -88,6 +88,7 @@ pub mod panels_devices;
 pub mod panels_edl;
 pub mod panels_edl_firehose;
 pub mod panels_frp;
+pub mod panels_huawei;
 pub mod panels_iphone;
 pub mod panels_miassistant;
 pub mod panels_mtk;

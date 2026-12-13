@@ -65,25 +65,21 @@ pub use afc::{
     make_dir as afc_make_dir, remove_entry as afc_remove_entry, upload_file as afc_upload_file,
     AfcEntry, AFC_ROOT, PHOTOS_DIR,
 };
-pub use apps::{AppListScope, InstalledApp};
+pub use apps::AppListScope;
 pub use assets::{apps_ready, extended_ready, missing_apps_files, missing_extended_files};
-pub use backup::{
-    list_local_backups, BackupInfo, BackupOptions, BackupRestoreOptions, LocalBackup,
-};
+pub use backup::{list_local_backups, BackupOptions, BackupRestoreOptions, LocalBackup};
 pub use cli::{
     apple_mobile_device_status, backup_info, battery_info, create_backup, device_info, dfu_query,
     download_crash_reports, enter_recovery, exit_recovery, generate_report, install_app, list_apps,
-    list_backup_files, list_udids, power_device, restore, restore_backup, storage_info,
-    stream_syslog, take_screenshot, uninstall_app, upgrade_app, AppleMobileDeviceStatus,
-    APPLE_MOBILE_DEVICE_HINT,
+    list_udids, power_device, restore, restore_backup, storage_info, stream_syslog,
+    take_screenshot, uninstall_app, upgrade_app, AppleMobileDeviceStatus, APPLE_MOBILE_DEVICE_HINT,
 };
-pub use crash::{CrashOptions, CrashReport};
+pub use crash::CrashOptions;
 pub use dfu::dfu_entry_steps;
 pub use diagnostics::PowerAction;
 pub use modes::is_apple_device;
-pub use report::{EngineCheck, VerificationReport};
 pub use restore::{suggest_cryptex_size_mib, validate_cryptex_size_mib, RestoreOptions};
-pub use syslog::{SyslogFilter, SyslogLevel, SyslogLine};
+pub use syslog::SyslogFilter;
 
 /// True si el VID es de Apple (0x05ac): el equipo es un
 /// iPhone/iPad (o un equipo Apple en general).

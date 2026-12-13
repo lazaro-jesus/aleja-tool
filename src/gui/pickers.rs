@@ -43,6 +43,9 @@ pub const ZIP_FILTERS: FileFilters<'static> =
 pub const LOG_FILTERS: FileFilters<'static> =
     &[("Log files", &["log", "txt"]), ("All files", &["*"])];
 
+/// Informe de verificación del iPhone (.md).
+pub const MD_FILTERS: FileFilters<'static> = &[("Markdown", &["md"]), ("All files", &["*"])];
+
 /// Firmware Samsung (.lz4).
 pub const LZ4_FILTERS: FileFilters<'static> = &[("LZ4 firmware", &["lz4"]), ("All files", &["*"])];
 
@@ -81,6 +84,16 @@ pub const SCATTER_FILTERS: FileFilters<'static> =
 /// modelo exacto.
 pub const IPSW_FILTERS: FileFilters<'static> =
     &[("iPhone firmware", &["ipsw"]), ("All files", &["*"])];
+
+/// Captura de pantalla de iPhone (.png): `idevicescreenshot`
+/// guarda PNG en iOS 9+ (ver iphone/diagnostics.rs).
+pub const PNG_FILTERS: FileFilters<'static> = &[("PNG image", &["png"]), ("All files", &["*"])];
+
+/// Paquete de app iOS (.ipa) para instalar/actualizar por
+/// `ideviceinstaller` (ver iphone/apps.rs): solo .ipa
+/// firmado para el equipo.
+pub const IPA_FILTERS: FileFilters<'static> =
+    &[("iOS app package", &["ipa"]), ("All files", &["*"])];
 
 /// Carpeta inicial del diálogo: el padre de la ruta que ya
 /// hay en el campo, si existe (o la propia ruta si es una

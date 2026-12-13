@@ -173,7 +173,7 @@ impl GuiApp {
     /// insignia de texto con su color corporativo.
     pub fn brand_mark(&mut self, ui: &mut egui::Ui, brand: Brand, height: f32) {
         if let Some(texture) = self.brand_texture(ui.ctx(), brand) {
-            let size = texture.size_vec2();
+            let size = texture.resolution_vec2();
             if size.y > 0.0 {
                 let width = height * size.x / size.y;
                 ui.add(
@@ -225,7 +225,7 @@ impl GuiApp {
                 egui::StrokeKind::Inside,
             );
             if let Some(texture) = self.brand_texture(ui.ctx(), brand) {
-                let image_rect = brand_image_rect(texture.size_vec2(), rect);
+                let image_rect = brand_image_rect(texture.resolution_vec2(), rect);
                 ui.painter().image(
                     texture.id(),
                     image_rect,
@@ -313,9 +313,9 @@ mod tests {
             buf
         };
         let image = decode_logo(&bytes).unwrap_or_else(egui::ColorImage::example);
-        assert_eq!(image.pixels[0], egui::Color32::from_rgb(255, 0, 0));
+        assert_eq!(image.pixels()[0], egui::Color32::from_rgb(255, 0, 0));
         assert_eq!(
-            image.pixels[1],
+            image.pixels()[1],
             egui::Color32::from_rgba_unmultiplied(0, 0, 255, 128)
         );
     }

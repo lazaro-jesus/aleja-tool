@@ -31,6 +31,7 @@ mod core;
 mod device_info;
 mod fastboot;
 mod gui;
+mod huawei;
 mod iphone;
 mod menu;
 mod mtk;

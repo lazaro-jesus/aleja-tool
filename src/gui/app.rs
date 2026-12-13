@@ -32,7 +32,7 @@
 //                   show_mi_assistant
 //   panels_iphone:  IphoneState, show_iphone_info,
 //                   show_iphone_recovery, show_iphone_restore,
-//                   show_iphone_dfu
+//                   show_iphone_dfu, show_iphone_backup
 //   panels_tested_devices: persistent lab device catalog
 //
 // Los trabajos largos (conectar, flashear, ...) nunca corren
@@ -64,6 +64,7 @@ use crate::gui::panels_devices::DevicesState;
 use crate::gui::panels_edl::EdlState;
 use crate::gui::panels_frp::FrpAtPhase;
 use crate::gui::panels_frp::FrpState;
+use crate::gui::panels_huawei::HuaweiState;
 use crate::gui::panels_iphone::IphoneState;
 use crate::gui::panels_miassistant::MiAssistantState;
 use crate::gui::panels_mtk::MtkState;
@@ -79,10 +80,11 @@ use crate::gui::theme::{
 };
 use crate::gui::{
     panels_adb, panels_apk_manager, panels_device_apps, panels_devices, panels_edl,
-    panels_edl_firehose, panels_frp, panels_iphone, panels_miassistant, panels_mtk,
+    panels_edl_firehose, panels_frp, panels_huawei, panels_iphone, panels_miassistant, panels_mtk,
     panels_mtk_erase, panels_mtk_seccfg, panels_portada, panels_samsung, panels_spd,
     panels_tested_devices, panels_xiaomi,
 };
+use crate::iphone::AfcEntry;
 use crate::mtk::da_chain::MtkTableKind;
 use crate::mtk::devices::MtkDevice;
 use crate::navigation::Section;
@@ -154,6 +156,13 @@ pub enum Panel {
     IphoneRecovery,
     IphoneRestore,
     IphoneDfu,
+    IphoneDiagnostics,
+    IphoneApps,
+    IphoneSyslog,
+    IphoneBackup,
+    IphoneFiles,
+    IphoneReport,
+    Huawei,
 }
 
 /// Evento estructurado que un job manda por el canal a la UI
@@ -217,6 +226,15 @@ pub enum JobEvent {
     /// Apps instaladas listadas por el job (panel de apps
     /// del equipo por ADB): sustituye al listado del panel.
     DeviceApps(Vec<DeviceApp>),
+    /// El listado AFC empieza de nuevo: vaciar la lista del
+    /// panel antes de rellenarla (un reintento no duplica
+    /// entradas).
+    AfcEntriesBegin,
+    /// Entradas de un directorio AFC listadas por el job
+    /// (panel de archivos del iPhone): sustituye al listado
+    /// del panel. Como `DeviceApps`, no deja línea: el job
+    /// ya registra el conteo por `send_line`.
+    AfcEntries(Vec<AfcEntry>),
     /// Ruta del respaldo del PIT guardado por el flujo PIT
     /// alias FRP (7.6) en vivo: el panel la guarda en su
     /// estado para la verificación posterior.
@@ -251,6 +269,8 @@ impl JobEvent {
             )),
             JobEvent::MtkPartitions { .. } => None,
             JobEvent::DeviceApps(_) => None,
+            JobEvent::AfcEntriesBegin => None,
+            JobEvent::AfcEntries(_) => None,
             JobEvent::AtManualReply { .. } => None,
             JobEvent::PitAliasBackup(path) => Some(format!("PIT alias backup: {}", path.display())),
             JobEvent::FrpAtPhase(phase) => Some(phase.log_line()),
@@ -327,12 +347,20 @@ pub enum JobOutput {
     IphoneRecovery,
     IphoneRestore,
     IphoneDfu,
+    IphoneDiagnostics,
+    IphoneApps,
+    IphoneSyslog,
+    IphoneCrash,
+    IphoneBackup,
+    IphoneFiles,
+    IphoneReport,
+    Huawei,
 }
 
 impl JobOutput {
     /// Todos los destinos, para localizar la salida de un
     /// trabajo por su etiqueta (ver job_output_for_label).
-    pub const ALL: [JobOutput; 45] = [
+    pub const ALL: [JobOutput; 53] = [
         JobOutput::Info,
         JobOutput::AdbReboot,
         JobOutput::FastbootReboot,
@@ -378,6 +406,14 @@ impl JobOutput {
         JobOutput::IphoneRecovery,
         JobOutput::IphoneRestore,
         JobOutput::IphoneDfu,
+        JobOutput::IphoneDiagnostics,
+        JobOutput::IphoneApps,
+        JobOutput::IphoneSyslog,
+        JobOutput::IphoneCrash,
+        JobOutput::IphoneBackup,
+        JobOutput::IphoneFiles,
+        JobOutput::IphoneReport,
+        JobOutput::Huawei,
     ];
 }
 
@@ -548,9 +584,17 @@ impl Panel {
             Panel::XiaomiDeviceInfo | Panel::XiaomiAnti | Panel::XiaomiEdl | Panel::MiAssistant => {
                 Section::Xiaomi
             }
-            Panel::IphoneInfo | Panel::IphoneRecovery | Panel::IphoneRestore | Panel::IphoneDfu => {
-                Section::Iphone
-            }
+            Panel::IphoneInfo
+            | Panel::IphoneRecovery
+            | Panel::IphoneRestore
+            | Panel::IphoneDfu
+            | Panel::IphoneDiagnostics
+            | Panel::IphoneApps
+            | Panel::IphoneSyslog
+            | Panel::IphoneBackup
+            | Panel::IphoneFiles
+            | Panel::IphoneReport => Section::Iphone,
+            Panel::Huawei => Section::Huawei,
         }
     }
 
@@ -573,6 +617,7 @@ impl Panel {
                 Section::Mtk => NavDestination::Mtk,
                 Section::Xiaomi => NavDestination::Xiaomi,
                 Section::Iphone => NavDestination::Iphone,
+                Section::Huawei => NavDestination::Huawei,
                 // General no llega aquí: sus paneles están
                 // cubiertos arriba (Portada y Dispositivos
                 // probados). Si un panel nuevo cae en
@@ -637,6 +682,13 @@ impl Panel {
             Panel::IphoneRecovery => "iPhone: entrar/salir de Recovery",
             Panel::IphoneRestore => "iPhone: actualizar/restaurar con IPSW",
             Panel::IphoneDfu => "iPhone: DFU",
+            Panel::IphoneDiagnostics => "iPhone: diagnóstico y batería",
+            Panel::IphoneApps => "iPhone: aplicaciones",
+            Panel::IphoneSyslog => "iPhone: log en vivo",
+            Panel::IphoneBackup => "iPhone: copia de seguridad",
+            Panel::IphoneFiles => "iPhone: archivos",
+            Panel::IphoneReport => "iPhone: informe de verificación",
+            Panel::Huawei => "Huawei: HiSilicon",
         }
     }
 
@@ -691,6 +743,13 @@ impl Panel {
             Panel::IphoneRecovery => "Recovery",
             Panel::IphoneRestore => "Restore",
             Panel::IphoneDfu => "DFU",
+            Panel::IphoneDiagnostics => "Diagnóstico",
+            Panel::IphoneApps => "Apps",
+            Panel::IphoneSyslog => "Log en vivo",
+            Panel::IphoneBackup => "Copia de seguridad",
+            Panel::IphoneFiles => "Archivos",
+            Panel::IphoneReport => "Informe",
+            Panel::Huawei => "Huawei",
         }
     }
 }
@@ -699,7 +758,7 @@ impl Panel {
 /// paneles que se muestra como una sola entrada. Antes la
 /// barra lateral tenía 9 destinos y los paneles del
 /// destino activo se cambiaban con la tira de pestañas del
-/// panel central; ahora la fila superior lista los 8
+/// panel central; ahora la fila superior lista los 10
 /// destinos como pestañas (NavDestination::ALL) y la
 /// columna 3 lista las operaciones del destino. General se
 /// parte en dos destinos (Portada y Dispositivos
@@ -727,12 +786,15 @@ pub enum NavDestination {
     /// iPhone/iPad: información, Recovery, restore con IPSW
     /// y DFU.
     Iphone,
+    /// Huawei HiSilicon: unlock bootloader, FRP, flash y
+    /// backup.
+    Huawei,
 }
 
 impl NavDestination {
     /// Todos los destinos, en el orden de la fila superior
     /// de pestañas.
-    pub const ALL: [NavDestination; 9] = [
+    pub const ALL: [NavDestination; 10] = [
         NavDestination::Portada,
         NavDestination::TestedDevices,
         NavDestination::AdbFastboot,
@@ -742,6 +804,7 @@ impl NavDestination {
         NavDestination::Mtk,
         NavDestination::Xiaomi,
         NavDestination::Iphone,
+        NavDestination::Huawei,
     ];
 
     /// Etiqueta larga del destino: la muestran la cabecera
@@ -757,6 +820,7 @@ impl NavDestination {
             NavDestination::Mtk => "MTK",
             NavDestination::Xiaomi => "Xiaomi",
             NavDestination::Iphone => "iPhone",
+            NavDestination::Huawei => "Huawei",
         }
     }
 
@@ -775,6 +839,7 @@ impl NavDestination {
             NavDestination::Mtk => "MTK",
             NavDestination::Xiaomi => "Xiaomi",
             NavDestination::Iphone => "iPhone",
+            NavDestination::Huawei => "Huawei",
         }
     }
 
@@ -862,7 +927,14 @@ impl NavDestination {
                 Panel::IphoneRecovery,
                 Panel::IphoneRestore,
                 Panel::IphoneDfu,
+                Panel::IphoneDiagnostics,
+                Panel::IphoneApps,
+                Panel::IphoneSyslog,
+                Panel::IphoneBackup,
+                Panel::IphoneFiles,
+                Panel::IphoneReport,
             ],
+            NavDestination::Huawei => &[Panel::Huawei],
         }
     }
 
@@ -948,6 +1020,12 @@ pub struct GuiApp {
     /// arrancar desde aleja-settings.json y se persiste al
     /// cambiarlo con el conmutador de la barra superior.
     pub theme: Theme,
+    /// Interruptor global de ADB (botón "ADB" de la barra
+    /// superior): con ADB apagado, ningún adb.exe se lanza
+    /// en todo el programa (la puerta está en adb::cli::run).
+    /// Se aplica al arrancar desde aleja-settings.json y se
+    /// persiste al cambiarlo con el botón.
+    pub adb_enabled: bool,
     /// Caché de texturas de logos de marca, por marca y tema
     /// (ver gui::logos::GuiApp::brand_texture). Es pub(crate)
     /// porque la caché la gestiona logos.rs, módulo hermano.
@@ -987,6 +1065,8 @@ pub struct GuiApp {
     pub miassistant_state: MiAssistantState,
     /// Estado de los paneles iPhone.
     pub iphone_state: IphoneState,
+    /// Estado del panel Huawei.
+    pub huawei_state: HuaweiState,
     /// Catálogo persistente de dispositivos comprobados en laboratorio.
     pub tested_devices_state: TestedDevicesState,
     /// Puerto serie Samsung elegido en la barra superior
@@ -1052,6 +1132,7 @@ impl GuiApp {
             tested_catalog: crate::core::tested_devices::load_embedded().unwrap_or_default(),
             mtk_catalog: crate::mtk::devices::embedded_devices(),
             theme: Theme::default(),
+            adb_enabled: true,
             logos: HashMap::new(),
             devices: Vec::new(),
             selected: None,
@@ -1068,6 +1149,7 @@ impl GuiApp {
             xiaomi_state: XiaomiState::default(),
             miassistant_state: MiAssistantState::default(),
             iphone_state: IphoneState::default(),
+            huawei_state: HuaweiState::default(),
             tested_devices_state: TestedDevicesState::default(),
             port_selection: PortSelection::default(),
             samsung_ports: Vec::new(),
@@ -1306,6 +1388,14 @@ impl GuiApp {
             JobOutput::IphoneRecovery => &mut self.iphone_state.recovery_output,
             JobOutput::IphoneRestore => &mut self.iphone_state.restore_output,
             JobOutput::IphoneDfu => &mut self.iphone_state.dfu_output,
+            JobOutput::IphoneDiagnostics => &mut self.iphone_state.diagnostics_output,
+            JobOutput::IphoneApps => &mut self.iphone_state.apps_output,
+            JobOutput::IphoneSyslog => &mut self.iphone_state.syslog_output,
+            JobOutput::IphoneCrash => &mut self.iphone_state.crash_output,
+            JobOutput::IphoneBackup => &mut self.iphone_state.backup_output,
+            JobOutput::IphoneFiles => &mut self.iphone_state.afc_output,
+            JobOutput::IphoneReport => &mut self.iphone_state.report_output,
+            JobOutput::Huawei => &mut self.huawei_state.output,
         }
     }
 
@@ -1362,6 +1452,14 @@ impl GuiApp {
             JobOutput::IphoneRecovery => &self.iphone_state.recovery_output,
             JobOutput::IphoneRestore => &self.iphone_state.restore_output,
             JobOutput::IphoneDfu => &self.iphone_state.dfu_output,
+            JobOutput::IphoneDiagnostics => &self.iphone_state.diagnostics_output,
+            JobOutput::IphoneApps => &self.iphone_state.apps_output,
+            JobOutput::IphoneSyslog => &self.iphone_state.syslog_output,
+            JobOutput::IphoneCrash => &self.iphone_state.crash_output,
+            JobOutput::IphoneBackup => &self.iphone_state.backup_output,
+            JobOutput::IphoneFiles => &self.iphone_state.afc_output,
+            JobOutput::IphoneReport => &self.iphone_state.report_output,
+            JobOutput::Huawei => &self.huawei_state.output,
         }
     }
 
@@ -1466,6 +1564,14 @@ impl GuiApp {
             JobEvent::DeviceApps(apps) if target == JobOutput::DeviceApps => {
                 self.device_apps_state.apps = apps.clone();
             }
+            JobEvent::AfcEntriesBegin if target == JobOutput::IphoneFiles => {
+                self.iphone_state.afc_entries.clear();
+                self.iphone_state.afc_selected = None;
+            }
+            JobEvent::AfcEntries(entries) if target == JobOutput::IphoneFiles => {
+                self.iphone_state.afc_entries = entries.clone();
+                self.iphone_state.afc_selected = None;
+            }
             JobEvent::PitAliasBackup(path) if target == JobOutput::OdinPitAlias => {
                 self.samsung_state.pit_alias_backup = Some(path.clone());
             }
@@ -1560,6 +1666,13 @@ impl GuiApp {
             Panel::IphoneRecovery => panels_iphone::show_iphone_recovery(self, ui),
             Panel::IphoneRestore => panels_iphone::show_iphone_restore(self, ui),
             Panel::IphoneDfu => panels_iphone::show_iphone_dfu(self, ui),
+            Panel::IphoneDiagnostics => panels_iphone::show_iphone_diagnostics(self, ui),
+            Panel::IphoneApps => panels_iphone::show_iphone_apps(self, ui),
+            Panel::IphoneSyslog => panels_iphone::show_iphone_syslog(self, ui),
+            Panel::IphoneBackup => panels_iphone::show_iphone_backup(self, ui),
+            Panel::IphoneFiles => panels_iphone::show_iphone_files(self, ui),
+            Panel::IphoneReport => panels_iphone::show_iphone_report(self, ui),
+            Panel::Huawei => panels_huawei::show_huawei(self, ui),
         }
     }
 
@@ -1787,6 +1900,27 @@ impl GuiApp {
                         apply_theme(ui.ctx(), self.theme);
                         AppSettings {
                             theme: self.theme,
+                            adb_enabled: self.adb_enabled,
+                        }
+                        .save();
+                    }
+                    // Interruptor global de ADB: apaga/enciende
+                    // adb.exe en todo el programa (la puerta
+                    // está en adb::cli::run). Con ADB apagado
+                    // ALEJA no lanza ni kill-server, así que no
+                    // interfiere con otros programas que usan
+                    // ADB; los caminos USB directos (nusb, Mi
+                    // Assistant) siguen funcionando. Sin
+                    // confirmación: es reversible con otro clic,
+                    // como el Stop. Persiste en
+                    // aleja-settings.json junto con el tema.
+                    let adb_label = if self.adb_enabled { "ADB: sí" } else { "ADB: no" };
+                    if ui.button(adb_label).clicked() {
+                        self.adb_enabled = !self.adb_enabled;
+                        crate::adb::cli::set_adb_enabled(self.adb_enabled);
+                        AppSettings {
+                            theme: self.theme,
+                            adb_enabled: self.adb_enabled,
                         }
                         .save();
                     }
@@ -2429,7 +2563,9 @@ pub fn run_gui() {
             // El tema guardado (aleja-settings.json; por
             // defecto, oscuro) se aplica antes del primer
             // frame; GuiApp guarda el mismo valor para el
-            // conmutador de la barra superior.
+            // conmutador de la barra superior. Igual con el
+            // interruptor global de ADB: el flag se inicializa
+            // con el valor guardado (por defecto, activado).
             let settings = AppSettings::load();
             apply_theme(&cc.egui_ctx, settings.theme);
             // Fuente del sistema (Segoe UI Variable en
@@ -2438,6 +2574,8 @@ pub fn run_gui() {
             install_system_font(&cc.egui_ctx);
             let mut app = GuiApp::new();
             app.theme = settings.theme;
+            app.adb_enabled = settings.adb_enabled;
+            crate::adb::cli::set_adb_enabled(settings.adb_enabled);
             Ok(Box::new(app))
         }),
     ) {
@@ -2542,6 +2680,26 @@ mod tests {
     }
 
     #[test]
+    fn iphone_panels_are_in_the_iphone_section() {
+        let iphone = panels_in(Section::Iphone);
+        assert_eq!(
+            iphone,
+            vec![
+                Panel::IphoneInfo,
+                Panel::IphoneRecovery,
+                Panel::IphoneRestore,
+                Panel::IphoneDfu,
+                Panel::IphoneDiagnostics,
+                Panel::IphoneApps,
+                Panel::IphoneSyslog,
+                Panel::IphoneBackup,
+                Panel::IphoneFiles,
+                Panel::IphoneReport,
+            ]
+        );
+    }
+
+    #[test]
     fn samsung_panels_include_frp_and_odin() {
         let samsung = panels_in(Section::Samsung);
         assert!(samsung.contains(&Panel::Mtp));
@@ -2556,12 +2714,12 @@ mod tests {
         assert!(samsung.contains(&Panel::SamsungAdb));
     }
 
-    /// Los 8 destinos cubren los 44 paneles, cada uno en un
+    /// Los 10 destinos cubren los 51 paneles, cada uno en un
     /// solo destino; el panel de entrada pertenece a su
     /// destino y su destino es ese.
     #[test]
     fn destinations_cover_every_panel_once() {
-        assert_eq!(super::NavDestination::ALL.len(), 9);
+        assert_eq!(super::NavDestination::ALL.len(), 10);
         let mut seen: HashSet<Panel> = HashSet::new();
         let mut total = 0;
         for destination in super::NavDestination::ALL {
@@ -2579,10 +2737,9 @@ mod tests {
         // Total de paneles: 38 antes del módulo iPhone + 4 del
         // iPhone (info, Recovery, restore, DFU) = 42, + 1 del
         // panel rawprogram (EDL) = 43, + 1 del panel Mi
-        // Assistant (fase 4) = 44. El lote del iPhone
-        // (1accfddf) añadió los paneles sin actualizar esta
-        // constante; se corrige aquí (solo el test).
-        assert_eq!(total, 44);
+        // Assistant (fase 4) = 44, + 6 paneles iPhone
+        // posteriores = 50, + 1 panel Huawei = 51.
+        assert_eq!(total, 51);
     }
 
     /// El destino de cada panel es el destino que lo lista:
@@ -2608,7 +2765,7 @@ mod tests {
 
     /// Reparto de paneles por destino: Portada 3,
     /// Probados 1, ADB/Fastboot 4, Samsung 10, Qualcomm 6,
-    /// Spreadtrum 6, MTK 6, Xiaomi 4 = 40.
+    /// Spreadtrum 6, MTK 6, Xiaomi 4, iPhone 10, Huawei 1 = 51.
     #[test]
     fn destination_distribution_matches_panels() {
         let count = |destination: super::NavDestination| destination.panels().len();
@@ -2620,6 +2777,8 @@ mod tests {
         assert_eq!(count(super::NavDestination::Spreadtrum), 6);
         assert_eq!(count(super::NavDestination::Mtk), 6);
         assert_eq!(count(super::NavDestination::Xiaomi), 4);
+        assert_eq!(count(super::NavDestination::Iphone), 10);
+        assert_eq!(count(super::NavDestination::Huawei), 1);
     }
 
     /// Las etiquetas de los destinos son únicas (la fila
@@ -2843,7 +3002,7 @@ mod tests {
     fn job_output_all_lists_every_target_once() {
         let unique: HashSet<super::JobOutput> = super::JobOutput::ALL.iter().copied().collect();
         assert_eq!(unique.len(), super::JobOutput::ALL.len());
-        assert_eq!(super::JobOutput::ALL.len(), 45);
+        assert_eq!(super::JobOutput::ALL.len(), 53);
     }
 
     /// output_for (lectura) y output_for_mut (escritura)

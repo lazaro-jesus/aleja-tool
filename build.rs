@@ -1162,7 +1162,7 @@ fn extract_msys2_package(
 ) -> Result<(), String> {
     let file = fs::File::open(archive_path)
         .map_err(|error| format!("abrir paquete {archive_path:?}: {error}"))?;
-    let decoder = zstd::stream::read::Decoder::new(file)
+    let decoder = ruzstd::decoding::StreamingDecoder::new(file)
         .map_err(|error| format!("descomprimir {}: {error}", package.archive))?;
     let mut archive = tar::Archive::new(decoder);
     let mut found = vec![false; package.files.len()];

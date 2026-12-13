@@ -36,6 +36,17 @@ call :init_msvc
 if errorlevel 1 exit /b 1
 cd /d "%ROOT%" || (echo No se pudo entrar al repositorio: %ROOT% & exit /b 1)
 
+rem MSVC/lib.exe puede fallar al reutilizar temporales de C:\Temp.
+rem Aislar TMP/TEMP por ejecucion evita archivos .tmp bloqueados y
+rem una compilacion serial evita que varios build scripts crean temporales
+rem de archivo simultaneamente en instalaciones sensibles.
+set "BUILD_TEMP=%LOCALAPPDATA%\AlejaBuildTemp\%RANDOM%%RANDOM%"
+mkdir "%BUILD_TEMP%" >nul 2>&1 || (echo No se pudo crear el directorio temporal: %BUILD_TEMP% & exit /b 1)
+set "TMP=%BUILD_TEMP%"
+set "TEMP=%BUILD_TEMP%"
+set "TMPDIR=%BUILD_TEMP%"
+set "CARGO_BUILD_JOBS=1"
+
 rem aws-lc-sys necesita C11 para stdalign_check.c en MSVC.
 rem AWS_LC_SYS_NO_ASM no es compatible con el perfil release.
 set "AWS_LC_SYS_C_STD=11"
@@ -50,6 +61,7 @@ echo Compilando: cargo rustc --release --bin aleja-tool -- --cap-lints allow ...
 cargo rustc --release --bin aleja-tool -- --cap-lints allow
 if errorlevel 1 (
   echo La compilacion fallo
+  rmdir /S /Q "%BUILD_TEMP%" >nul 2>&1
   exit /b 1
 )
 
@@ -158,6 +170,7 @@ if defined SEVENZIP (
   )
 )
 rmdir /S /Q "%STAGE%"
+rmdir /S /Q "%BUILD_TEMP%" >nul 2>&1
 
 for %%F in ("%OUTZIP%") do set ZSIZE=%%~zF
 echo Listo: %OUTZIP% (%ZSIZE% bytes)

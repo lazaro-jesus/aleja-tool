@@ -33,6 +33,55 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$root = $PSScriptRoot
+
+function Import-MsvcEnvironment {
+    if ($env:VCINSTALLDIR -and $env:INCLUDE -and $env:LIB) {
+        return
+    }
+
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) {
+        throw "No se encontró vswhere.exe; instala Visual Studio Build Tools con C++ x64 o abre su Developer Command Prompt."
+    }
+
+    $vsInstall = & $vswhere -latest -products "*" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath |
+        Select-Object -First 1
+    if ($LASTEXITCODE -ne 0 -or -not $vsInstall) {
+        throw "No se encontró MSVC x64. Instala el componente C++ Build Tools de Visual Studio."
+    }
+
+    $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+    if (-not (Test-Path $vcvars)) {
+        throw "No se encontró el inicializador de MSVC: $vcvars"
+    }
+
+    Write-Host "Inicializando MSVC x64..."
+    $environment = & $env:ComSpec /d /c ('call "' + $vcvars + '" >nul && set')
+    if ($LASTEXITCODE -ne 0) {
+        throw "No se pudo inicializar el entorno de MSVC."
+    }
+    foreach ($line in $environment) {
+        $separator = $line.IndexOf("=")
+        if ($separator -gt 0) {
+            [Environment]::SetEnvironmentVariable(
+                $line.Substring(0, $separator),
+                $line.Substring($separator + 1),
+                "Process"
+            )
+        }
+    }
+    if (-not $env:INCLUDE -or -not $env:LIB) {
+        throw "MSVC se inició sin INCLUDE o LIB; revisa la instalación de C++ Build Tools y Windows SDK."
+    }
+}
+
+Import-MsvcEnvironment
+$env:AWS_LC_SYS_C_STD = "11"
+$env:AWS_LC_SYS_C_STD_x86_64_pc_windows_msvc = "11"
+Remove-Item Env:AWS_LC_SYS_NO_ASM -ErrorAction SilentlyContinue
+Remove-Item Env:AWS_LC_SYS_NO_ASM_x86_64_pc_windows_msvc -ErrorAction SilentlyContinue
+Set-Location $root
 
 # Compila primero: el zip sale del build recién hecho.
 # --cap-lints allow quita los warnings del build (cargo --quiet no los
@@ -43,7 +92,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "La compilación falló (cargo rustc terminó con $LASTEXITCODE)"
 }
 
-$root = $PSScriptRoot
 $exe = Join-Path $root "target\release\aleja-tool.exe"
 $libusbDll = Join-Path $root "assets\libusb\libusb-1.0.dll"
 $mtkDir = Join-Path $root "assets\mtk-da"

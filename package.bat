@@ -31,6 +31,18 @@ rem Equivalente en cmd de package.ps1; mantener ambos sincronizados.
 
 setlocal EnableDelayedExpansion
 
+set "ROOT=%~dp0"
+call :init_msvc
+if errorlevel 1 exit /b 1
+cd /d "%ROOT%" || (echo No se pudo entrar al repositorio: %ROOT% & exit /b 1)
+
+rem aws-lc-sys necesita C11 para stdalign_check.c en MSVC.
+rem AWS_LC_SYS_NO_ASM no es compatible con el perfil release.
+set "AWS_LC_SYS_C_STD=11"
+set "AWS_LC_SYS_C_STD_x86_64_pc_windows_msvc=11"
+set "AWS_LC_SYS_NO_ASM="
+set "AWS_LC_SYS_NO_ASM_x86_64_pc_windows_msvc="
+
 rem Compila primero: el zip sale del build recien hecho.
 rem --cap-lints allow quita los warnings del build (cargo --quiet no los
 rem quita); los errores siguen saliendo. Solo afecta a este crate.
@@ -41,7 +53,6 @@ if errorlevel 1 (
   exit /b 1
 )
 
-set "ROOT=%~dp0"
 set "EXE=%ROOT%target\release\aleja-tool.exe"
 set "LIBUSB=%ROOT%assets\libusb\libusb-1.0.dll"
 set "MTKDIR=%ROOT%assets\mtk-da"
@@ -151,3 +162,50 @@ rmdir /S /Q "%STAGE%"
 for %%F in ("%OUTZIP%") do set ZSIZE=%%~zF
 echo Listo: %OUTZIP% (%ZSIZE% bytes)
 echo Contenido: aleja-tool.exe + libusb-1.0.dll + mtk-da/ (81 archivos) + qualcomm-firehose/ (84 archivos) + platform-tools/ (4 archivos) + libimobiledevice/ (si estaba, apps si se descargaron) + huawei-bootloaders/ (si estaba)
+exit /b 0
+
+:init_msvc
+if defined VCINSTALLDIR if defined INCLUDE if defined LIB exit /b 0
+
+set "VSWHERE_DIR=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
+set "VSWHERE=%VSWHERE_DIR%\vswhere.exe"
+if not exist "%VSWHERE%" goto msvc_missing_vswhere
+
+set "VSINSTALL="
+set "PATH=%VSWHERE_DIR%;%PATH%"
+for /f "usebackq tokens=*" %%I in (`vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%I"
+if not defined VSINSTALL goto msvc_missing_install
+
+set "VCVARS=%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" goto msvc_missing_vcvars
+
+echo Inicializando MSVC x64...
+call "%VCVARS%" >nul
+if errorlevel 1 goto msvc_init_failed
+if not defined INCLUDE goto msvc_missing_include
+if not defined LIB goto msvc_missing_lib
+exit /b 0
+
+:msvc_missing_vswhere
+echo No se encontro vswhere.exe; instala Visual Studio Build Tools con C++ x64 o abre su Developer Command Prompt.
+exit /b 1
+
+:msvc_missing_install
+echo No se encontro MSVC x64. Instala el componente C++ Build Tools de Visual Studio.
+exit /b 1
+
+:msvc_missing_vcvars
+echo No se encontro el inicializador de MSVC: %VCVARS%
+exit /b 1
+
+:msvc_init_failed
+echo No se pudo inicializar el entorno de MSVC.
+exit /b 1
+
+:msvc_missing_include
+echo MSVC se inicio sin INCLUDE; revisa la instalacion de C++ Build Tools y Windows SDK.
+exit /b 1
+
+:msvc_missing_lib
+echo MSVC se inicio sin LIB; revisa la instalacion de C++ Build Tools y Windows SDK.
+exit /b 1

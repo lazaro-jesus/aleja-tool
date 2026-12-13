@@ -35,6 +35,19 @@ param(
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 
+# MSVC/lib.exe puede fallar al reutilizar temporales de C:\Temp.
+# Usar un TMP/TEMP aislado por ejecución reduce bloqueos compartidos.
+$buildTemp = Join-Path $env:LOCALAPPDATA ("AlejaBuildTemp\" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force $buildTemp | Out-Null
+$env:TMP = $buildTemp
+$env:TEMP = $buildTemp
+$env:TMPDIR = $buildTemp
+$env:CARGO_BUILD_JOBS = "1"
+trap {
+    Remove-Item -Recurse -Force $buildTemp -ErrorAction SilentlyContinue
+    throw $_
+}
+
 function Import-MsvcEnvironment {
     if ($env:VCINSTALLDIR -and $env:INCLUDE -and $env:LIB) {
         return
@@ -194,6 +207,7 @@ if ($sevenZipPath) {
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $outPath
 }
 Remove-Item -Recurse -Force $stage
+Remove-Item -Recurse -Force $buildTemp -ErrorAction SilentlyContinue
 
 $zip = Get-Item $outPath
 Write-Host "Listo: $outPath ($([math]::Round($zip.Length / 1MB, 1)) MB)"
